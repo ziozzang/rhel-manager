@@ -1,10 +1,10 @@
 //! Red Hat CSAF 2.0 (VEX feed + Advisories) streaming `.tar.zst` ingestion
-//! and `changes.csv`-based incremental sync for any set of RHEL major versions.
+//! and `changes.csv` / `deletions.csv`-based incremental diff sync for any set of RHEL major versions.
 
 use crate::ingest_cpe::is_rhel_cpe_for_versions;
-use rhel_secdb_core::rpmver::parse_nevra;
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
+use rhel_secdb_core::rpmver::parse_nevra;
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -20,6 +20,8 @@ pub struct CsafStats {
     pub files_matched: usize,
     pub cves_upserted: usize,
     pub vuln_rows_upserted: usize,
+    pub vuln_rows_replaced: usize,
+    pub deletions_applied: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -260,7 +262,7 @@ pub fn ingest_csaf_tar_zst_reader<R: Read>(
             continue;
         }
 
-        let s = ingest_csaf_json_in_tx(&tx, &batch_buf, rhel_versions, include_eus)?;
+        let s = ingest_csaf_json_in_tx(&tx, &batch_buf, rhel_versions, include_eus, false)?;
         total.files_matched += s.files_matched;
         total.cves_upserted += s.cves_upserted;
         total.vuln_rows_upserted += s.vuln_rows_upserted;
@@ -277,19 +279,50 @@ pub fn ingest_csaf_tar_zst_reader<R: Read>(
     Ok(total)
 }
 
+/// Parse and upsert a single CSAF 2.0 JSON payload (append/merge mode for initial loads).
 pub fn ingest_csaf_json_bytes(
     conn: &mut Connection,
     json_bytes: &[u8],
     rhel_versions: &[u8],
     include_eus: bool,
 ) -> Result<CsafStats> {
+    ingest_csaf_json_bytes_with_mode(conn, json_bytes, rhel_versions, include_eus, false)
+}
+
+/// Parse and apply a single CSAF 2.0 JSON payload as an incremental diff update:
+/// replaces existing `vuln_status` rows for the updated CVE (VEX) or RHSA (Advisory)
+/// so status transitions (e.g. `known_affected` -> `fixed`, `under_investigation` -> `known_not_affected`)
+/// never leave stale rows behind.
+pub fn apply_csaf_diff_json_bytes(
+    conn: &mut Connection,
+    json_bytes: &[u8],
+    rhel_versions: &[u8],
+    include_eus: bool,
+) -> Result<CsafStats> {
+    ingest_csaf_json_bytes_with_mode(conn, json_bytes, rhel_versions, include_eus, true)
+}
+
+fn ingest_csaf_json_bytes_with_mode(
+    conn: &mut Connection,
+    json_bytes: &[u8],
+    rhel_versions: &[u8],
+    include_eus: bool,
+    replace_existing: bool,
+) -> Result<CsafStats> {
     let tx = conn.transaction()?;
-    let mut stats = ingest_csaf_json_in_tx(&tx, json_bytes, rhel_versions, include_eus)?;
+    let mut stats =
+        ingest_csaf_json_in_tx(&tx, json_bytes, rhel_versions, include_eus, replace_existing)?;
     stats.files_scanned = 1;
     tx.commit()?;
     Ok(stats)
 }
 
+/// Incremental diff sync using Red Hat's `changes.csv` and `deletions.csv`.
+/// - Uses `since_override` if provided, otherwise reads `sync_meta.last_sync_timestamp`.
+/// - Fetches all modified JSON files strictly after the baseline snapshot and replaces
+///   their existing `vuln_status` rows so updates to previously ingested CVEs/RHSAs
+///   overwrite stale statuses cleanly.
+/// - Also processes `deletions.csv` (when present) to remove retracted CVEs/RHSAs.
 pub fn sync_csaf_incremental(
     conn: &mut Connection,
     client: &reqwest::blocking::Client,
@@ -297,21 +330,23 @@ pub fn sync_csaf_incremental(
     base_url: &str,
     rhel_versions: &[u8],
     include_eus: bool,
+    since_override: Option<&str>,
 ) -> Result<CsafStats> {
     let base = base_url.trim_end_matches('/');
-    let last_ts: Option<String> = conn
-        .query_row(
+    let baseline = if let Some(override_ts) = since_override.filter(|s| !s.trim().is_empty()) {
+        override_ts.trim().to_string()
+    } else {
+        conn.query_row(
             "SELECT last_sync_timestamp FROM sync_meta WHERE source_name = ?1",
             params![source_name],
-            |r| r.get(0),
+            |r| r.get::<_, String>(0),
         )
-        .ok();
-
-    let baseline = last_ts.ok_or_else(|| {
-        anyhow!(
-            "no sync_meta baseline found for '{source_name}'; run `build-all` first before `--incremental`"
-        )
-    })?;
+        .map_err(|_| {
+            anyhow!(
+                "no sync_meta baseline found for '{source_name}'; run `build-all` first or pass `--since <ISO-8601>`"
+            )
+        })?
+    };
 
     let changes_url = format!("{base}/changes.csv");
     let csv_text = client
@@ -326,28 +361,25 @@ pub fn sync_csaf_incremental(
     let mut newest_ts = baseline.clone();
 
     for line in csv_text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((path_raw, ts_raw)) = trimmed.split_once(',') else {
+        let Some((path, ts)) = parse_csv_pair(line) else {
             continue;
         };
-        let path = path_raw.trim().trim_matches('"');
-        let ts = ts_raw.trim().trim_matches('"');
         if !path.ends_with(".json") {
             continue;
         }
-        if ts > baseline.as_str() {
-            pending.push((path.to_string(), ts.to_string()));
-            if ts > newest_ts.as_str() {
-                newest_ts = ts.to_string();
+        if ts.as_str() > baseline.as_str() {
+            if ts.as_str() > newest_ts.as_str() {
+                newest_ts = ts.clone();
             }
+            pending.push((path, ts));
         }
     }
 
+    // Apply changes in chronological order (oldest -> newest) so newer revisions win
+    pending.sort_by(|a, b| a.1.cmp(&b.1));
+
     eprintln!(
-        "[{source_name}] Incremental sync: {} changed files since {baseline}",
+        "[{source_name}] Incremental diff sync: {} changed files since {baseline}",
         pending.len()
     );
 
@@ -355,6 +387,7 @@ pub fn sync_csaf_incremental(
     let mut total = CsafStats::default();
     let mut last_file = String::new();
     let tx = conn.transaction()?;
+
     for (rel_path, _ts) in &pending {
         let file_url = format!("{base}/{}", rel_path.trim_start_matches('/'));
         let resp = match client.get(&file_url).send() {
@@ -366,18 +399,79 @@ pub fn sync_csaf_incremental(
         if !contains_any_hint(&bytes, &hints) {
             continue;
         }
-        let s = ingest_csaf_json_in_tx(&tx, &bytes, rhel_versions, include_eus)?;
+        // replace_existing = true ensures modified CVEs/RHSAs cleanly overwrite stale rows
+        let s = ingest_csaf_json_in_tx(&tx, &bytes, rhel_versions, include_eus, true)?;
         total.files_matched += s.files_matched;
         total.cves_upserted += s.cves_upserted;
         total.vuln_rows_upserted += s.vuln_rows_upserted;
+        total.vuln_rows_replaced += s.vuln_rows_replaced;
         last_file = rel_path.clone();
     }
+
+    // Optionally process deletions.csv to purge retracted advisories/CVEs
+    if let Ok(del_resp) = client.get(format!("{base}/deletions.csv")).send() {
+        if del_resp.status().is_success() {
+            if let Ok(del_text) = del_resp.text() {
+                for line in del_text.lines() {
+                    let Some((path, ts)) = parse_csv_pair(line) else {
+                        continue;
+                    };
+                    if ts.as_str() <= baseline.as_str() {
+                        continue;
+                    }
+                    if ts.as_str() > newest_ts.as_str() {
+                        newest_ts = ts.clone();
+                    }
+                    total.deletions_applied += apply_deletion_entry(&tx, &path)?;
+                }
+            }
+        }
+    }
+
     tx.commit()?;
 
-    if !pending.is_empty() {
+    if !pending.is_empty() || total.deletions_applied > 0 {
         record_sync_meta(conn, source_name, &newest_ts, &last_file)?;
     }
     Ok(total)
+}
+
+fn parse_csv_pair(line: &str) -> Option<(String, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (p, ts) = trimmed.split_once(',')?;
+    let path = p.trim().trim_matches('"').to_string();
+    let timestamp = ts.trim().trim_matches('"').to_string();
+    if path.is_empty() || timestamp.is_empty() {
+        return None;
+    }
+    Some((path, timestamp))
+}
+
+fn apply_deletion_entry(tx: &rusqlite::Transaction<'_>, rel_path: &str) -> Result<usize> {
+    let stem = rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(rel_path)
+        .trim_end_matches(".json")
+        .to_ascii_uppercase();
+
+    if stem.starts_with("CVE-") {
+        let deleted = tx.execute("DELETE FROM cves WHERE cve_id = ?1", params![stem])?;
+        Ok(deleted)
+    } else if stem.starts_with("RHSA-") || stem.starts_with("RHBA-") || stem.starts_with("RHEA-") {
+        // Red Hat filenames use underscores (rhsa-2024_1234.json -> RHSA-2024:1234)
+        let normalized = stem.replacen('_', ":", 1);
+        let deleted = tx.execute(
+            "DELETE FROM vuln_status WHERE rhsa_id = ?1",
+            params![normalized],
+        )?;
+        Ok(deleted)
+    } else {
+        Ok(0)
+    }
 }
 
 fn fetch_latest_changes_timestamp(
@@ -386,15 +480,17 @@ fn fetch_latest_changes_timestamp(
 ) -> Result<String> {
     let url = format!("{base}/changes.csv");
     let text = client.get(&url).send()?.error_for_status()?.text()?;
+    let mut latest: Option<String> = None;
     for line in text.lines() {
-        if let Some((_path, ts)) = line.trim().split_once(',') {
-            let ts = ts.trim().trim_matches('"');
-            if !ts.is_empty() && ts.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
-                return Ok(ts.to_string());
+        if let Some((_path, ts)) = parse_csv_pair(line) {
+            if ts.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                if latest.as_ref().map(|l| ts > *l).unwrap_or(true) {
+                    latest = Some(ts);
+                }
             }
         }
     }
-    Err(anyhow!("no timestamp found in changes.csv"))
+    latest.ok_or_else(|| anyhow!("no timestamp found in changes.csv"))
 }
 
 fn record_sync_meta(
@@ -444,6 +540,7 @@ fn ingest_csaf_json_in_tx(
     json_bytes: &[u8],
     rhel_versions: &[u8],
     include_eus: bool,
+    replace_existing: bool,
 ) -> Result<CsafStats> {
     let doc: CsafDocument = match serde_json::from_slice(json_bytes) {
         Ok(d) => d,
@@ -513,7 +610,18 @@ fn ingest_csaf_json_in_tx(
         files_matched: 1,
         cves_upserted: 0,
         vuln_rows_upserted: 0,
+        vuln_rows_replaced: 0,
+        deletions_applied: 0,
     };
+
+    // In incremental diff mode, if this is an Advisory document, purge previous rows for this RHSA
+    // before inserting the updated package list.
+    if replace_existing && !doc_rhsa.is_empty() {
+        stats.vuln_rows_replaced += tx.execute(
+            "DELETE FROM vuln_status WHERE rhsa_id = ?1",
+            params![doc_rhsa],
+        )?;
+    }
 
     let mut cve_stmt = tx.prepare_cached(
         "INSERT INTO cves (cve_id, cvss_v3_score, cvss_v3_vector, cwe, severity, published_date)
@@ -600,6 +708,16 @@ fn ingest_csaf_json_in_tx(
 
         if rows_to_insert.is_empty() {
             continue;
+        }
+
+        // In incremental diff mode for a VEX document (per-CVE authoritative snapshot),
+        // replace all previous vuln_status rows for this CVE so status transitions
+        // (e.g. known_affected -> fixed) never leave stale rows.
+        if replace_existing && doc_rhsa.is_empty() {
+            stats.vuln_rows_replaced += tx.execute(
+                "DELETE FROM vuln_status WHERE cve_id = ?1",
+                params![vuln.cve],
+            )?;
         }
 
         let (cvss_score, cvss_vec, cvss_sev) = vuln

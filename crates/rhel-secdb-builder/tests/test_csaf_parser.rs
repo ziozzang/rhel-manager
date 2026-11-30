@@ -1,5 +1,7 @@
 use rhel_secdb_builder::db::open_in_memory;
-use rhel_secdb_builder::ingest_csaf::{ingest_csaf_json_bytes, ingest_csaf_tar_zst_reader};
+use rhel_secdb_builder::ingest_csaf::{
+    apply_csaf_diff_json_bytes, ingest_csaf_json_bytes, ingest_csaf_tar_zst_reader,
+};
 use rhel_secdb_builder::query::{check_package_cve, Verdict};
 use std::io::Cursor;
 
@@ -135,6 +137,64 @@ const SAMPLE_MULTI_RHEL_VEX: &str = r#"{
   ]
 }"#;
 
+const SAMPLE_VEX_AFFECTED_BEFORE_PATCH: &str = r#"{
+  "document": {
+    "tracking": {
+      "id": "CVE-2024-0001",
+      "initial_release_date": "2024-06-20T00:00:00+00:00"
+    }
+  },
+  "product_tree": {
+    "branches": [
+      {
+        "category": "vendor",
+        "name": "Red Hat",
+        "branches": [
+          {
+            "category": "product_name",
+            "name": "Red Hat Enterprise Linux 9 BaseOS",
+            "product": {
+              "name": "Red Hat Enterprise Linux 9 BaseOS",
+              "product_id": "BaseOS-9.4.0.Z.MAIN",
+              "product_identification_helper": {
+                "cpe": "cpe:/o:redhat:enterprise_linux:9::baseos"
+              }
+            }
+          },
+          {
+            "category": "product_version",
+            "name": "openssl",
+            "product": {
+              "name": "openssl",
+              "product_id": "openssl"
+            }
+          }
+        ]
+      }
+    ],
+    "relationships": [
+      {
+        "product_reference": "openssl",
+        "relates_to_product_reference": "BaseOS-9.4.0.Z.MAIN",
+        "full_product_name": {
+          "name": "openssl on RHEL 9",
+          "product_id": "BaseOS-9.4.0.Z.MAIN:openssl"
+        }
+      }
+    ]
+  },
+  "vulnerabilities": [
+    {
+      "cve": "CVE-2024-0001",
+      "product_status": {
+        "known_affected": [
+          "BaseOS-9.4.0.Z.MAIN:openssl"
+        ]
+      }
+    }
+  ]
+}"#;
+
 const SAMPLE_NON_MATCHING_VEX: &str = r#"{
   "document": { "tracking": { "id": "CVE-2023-9999" } },
   "product_tree": {
@@ -203,6 +263,59 @@ fn test_csaf_mainstream_vs_eus_and_verdict() {
     let s_eus =
         ingest_csaf_json_bytes(&mut conn, SAMPLE_MULTI_RHEL_VEX.as_bytes(), &[9], true).unwrap();
     assert_eq!(s_eus.vuln_rows_upserted, 1);
+}
+
+#[test]
+fn test_csaf_diff_update_replaces_stale_status() {
+    let mut conn = open_in_memory().unwrap();
+
+    // Day 1: CVE-2024-0001 is known_affected (no fix yet)
+    let day1 = ingest_csaf_json_bytes(
+        &mut conn,
+        SAMPLE_VEX_AFFECTED_BEFORE_PATCH.as_bytes(),
+        &[9],
+        false,
+    )
+    .unwrap();
+    assert_eq!(day1.vuln_rows_upserted, 1);
+
+    let before = check_package_cve(
+        &conn,
+        "openssl-1:3.0.7-28.el9_4.x86_64",
+        Some("CVE-2024-0001"),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(before[0].verdict, Verdict::Vulnerable);
+
+    // Day 2: Incremental diff update arrives with vendor fix (RHSA-2024:0001)
+    let day2 =
+        apply_csaf_diff_json_bytes(&mut conn, SAMPLE_MULTI_RHEL_VEX.as_bytes(), &[9], false)
+            .unwrap();
+    assert_eq!(day2.vuln_rows_replaced, 1);
+    assert_eq!(day2.vuln_rows_upserted, 1);
+
+    // Stale `known_affected` row must be gone, leaving only the 1 `fixed` row
+    let total_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM vuln_status WHERE cve_id = 'CVE-2024-0001'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(total_rows, 1);
+
+    let after = check_package_cve(
+        &conn,
+        "openssl-1:3.0.7-28.el9_4.x86_64",
+        Some("CVE-2024-0001"),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(after[0].verdict, Verdict::Fixed);
+    assert_eq!(after[0].rhsa_id, "RHSA-2024:0001");
 }
 
 #[test]

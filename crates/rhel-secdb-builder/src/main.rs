@@ -119,9 +119,13 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         include_eus: bool,
 
-        /// Enable incremental sync mode via changes.csv
+        /// Enable incremental sync mode via changes.csv & deletions.csv
         #[arg(long, default_value_t = true)]
         incremental: bool,
+
+        /// Override baseline snapshot timestamp (ISO-8601, e.g. 2026-11-25T00:00:00Z)
+        #[arg(long)]
+        since: Option<String>,
 
         /// Zstandard compression level when re-compressing .sqlite.zst
         #[arg(long, default_value_t = DEFAULT_ZSTD_LEVEL)]
@@ -392,6 +396,7 @@ fn main() -> Result<()> {
             rhel_versions,
             include_eus,
             incremental,
+            since,
             zstd_level,
             write_sha256,
             reload_url,
@@ -420,6 +425,7 @@ fn main() -> Result<()> {
                 &vex_base_url,
                 &rhel_versions,
                 include_eus,
+                since.as_deref(),
             )?;
             let adv_stats = sync_csaf_incremental(
                 &mut conn,
@@ -428,6 +434,7 @@ fn main() -> Result<()> {
                 &advisories_base_url,
                 &rhel_versions,
                 include_eus,
+                since.as_deref(),
             )?;
 
             finalize_for_archive(&conn)?;
@@ -465,8 +472,13 @@ fn main() -> Result<()> {
             }
 
             eprintln!(
-                "Incremental sync complete: VEX({} updated rows), Advisories({} updated rows)",
-                vex_stats.vuln_rows_upserted, adv_stats.vuln_rows_upserted
+                "Incremental diff sync complete: VEX(upserted={}, replaced={}, deleted={}), Advisories(upserted={}, replaced={}, deleted={})",
+                vex_stats.vuln_rows_upserted,
+                vex_stats.vuln_rows_replaced,
+                vex_stats.deletions_applied,
+                adv_stats.vuln_rows_upserted,
+                adv_stats.vuln_rows_replaced,
+                adv_stats.deletions_applied,
             );
         }
 
