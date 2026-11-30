@@ -205,6 +205,27 @@ pub fn check_package_cve(
         });
     }
 
+    // Deduplicate generic parent CPEs (e.g. `cpe:/o:redhat:enterprise_linux:9` with no `::repo` suffix)
+    // when a more specific sub-CPE (e.g. `cpe:/o:redhat:enterprise_linux:9::baseos`) already provides
+    // a concrete `fixed_nevra` for the same (cve_id, module_stream).
+    let fixed_parents: HashSet<(String, String, String)> = results
+        .iter()
+        .filter(|r| !r.fixed_nevra.is_empty() && r.cpe.contains("::"))
+        .filter_map(|r| {
+            r.cpe
+                .split_once("::")
+                .map(|(parent, _)| (r.cve_id.clone(), r.module_stream.clone(), parent.to_string()))
+        })
+        .collect();
+
+    results.retain(|r| {
+        if r.fixed_nevra.is_empty() && !r.cpe.contains("::") {
+            !fixed_parents.contains(&(r.cve_id.clone(), r.module_stream.clone(), r.cpe.clone()))
+        } else {
+            true
+        }
+    });
+
     results.sort_by(|a, b| a.cve_id.cmp(&b.cve_id).then(a.cpe.cmp(&b.cpe)));
     Ok(results)
 }

@@ -379,22 +379,64 @@ pub fn sync_csaf_incremental(
     pending.sort_by(|a, b| a.1.cmp(&b.1));
 
     eprintln!(
-        "[{source_name}] Incremental diff sync: {} changed files since {baseline}",
+        "[{source_name}] Incremental diff sync: {} changed files since {baseline} (8 parallel workers)",
         pending.len()
     );
 
     let hints = build_version_hints(rhel_versions, include_eus);
     let mut total = CsafStats::default();
     let mut last_file = String::new();
-    let tx = conn.transaction()?;
 
-    for (rel_path, _ts) in &pending {
-        let file_url = format!("{base}/{}", rel_path.trim_start_matches('/'));
-        let resp = match client.get(&file_url).send() {
-            Ok(r) if r.status().is_success() => r,
-            _ => continue,
+    // Fetch changed JSON files in parallel (8 worker threads) while preserving chronological apply order
+    let downloaded: Vec<Option<Vec<u8>>> = if pending.is_empty() {
+        Vec::new()
+    } else {
+        let worker_count = 8usize.min(pending.len());
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let done_cnt = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<std::sync::Mutex<Option<Vec<u8>>>> =
+            (0..pending.len()).map(|_| std::sync::Mutex::new(None)).collect();
+
+        std::thread::scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= pending.len() {
+                        break;
+                    }
+                    let rel_path = &pending[idx].0;
+                    let file_url = format!("{base}/{}", rel_path.trim_start_matches('/'));
+                    if let Ok(resp) = client.get(&file_url).send() {
+                        if resp.status().is_success() {
+                            if let Ok(bytes) = resp.bytes() {
+                                if let Ok(mut slot) = results[idx].lock() {
+                                    *slot = Some(bytes.to_vec());
+                                }
+                            }
+                        }
+                    }
+                    let finished = done_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if finished % 100 == 0 || finished == pending.len() {
+                        eprintln!(
+                            "      -> [{source_name}] fetched {finished}/{} changed files",
+                            pending.len()
+                        );
+                    }
+                });
+            }
+        });
+
+        results
+            .into_iter()
+            .map(|m| m.into_inner().unwrap_or(None))
+            .collect()
+    };
+
+    let tx = conn.transaction()?;
+    for ((rel_path, _ts), maybe_bytes) in pending.iter().zip(downloaded.into_iter()) {
+        let Some(bytes) = maybe_bytes else {
+            continue;
         };
-        let bytes = resp.bytes()?;
         total.files_scanned += 1;
         if !contains_any_hint(&bytes, &hints) {
             continue;
