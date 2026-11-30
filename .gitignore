@@ -1,0 +1,6 @@
+/target/
+/dist/
+/data/uploads/*.json
+*.tar.gz
+.DS_Store
+.env

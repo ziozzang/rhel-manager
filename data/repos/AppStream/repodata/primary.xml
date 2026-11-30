@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm" packages="2">
+  <package type="rpm">
+    <name>nginx</name>
+    <arch>x86_64</arch>
+    <version epoch="1" ver="1.22.1" rel="5.el9_4"/>
+    <location href="Packages/nginx-1.22.1-5.el9_4.x86_64.rpm"/>
+    <format>
+      <rpm:provides>
+        <rpm:entry name="nginx" flags="EQ" epoch="1" ver="1.22.1" rel="5.el9_4"/>
+      </rpm:provides>
+      <rpm:requires>
+        <rpm:entry name="openssl-libs" flags="GE" epoch="1" ver="3.0.7" rel="27.el9_4"/>
+        <rpm:entry name="pcre2"/>
+        <rpm:entry name="zlib"/>
+      </rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>nginx-filesystem</name>
+    <arch>noarch</arch>
+    <version epoch="1" ver="1.22.1" rel="5.el9_4"/>
+    <location href="Packages/nginx-filesystem-1.22.1-5.el9_4.noarch.rpm"/>
+    <format>
+      <rpm:provides>
+        <rpm:entry name="nginx-filesystem" flags="EQ" epoch="1" ver="1.22.1" rel="5.el9_4"/>
+      </rpm:provides>
+      <rpm:requires/>
+    </format>
+  </package>
+</metadata>

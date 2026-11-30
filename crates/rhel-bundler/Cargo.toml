@@ -1,0 +1,7 @@
+[package]
+name = "rhel-bundler"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rhel-core = { path = "../rhel-core" }

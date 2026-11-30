@@ -1,0 +1,139 @@
+{
+  "version": "2026.11.30-rhel9-poc",
+  "updated_at": "2026-11-30T00:00:00Z",
+  "advisories": [
+    {
+      "id": "RHSA-2024:4312",
+      "type": "RHSA",
+      "severity": "Critical",
+      "title": "Critical: openssh security update (regreSSHion RCE)",
+      "issued_date": "2024-07-02",
+      "cves": [
+        {
+          "id": "CVE-2024-6387",
+          "cvss_score": 8.1,
+          "cvss_vector": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H",
+          "kev": true,
+          "kev_date_added": "2024-07-05",
+          "exploit_note": "원격 비인증 root RCE 가능, 공개 PoC 및 실제 침해 악용 보고(CISA KEV 등재)",
+          "epss": 0.94,
+          "summary": "OpenSSH server signal handler race condition allowing unauthenticated remote code execution as root."
+        }
+      ],
+      "affected": [
+        { "os_major": "9", "package_name": "openssh", "fixed_epoch": "0", "fixed_version": "8.7p1", "fixed_release": "38.el9_4.1" },
+        { "os_major": "9", "package_name": "openssh-server", "fixed_epoch": "0", "fixed_version": "8.7p1", "fixed_release": "38.el9_4.1" },
+        { "os_major": "9", "package_name": "openssh-clients", "fixed_epoch": "0", "fixed_version": "8.7p1", "fixed_release": "38.el9_4.1" }
+      ]
+    },
+    {
+      "id": "RHSA-2024:2890",
+      "type": "RHSA",
+      "severity": "Important",
+      "title": "Important: openssl security update",
+      "issued_date": "2024-05-14",
+      "cves": [
+        {
+          "id": "CVE-2024-0727",
+          "cvss_score": 7.5,
+          "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+          "kev": false,
+          "exploit_note": "악성 PKCS12 파일 파싱 시 NULL 포인터 역참조 DoS",
+          "epss": 0.31,
+          "summary": "OpenSSL PKCS12 parsing NULL pointer dereference leading to denial of service."
+        }
+      ],
+      "affected": [
+        { "os_major": "9", "package_name": "openssl", "fixed_epoch": "1", "fixed_version": "3.0.7", "fixed_release": "27.el9_4" },
+        { "os_major": "9", "package_name": "openssl-libs", "fixed_epoch": "1", "fixed_version": "3.0.7", "fixed_release": "27.el9_4" }
+      ]
+    },
+    {
+      "id": "RHSA-2023:7021",
+      "type": "RHSA",
+      "severity": "Critical",
+      "title": "Critical: curl / libcurl SOCKS5 heap buffer overflow",
+      "issued_date": "2023-10-12",
+      "cves": [
+        {
+          "id": "CVE-2023-38545",
+          "cvss_score": 9.8,
+          "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+          "kev": true,
+          "kev_date_added": "2023-10-18",
+          "exploit_note": "SOCKS5 프록시 핸드셰이크 힙 버퍼 오버플로우, 공개 익스플로잇 다수 존재",
+          "epss": 0.89,
+          "summary": "Heap-based buffer overflow in curl/libcurl SOCKS5 proxy handshake."
+        }
+      ],
+      "affected": [
+        { "os_major": "9", "package_name": "curl", "fixed_epoch": "0", "fixed_version": "7.76.1", "fixed_release": "29.el9_4" },
+        { "os_major": "9", "package_name": "libcurl", "fixed_epoch": "0", "fixed_version": "7.76.1", "fixed_release": "29.el9_4" }
+      ]
+    },
+    {
+      "id": "RHSA-2024:3105",
+      "type": "RHSA",
+      "severity": "Important",
+      "title": "Important: nginx HTTP/2 & HTTP/3 security update",
+      "issued_date": "2024-06-04",
+      "cves": [
+        {
+          "id": "CVE-2023-44487",
+          "cvss_score": 7.5,
+          "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+          "kev": true,
+          "kev_date_added": "2023-10-10",
+          "exploit_note": "HTTP/2 Rapid Reset 대규모 DDoS 공격에 실제 광범위 악용(CISA KEV)",
+          "epss": 0.97,
+          "summary": "HTTP/2 protocol Rapid Reset attack allowing resource exhaustion denial of service."
+        }
+      ],
+      "affected": [
+        { "os_major": "9", "package_name": "nginx", "fixed_epoch": "1", "fixed_version": "1.22.1", "fixed_release": "5.el9_4" }
+      ]
+    },
+    {
+      "id": "RHSA-2024:1980",
+      "type": "RHSA",
+      "severity": "Important",
+      "title": "Important: glibc iconv buffer overflow (CVE-2024-2961)",
+      "issued_date": "2024-04-22",
+      "cves": [
+        {
+          "id": "CVE-2024-2961",
+          "cvss_score": 8.8,
+          "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H",
+          "kev": false,
+          "exploit_note": "ISO-2022-CN-EXT 문자셋 변환 힙 오버플로우, 웹/PHP 환경에서 RCE 체인 활용 사례 보고",
+          "epss": 0.78,
+          "summary": "Out-of-bounds write in glibc iconv() when converting to ISO-2022-CN-EXT."
+        }
+      ],
+      "affected": [
+        { "os_major": "9", "package_name": "glibc", "fixed_epoch": "0", "fixed_version": "2.34", "fixed_release": "100.el9_4.2" }
+      ]
+    },
+    {
+      "id": "RHEA-2024:2210",
+      "type": "RHEA",
+      "severity": "Moderate",
+      "title": "Moderate: zlib enhancement & stability update",
+      "issued_date": "2024-05-01",
+      "cves": [
+        {
+          "id": "CVE-2023-45853",
+          "cvss_score": 5.3,
+          "cvss_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:L/A:N",
+          "kev": false,
+          "exploit_note": "minizip 경로 처리 시 정수 오버플로우 가능성",
+          "epss": 0.08,
+          "summary": "Integer overflow in zlib minizip zipOpenNewFileInZip4_64."
+        }
+      ],
+      "affected": [
+        { "os_major": "9", "package_name": "zlib", "fixed_epoch": "0", "fixed_version": "1.2.11", "fixed_release": "40.el9" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,141 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm" packages="9">
+  <package type="rpm">
+    <name>glibc</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="2.34" rel="100.el9_4.2"/>
+    <location href="Packages/glibc-2.34-100.el9_4.2.x86_64.rpm"/>
+    <format>
+      <rpm:provides>
+        <rpm:entry name="glibc" flags="EQ" epoch="0" ver="2.34" rel="100.el9_4.2"/>
+        <rpm:entry name="libc.so.6()(64bit)"/>
+      </rpm:provides>
+      <rpm:requires/>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>zlib</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1.2.11" rel="40.el9"/>
+    <location href="Packages/zlib-1.2.11-40.el9.x86_64.rpm"/>
+    <format>
+      <rpm:provides>
+        <rpm:entry name="zlib" flags="EQ" epoch="0" ver="1.2.11" rel="40.el9"/>
+        <rpm:entry name="libz.so.1()(64bit)"/>
+      </rpm:provides>
+      <rpm:requires>
+        <rpm:entry name="libc.so.6()(64bit)"/>
+      </rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>openssl-libs</name>
+    <arch>x86_64</arch>
+    <version epoch="1" ver="3.0.7" rel="27.el9_4"/>
+    <location href="Packages/openssl-libs-3.0.7-27.el9_4.x86_64.rpm"/>
+    <format>
+      <rpm:provides>
+        <rpm:entry name="openssl-libs" flags="EQ" epoch="1" ver="3.0.7" rel="27.el9_4"/>
+        <rpm:entry name="libcrypto.so.3()(64bit)"/>
+        <rpm:entry name="libssl.so.3()(64bit)"/>
+      </rpm:provides>
+      <rpm:requires>
+        <rpm:entry name="libc.so.6()(64bit)"/>
+        <rpm:entry name="libz.so.1()(64bit)"/>
+      </rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>openssl</name>
+    <arch>x86_64</arch>
+    <version epoch="1" ver="3.0.7" rel="27.el9_4"/>
+    <location href="Packages/openssl-3.0.7-27.el9_4.x86_64.rpm"/>
+    <format>
+      <rpm:provides>
+        <rpm:entry name="openssl" flags="EQ" epoch="1" ver="3.0.7" rel="27.el9_4"/>
+      </rpm:provides>
+      <rpm:requires>
+        <rpm:entry name="openssl-libs" flags="GE" epoch="1" ver="3.0.7" rel="27.el9_4"/>
+        <rpm:entry name="libc.so.6()(64bit)"/>
+      </rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>libcurl</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="7.76.1" rel="29.el9_4"/>
+    <location href="Packages/libcurl-7.76.1-29.el9_4.x86_64.rpm"/>
+    <format>
+      <rpm:provides>
+        <rpm:entry name="libcurl" flags="EQ" epoch="0" ver="7.76.1" rel="29.el9_4"/>
+        <rpm:entry name="libcurl.so.4()(64bit)"/>
+      </rpm:provides>
+      <rpm:requires>
+        <rpm:entry name="openssl-libs" flags="GE" epoch="1" ver="3.0.7" rel="27.el9_4"/>
+        <rpm:entry name="libz.so.1()(64bit)"/>
+        <rpm:entry name="libc.so.6()(64bit)"/>
+      </rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>curl</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="7.76.1" rel="29.el9_4"/>
+    <location href="Packages/curl-7.76.1-29.el9_4.x86_64.rpm"/>
+    <format>
+      <rpm:provides>
+        <rpm:entry name="curl" flags="EQ" epoch="0" ver="7.76.1" rel="29.el9_4"/>
+      </rpm:provides>
+      <rpm:requires>
+        <rpm:entry name="libcurl" flags="GE" epoch="0" ver="7.76.1" rel="29.el9_4"/>
+        <rpm:entry name="libc.so.6()(64bit)"/>
+      </rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>openssh</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="8.7p1" rel="38.el9_4.1"/>
+    <location href="Packages/openssh-8.7p1-38.el9_4.1.x86_64.rpm"/>
+    <format>
+      <rpm:provides>
+        <rpm:entry name="openssh" flags="EQ" epoch="0" ver="8.7p1" rel="38.el9_4.1"/>
+      </rpm:provides>
+      <rpm:requires>
+        <rpm:entry name="openssl-libs" flags="GE" epoch="1" ver="3.0.7" rel="27.el9_4"/>
+        <rpm:entry name="libz.so.1()(64bit)"/>
+        <rpm:entry name="libc.so.6()(64bit)"/>
+      </rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>openssh-server</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="8.7p1" rel="38.el9_4.1"/>
+    <location href="Packages/openssh-server-8.7p1-38.el9_4.1.x86_64.rpm"/>
+    <format>
+      <rpm:provides>
+        <rpm:entry name="openssh-server" flags="EQ" epoch="0" ver="8.7p1" rel="38.el9_4.1"/>
+      </rpm:provides>
+      <rpm:requires>
+        <rpm:entry name="openssh" flags="EQ" epoch="0" ver="8.7p1" rel="38.el9_4.1"/>
+        <rpm:entry name="openssl-libs" flags="GE" epoch="1" ver="3.0.7" rel="27.el9_4"/>
+      </rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>openssh-clients</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="8.7p1" rel="38.el9_4.1"/>
+    <location href="Packages/openssh-clients-8.7p1-38.el9_4.1.x86_64.rpm"/>
+    <format>
+      <rpm:provides>
+        <rpm:entry name="openssh-clients" flags="EQ" epoch="0" ver="8.7p1" rel="38.el9_4.1"/>
+      </rpm:provides>
+      <rpm:requires>
+        <rpm:entry name="openssh" flags="EQ" epoch="0" ver="8.7p1" rel="38.el9_4.1"/>
+        <rpm:entry name="openssl-libs" flags="GE" epoch="1" ver="3.0.7" rel="27.el9_4"/>
+      </rpm:requires>
+    </format>
+  </package>
+</metadata>

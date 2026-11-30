@@ -1,0 +1,11 @@
+services:
+  rhel-sec-server:
+    build: .
+    container_name: rhel-sec-server
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data/sec-db:/app/data/sec-db:ro
+      - ./data/repos:/app/data/repos:ro
+      - ./data/uploads:/app/data/uploads
+    restart: unless-stopped
