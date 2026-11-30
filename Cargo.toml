@@ -2,9 +2,11 @@
 resolver = "2"
 members = [
     "crates/rhel-core",
+    "crates/rhel-rpmdb",
     "crates/rhel-secdb",
     "crates/rhel-graph",
     "crates/rhel-bundler",
+    "crates/rhel-control",
     "crates/rhel-scanner",
     "crates/rhel-server",
 ]

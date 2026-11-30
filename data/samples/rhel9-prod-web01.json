@@ -6,7 +6,15 @@
   "arch": "x86_64",
   "kernel": "5.14.0-362.24.1.el9_3.x86_64",
   "scanned_at": "2026-11-30T05:00:00Z",
-  "scanner_version": "0.1.0",
+  "scanner_version": "0.1.0-rust",
+  "meta": {
+    "target_type": "host",
+    "machine_id": "4f8a9c21d3e44b199a10c7e8d201a5b3",
+    "container_id": "",
+    "image_ref": "",
+    "ip_addrs": ["10.20.14.31"],
+    "tags": ["prod", "web-tier", "seoul-dc1"]
+  },
   "services": [
     { "unit": "sshd.service", "state": "running", "packages": ["openssh-server", "openssh", "openssl-libs", "glibc"] },
     { "unit": "nginx.service", "state": "running", "packages": ["nginx", "openssl-libs", "pcre2", "zlib"] },

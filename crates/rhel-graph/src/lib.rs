@@ -2,8 +2,18 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use rhel_core::model::{
     DependencyGraph, Finding, GraphEdge, GraphNode, HostScan, ImpactAnalysis, InstalledPackage,
-    ScanSummary,
+    RemovalImpact, ScanSummary, UnusedPackageCandidate,
 };
+
+const PROTECTED_PACKAGES: &[&str] = &[
+    "glibc",
+    "systemd",
+    "rpm",
+    "bash",
+    "kernel",
+    "openssh-server",
+    "openssl-libs",
+];
 
 /// Builds a directed dependency graph where edge (from -> to) means `from` requires `to`.
 pub fn build_dependency_graph(scan: &HostScan, summary: &ScanSummary) -> DependencyGraph {
@@ -141,7 +151,6 @@ pub fn analyze_impact(
         }
     }
 
-    // 1. Downstream dependencies (required by targets)
     let mut req_set = BTreeSet::new();
     let mut queue: VecDeque<String> = target_set.iter().cloned().collect();
     while let Some(curr) = queue.pop_front() {
@@ -154,7 +163,6 @@ pub fn analyze_impact(
         }
     }
 
-    // 2. Upstream reverse dependents (blast radius)
     let mut rev_set = BTreeSet::new();
     let mut rev_queue: VecDeque<String> = target_set.iter().cloned().collect();
     while let Some(curr) = rev_queue.pop_front() {
@@ -167,7 +175,6 @@ pub fn analyze_impact(
         }
     }
 
-    // 3. Impacted systemd services
     let mut svc_set = BTreeSet::new();
     for svc in &scan.services {
         if svc
@@ -179,7 +186,6 @@ pub fn analyze_impact(
         }
     }
 
-    // 4. Topological install order (base dependencies first)
     let mut sub_nodes = BTreeSet::new();
     for p in &target_set {
         sub_nodes.insert(p.clone());
@@ -218,6 +224,134 @@ pub fn analyze_impact(
         impacted_services,
         upgrade_order,
         risk_level,
+        summary,
+    }
+}
+
+/// Identifies leaf packages (no other package depends on them and no running service uses them).
+pub fn find_unused_leaf_packages(g: &DependencyGraph, scan: &HostScan) -> Vec<UnusedPackageCandidate> {
+    let mut service_pkgs = BTreeSet::new();
+    for svc in &scan.services {
+        for p in &svc.packages {
+            service_pkgs.insert(p.as_str());
+        }
+    }
+
+    let mut out = Vec::new();
+    for n in &g.nodes {
+        if !n.reverse_deps.is_empty() {
+            continue;
+        }
+        if service_pkgs.contains(n.name.as_str()) {
+            continue;
+        }
+        if PROTECTED_PACKAGES.contains(&n.name.as_str()) {
+            continue;
+        }
+        let reason = if n.has_kev {
+            "역의존 0 · 실행 서비스 미연결 · CISA KEV 취약점 포함 (제거 시 공격면 즉시 축소)".to_string()
+        } else if n.advisory_count > 0 {
+            "역의존 0 · 실행 서비스 미연결 · 취약 패키지 (업그레이드 대신 제거 검토 가능)".to_string()
+        } else {
+            "역의존 0 · 실행 서비스 미연결 리프(Leaf) 패키지".to_string()
+        };
+        out.push(UnusedPackageCandidate {
+            name: n.name.clone(),
+            evr: n.evr.clone(),
+            severity: n.severity.clone(),
+            has_kev: n.has_kev,
+            reason,
+        });
+    }
+    out
+}
+
+/// Evaluates whether removing target packages breaks other packages, services, or core OS components.
+pub fn analyze_removal_impact(
+    g: &DependencyGraph,
+    scan: &HostScan,
+    targets: &[String],
+) -> RemovalImpact {
+    let node_map: HashMap<&str, &GraphNode> = g.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    let mut target_set = BTreeSet::new();
+    for t in targets {
+        if node_map.contains_key(t.as_str()) {
+            target_set.insert(t.clone());
+        }
+    }
+
+    let mut protected_conflicts = Vec::new();
+    for t in &target_set {
+        if PROTECTED_PACKAGES.contains(&t.as_str()) {
+            protected_conflicts.push(t.clone());
+        }
+    }
+
+    let mut broken_set = BTreeSet::new();
+    let mut queue: VecDeque<String> = target_set.iter().cloned().collect();
+    while let Some(curr) = queue.pop_front() {
+        if let Some(n) = node_map.get(curr.as_str()) {
+            for rdep in &n.reverse_deps {
+                if !target_set.contains(rdep) && broken_set.insert(rdep.clone()) {
+                    queue.push_back(rdep.clone());
+                }
+            }
+        }
+    }
+
+    let mut svc_set = BTreeSet::new();
+    for svc in &scan.services {
+        if svc
+            .packages
+            .iter()
+            .any(|p| target_set.contains(p) || broken_set.contains(p))
+        {
+            svc_set.insert(svc.unit.clone());
+        }
+    }
+
+    let target_packages: Vec<String> = target_set.into_iter().collect();
+    let broken_dependents: Vec<String> = broken_set.into_iter().collect();
+    let impacted_services: Vec<String> = svc_set.into_iter().collect();
+    let safe_to_remove = !target_packages.is_empty()
+        && protected_conflicts.is_empty()
+        && broken_dependents.is_empty()
+        && impacted_services.is_empty();
+
+    let pkg_args = target_packages.join(" ");
+    let dry_run_command = if pkg_args.is_empty() {
+        String::new()
+    } else {
+        format!("sudo rpm -e --test {}", pkg_args)
+    };
+    let remove_command = if pkg_args.is_empty() {
+        String::new()
+    } else {
+        format!("sudo rpm -e {}", pkg_args)
+    };
+
+    let summary = if safe_to_remove {
+        format!(
+            "대상 {}개 패키지는 역의존·실행 서비스·보호 패키지 충돌이 없어 안전하게 제거할 수 있습니다.",
+            target_packages.len()
+        )
+    } else {
+        format!(
+            "제거 주의: 보호 패키지 충돌 {}건, 깨지는 상위 패키지 {}개, 영향 서비스 {}개",
+            protected_conflicts.len(),
+            broken_dependents.len(),
+            impacted_services.len()
+        )
+    };
+
+    RemovalImpact {
+        target_packages,
+        broken_dependents,
+        impacted_services,
+        protected_conflicts,
+        safe_to_remove,
+        dry_run_command,
+        remove_command,
         summary,
     }
 }
