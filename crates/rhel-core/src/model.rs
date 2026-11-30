@@ -1,6 +1,54 @@
 use crate::json::{obj, str_array, JsonValue};
 
 #[derive(Debug, Clone)]
+pub struct TargetMeta {
+    pub target_type: String,  // "host" | "container"
+    pub machine_id: String,
+    pub container_id: String,
+    pub image_ref: String,
+    pub ip_addrs: Vec<String>,
+    pub tags: Vec<String>,
+}
+
+impl Default for TargetMeta {
+    fn default() -> Self {
+        Self {
+            target_type: "host".to_string(),
+            machine_id: String::new(),
+            container_id: String::new(),
+            image_ref: String::new(),
+            ip_addrs: Vec::new(),
+            tags: Vec::new(),
+        }
+    }
+}
+
+impl TargetMeta {
+    pub fn from_json(v: &JsonValue) -> Self {
+        let tt = v.get_str("target_type");
+        Self {
+            target_type: if tt.is_empty() { "host".to_string() } else { tt },
+            machine_id: v.get_str("machine_id"),
+            container_id: v.get_str("container_id"),
+            image_ref: v.get_str("image_ref"),
+            ip_addrs: v.get_string_vec("ip_addrs"),
+            tags: v.get_string_vec("tags"),
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        obj(vec![
+            ("target_type", JsonValue::String(self.target_type.clone())),
+            ("machine_id", JsonValue::String(self.machine_id.clone())),
+            ("container_id", JsonValue::String(self.container_id.clone())),
+            ("image_ref", JsonValue::String(self.image_ref.clone())),
+            ("ip_addrs", str_array(&self.ip_addrs)),
+            ("tags", str_array(&self.tags)),
+        ])
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct HostScan {
     pub scan_id: String,
     pub hostname: String,
@@ -10,6 +58,7 @@ pub struct HostScan {
     pub kernel: String,
     pub scanned_at: String,
     pub scanner_version: String,
+    pub meta: TargetMeta,
     pub packages: Vec<InstalledPackage>,
     pub services: Vec<ServiceBinding>,
 }
@@ -107,6 +156,7 @@ pub struct ScanSummary {
     pub os_version: String,
     pub arch: String,
     pub scanned_at: String,
+    pub meta: TargetMeta,
     pub total_packages: usize,
     pub vulnerable_packages: usize,
     pub total_findings: usize,
@@ -159,6 +209,27 @@ pub struct ImpactAnalysis {
 }
 
 #[derive(Debug, Clone)]
+pub struct UnusedPackageCandidate {
+    pub name: String,
+    pub evr: String,
+    pub severity: String,
+    pub has_kev: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemovalImpact {
+    pub target_packages: Vec<String>,
+    pub broken_dependents: Vec<String>,
+    pub impacted_services: Vec<String>,
+    pub protected_conflicts: Vec<String>,
+    pub safe_to_remove: bool,
+    pub dry_run_command: String,
+    pub remove_command: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct RepoPackage {
     pub repo_name: String,
     pub name: String,
@@ -206,6 +277,104 @@ pub struct BundlePlan {
     pub dry_run_command: String,
 }
 
+// --- Control Plane Models (Agents, Jobs, Audit) ---
+
+#[derive(Debug, Clone)]
+pub struct AgentRecord {
+    pub agent_id: String,
+    pub hostname: String,
+    pub token_hash: String,
+    pub os_name: String,
+    pub os_version: String,
+    pub arch: String,
+    pub meta: TargetMeta,
+    pub enrolled_at: u64,
+    pub last_seen: u64,
+    pub revoked: bool,
+}
+
+impl AgentRecord {
+    pub fn to_json(&self) -> JsonValue {
+        obj(vec![
+            ("agent_id", JsonValue::String(self.agent_id.clone())),
+            ("hostname", JsonValue::String(self.hostname.clone())),
+            ("os_name", JsonValue::String(self.os_name.clone())),
+            ("os_version", JsonValue::String(self.os_version.clone())),
+            ("arch", JsonValue::String(self.arch.clone())),
+            ("meta", self.meta.to_json()),
+            ("enrolled_at", JsonValue::Number(self.enrolled_at as f64)),
+            ("last_seen", JsonValue::Number(self.last_seen as f64)),
+            ("revoked", JsonValue::Bool(self.revoked)),
+        ])
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PackageJob {
+    pub job_id: String,
+    pub agent_id: String,
+    pub hostname: String,
+    pub action: String, // "upgrade" | "remove"
+    pub packages: Vec<String>,
+    pub dry_run: bool,
+    pub force: bool,
+    pub status: String, // "pending" | "running" | "succeeded" | "failed" | "blocked"
+    pub created_by: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub exit_code: i32,
+    pub result_log: String,
+}
+
+impl PackageJob {
+    pub fn to_json(&self) -> JsonValue {
+        obj(vec![
+            ("job_id", JsonValue::String(self.job_id.clone())),
+            ("agent_id", JsonValue::String(self.agent_id.clone())),
+            ("hostname", JsonValue::String(self.hostname.clone())),
+            ("action", JsonValue::String(self.action.clone())),
+            ("packages", str_array(&self.packages)),
+            ("dry_run", JsonValue::Bool(self.dry_run)),
+            ("force", JsonValue::Bool(self.force)),
+            ("status", JsonValue::String(self.status.clone())),
+            ("created_by", JsonValue::String(self.created_by.clone())),
+            ("created_at", JsonValue::Number(self.created_at as f64)),
+            ("updated_at", JsonValue::Number(self.updated_at as f64)),
+            ("exit_code", JsonValue::Number(self.exit_code as f64)),
+            ("result_log", JsonValue::String(self.result_log.clone())),
+        ])
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub timestamp: u64,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub status: String,
+    pub detail: String,
+    pub prev_hash: String,
+    pub entry_hash: String,
+}
+
+impl AuditEntry {
+    pub fn to_json(&self) -> JsonValue {
+        obj(vec![
+            ("seq", JsonValue::Number(self.seq as f64)),
+            ("timestamp", JsonValue::Number(self.timestamp as f64)),
+            ("actor", JsonValue::String(self.actor.clone())),
+            ("action", JsonValue::String(self.action.clone())),
+            ("target", JsonValue::String(self.target.clone())),
+            ("status", JsonValue::String(self.status.clone())),
+            ("detail", JsonValue::String(self.detail.clone())),
+            ("prev_hash", JsonValue::String(self.prev_hash.clone())),
+            ("entry_hash", JsonValue::String(self.entry_hash.clone())),
+        ])
+    }
+}
+
 // --- JSON Conversions ---
 
 impl HostScan {
@@ -214,6 +383,11 @@ impl HostScan {
         if hostname.is_empty() {
             return Err("hostname is required".to_string());
         }
+        let meta = v
+            .get("meta")
+            .map(TargetMeta::from_json)
+            .unwrap_or_default();
+
         let packages = v
             .get("packages")
             .and_then(|a| a.as_array())
@@ -256,6 +430,7 @@ impl HostScan {
             kernel: v.get_str("kernel"),
             scanned_at: v.get_str("scanned_at"),
             scanner_version: v.get_str("scanner_version"),
+            meta,
             packages,
             services,
         })
@@ -271,6 +446,7 @@ impl HostScan {
             ("kernel", JsonValue::String(self.kernel.clone())),
             ("scanned_at", JsonValue::String(self.scanned_at.clone())),
             ("scanner_version", JsonValue::String(self.scanner_version.clone())),
+            ("meta", self.meta.to_json()),
             (
                 "packages",
                 JsonValue::Array(
@@ -424,6 +600,7 @@ impl ScanSummary {
             ("os_version", JsonValue::String(self.os_version.clone())),
             ("arch", JsonValue::String(self.arch.clone())),
             ("scanned_at", JsonValue::String(self.scanned_at.clone())),
+            ("meta", self.meta.to_json()),
             ("total_packages", JsonValue::Number(self.total_packages as f64)),
             ("vulnerable_packages", JsonValue::Number(self.vulnerable_packages as f64)),
             ("total_findings", JsonValue::Number(self.total_findings as f64)),
@@ -492,6 +669,33 @@ impl ImpactAnalysis {
             ("impacted_services", str_array(&self.impacted_services)),
             ("upgrade_order", str_array(&self.upgrade_order)),
             ("risk_level", JsonValue::String(self.risk_level.clone())),
+            ("summary", JsonValue::String(self.summary.clone())),
+        ])
+    }
+}
+
+impl UnusedPackageCandidate {
+    pub fn to_json(&self) -> JsonValue {
+        obj(vec![
+            ("name", JsonValue::String(self.name.clone())),
+            ("evr", JsonValue::String(self.evr.clone())),
+            ("severity", JsonValue::String(self.severity.clone())),
+            ("has_kev", JsonValue::Bool(self.has_kev)),
+            ("reason", JsonValue::String(self.reason.clone())),
+        ])
+    }
+}
+
+impl RemovalImpact {
+    pub fn to_json(&self) -> JsonValue {
+        obj(vec![
+            ("target_packages", str_array(&self.target_packages)),
+            ("broken_dependents", str_array(&self.broken_dependents)),
+            ("impacted_services", str_array(&self.impacted_services)),
+            ("protected_conflicts", str_array(&self.protected_conflicts)),
+            ("safe_to_remove", JsonValue::Bool(self.safe_to_remove)),
+            ("dry_run_command", JsonValue::String(self.dry_run_command.clone())),
+            ("remove_command", JsonValue::String(self.remove_command.clone())),
             ("summary", JsonValue::String(self.summary.clone())),
         ])
     }

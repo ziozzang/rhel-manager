@@ -113,6 +113,7 @@ impl Matcher {
             os_version: scan.os_version.clone(),
             arch: scan.arch.clone(),
             scanned_at: scan.scanned_at.clone(),
+            meta: scan.meta.clone(),
             total_packages: scan.packages.len(),
             vulnerable_packages: vuln_pkgs.len(),
             total_findings: findings.len(),

@@ -9,3 +9,4 @@ path = "src/main.rs"
 
 [dependencies]
 rhel-core = { path = "../rhel-core" }
+rhel-rpmdb = { path = "../rhel-rpmdb" }
