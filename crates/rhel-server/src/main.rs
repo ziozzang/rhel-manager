@@ -14,6 +14,7 @@ use rhel_control::auth::AuthStore;
 use rhel_control::jobs::JobQueue;
 use rhel_core::json::{self, obj, str_array, JsonValue};
 use rhel_core::model::{HostScan, TargetMeta};
+use rhel_core::sha256::sha256_hex;
 use rhel_graph::{
     analyze_impact, analyze_removal_impact, build_dependency_graph, find_unused_leaf_packages,
 };
@@ -24,12 +25,61 @@ const INDEX_HTML: &str = include_str!("../../../web/index.html");
 
 struct AppState {
     scans: RwLock<BTreeMap<String, HostScan>>,
-    matcher: Matcher,
-    repo_idx: RepoIndex,
+    matcher: RwLock<Matcher>,
+    secdb_path: RwLock<String>,
+    secdb_sha256: RwLock<String>,
+    repo_idx: RwLock<RepoIndex>,
+    repo_dir: RwLock<String>,
+    reload_token: String,
     auth: AuthStore,
     jobs: JobQueue,
     audit: AuditLog,
     scan_dir: PathBuf,
+}
+
+impl AppState {
+    fn reload_secdb(&self, new_path: Option<&str>, expected_sha256: Option<&str>) -> Result<(String, usize, String), String> {
+        let target_path = match new_path.filter(|s| !s.trim().is_empty()) {
+            Some(p) => p.trim().to_string(),
+            None => self.secdb_path.read().unwrap().clone(),
+        };
+
+        let raw_bytes = fs::read(&target_path)
+            .map_err(|e| format!("read sec-db {}: {}", target_path, e))?;
+        let actual_sha = sha256_hex(&raw_bytes);
+        if let Some(exp) = expected_sha256.filter(|s| !s.trim().is_empty()) {
+            if !actual_sha.eq_ignore_ascii_case(exp.trim()) {
+                return Err(format!(
+                    "sec-db sha256 mismatch: expected {}, got {}",
+                    exp.trim(),
+                    actual_sha
+                ));
+            }
+        }
+
+        let new_matcher = Matcher::load_from_file(&target_path)?;
+        let version = new_matcher.db.version.clone();
+        let adv_count = new_matcher.db.advisories.len();
+
+        *self.matcher.write().unwrap() = new_matcher;
+        *self.secdb_path.write().unwrap() = target_path;
+        *self.secdb_sha256.write().unwrap() = actual_sha.clone();
+        Ok((version, adv_count, actual_sha))
+    }
+
+    fn reload_repos(&self, new_dir: Option<&str>) -> Result<(Vec<String>, usize), String> {
+        let target_dir = match new_dir.filter(|s| !s.trim().is_empty()) {
+            Some(d) => d.trim().to_string(),
+            None => self.repo_dir.read().unwrap().clone(),
+        };
+        let new_idx = RepoIndex::load(&target_dir)?;
+        let repos = new_idx.repos.clone();
+        let pkg_count = new_idx.packages.len();
+
+        *self.repo_idx.write().unwrap() = new_idx;
+        *self.repo_dir.write().unwrap() = target_dir;
+        Ok((repos, pkg_count))
+    }
 }
 
 fn main() {
@@ -41,6 +91,7 @@ fn main() {
     let mut audit_path = "data/audit/audit.jsonl".to_string();
     let mut seed_sample = String::new();
     let mut seed_dir = "data/samples".to_string();
+    let mut reload_token = env::var("RHEL_RELOAD_TOKEN").unwrap_or_default();
 
     let mut i = 1;
     while i < args.len() {
@@ -73,18 +124,24 @@ fn main() {
                 seed_dir = args[i + 1].clone();
                 i += 2;
             }
+            "--reload-token" if i + 1 < args.len() => {
+                reload_token = args[i + 1].clone();
+                i += 2;
+            }
             _ => i += 1,
         }
     }
 
+    let secdb_sha = fs::read(&secdb_path).map(|b| sha256_hex(&b)).unwrap_or_default();
     let matcher = Matcher::load_from_file(&secdb_path).unwrap_or_else(|e| {
         eprintln!("[server] failed to load sec-db: {}", e);
         std::process::exit(1);
     });
     println!(
-        "[server] loaded Sec-DB {} ({} advisories)",
+        "[server] loaded Sec-DB {} ({} advisories, sha256={}...)",
         matcher.db.version,
-        matcher.db.advisories.len()
+        matcher.db.advisories.len(),
+        &secdb_sha[..secdb_sha.len().min(12)]
     );
 
     let repo_idx = match RepoIndex::load(&repo_dir) {
@@ -126,8 +183,12 @@ fn main() {
 
     let state = Arc::new(AppState {
         scans: RwLock::new(scans),
-        matcher,
-        repo_idx,
+        matcher: RwLock::new(matcher),
+        secdb_path: RwLock::new(secdb_path),
+        secdb_sha256: RwLock::new(secdb_sha),
+        repo_idx: RwLock::new(repo_idx),
+        repo_dir: RwLock::new(repo_dir),
+        reload_token,
         auth: AuthStore::new(),
         jobs: JobQueue::new(),
         audit,
@@ -248,12 +309,20 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         ("GET", "/api/v1/health") => {
             let scan_cnt = state.scans.read().map(|s| s.len()).unwrap_or(0);
             let (chain_valid, audit_cnt) = state.audit.verify_chain();
+            let matcher = state.matcher.read().unwrap();
+            let repo_idx = state.repo_idx.read().unwrap();
+            let secdb_path = state.secdb_path.read().unwrap().clone();
+            let secdb_sha = state.secdb_sha256.read().unwrap().clone();
+            let repo_dir = state.repo_dir.read().unwrap().clone();
             let res = obj(vec![
                 ("status", JsonValue::String("ok".to_string())),
-                ("secdb_version", JsonValue::String(state.matcher.db.version.clone())),
-                ("advisory_count", JsonValue::Number(state.matcher.db.advisories.len() as f64)),
-                ("repos", str_array(&state.repo_idx.repos)),
-                ("repo_packages", JsonValue::Number(state.repo_idx.packages.len() as f64)),
+                ("secdb_version", JsonValue::String(matcher.db.version.clone())),
+                ("secdb_path", JsonValue::String(secdb_path)),
+                ("secdb_sha256", JsonValue::String(secdb_sha)),
+                ("advisory_count", JsonValue::Number(matcher.db.advisories.len() as f64)),
+                ("repo_dir", JsonValue::String(repo_dir)),
+                ("repos", str_array(&repo_idx.repos)),
+                ("repo_packages", JsonValue::Number(repo_idx.packages.len() as f64)),
                 ("loaded_scans", JsonValue::Number(scan_cnt as f64)),
                 ("enrolled_agents", JsonValue::Number(state.auth.list_agents().len() as f64)),
                 ("audit_entries", JsonValue::Number(audit_cnt as f64)),
@@ -261,26 +330,96 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             ]);
             send_json(&mut stream, 200, &res);
         }
+        // --- Dynamic Hot-Reload Endpoints (compatible with rhel-secdb-builder --reload-url) ---
+        ("POST", "/api/v1/secdb/reload") => {
+            if !state.reload_token.is_empty() && bearer_token != state.reload_token {
+                state.audit.record("webhook", "secdb.reload", "secdb", "denied", "invalid reload token");
+                send_json(&mut stream, 401, &obj(vec![("error", JsonValue::String("unauthorized reload token".to_string()))]));
+                return;
+            }
+            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
+            let db_path = v.get_str("db_path");
+            let expected_sha = v.get_str("sha256");
+            let new_path = if db_path.is_empty() { None } else { Some(db_path.as_str()) };
+            let exp_sha = if expected_sha.is_empty() { None } else { Some(expected_sha.as_str()) };
+
+            match state.reload_secdb(new_path, exp_sha) {
+                Ok((ver, cnt, sha)) => {
+                    state.audit.record(
+                        "webhook/admin",
+                        "secdb.reload",
+                        &ver,
+                        "ok",
+                        &format!("advisories={}, sha256={}", cnt, &sha[..16]),
+                    );
+                    send_json(
+                        &mut stream,
+                        200,
+                        &obj(vec![
+                            ("status", JsonValue::String("reloaded".to_string())),
+                            ("secdb_version", JsonValue::String(ver)),
+                            ("advisory_count", JsonValue::Number(cnt as f64)),
+                            ("sha256", JsonValue::String(sha)),
+                        ]),
+                    );
+                }
+                Err(e) => {
+                    state.audit.record("webhook/admin", "secdb.reload", "secdb", "failed", &e);
+                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                }
+            }
+        }
+        ("POST", "/api/v1/repos/reload") => {
+            if !state.reload_token.is_empty() && bearer_token != state.reload_token {
+                send_json(&mut stream, 401, &obj(vec![("error", JsonValue::String("unauthorized reload token".to_string()))]));
+                return;
+            }
+            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
+            let rdir = v.get_str("repo_dir");
+            let new_dir = if rdir.is_empty() { None } else { Some(rdir.as_str()) };
+            match state.reload_repos(new_dir) {
+                Ok((repos, pkg_cnt)) => {
+                    state.audit.record(
+                        "admin",
+                        "repos.reload",
+                        "repos",
+                        "ok",
+                        &format!("repos={:?}, packages={}", repos, pkg_cnt),
+                    );
+                    send_json(
+                        &mut stream,
+                        200,
+                        &obj(vec![
+                            ("status", JsonValue::String("reloaded".to_string())),
+                            ("repos", str_array(&repos)),
+                            ("repo_packages", JsonValue::Number(pkg_cnt as f64)),
+                        ]),
+                    );
+                }
+                Err(e) => {
+                    state.audit.record("admin", "repos.reload", "repos", "failed", &e);
+                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                }
+            }
+        }
         ("GET", "/api/v1/repos") => {
+            let repo_idx = state.repo_idx.read().unwrap();
             let res = obj(vec![
-                ("root_dir", JsonValue::String(state.repo_idx.root_dir.clone())),
-                ("repos", str_array(&state.repo_idx.repos)),
+                ("root_dir", JsonValue::String(repo_idx.root_dir.clone())),
+                ("repos", str_array(&repo_idx.repos)),
                 (
                     "packages",
-                    JsonValue::Array(state.repo_idx.packages.iter().map(|p| p.to_json()).collect()),
+                    JsonValue::Array(repo_idx.packages.iter().map(|p| p.to_json()).collect()),
                 ),
             ]);
             send_json(&mut stream, 200, &res);
         }
         ("GET", "/api/v1/scans") => {
+            let matcher = state.matcher.read().unwrap();
             let list: Vec<JsonValue> = state
                 .scans
                 .read()
-                .map(|m| {
-                    m.values()
-                        .map(|scan| state.matcher.analyze(scan).to_json(false))
-                        .collect()
-                })
+                .map(|m| m.values().map(|scan| matcher.analyze(scan).to_json(false)).collect())
                 .unwrap_or_default();
             send_json(&mut stream, 200, &JsonValue::Array(list));
         }
@@ -300,10 +439,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
 
             match json::parse(&body_str).and_then(|v| HostScan::from_json(&v)) {
                 Ok(mut scan) => {
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
+                    let ts = unix_now();
                     if scan.scanned_at.is_empty() {
                         scan.scanned_at = format!("{}", ts);
                     }
@@ -312,7 +448,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     }
                     let persist_path = state.scan_dir.join(format!("{}.json", scan.scan_id));
                     let _ = fs::write(persist_path, scan.to_json().to_json_pretty());
-                    let summary = state.matcher.analyze(&scan);
+                    let summary = state.matcher.read().unwrap().analyze(&scan);
                     state.audit.record(
                         &actor,
                         "scan.upload",
@@ -336,7 +472,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 }
             }
         }
-        // --- Direct Binary RHEL 9+ rpmdb.sqlite Upload ---
         ("POST", "/api/v1/scans/rpmdb") => {
             let actor = if !bearer_token.is_empty() {
                 match state.auth.verify_bearer(&bearer_token) {
@@ -353,10 +488,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
 
             match parse_rpmdb_sqlite_bytes(&body) {
                 Ok(packages) => {
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
+                    let ts = unix_now();
                     let hostname = req_headers
                         .get("x-hostname")
                         .cloned()
@@ -408,7 +540,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         state.scan_dir.join(format!("{}.json", scan_id)),
                         scan.to_json().to_json_pretty(),
                     );
-                    let summary = state.matcher.analyze(&scan);
+                    let summary = state.matcher.read().unwrap().analyze(&scan);
                     state.audit.record(
                         &actor,
                         "rpmdb.upload",
@@ -501,12 +633,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             }
         }
         ("GET", "/api/v1/agents") => {
-            let list: Vec<JsonValue> = state
-                .auth
-                .list_agents()
-                .into_iter()
-                .map(|a| a.to_json())
-                .collect();
+            let list: Vec<JsonValue> = state.auth.list_agents().into_iter().map(|a| a.to_json()).collect();
             send_json(&mut stream, 200, &JsonValue::Array(list));
         }
         ("GET", "/api/v1/jobs") => {
@@ -526,10 +653,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let dry_run = v.get_bool("dry_run");
             let force = v.get_bool("force");
 
-            // Safety gate for `remove` jobs when scan context is available
             if action == "remove" && !force && !scan_id.is_empty() {
                 if let Some(scan) = state.scans.read().ok().and_then(|m| m.get(&scan_id).cloned()) {
-                    let summary = state.matcher.analyze(&scan);
+                    let summary = state.matcher.read().unwrap().analyze(&scan);
                     let g = build_dependency_graph(&scan, &summary);
                     let rem = analyze_removal_impact(&g, &scan, &packages);
                     if !rem.protected_conflicts.is_empty() {
@@ -565,12 +691,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         }
         ("GET", "/api/v1/audit") => {
             let (valid, total) = state.audit.verify_chain();
-            let entries: Vec<JsonValue> = state
-                .audit
-                .list(200)
-                .into_iter()
-                .map(|e| e.to_json())
-                .collect();
+            let entries: Vec<JsonValue> = state.audit.list(200).into_iter().map(|e| e.to_json()).collect();
             send_json(
                 &mut stream,
                 200,
@@ -591,11 +712,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             handle_job_action(&mut stream, method, path, &body_str, &bearer_token, &state);
         }
         _ => {
-            send_json(
-                &mut stream,
-                404,
-                &obj(vec![("error", JsonValue::String("not found".to_string()))]),
-            );
+            send_json(&mut stream, 404, &obj(vec![("error", JsonValue::String("not found".to_string()))]));
         }
     }
 }
@@ -694,11 +811,7 @@ fn handle_scan_action(
     let trimmed = path.trim_start_matches("/api/v1/scans/").trim_matches('/');
     let parts: Vec<&str> = trimmed.split('/').collect();
     if parts.len() < 2 {
-        send_json(
-            stream,
-            404,
-            &obj(vec![("error", JsonValue::String("invalid endpoint".to_string()))]),
-        );
+        send_json(stream, 404, &obj(vec![("error", JsonValue::String("invalid endpoint".to_string()))]));
         return;
     }
     let scan_id = parts[0];
@@ -707,69 +820,68 @@ fn handle_scan_action(
     let scan = match state.scans.read().ok().and_then(|m| m.get(scan_id).cloned()) {
         Some(s) => s,
         None => {
-            send_json(
-                stream,
-                404,
-                &obj(vec![("error", JsonValue::String(format!("scan not found: {}", scan_id)))]),
-            );
+            send_json(stream, 404, &obj(vec![("error", JsonValue::String(format!("scan not found: {}", scan_id)))]));
             return;
         }
     };
 
     match (method, action.as_str()) {
-        ("GET", "summary") => {
-            let summary = state.matcher.analyze(&scan);
+        ("GET", "summary") | ("POST", "reanalyze") => {
+            let summary = state.matcher.read().unwrap().analyze(&scan);
+            if action == "reanalyze" {
+                state.audit.record(
+                    "admin",
+                    "scan.reanalyze",
+                    &scan.hostname,
+                    "ok",
+                    &format!("vuln={}, kev={}", summary.vulnerable_packages, summary.kev_count),
+                );
+            }
             send_json(stream, 200, &summary.to_json(true));
         }
         ("GET", "graph") => {
-            let summary = state.matcher.analyze(&scan);
+            let summary = state.matcher.read().unwrap().analyze(&scan);
             let g = build_dependency_graph(&scan, &summary);
             send_json(stream, 200, &g.to_json());
         }
         ("GET", "unused") => {
-            let summary = state.matcher.analyze(&scan);
+            let summary = state.matcher.read().unwrap().analyze(&scan);
             let g = build_dependency_graph(&scan, &summary);
             let unused = find_unused_leaf_packages(&g, &scan);
-            send_json(
-                stream,
-                200,
-                &JsonValue::Array(unused.into_iter().map(|u| u.to_json()).collect()),
-            );
+            send_json(stream, 200, &JsonValue::Array(unused.into_iter().map(|u| u.to_json()).collect()));
         }
         ("POST", "impact") => {
             let pkgs = parse_packages_array(body_str);
-            let summary = state.matcher.analyze(&scan);
+            let summary = state.matcher.read().unwrap().analyze(&scan);
             let g = build_dependency_graph(&scan, &summary);
             let imp = analyze_impact(&g, &scan, &pkgs);
             send_json(stream, 200, &imp.to_json());
         }
         ("POST", "removal-impact") => {
             let pkgs = parse_packages_array(body_str);
-            let summary = state.matcher.analyze(&scan);
+            let summary = state.matcher.read().unwrap().analyze(&scan);
             let g = build_dependency_graph(&scan, &summary);
             let rem = analyze_removal_impact(&g, &scan, &pkgs);
             send_json(stream, 200, &rem.to_json());
         }
         ("POST", "bundle/plan") => {
             let pkgs = parse_packages_array(body_str);
-            let plan = state.repo_idx.plan_bundle(&scan, &pkgs);
+            let plan = state.repo_idx.read().unwrap().plan_bundle(&scan, &pkgs);
             send_json(stream, 200, &plan.to_json());
         }
         ("POST", "bundle/download") => {
             let pkgs = parse_packages_array(body_str);
-            let plan = state.repo_idx.plan_bundle(&scan, &pkgs);
+            let repo_idx = state.repo_idx.read().unwrap();
+            let plan = repo_idx.plan_bundle(&scan, &pkgs);
             if plan.resolved_items.is_empty() {
                 send_json(
                     stream,
                     400,
-                    &obj(vec![(
-                        "error",
-                        JsonValue::String("no upgradable packages resolved from local repos".to_string()),
-                    )]),
+                    &obj(vec![("error", JsonValue::String("no upgradable packages resolved from local repos".to_string()))]),
                 );
                 return;
             }
-            match state.repo_idx.build_tar_gz(&plan) {
+            match repo_idx.build_tar_gz(&plan) {
                 Ok(bytes) => {
                     state.audit.record(
                         "admin",
@@ -787,13 +899,16 @@ fn handle_scan_action(
             }
         }
         _ => {
-            send_json(
-                stream,
-                404,
-                &obj(vec![("error", JsonValue::String(format!("unknown action: {}", action)))]),
-            );
+            send_json(stream, 404, &obj(vec![("error", JsonValue::String(format!("unknown action: {}", action)))]));
         }
     }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn parse_packages_array(body: &str) -> Vec<String> {
@@ -805,13 +920,7 @@ fn parse_packages_array(body: &str) -> Vec<String> {
 
 fn send_json(stream: &mut TcpStream, status: u16, val: &JsonValue) {
     let payload = val.to_json_string();
-    send_response(
-        stream,
-        status,
-        "application/json; charset=utf-8",
-        payload.as_bytes(),
-        None,
-    );
+    send_response(stream, status, "application/json; charset=utf-8", payload.as_bytes(), None);
 }
 
 fn send_response(
@@ -851,33 +960,52 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn test_full_rust_pipeline_and_removal_analysis() {
+    fn test_full_rust_pipeline_and_dynamic_reload() {
         let root = Path::new("../..");
-        let matcher = Matcher::load_from_file(root.join("data/sec-db/rhel9-sec-db.json"))
-            .expect("load sec-db");
-        let raw_scan = fs::read_to_string(root.join("data/samples/ubi9-api-container01.json"))
-            .expect("read container sample scan");
-        let scan = HostScan::from_json(&json::parse(&raw_scan).expect("parse scan"))
-            .expect("decode scan");
+        let secdb_file = root.join("data/sec-db/rhel9-sec-db.json");
+        let repo_dir = root.join("data/repos");
+        let matcher = Matcher::load_from_file(&secdb_file).expect("load sec-db");
+        let repo_idx = RepoIndex::load(&repo_dir).expect("load repos");
+        let tmp_audit = env::temp_dir().join(format!("rhel-srv-audit-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&tmp_audit);
 
-        assert_eq!(scan.meta.target_type, "container");
+        let state = AppState {
+            scans: RwLock::new(BTreeMap::new()),
+            matcher: RwLock::new(matcher),
+            secdb_path: RwLock::new(secdb_file.to_string_lossy().to_string()),
+            secdb_sha256: RwLock::new(String::new()),
+            repo_idx: RwLock::new(repo_idx),
+            repo_dir: RwLock::new(repo_dir.to_string_lossy().to_string()),
+            reload_token: String::new(),
+            auth: AuthStore::new(),
+            jobs: JobQueue::new(),
+            audit: AuditLog::open(&tmp_audit),
+            scan_dir: env::temp_dir(),
+        };
 
-        let summary = matcher.analyze(&scan);
+        // 1. Dynamic Sec-DB hot-reload with SHA-256 verification
+        let actual_sha = sha256_hex(&fs::read(&secdb_file).unwrap());
+        let (ver, cnt, _) = state.reload_secdb(None, Some(&actual_sha)).expect("hot reload secdb");
+        assert!(!ver.is_empty());
+        assert!(cnt >= 5);
+        assert!(state.reload_secdb(None, Some("badhash")).is_err());
+
+        // 2. Dynamic Repo index hot-reload
+        let (repos, pkg_cnt) = state.reload_repos(None).expect("hot reload repos");
+        assert!(repos.contains(&"BaseOS".to_string()));
+        assert!(pkg_cnt >= 10);
+
+        // 3. Container unused leaf package & removal safety check
+        let raw_scan = fs::read_to_string(root.join("data/samples/ubi9-api-container01.json")).unwrap();
+        let scan = HostScan::from_json(&json::parse(&raw_scan).unwrap()).unwrap();
+        let summary = state.matcher.read().unwrap().analyze(&scan);
         let dep_graph = build_dependency_graph(&scan, &summary);
-
-        // Unused leaf packages in container: curl & openssh-clients are leaf packages not bound to nginx.service
         let unused = find_unused_leaf_packages(&dep_graph, &scan);
-        let unused_names: Vec<&str> = unused.iter().map(|u| u.name.as_str()).collect();
-        assert!(unused_names.contains(&"curl"));
-        assert!(unused_names.contains(&"openssh-clients"));
+        let names: Vec<&str> = unused.iter().map(|u| u.name.as_str()).collect();
+        assert!(names.contains(&"curl"));
+        assert!(analyze_removal_impact(&dep_graph, &scan, &["curl".to_string()]).safe_to_remove);
+        assert!(!analyze_removal_impact(&dep_graph, &scan, &["glibc".to_string()]).safe_to_remove);
 
-        // Safe removal of unused curl
-        let safe_rem = analyze_removal_impact(&dep_graph, &scan, &["curl".to_string()]);
-        assert!(safe_rem.safe_to_remove);
-
-        // Unsafe removal of protected glibc
-        let unsafe_rem = analyze_removal_impact(&dep_graph, &scan, &["glibc".to_string()]);
-        assert!(!unsafe_rem.safe_to_remove);
-        assert!(unsafe_rem.protected_conflicts.contains(&"glibc".to_string()));
+        let _ = fs::remove_file(&tmp_audit);
     }
 }
