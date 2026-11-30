@@ -5,3 +5,6 @@ edition.workspace = true
 
 [dependencies]
 rhel-core = { path = "../rhel-core" }
+rhel-secdb-core = { path = "../rhel-secdb-core" }
+rusqlite = { workspace = true }
+tempfile = { workspace = true }

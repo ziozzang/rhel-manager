@@ -1,4 +1,4 @@
-//! CLI entrypoint for `rhel-secdb`: automated download, build, incremental sync,
+//! CLI entrypoint for `rhel-secdb`: automated download, build, zero-overhead incremental sync,
 //! server hot-reload trigger, CVE checking, and reverse dependency Blast Radius analysis
 //! with `.sqlite.zst` compressed output.
 
@@ -8,16 +8,21 @@ use rhel_secdb_builder::archive::{
     compress_to_zst_and_remove, decompress_to_temp, is_zst_path, resolve_readable_db,
     DEFAULT_ZSTD_LEVEL,
 };
-use rhel_secdb_builder::db::{finalize_for_archive, get_table_counts, init_schema, open_connection};
+use rhel_secdb_builder::db::{
+    finalize_for_archive, finalize_incremental, get_sync_timestamps, get_table_counts, init_schema,
+    open_connection,
+};
 use rhel_secdb_builder::ingest_cpe::{ingest_repo_cpe, DEFAULT_REPO_CPE_URL};
 use rhel_secdb_builder::ingest_csaf::{
-    ingest_csaf_feed_remote, sync_csaf_incremental, DEFAULT_ADVISORIES_BASE, DEFAULT_VEX_FEED_BASE,
+    apply_remote_delta_plan, ingest_csaf_feed_remote, plan_remote_delta, sync_csaf_incremental,
+    DEFAULT_ADVISORIES_BASE, DEFAULT_VEX_FEED_BASE,
 };
 use rhel_secdb_builder::ingest_repodata::{
     default_ubi_repos, ingest_local_repodata_dir, ingest_remote_repo, resolve_dependencies,
 };
 use rhel_secdb_builder::notify::{
-    compute_file_sha256, notify_server_reload, write_sha256_sidecar,
+    compute_file_sha256, notify_server_reload, read_meta_sidecar, write_meta_sidecar,
+    write_sha256_sidecar,
 };
 use rhel_secdb_builder::query::{
     blast_radius_by_pkg_ids, check_package_cve, find_pkg_ids_by_cve, find_pkg_ids_by_name_or_nevra,
@@ -80,7 +85,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         skip_advisories: bool,
 
-        /// Write `<output>.sha256` checksum sidecar file atomically
+        /// Write `<output>.sha256` and `<output>.meta.json` sidecar files atomically
         #[arg(long, default_value_t = true)]
         write_sha256: bool,
 
@@ -105,7 +110,7 @@ enum Commands {
         advisories_base_url: String,
     },
 
-    /// Incremental sync using Red Hat changes.csv against an existing .sqlite.zst database
+    /// Incremental diff sync using Red Hat changes.csv & deletions.csv against an existing .sqlite.zst database
     Sync {
         /// Path to existing .sqlite.zst (or .sqlite) database
         #[arg(short, long, default_value = "rhel9-secdb.sqlite.zst")]
@@ -127,15 +132,19 @@ enum Commands {
         #[arg(long)]
         since: Option<String>,
 
+        /// Run full SQLite VACUUM after incremental update (default false for fast updates)
+        #[arg(long, default_value_t = false)]
+        vacuum: bool,
+
         /// Zstandard compression level when re-compressing .sqlite.zst
         #[arg(long, default_value_t = DEFAULT_ZSTD_LEVEL)]
         zstd_level: i32,
 
-        /// Write `<db>.sha256` checksum sidecar file atomically
+        /// Write `<db>.sha256` and `<db>.meta.json` sidecar files atomically
         #[arg(long, default_value_t = true)]
         write_sha256: bool,
 
-        /// Optional server reload endpoint to POST after sync (e.g. http://localhost:8080/api/v1/secdb/reload)
+        /// Optional server reload endpoint to POST when updates are applied
         #[arg(long)]
         reload_url: Option<String>,
 
@@ -217,6 +226,7 @@ enum Commands {
 fn build_http_client() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .user_agent("rhel-secdb/0.1")
+        .pool_max_idle_per_host(32)
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(600))
         .build()
@@ -309,7 +319,7 @@ fn main() -> Result<()> {
             }
 
             if !skip_vex {
-                eprintln!("[3/4] Streaming CSAF 2.0 VEX feed...");
+                eprintln!("[3/4] Streaming CSAF 2.0 VEX feed + catching up delta...");
                 let s = ingest_csaf_feed_remote(
                     &mut conn,
                     &client,
@@ -327,7 +337,7 @@ fn main() -> Result<()> {
             }
 
             if !skip_advisories {
-                eprintln!("[4/4] Streaming CSAF 2.0 Advisories feed...");
+                eprintln!("[4/4] Streaming CSAF 2.0 Advisories feed + catching up delta...");
                 let s = ingest_csaf_feed_remote(
                     &mut conn,
                     &client,
@@ -347,6 +357,7 @@ fn main() -> Result<()> {
             eprintln!("[Finalizing] Running ANALYZE + VACUUM...");
             finalize_for_archive(&conn)?;
             let counts = get_table_counts(&conn)?;
+            let sync_ts = get_sync_timestamps(&conn)?;
             drop(conn);
 
             let final_size = if is_zst_path(&output) {
@@ -363,7 +374,13 @@ fn main() -> Result<()> {
             let (_, sha256) = compute_file_sha256(&output)?;
             if write_sha256 {
                 let sidecar = write_sha256_sidecar(&output, &sha256)?;
-                eprintln!("[Checksum] {} -> {}", sidecar.display(), sha256);
+                let meta_path = write_meta_sidecar(&output, final_size, &sha256, sync_ts)?;
+                eprintln!(
+                    "[Checksum] {} & {} -> {}",
+                    sidecar.display(),
+                    meta_path.display(),
+                    sha256
+                );
             }
 
             if let Some(url) = reload_url.as_deref() {
@@ -397,6 +414,7 @@ fn main() -> Result<()> {
             include_eus,
             incremental,
             since,
+            vacuum,
             zstd_level,
             write_sha256,
             reload_url,
@@ -409,7 +427,31 @@ fn main() -> Result<()> {
                     "for a full rebuild use `build-all`; `sync` is for `--incremental` updates"
                 ));
             }
+            let sync_start = Instant::now();
             let client = build_http_client()?;
+
+            // Fast zero-decompression pre-flight check when `.meta.json` sidecar is available!
+            let mut precomputed_plans = None;
+            if since.is_none() {
+                if let Some(meta) = read_meta_sidecar(&db) {
+                    if let (Some(vex_ts), Some(adv_ts)) = (
+                        meta.sync_timestamps.get("csaf_vex"),
+                        meta.sync_timestamps.get("csaf_advisories"),
+                    ) {
+                        let vex_plan = plan_remote_delta(&client, &vex_base_url, vex_ts)?;
+                        let adv_plan = plan_remote_delta(&client, &advisories_base_url, adv_ts)?;
+                        if vex_plan.is_empty() && adv_plan.is_empty() {
+                            eprintln!(
+                                "No upstream CSAF changes since last sync (checked in {:.2}s, zero disk I/O).",
+                                sync_start.elapsed().as_secs_f64()
+                            );
+                            return Ok(());
+                        }
+                        precomputed_plans = Some((vex_plan, adv_plan));
+                    }
+                }
+            }
+
             let (_guard, sqlite_path) = if is_zst_path(&db) {
                 let (d, p) = decompress_to_temp(&db)?;
                 (Some(d), p)
@@ -418,26 +460,61 @@ fn main() -> Result<()> {
             };
 
             let mut conn = open_connection(&sqlite_path, false)?;
-            let vex_stats = sync_csaf_incremental(
-                &mut conn,
-                &client,
-                "csaf_vex",
-                &vex_base_url,
-                &rhel_versions,
-                include_eus,
-                since.as_deref(),
-            )?;
-            let adv_stats = sync_csaf_incremental(
-                &mut conn,
-                &client,
-                "csaf_advisories",
-                &advisories_base_url,
-                &rhel_versions,
-                include_eus,
-                since.as_deref(),
-            )?;
+            // Ensure any new indexes (such as idx_vuln_status_rhsa_id) exist before DELETE/UPSERT
+            init_schema(&conn)?;
 
-            finalize_for_archive(&conn)?;
+            let (vex_stats, adv_stats) = if let Some((vex_plan, adv_plan)) = precomputed_plans {
+                let vs = apply_remote_delta_plan(
+                    &mut conn,
+                    &client,
+                    "csaf_vex",
+                    &vex_base_url,
+                    &rhel_versions,
+                    include_eus,
+                    &vex_plan,
+                )?;
+                let as_ = apply_remote_delta_plan(
+                    &mut conn,
+                    &client,
+                    "csaf_advisories",
+                    &advisories_base_url,
+                    &rhel_versions,
+                    include_eus,
+                    &adv_plan,
+                )?;
+                (vs, as_)
+            } else {
+                let vs = sync_csaf_incremental(
+                    &mut conn,
+                    &client,
+                    "csaf_vex",
+                    &vex_base_url,
+                    &rhel_versions,
+                    include_eus,
+                    since.as_deref(),
+                )?;
+                let as_ = sync_csaf_incremental(
+                    &mut conn,
+                    &client,
+                    "csaf_advisories",
+                    &advisories_base_url,
+                    &rhel_versions,
+                    include_eus,
+                    since.as_deref(),
+                )?;
+                (vs, as_)
+            };
+
+            let any_db_change = (vex_stats.vuln_rows_upserted
+                + vex_stats.vuln_rows_replaced
+                + vex_stats.deletions_applied
+                + adv_stats.vuln_rows_upserted
+                + adv_stats.vuln_rows_replaced
+                + adv_stats.deletions_applied)
+                > 0;
+
+            finalize_incremental(&conn, vacuum)?;
+            let sync_ts = get_sync_timestamps(&conn)?;
             drop(conn);
 
             let final_size = if is_zst_path(&db) {
@@ -455,24 +532,33 @@ fn main() -> Result<()> {
             let (_, sha256) = compute_file_sha256(&db)?;
             if write_sha256 {
                 let sidecar = write_sha256_sidecar(&db, &sha256)?;
-                eprintln!("[Checksum] {} -> {}", sidecar.display(), sha256);
+                let meta_path = write_meta_sidecar(&db, final_size, &sha256, sync_ts)?;
+                eprintln!(
+                    "[Checksum] {} & {} -> {}",
+                    sidecar.display(),
+                    meta_path.display(),
+                    sha256
+                );
             }
 
-            if let Some(url) = reload_url.as_deref() {
-                eprintln!("[Reload] Triggering server refresh -> {url}");
-                let resp = notify_server_reload(
-                    &client,
-                    url,
-                    reload_token.as_deref(),
-                    &db,
-                    final_size,
-                    &sha256,
-                )?;
-                eprintln!("[Reload] Server response: {}", resp.trim());
+            if any_db_change {
+                if let Some(url) = reload_url.as_deref() {
+                    eprintln!("[Reload] Triggering server refresh -> {url}");
+                    let resp = notify_server_reload(
+                        &client,
+                        url,
+                        reload_token.as_deref(),
+                        &db,
+                        final_size,
+                        &sha256,
+                    )?;
+                    eprintln!("[Reload] Server response: {}", resp.trim());
+                }
             }
 
             eprintln!(
-                "Incremental diff sync complete: VEX(upserted={}, replaced={}, deleted={}), Advisories(upserted={}, replaced={}, deleted={})",
+                "Incremental diff sync complete in {:.2}s: VEX(upserted={}, replaced={}, deleted={}), Advisories(upserted={}, replaced={}, deleted={})",
+                sync_start.elapsed().as_secs_f64(),
                 vex_stats.vuln_rows_upserted,
                 vex_stats.vuln_rows_replaced,
                 vex_stats.deletions_applied,
@@ -576,6 +662,7 @@ fn main() -> Result<()> {
             let (_guard, sqlite_path) = resolve_readable_db(&db)?;
             let conn = open_connection(&sqlite_path, false)?;
             let counts = get_table_counts(&conn)?;
+            let sync_ts = get_sync_timestamps(&conn)?;
 
             println!(
                 "Database: {} ({:.2} MB)",
@@ -584,6 +671,12 @@ fn main() -> Result<()> {
             );
             for (table, cnt) in counts {
                 println!("  {table:<18}: {cnt}");
+            }
+            if !sync_ts.is_empty() {
+                println!("Sync Baselines:");
+                for (src, ts) in sync_ts {
+                    println!("  {src:<18}: {ts}");
+                }
             }
         }
     }

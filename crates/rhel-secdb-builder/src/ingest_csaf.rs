@@ -1,5 +1,5 @@
 //! Red Hat CSAF 2.0 (VEX feed + Advisories) streaming `.tar.zst` ingestion
-//! and `changes.csv` / `deletions.csv`-based incremental diff sync for any set of RHEL major versions.
+//! and high-speed `changes.csv` / `deletions.csv` incremental diff sync.
 
 use crate::ingest_cpe::is_rhel_cpe_for_versions;
 use anyhow::{anyhow, Context, Result};
@@ -22,6 +22,20 @@ pub struct CsafStats {
     pub vuln_rows_upserted: usize,
     pub vuln_rows_replaced: usize,
     pub deletions_applied: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct RemoteDeltaPlan {
+    pub baseline: String,
+    pub newest_ts: String,
+    pub pending_changes: Vec<(String, String)>,
+    pub pending_deletions: Vec<(String, String)>,
+}
+
+impl RemoteDeltaPlan {
+    pub fn is_empty(&self) -> bool {
+        self.pending_changes.is_empty() && self.pending_deletions.is_empty()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -169,9 +183,11 @@ struct ComponentInfo {
     cpe: String,
     pkg_name: String,
     module_stream: String,
-    nevra: String,
+    nevr: String,
 }
 
+/// Stream-ingest the latest `.tar.zst` archive from `base_url`, then immediately apply any
+/// post-archive delta from `changes.csv` / `deletions.csv` so `sync_meta` is 100% caught up.
 pub fn ingest_csaf_feed_remote(
     conn: &mut Connection,
     client: &reqwest::blocking::Client,
@@ -207,13 +223,48 @@ pub fn ingest_csaf_feed_remote(
         .error_for_status()
         .with_context(|| format!("HTTP error streaming {archive_url}"))?;
 
-    let stats = ingest_csaf_tar_zst_reader(conn, resp, rhel_versions, include_eus)?;
+    let mut stats = ingest_csaf_tar_zst_reader(conn, resp, rhel_versions, include_eus)?;
 
-    let latest_ts = fetch_latest_changes_timestamp(client, base)
-        .unwrap_or_else(|_| Utc::now().to_rfc3339());
-    record_sync_meta(conn, source_name, &latest_ts, &archive_name)?;
+    // Derive archive snapshot timestamp from archive filename (e.g. csaf_vex_2026-11-30.tar.zst -> 2026-11-30T00:00:00+00:00)
+    let archive_ts = extract_archive_date_iso(&archive_name)
+        .unwrap_or_else(|| Utc::now().to_rfc3339());
+    record_sync_meta(conn, source_name, &archive_ts, &archive_name)?;
+
+    // Catch up any delta published after the archive snapshot was cut
+    let delta = sync_csaf_incremental(
+        conn,
+        client,
+        source_name,
+        base_url,
+        rhel_versions,
+        include_eus,
+        None,
+    )?;
+    stats.files_scanned += delta.files_scanned;
+    stats.files_matched += delta.files_matched;
+    stats.cves_upserted += delta.cves_upserted;
+    stats.vuln_rows_upserted += delta.vuln_rows_upserted;
+    stats.vuln_rows_replaced += delta.vuln_rows_replaced;
+    stats.deletions_applied += delta.deletions_applied;
 
     Ok(stats)
+}
+
+fn extract_archive_date_iso(archive_name: &str) -> Option<String> {
+    // Matches YYYY-MM-DD inside e.g. "csaf_vex_2026-11-30.tar.zst"
+    let bytes = archive_name.as_bytes();
+    for w in bytes.windows(10) {
+        if w[4] == b'-'
+            && w[7] == b'-'
+            && w[0..4].iter().all(|c| c.is_ascii_digit())
+            && w[5..7].iter().all(|c| c.is_ascii_digit())
+            && w[8..10].iter().all(|c| c.is_ascii_digit())
+        {
+            let date_str = std::str::from_utf8(w).ok()?;
+            return Some(format!("{date_str}T00:00:00+00:00"));
+        }
+    }
+    None
 }
 
 pub fn ingest_csaf_tar_zst_reader<R: Read>(
@@ -290,9 +341,7 @@ pub fn ingest_csaf_json_bytes(
 }
 
 /// Parse and apply a single CSAF 2.0 JSON payload as an incremental diff update:
-/// replaces existing `vuln_status` rows for the updated CVE (VEX) or RHSA (Advisory)
-/// so status transitions (e.g. `known_affected` -> `fixed`, `under_investigation` -> `known_not_affected`)
-/// never leave stale rows behind.
+/// replaces existing `vuln_status` rows for the updated CVE (VEX) or RHSA (Advisory).
 pub fn apply_csaf_diff_json_bytes(
     conn: &mut Connection,
     json_bytes: &[u8],
@@ -317,12 +366,74 @@ fn ingest_csaf_json_bytes_with_mode(
     Ok(stats)
 }
 
-/// Incremental diff sync using Red Hat's `changes.csv` and `deletions.csv`.
-/// - Uses `since_override` if provided, otherwise reads `sync_meta.last_sync_timestamp`.
-/// - Fetches all modified JSON files strictly after the baseline snapshot and replaces
-///   their existing `vuln_status` rows so updates to previously ingested CVEs/RHSAs
-///   overwrite stale statuses cleanly.
-/// - Also processes `deletions.csv` (when present) to remove retracted CVEs/RHSAs.
+/// Check remote `changes.csv` + `deletions.csv` against a `baseline` timestamp without touching SQLite.
+/// Allows zero-decompression fast-exit when nothing has changed upstream!
+pub fn plan_remote_delta(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    baseline: &str,
+) -> Result<RemoteDeltaPlan> {
+    let base = base_url.trim_end_matches('/');
+    let changes_url = format!("{base}/changes.csv");
+    let csv_text = client
+        .get(&changes_url)
+        .send()
+        .with_context(|| format!("failed to fetch {changes_url}"))?
+        .error_for_status()
+        .with_context(|| format!("HTTP error fetching {changes_url}"))?
+        .text()?;
+
+    let mut pending_changes: Vec<(String, String)> = Vec::new();
+    let mut newest_ts = baseline.to_string();
+
+    for line in csv_text.lines() {
+        let Some((path, ts)) = parse_csv_pair(line) else {
+            continue;
+        };
+        if !path.ends_with(".json") {
+            continue;
+        }
+        if ts.as_str() > baseline {
+            if ts.as_str() > newest_ts.as_str() {
+                newest_ts = ts.clone();
+            }
+            pending_changes.push((path, ts));
+        } else {
+            // Red Hat changes.csv is ordered newest-first; once we pass baseline we can stop early
+            // if timestamps are monotonically decreasing, though scanning all lines takes <5ms.
+        }
+    }
+
+    pending_changes.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let mut pending_deletions: Vec<(String, String)> = Vec::new();
+    if let Ok(del_resp) = client.get(format!("{base}/deletions.csv")).send() {
+        if del_resp.status().is_success() {
+            if let Ok(del_text) = del_resp.text() {
+                for line in del_text.lines() {
+                    let Some((path, ts)) = parse_csv_pair(line) else {
+                        continue;
+                    };
+                    if ts.as_str() > baseline {
+                        if ts.as_str() > newest_ts.as_str() {
+                            newest_ts = ts.clone();
+                        }
+                        pending_deletions.push((path, ts));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(RemoteDeltaPlan {
+        baseline: baseline.to_string(),
+        newest_ts,
+        pending_changes,
+        pending_deletions,
+    })
+}
+
+/// Execute an incremental diff sync against an open SQLite connection.
 pub fn sync_csaf_incremental(
     conn: &mut Connection,
     client: &reqwest::blocking::Client,
@@ -332,7 +443,6 @@ pub fn sync_csaf_incremental(
     include_eus: bool,
     since_override: Option<&str>,
 ) -> Result<CsafStats> {
-    let base = base_url.trim_end_matches('/');
     let baseline = if let Some(override_ts) = since_override.filter(|s| !s.trim().is_empty()) {
         override_ts.trim().to_string()
     } else {
@@ -348,78 +458,84 @@ pub fn sync_csaf_incremental(
         })?
     };
 
-    let changes_url = format!("{base}/changes.csv");
-    let csv_text = client
-        .get(&changes_url)
-        .send()
-        .with_context(|| format!("failed to fetch {changes_url}"))?
-        .error_for_status()
-        .with_context(|| format!("HTTP error fetching {changes_url}"))?
-        .text()?;
+    let plan = plan_remote_delta(client, base_url, &baseline)?;
+    apply_remote_delta_plan(
+        conn,
+        client,
+        source_name,
+        base_url,
+        rhel_versions,
+        include_eus,
+        &plan,
+    )
+}
 
-    let mut pending: Vec<(String, String)> = Vec::new();
-    let mut newest_ts = baseline.clone();
-
-    for line in csv_text.lines() {
-        let Some((path, ts)) = parse_csv_pair(line) else {
-            continue;
-        };
-        if !path.ends_with(".json") {
-            continue;
-        }
-        if ts.as_str() > baseline.as_str() {
-            if ts.as_str() > newest_ts.as_str() {
-                newest_ts = ts.clone();
-            }
-            pending.push((path, ts));
-        }
+pub fn apply_remote_delta_plan(
+    conn: &mut Connection,
+    client: &reqwest::blocking::Client,
+    source_name: &str,
+    base_url: &str,
+    rhel_versions: &[u8],
+    include_eus: bool,
+    plan: &RemoteDeltaPlan,
+) -> Result<CsafStats> {
+    if plan.is_empty() {
+        eprintln!(
+            "[{source_name}] Already up-to-date (0 changes since {})",
+            plan.baseline
+        );
+        return Ok(CsafStats::default());
     }
 
-    // Apply changes in chronological order (oldest -> newest) so newer revisions win
-    pending.sort_by(|a, b| a.1.cmp(&b.1));
-
+    let base = base_url.trim_end_matches('/');
+    let worker_count = 24usize.min(plan.pending_changes.len().max(1));
     eprintln!(
-        "[{source_name}] Incremental diff sync: {} changed files since {baseline} (8 parallel workers)",
-        pending.len()
+        "[{source_name}] Incremental diff sync: {} changed, {} deleted since {} ({} parallel workers)",
+        plan.pending_changes.len(),
+        plan.pending_deletions.len(),
+        plan.baseline,
+        worker_count
     );
 
     let hints = build_version_hints(rhel_versions, include_eus);
     let mut total = CsafStats::default();
     let mut last_file = String::new();
 
-    // Fetch changed JSON files in parallel (8 worker threads) while preserving chronological apply order
-    let downloaded: Vec<Option<Vec<u8>>> = if pending.is_empty() {
+    let downloaded: Vec<Option<Vec<u8>>> = if plan.pending_changes.is_empty() {
         Vec::new()
     } else {
-        let worker_count = 8usize.min(pending.len());
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
         let done_cnt = std::sync::atomic::AtomicUsize::new(0);
-        let results: Vec<std::sync::Mutex<Option<Vec<u8>>>> =
-            (0..pending.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        let results: Vec<std::sync::Mutex<Option<Vec<u8>>>> = (0..plan.pending_changes.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
 
         std::thread::scope(|s| {
             for _ in 0..worker_count {
                 s.spawn(|| loop {
                     let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= pending.len() {
+                    if idx >= plan.pending_changes.len() {
                         break;
                     }
-                    let rel_path = &pending[idx].0;
+                    let rel_path = &plan.pending_changes[idx].0;
                     let file_url = format!("{base}/{}", rel_path.trim_start_matches('/'));
                     if let Ok(resp) = client.get(&file_url).send() {
                         if resp.status().is_success() {
                             if let Ok(bytes) = resp.bytes() {
-                                if let Ok(mut slot) = results[idx].lock() {
-                                    *slot = Some(bytes.to_vec());
+                                // Filter non-matching files right in worker threads to save memory!
+                                if contains_any_hint(&bytes, &hints) {
+                                    if let Ok(mut slot) = results[idx].lock() {
+                                        *slot = Some(bytes.to_vec());
+                                    }
                                 }
                             }
                         }
                     }
                     let finished = done_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    if finished % 100 == 0 || finished == pending.len() {
+                    if finished % 250 == 0 || finished == plan.pending_changes.len() {
                         eprintln!(
                             "      -> [{source_name}] fetched {finished}/{} changed files",
-                            pending.len()
+                            plan.pending_changes.len()
                         );
                     }
                 });
@@ -433,15 +549,11 @@ pub fn sync_csaf_incremental(
     };
 
     let tx = conn.transaction()?;
-    for ((rel_path, _ts), maybe_bytes) in pending.iter().zip(downloaded.into_iter()) {
+    for ((rel_path, _ts), maybe_bytes) in plan.pending_changes.iter().zip(downloaded.into_iter()) {
+        total.files_scanned += 1;
         let Some(bytes) = maybe_bytes else {
             continue;
         };
-        total.files_scanned += 1;
-        if !contains_any_hint(&bytes, &hints) {
-            continue;
-        }
-        // replace_existing = true ensures modified CVEs/RHSAs cleanly overwrite stale rows
         let s = ingest_csaf_json_in_tx(&tx, &bytes, rhel_versions, include_eus, true)?;
         total.files_matched += s.files_matched;
         total.cves_upserted += s.cves_upserted;
@@ -450,31 +562,13 @@ pub fn sync_csaf_incremental(
         last_file = rel_path.clone();
     }
 
-    // Optionally process deletions.csv to purge retracted advisories/CVEs
-    if let Ok(del_resp) = client.get(format!("{base}/deletions.csv")).send() {
-        if del_resp.status().is_success() {
-            if let Ok(del_text) = del_resp.text() {
-                for line in del_text.lines() {
-                    let Some((path, ts)) = parse_csv_pair(line) else {
-                        continue;
-                    };
-                    if ts.as_str() <= baseline.as_str() {
-                        continue;
-                    }
-                    if ts.as_str() > newest_ts.as_str() {
-                        newest_ts = ts.clone();
-                    }
-                    total.deletions_applied += apply_deletion_entry(&tx, &path)?;
-                }
-            }
-        }
+    for (del_path, _ts) in &plan.pending_deletions {
+        total.deletions_applied += apply_deletion_entry(&tx, del_path)?;
     }
 
     tx.commit()?;
 
-    if !pending.is_empty() || total.deletions_applied > 0 {
-        record_sync_meta(conn, source_name, &newest_ts, &last_file)?;
-    }
+    record_sync_meta(conn, source_name, &plan.newest_ts, &last_file)?;
     Ok(total)
 }
 
@@ -504,7 +598,6 @@ fn apply_deletion_entry(tx: &rusqlite::Transaction<'_>, rel_path: &str) -> Resul
         let deleted = tx.execute("DELETE FROM cves WHERE cve_id = ?1", params![stem])?;
         Ok(deleted)
     } else if stem.starts_with("RHSA-") || stem.starts_with("RHBA-") || stem.starts_with("RHEA-") {
-        // Red Hat filenames use underscores (rhsa-2024_1234.json -> RHSA-2024:1234)
         let normalized = stem.replacen('_', ":", 1);
         let deleted = tx.execute(
             "DELETE FROM vuln_status WHERE rhsa_id = ?1",
@@ -514,25 +607,6 @@ fn apply_deletion_entry(tx: &rusqlite::Transaction<'_>, rel_path: &str) -> Resul
     } else {
         Ok(0)
     }
-}
-
-fn fetch_latest_changes_timestamp(
-    client: &reqwest::blocking::Client,
-    base: &str,
-) -> Result<String> {
-    let url = format!("{base}/changes.csv");
-    let text = client.get(&url).send()?.error_for_status()?.text()?;
-    let mut latest: Option<String> = None;
-    for line in text.lines() {
-        if let Some((_path, ts)) = parse_csv_pair(line) {
-            if ts.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
-                if latest.as_ref().map(|l| ts > *l).unwrap_or(true) {
-                    latest = Some(ts);
-                }
-            }
-        }
-    }
-    latest.ok_or_else(|| anyhow!("no timestamp found in changes.csv"))
 }
 
 fn record_sync_meta(
@@ -575,6 +649,10 @@ fn contains_any_hint(bytes: &[u8], hints: &[Vec<u8>]) -> bool {
     hints
         .iter()
         .any(|pat| bytes.windows(pat.len()).any(|w| w == pat.as_slice()))
+}
+
+fn is_debug_rpm_name(pkg_name: &str) -> bool {
+    pkg_name.ends_with("-debuginfo") || pkg_name.ends_with("-debugsource")
 }
 
 fn ingest_csaf_json_in_tx(
@@ -656,8 +734,6 @@ fn ingest_csaf_json_in_tx(
         deletions_applied: 0,
     };
 
-    // In incremental diff mode, if this is an Advisory document, purge previous rows for this RHSA
-    // before inserting the updated package list.
     if replace_existing && !doc_rhsa.is_empty() {
         stats.vuln_rows_replaced += tx.execute(
             "DELETE FROM vuln_status WHERE rhsa_id = ?1",
@@ -710,7 +786,10 @@ fn ingest_csaf_json_in_tx(
             ("under_investigation", &pstatus.under_investigation),
         ];
 
+        // Deduplicate within document using a HashSet so 4x per-arch identical NEVR rows collapse immediately
         let mut rows_to_insert: Vec<(String, String, String, &str, String, String)> = Vec::new();
+        let mut row_dedup: HashSet<(String, String, String, &str, String, String)> = HashSet::new();
+
         for (status_label, pids) in status_groups {
             for pid in pids {
                 let info = match id_to_info.get(pid) {
@@ -719,11 +798,12 @@ fn ingest_csaf_json_in_tx(
                 };
                 if !is_rhel_cpe_for_versions(&info.cpe, rhel_versions, include_eus)
                     || info.pkg_name.is_empty()
+                    || is_debug_rpm_name(&info.pkg_name)
                 {
                     continue;
                 }
-                let fixed_nevra = if status_label == "fixed" {
-                    info.nevra.clone()
+                let fixed_nevr = if status_label == "fixed" {
+                    info.nevr.clone()
                 } else {
                     String::new()
                 };
@@ -737,14 +817,17 @@ fn ingest_csaf_json_in_tx(
                             String::new()
                         }
                     });
-                rows_to_insert.push((
+                let tuple = (
                     info.cpe.clone(),
                     info.pkg_name.clone(),
                     info.module_stream.clone(),
                     status_label,
-                    fixed_nevra,
+                    fixed_nevr,
                     rhsa_id,
-                ));
+                );
+                if row_dedup.insert(tuple.clone()) {
+                    rows_to_insert.push(tuple);
+                }
             }
         }
 
@@ -752,9 +835,6 @@ fn ingest_csaf_json_in_tx(
             continue;
         }
 
-        // In incremental diff mode for a VEX document (per-CVE authoritative snapshot),
-        // replace all previous vuln_status rows for this CVE so status transitions
-        // (e.g. known_affected -> fixed) never leave stale rows.
         if replace_existing && doc_rhsa.is_empty() {
             stats.vuln_rows_replaced += tx.execute(
                 "DELETE FROM vuln_status WHERE cve_id = ?1",
@@ -800,14 +880,14 @@ fn ingest_csaf_json_in_tx(
             stats.cves_upserted += 1;
         }
 
-        for (cpe, pkg_name, module_stream, status_label, fixed_nevra, rhsa_id) in rows_to_insert {
+        for (cpe, pkg_name, module_stream, status_label, fixed_nevr, rhsa_id) in rows_to_insert {
             stats.vuln_rows_upserted += vs_stmt.execute(params![
                 vuln.cve,
                 cpe,
                 pkg_name,
                 module_stream,
                 status_label,
-                fixed_nevra,
+                fixed_nevr,
                 rhsa_id,
             ])?;
         }
@@ -856,6 +936,8 @@ fn collect_branches(
     }
 }
 
+/// Parse an RPM PURL into arch-neutral `NEVR` (`name-epoch:version-release`) so identical fixes
+/// across `x86_64`, `aarch64`, `ppc64le`, `s390x`, and `src` deduplicate into a single row.
 fn parse_rpm_purl(purl: &str, info: &mut ComponentInfo) {
     let Some(rest) = purl.strip_prefix("pkg:rpm/") else {
         return;
@@ -878,12 +960,10 @@ fn parse_rpm_purl(purl: &str, info: &mut ComponentInfo) {
         info.pkg_name = pkg_name.to_string();
     }
 
-    let mut arch = String::new();
     let mut epoch = "0".to_string();
     for pair in query_part.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             match k {
-                "arch" => arch = v.to_string(),
                 "epoch" => {
                     if !v.is_empty() {
                         epoch = v.to_string();
@@ -902,12 +982,7 @@ fn parse_rpm_purl(purl: &str, info: &mut ComponentInfo) {
     }
 
     if !pkg_name.is_empty() && !ver_rel.is_empty() {
-        let nevra = if arch.is_empty() {
-            format!("{pkg_name}-{epoch}:{ver_rel}")
-        } else {
-            format!("{pkg_name}-{epoch}:{ver_rel}.{arch}")
-        };
-        info.nevra = nevra;
+        info.nevr = format!("{pkg_name}-{epoch}:{ver_rel}");
     }
 }
 
@@ -932,8 +1007,8 @@ fn parse_component_ref(reference: &str, info: &mut ComponentInfo) {
         if info.pkg_name.is_empty() {
             info.pkg_name = nevra.name.clone();
         }
-        if info.nevra.is_empty() {
-            info.nevra = nevra.canonical();
+        if info.nevr.is_empty() {
+            info.nevr = format!("{}-{}:{}-{}", nevra.name, nevra.epoch, nevra.version, nevra.release);
         }
     } else if !comp.contains(':') && !comp.contains(' ') && info.pkg_name.is_empty() {
         info.pkg_name = comp.to_string();

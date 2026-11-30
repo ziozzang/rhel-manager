@@ -128,6 +128,10 @@ CREATE INDEX IF NOT EXISTS idx_vuln_status_cve_cpe_pkg
 CREATE INDEX IF NOT EXISTS idx_vuln_status_pkg_cpe
     ON vuln_status (pkg_name, cpe);
 
+CREATE INDEX IF NOT EXISTS idx_vuln_status_rhsa_id
+    ON vuln_status (rhsa_id)
+    WHERE rhsa_id != '';
+
 CREATE INDEX IF NOT EXISTS idx_repo_cpe_cpe
     ON repo_cpe (cpe);
 "#;
@@ -173,7 +177,7 @@ pub fn configure_connection(conn: &Connection, bulk_mode: bool) -> Result<()> {
     Ok(())
 }
 
-/// Create all tables and indexes.
+/// Create all tables and indexes (idempotent; also upgrades existing DBs with new indexes).
 pub fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA_SQL)
         .context("failed to initialize schema DDL")?;
@@ -182,8 +186,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Finalize database before zstd compression: switch back to DELETE journal mode,
-/// run ANALYZE and VACUUM so the file is compact and self-contained.
+/// Finalize database after a full build: run ANALYZE, switch to DELETE journal mode, and VACUUM.
 pub fn finalize_for_archive(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "ANALYZE;
@@ -192,6 +195,33 @@ pub fn finalize_for_archive(conn: &Connection) -> Result<()> {
     )
     .context("failed to optimize and vacuum sqlite database")?;
     Ok(())
+}
+
+/// Fast finalization after an incremental sync: flush WAL and run lightweight `PRAGMA optimize`
+/// without rewriting the entire database file via `VACUUM`.
+pub fn finalize_incremental(conn: &Connection, full_vacuum: bool) -> Result<()> {
+    if full_vacuum {
+        return finalize_for_archive(conn);
+    }
+    conn.execute_batch(
+        "PRAGMA optimize;
+         PRAGMA wal_checkpoint(TRUNCATE);
+         PRAGMA journal_mode = DELETE;",
+    )
+    .context("failed to finalize incremental sqlite update")?;
+    Ok(())
+}
+
+/// Read `sync_meta` map (`source_name -> last_sync_timestamp`).
+pub fn get_sync_timestamps(conn: &Connection) -> Result<BTreeMap<String, String>> {
+    let mut stmt = conn.prepare("SELECT source_name, last_sync_timestamp FROM sync_meta")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = BTreeMap::new();
+    for r in rows {
+        let (k, v) = r?;
+        out.insert(k, v);
+    }
+    Ok(out)
 }
 
 /// Return row counts for all core tables.

@@ -1012,6 +1012,16 @@ dependencies = [
 name = "rhel-bundler"
 version = "0.1.0"
 dependencies = [
+ "flate2",
+ "quick-xml",
+ "rhel-core",
+ "zstd",
+]
+
+[[package]]
+name = "rhel-control"
+version = "0.1.0"
+dependencies = [
  "rhel-core",
 ]
 
@@ -1027,10 +1037,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhel-rpmdb"
+version = "0.1.0"
+dependencies = [
+ "rhel-core",
+]
+
+[[package]]
 name = "rhel-scanner"
 version = "0.1.0"
 dependencies = [
  "rhel-core",
+ "rhel-rpmdb",
 ]
 
 [[package]]
@@ -1038,6 +1056,9 @@ name = "rhel-secdb"
 version = "0.1.0"
 dependencies = [
  "rhel-core",
+ "rhel-secdb-core",
+ "rusqlite",
+ "tempfile",
 ]
 
 [[package]]
@@ -1076,10 +1097,16 @@ dependencies = [
 name = "rhel-server"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "rhel-bundler",
+ "rhel-control",
  "rhel-core",
  "rhel-graph",
+ "rhel-rpmdb",
  "rhel-secdb",
+ "rhel-secdb-core",
+ "rusqlite",
+ "tempfile",
 ]
 
 [[package]]

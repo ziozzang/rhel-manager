@@ -14,3 +14,9 @@ rhel-secdb = { path = "../rhel-secdb" }
 rhel-graph = { path = "../rhel-graph" }
 rhel-bundler = { path = "../rhel-bundler" }
 rhel-control = { path = "../rhel-control" }
+
+[dev-dependencies]
+flate2 = { workspace = true }
+rhel-secdb-core = { path = "../rhel-secdb-core" }
+rusqlite = { workspace = true }
+tempfile = { workspace = true }

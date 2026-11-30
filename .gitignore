@@ -10,3 +10,6 @@ data/uploads/*.json
 *.db.zst
 .DS_Store
 .env
+
+__pycache__/
+*.pyc

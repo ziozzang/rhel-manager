@@ -1,9 +1,14 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use flate2::read::GzDecoder;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::Reader;
+use rhel_core::json::{obj, str_array, JsonValue};
 use rhel_core::model::{BundlePackageItem, BundlePlan, HostScan, InstalledPackage, RepoPackage};
 use rhel_core::rpmver::compare_evr;
 use rhel_core::sha256::sha256_hex;
@@ -27,24 +32,38 @@ impl RepoIndex {
         }
     }
 
+    /// Loads all repository subdirectories under `root_dir` (e.g., `BaseOS`, `AppStream`, `CRB`, `EPEL`).
     pub fn load(root_dir: impl AsRef<Path>) -> Result<Self, String> {
         let root = root_dir.as_ref();
-        let mut idx = Self::empty(&root.to_string_lossy());
-
         let entries = fs::read_dir(root)
             .map_err(|e| format!("read repo root {}: {}", root.display(), e))?;
 
+        let mut sources: Vec<(String, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if !path.is_dir() || name.starts_with('.') {
-                continue;
+            if path.is_dir() && !name.starts_with('.') {
+                sources.push((name, path));
             }
-            idx.repos.push(name.clone());
+        }
+        Self::load_sources(&root.to_string_lossy(), &sources)
+    }
 
-            let loaded = load_primary_xml(&name, &path)
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| scan_rpm_fallback(&name, &path));
+    /// Merges multiple repository directories (`repomd.xml` + `primary.xml(.gz|.zst)` or `.rpm` fallback)
+    /// into a single unified cross-repository package & capability index.
+    pub fn load_sources(label: &str, sources: &[(String, PathBuf)]) -> Result<Self, String> {
+        let mut idx = Self::empty(label);
+
+        for (repo_name, repo_dir) in sources {
+            if !repo_dir.exists() {
+                return Err(format!("repo directory does not exist: {}", repo_dir.display()));
+            }
+            idx.repos.push(repo_name.clone());
+
+            let loaded = match load_repo_metadata(repo_name, repo_dir)? {
+                Some(v) if !v.is_empty() => v,
+                _ => scan_rpm_fallback(repo_name, repo_dir),
+            };
 
             for rp in loaded {
                 idx.by_name
@@ -72,7 +91,124 @@ impl RepoIndex {
             sort_newest_first(list);
         }
         idx.repos.sort();
+        idx.repos.dedup();
         Ok(idx)
+    }
+
+    /// Analyzes cross-repository transitive dependencies, reverse blast radius across ALL merged repos,
+    /// and missing providers (e.g. unmirrored CRB/EPEL libraries) without requiring a host scan.
+    pub fn analyze_multi_repo_deps(&self, targets: &[String], arch: &str) -> JsonValue {
+        let arch = if arch.is_empty() { "x86_64" } else { arch };
+
+        // 1. Forward transitive resolution across merged repos
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut resolved: Vec<JsonValue> = Vec::new();
+        let mut cross_edges: Vec<JsonValue> = Vec::new();
+        let mut missing: Vec<JsonValue> = Vec::new();
+        let mut queue: VecDeque<(String, String)> = targets
+            .iter()
+            .map(|t| (t.clone(), "target".to_string()))
+            .collect();
+
+        while let Some((pkg_name, reason)) = queue.pop_front() {
+            if !visited.insert(pkg_name.clone()) {
+                continue;
+            }
+            let Some(cand) = self.best_candidate(&pkg_name, arch) else {
+                missing.push(obj(vec![
+                    ("package", JsonValue::String(pkg_name)),
+                    ("repo_name", JsonValue::String(String::new())),
+                    ("missing_capability", JsonValue::String("(package not found in any repo)".to_string())),
+                ]));
+                continue;
+            };
+
+            resolved.push(obj(vec![
+                ("name", JsonValue::String(cand.name.clone())),
+                ("repo_name", JsonValue::String(cand.repo_name.clone())),
+                ("evr", JsonValue::String(cand.evr())),
+                ("arch", JsonValue::String(cand.arch.clone())),
+                ("reason", JsonValue::String(reason)),
+            ]));
+
+            for req in &cand.requires {
+                let cap = strip_cap_version(req);
+                if cap.is_empty() || cap.starts_with("rpmlib(") {
+                    continue;
+                }
+                if let Some(prov) = self.best_provider(&cap, arch) {
+                    if prov.name != cand.name {
+                        cross_edges.push(obj(vec![
+                            ("from", JsonValue::String(cand.name.clone())),
+                            ("from_repo", JsonValue::String(cand.repo_name.clone())),
+                            ("to", JsonValue::String(prov.name.clone())),
+                            ("to_repo", JsonValue::String(prov.repo_name.clone())),
+                            ("capability", JsonValue::String(cap)),
+                        ]));
+                        if !visited.contains(&prov.name) {
+                            queue.push_back((prov.name.clone(), "dependency".to_string()));
+                        }
+                    }
+                } else {
+                    missing.push(obj(vec![
+                        ("package", JsonValue::String(cand.name.clone())),
+                        ("repo_name", JsonValue::String(cand.repo_name.clone())),
+                        ("missing_capability", JsonValue::String(cap)),
+                    ]));
+                }
+            }
+        }
+
+        // 2. Reverse Blast Radius across ALL merged repos (which packages in any repo depend on targets?)
+        let mut target_caps: BTreeSet<String> = BTreeSet::new();
+        let target_names: BTreeSet<String> = targets.iter().cloned().collect();
+        for t in targets {
+            target_caps.insert(t.clone());
+            if let Some(cand) = self.best_candidate(t, arch) {
+                for prov in &cand.provides {
+                    let c = strip_cap_version(prov);
+                    if !c.is_empty() {
+                        target_caps.insert(c);
+                    }
+                }
+            }
+        }
+
+        let mut rev_blast: Vec<JsonValue> = Vec::new();
+        let mut seen_rev: BTreeSet<String> = BTreeSet::new();
+        for (name, versions) in &self.by_name {
+            if target_names.contains(name) {
+                continue;
+            }
+            let Some(latest) = versions
+                .iter()
+                .find(|c| c.arch == arch || c.arch == "noarch")
+                .or_else(|| versions.first())
+            else {
+                continue;
+            };
+            for req in &latest.requires {
+                let cap = strip_cap_version(req);
+                if target_caps.contains(&cap) && seen_rev.insert(latest.name.clone()) {
+                    rev_blast.push(obj(vec![
+                        ("name", JsonValue::String(latest.name.clone())),
+                        ("repo_name", JsonValue::String(latest.repo_name.clone())),
+                        ("evr", JsonValue::String(latest.evr())),
+                        ("via_capability", JsonValue::String(cap)),
+                    ]));
+                    break;
+                }
+            }
+        }
+
+        obj(vec![
+            ("repos", str_array(&self.repos)),
+            ("requested_packages", str_array(targets)),
+            ("resolved_packages", JsonValue::Array(resolved)),
+            ("cross_repo_edges", JsonValue::Array(cross_edges)),
+            ("reverse_blast_radius", JsonValue::Array(rev_blast)),
+            ("missing_providers", JsonValue::Array(missing)),
+        ])
     }
 
     pub fn plan_bundle(&self, scan: &HostScan, target_pkgs: &[String]) -> BundlePlan {
@@ -114,8 +250,9 @@ impl RepoIndex {
             };
 
             if needs_bundle {
-                let filename = Path::new(&cand.full_path)
+                let filename = Path::new(&cand.relative_path)
                     .file_name()
+                    .or_else(|| Path::new(&cand.full_path).file_name())
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| format!("{}.rpm", cand.name));
                 let sha = fs::read(&cand.full_path)
@@ -179,7 +316,6 @@ impl RepoIndex {
         }
     }
 
-    /// Produces a valid `.tar.gz` archive (POSIX ustar + RFC 1952 gzip) in memory with zero external deps.
     pub fn build_tar_gz(&self, plan: &BundlePlan) -> Result<Vec<u8>, String> {
         let mut tar_buf = Vec::new();
         let prefix = "rhel-patch-bundle";
@@ -230,9 +366,7 @@ impl RepoIndex {
             mtime,
         );
 
-        // Two 512-byte zero blocks terminate a POSIX tar archive
         tar_buf.extend_from_slice(&[0u8; 1024]);
-
         Ok(gzip_wrap_stored(&tar_buf))
     }
 
@@ -249,6 +383,324 @@ impl RepoIndex {
             .find(|c| arch.is_empty() || c.arch == arch || c.arch == "noarch")
             .or_else(|| list.first())
     }
+}
+
+/// Loads `repodata/repomd.xml` (verifying `<checksum type="sha256">` when present)
+/// or discovers `repodata/*primary.xml(.gz|.zst)` directly.
+fn load_repo_metadata(repo_name: &str, repo_dir: &Path) -> Result<Option<Vec<RepoPackage>>, String> {
+    let repodata_dir = repo_dir.join("repodata");
+    if !repodata_dir.is_dir() {
+        return Ok(None);
+    }
+
+    let repomd_path = repodata_dir.join("repomd.xml");
+    let primary_path = if repomd_path.is_file() {
+        let repomd_bytes = fs::read(&repomd_path)
+            .map_err(|e| format!("read {}: {}", repomd_path.display(), e))?;
+        let (href, expected_sha256) = parse_repomd_primary(&repomd_bytes)?;
+        let p = repo_dir.join(&href);
+        let raw = fs::read(&p).map_err(|e| format!("read primary {}: {}", p.display(), e))?;
+        if let Some(exp) = expected_sha256.filter(|s| !s.is_empty()) {
+            let actual = sha256_hex(&raw);
+            if !actual.eq_ignore_ascii_case(&exp) {
+                return Err(format!(
+                    "repomd.xml sha256 mismatch for {}: expected {}, got {}",
+                    p.display(),
+                    exp,
+                    actual
+                ));
+            }
+        }
+        p
+    } else {
+        let mut found: Option<PathBuf> = None;
+        if let Ok(entries) = fs::read_dir(&repodata_dir) {
+            for e in entries.flatten() {
+                let fname = e.file_name().to_string_lossy().to_string();
+                if fname.ends_with("primary.xml")
+                    || fname.ends_with("primary.xml.gz")
+                    || fname.ends_with("primary.xml.zst")
+                {
+                    found = Some(e.path());
+                    break;
+                }
+            }
+        }
+        let Some(p) = found else {
+            return Ok(None);
+        };
+        p
+    };
+
+    let file = File::open(&primary_path)
+        .map_err(|e| format!("open {}: {}", primary_path.display(), e))?;
+    let fname = primary_path.to_string_lossy();
+    let reader: Box<dyn Read> = if fname.ends_with(".gz") {
+        Box::new(GzDecoder::new(BufReader::new(file)))
+    } else if fname.ends_with(".zst") {
+        let dec = zstd::stream::Decoder::new(BufReader::new(file))
+            .map_err(|e| format!("zstd decode {}: {}", fname, e))?;
+        Box::new(dec)
+    } else {
+        Box::new(BufReader::new(file))
+    };
+
+    let pkgs = parse_primary_xml_stream(repo_name, repo_dir, reader)?;
+    Ok(Some(pkgs))
+}
+
+fn parse_repomd_primary(bytes: &[u8]) -> Result<(String, Option<String>), String> {
+    let mut xml = Reader::from_reader(bytes);
+    xml.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut in_primary = false;
+    let mut in_checksum = false;
+    let mut is_sha256 = false;
+    let mut href: Option<String> = None;
+    let mut sha256: Option<String> = None;
+
+    loop {
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
+                b"data" => {
+                    in_primary = xml_attr(e, b"type").as_deref() == Some("primary");
+                }
+                b"checksum" if in_primary => {
+                    in_checksum = true;
+                    is_sha256 = xml_attr(e, b"type").as_deref() == Some("sha256");
+                }
+                b"location" if in_primary => {
+                    href = xml_attr(e, b"href");
+                }
+                _ => {}
+            },
+            Ok(Event::Empty(ref e)) => {
+                if in_primary && e.local_name().as_ref() == b"location" {
+                    href = xml_attr(e, b"href");
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                if in_primary && in_checksum && is_sha256 {
+                    if let Ok(t) = e.unescape() {
+                        sha256 = Some(t.trim().to_string());
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => match e.local_name().as_ref() {
+                b"data" => in_primary = false,
+                b"checksum" => {
+                    in_checksum = false;
+                    is_sha256 = false;
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("repomd.xml parse error: {}", e)),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let loc = href.ok_or_else(|| "repomd.xml missing <data type=\"primary\"> location".to_string())?;
+    Ok((loc, sha256))
+}
+
+fn parse_primary_xml_stream<R: Read>(
+    repo_name: &str,
+    repo_dir: &Path,
+    reader: R,
+) -> Result<Vec<RepoPackage>, String> {
+    let mut xml = Reader::from_reader(BufReader::new(reader));
+    xml.config_mut().trim_text(true);
+    let mut buf = Vec::with_capacity(8192);
+    let mut pkgs = Vec::new();
+
+    let mut in_pkg = false;
+    let mut in_provides = false;
+    let mut in_requires = false;
+    let mut cur_tag = String::new();
+
+    let mut name = String::new();
+    let mut arch = String::new();
+    let mut epoch = "0".to_string();
+    let mut version = String::new();
+    let mut release = String::new();
+    let mut href = String::new();
+    let mut declared_size: u64 = 0;
+    let mut provides: Vec<String> = Vec::new();
+    let mut requires: Vec<String> = Vec::new();
+
+    loop {
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                match local.as_str() {
+                    "package" => {
+                        in_pkg = true;
+                        name.clear();
+                        arch.clear();
+                        epoch = "0".to_string();
+                        version.clear();
+                        release.clear();
+                        href.clear();
+                        declared_size = 0;
+                        provides.clear();
+                        requires.clear();
+                    }
+                    "provides" if in_pkg => in_provides = true,
+                    "requires" if in_pkg => in_requires = true,
+                    "version" if in_pkg => {
+                        epoch = xml_attr(e, b"epoch").unwrap_or_else(|| "0".to_string());
+                        version = xml_attr(e, b"ver").unwrap_or_default();
+                        release = xml_attr(e, b"rel").unwrap_or_default();
+                    }
+                    "location" if in_pkg => {
+                        href = xml_attr(e, b"href").unwrap_or_default();
+                    }
+                    "size" if in_pkg => {
+                        declared_size = xml_attr(e, b"package")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(0);
+                    }
+                    "entry" if in_pkg && (in_provides || in_requires) => {
+                        if let Some(entry_str) = format_xml_entry(e) {
+                            if in_provides {
+                                provides.push(entry_str);
+                            } else {
+                                requires.push(entry_str);
+                            }
+                        }
+                    }
+                    _ if in_pkg => cur_tag = local,
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if !in_pkg {
+                    buf.clear();
+                    continue;
+                }
+                match e.local_name().as_ref() {
+                    b"version" => {
+                        epoch = xml_attr(e, b"epoch").unwrap_or_else(|| "0".to_string());
+                        version = xml_attr(e, b"ver").unwrap_or_default();
+                        release = xml_attr(e, b"rel").unwrap_or_default();
+                    }
+                    b"location" => {
+                        href = xml_attr(e, b"href").unwrap_or_default();
+                    }
+                    b"size" => {
+                        declared_size = xml_attr(e, b"package")
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(0);
+                    }
+                    b"entry" if in_provides || in_requires => {
+                        if let Some(entry_str) = format_xml_entry(e) {
+                            if in_provides {
+                                provides.push(entry_str);
+                            } else {
+                                requires.push(entry_str);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                if in_pkg && !cur_tag.is_empty() {
+                    if let Ok(t) = e.unescape() {
+                        match cur_tag.as_str() {
+                            "name" => name = t.into_owned(),
+                            "arch" => arch = t.into_owned(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => match e.local_name().as_ref() {
+                b"provides" => in_provides = false,
+                b"requires" => in_requires = false,
+                b"package" if in_pkg => {
+                    in_pkg = false;
+                    if !name.is_empty() {
+                        let rel_href = if href.is_empty() {
+                            format!("Packages/{}-{}-{}.{}.rpm", name, version, release, arch)
+                        } else {
+                            href.clone()
+                        };
+                        let full_path = repo_dir.join(&rel_href);
+                        // Index metadata even if `.rpm` payload isn't mirrored locally yet
+                        let size_bytes = fs::metadata(&full_path)
+                            .map(|m| m.len())
+                            .unwrap_or(declared_size);
+
+                        pkgs.push(RepoPackage {
+                            repo_name: repo_name.to_string(),
+                            name: name.clone(),
+                            epoch: if epoch.is_empty() { "0".to_string() } else { epoch.clone() },
+                            version: version.clone(),
+                            release: release.clone(),
+                            arch: arch.clone(),
+                            relative_path: rel_href,
+                            full_path: full_path.to_string_lossy().to_string(),
+                            size_bytes,
+                            provides: provides.clone(),
+                            requires: requires.clone(),
+                        });
+                    }
+                }
+                _ => cur_tag.clear(),
+            },
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("primary.xml parse error: {}", e)),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(pkgs)
+}
+
+fn xml_attr(e: &BytesStart<'_>, key: &[u8]) -> Option<String> {
+    for a in e.attributes().flatten() {
+        if a.key.local_name().as_ref() == key {
+            if let Ok(v) = a.unescape_value() {
+                return Some(v.into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn format_xml_entry(e: &BytesStart<'_>) -> Option<String> {
+    let name = xml_attr(e, b"name")?;
+    if name.is_empty() || name.starts_with("rpmlib(") {
+        return None;
+    }
+    let Some(flags) = xml_attr(e, b"flags").filter(|f| !f.is_empty()) else {
+        return Some(name);
+    };
+    let ver = xml_attr(e, b"ver").unwrap_or_default();
+    if ver.is_empty() {
+        return Some(name);
+    }
+    let op = match flags.as_str() {
+        "GE" => ">=",
+        "LE" => "<=",
+        "GT" => ">",
+        "LT" => "<",
+        _ => "=",
+    };
+    let epoch = xml_attr(e, b"epoch").unwrap_or_default();
+    let rel = xml_attr(e, b"rel").unwrap_or_default();
+    let mut evr = ver;
+    if !rel.is_empty() {
+        evr.push('-');
+        evr.push_str(&rel);
+    }
+    if !epoch.is_empty() && epoch != "0" {
+        evr = format!("{}:{}", epoch, evr);
+    }
+    Some(format!("{} {} {}", name, op, evr))
 }
 
 fn generate_install_script(plan: &BundlePlan) -> String {
@@ -298,9 +750,8 @@ fn append_tar_entry(buf: &mut Vec<u8>, name: &str, data: &[u8], mode: u32, mtime
     write_octal(&mut header[124..136], data.len() as u64);
     write_octal(&mut header[136..148], mtime);
 
-    // Checksum field filled with spaces during computation
     header[148..156].fill(b' ');
-    header[156] = b'0'; // regular file
+    header[156] = b'0';
     header[257..263].copy_from_slice(b"ustar\0");
     header[263..265].copy_from_slice(b"00");
 
@@ -325,14 +776,10 @@ fn write_octal(slot: &mut [u8], val: u64) {
     slot[width] = 0;
 }
 
-/// Wraps raw bytes in a valid RFC 1952 GZIP stream using uncompressed DEFLATE blocks (RFC 1951).
-/// Compatible with `tar -xzf` and `gunzip` on every OS with zero external dependencies.
 fn gzip_wrap_stored(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 64);
-    // GZIP header (10 bytes)
     out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03]);
 
-    // DEFLATE stored blocks (max 65535 bytes each)
     let mut offset = 0usize;
     if data.is_empty() {
         out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
@@ -369,112 +816,6 @@ fn crc32_ieee(data: &[u8]) -> u32 {
         }
     }
     !crc
-}
-
-// --- Lightweight repodata/primary.xml parser ---
-
-fn load_primary_xml(repo_name: &str, repo_dir: &Path) -> Option<Vec<RepoPackage>> {
-    let repodata_dir = repo_dir.join("repodata");
-    let entries = fs::read_dir(&repodata_dir).ok()?;
-    let mut primary_path: Option<PathBuf> = None;
-    for e in entries.flatten() {
-        let fname = e.file_name().to_string_lossy().to_string();
-        if fname.ends_with("primary.xml") {
-            primary_path = Some(e.path());
-            break;
-        }
-    }
-    let xml = fs::read_to_string(primary_path?).ok()?;
-    let mut pkgs = Vec::new();
-
-    for block in xml.split("<package").skip(1) {
-        let Some(end_idx) = block.find("</package>") else {
-            continue;
-        };
-        let body = &block[..end_idx];
-        let name = extract_tag_text(body, "name").unwrap_or_default();
-        let arch = extract_tag_text(body, "arch").unwrap_or_default();
-        if name.is_empty() {
-            continue;
-        }
-        let ver_tag = extract_open_tag(body, "version").unwrap_or_default();
-        let epoch = extract_attr(&ver_tag, "epoch").unwrap_or_else(|| "0".to_string());
-        let version = extract_attr(&ver_tag, "ver").unwrap_or_default();
-        let release = extract_attr(&ver_tag, "rel").unwrap_or_default();
-
-        let loc_tag = extract_open_tag(body, "location").unwrap_or_default();
-        let href = extract_attr(&loc_tag, "href").unwrap_or_default();
-        if href.is_empty() {
-            continue;
-        }
-        let full_path = repo_dir.join(&href);
-        let Ok(meta) = fs::metadata(&full_path) else {
-            continue;
-        };
-
-        let provides = extract_rpm_entries(body, "rpm:provides");
-        let requires = extract_rpm_entries(body, "rpm:requires");
-
-        pkgs.push(RepoPackage {
-            repo_name: repo_name.to_string(),
-            name,
-            epoch,
-            version,
-            release,
-            arch,
-            relative_path: href,
-            full_path: full_path.to_string_lossy().to_string(),
-            size_bytes: meta.len(),
-            provides,
-            requires,
-        });
-    }
-    Some(pkgs)
-}
-
-fn extract_tag_text(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{}>", tag);
-    let close = format!("</{}>", tag);
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(xml[start..end].trim().to_string())
-}
-
-fn extract_open_tag(xml: &str, tag: &str) -> Option<String> {
-    let needle = format!("<{}", tag);
-    let start = xml.find(&needle)?;
-    let end = xml[start..].find('>')? + start + 1;
-    Some(xml[start..end].to_string())
-}
-
-fn extract_attr(tag: &str, attr: &str) -> Option<String> {
-    let needle = format!("{}=\"", attr);
-    let start = tag.find(&needle)? + needle.len();
-    let end = tag[start..].find('"')? + start;
-    Some(tag[start..end].to_string())
-}
-
-fn extract_rpm_entries(xml: &str, section: &str) -> Vec<String> {
-    let open = format!("<{}>", section);
-    let close = format!("</{}>", section);
-    let Some(start) = xml.find(&open) else {
-        return Vec::new();
-    };
-    let rest = &xml[start + open.len()..];
-    let Some(end) = rest.find(&close) else {
-        return Vec::new();
-    };
-    let block = &rest[..end];
-
-    let mut out = Vec::new();
-    for entry in block.split("<rpm:entry").skip(1) {
-        let Some(gt) = entry.find('>') else { continue };
-        let tag = &entry[..gt];
-        if let Some(name) = extract_attr(tag, "name") {
-            out.push(name);
-        }
-    }
-    out
 }
 
 fn scan_rpm_fallback(repo_name: &str, repo_dir: &Path) -> Vec<RepoPackage> {
@@ -554,9 +895,6 @@ fn strip_cap_version(s: &str) -> String {
 
 fn host_provides(pkgs: &[InstalledPackage], cap: &str) -> bool {
     pkgs.iter().any(|p| {
-        p.name == cap
-            || p.provides
-                .iter()
-                .any(|pr| strip_cap_version(pr) == cap)
+        p.name == cap || p.provides.iter().any(|pr| strip_cap_version(pr) == cap)
     })
 }
