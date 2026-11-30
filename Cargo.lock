@@ -1050,6 +1050,7 @@ dependencies = [
  "flate2",
  "quick-xml",
  "reqwest",
+ "rhel-core",
  "rhel-secdb-core",
  "rusqlite",
  "serde",

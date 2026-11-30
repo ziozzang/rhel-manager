@@ -16,6 +16,7 @@ clap.workspace = true
 flate2.workspace = true
 quick-xml.workspace = true
 reqwest.workspace = true
+rhel-core = { path = "../rhel-core" }
 rhel-secdb-core = { path = "../rhel-secdb-core" }
 rusqlite.workspace = true
 serde.workspace = true

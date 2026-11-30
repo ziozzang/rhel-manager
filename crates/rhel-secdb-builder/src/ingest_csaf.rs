@@ -244,6 +244,15 @@ pub fn ingest_csaf_tar_zst_reader<R: Read>(
         }
 
         total.files_scanned += 1;
+        if total.files_scanned % 2500 == 0 {
+            eprintln!(
+                "      -> progress: scanned {} JSONs, matched {} docs, {} CVEs, {} status rows",
+                total.files_scanned,
+                total.files_matched,
+                total.cves_upserted,
+                total.vuln_rows_upserted
+            );
+        }
         batch_buf.clear();
         entry.read_to_end(&mut batch_buf)?;
 

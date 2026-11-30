@@ -1,6 +1,6 @@
-//! CLI entrypoint for `rhel9-secdb`: automated download, build, incremental sync,
-//! CVE checking, and reverse dependency Blast Radius analysis with `.sqlite.zst` output.
-//! Supports mainstream RHEL major streams (8, 9, 10+) with optional `--include-eus`.
+//! CLI entrypoint for `rhel-secdb`: automated download, build, incremental sync,
+//! server hot-reload trigger, CVE checking, and reverse dependency Blast Radius analysis
+//! with `.sqlite.zst` compressed output.
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
@@ -16,6 +16,9 @@ use rhel_secdb_builder::ingest_csaf::{
 use rhel_secdb_builder::ingest_repodata::{
     default_ubi_repos, ingest_local_repodata_dir, ingest_remote_repo, resolve_dependencies,
 };
+use rhel_secdb_builder::notify::{
+    compute_file_sha256, notify_server_reload, write_sha256_sidecar,
+};
 use rhel_secdb_builder::query::{
     blast_radius_by_pkg_ids, check_package_cve, find_pkg_ids_by_cve, find_pkg_ids_by_name_or_nevra,
 };
@@ -24,7 +27,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Parser)]
 #[command(
-    name = "rhel9-secdb",
+    name = "rhel-secdb",
     version,
     about = "Automated RHEL (8/9/10+) Sec-DB & RPM dependency graph builder (.sqlite.zst)"
 )]
@@ -77,6 +80,18 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         skip_advisories: bool,
 
+        /// Write `<output>.sha256` checksum sidecar file atomically
+        #[arg(long, default_value_t = true)]
+        write_sha256: bool,
+
+        /// Optional server reload endpoint to POST after build (e.g. http://localhost:8080/api/v1/secdb/reload)
+        #[arg(long)]
+        reload_url: Option<String>,
+
+        /// Optional Bearer token for `--reload-url`
+        #[arg(long)]
+        reload_token: Option<String>,
+
         /// Override repository-to-cpe.json URL or local file path
         #[arg(long, default_value = DEFAULT_REPO_CPE_URL)]
         repo_cpe_url: String,
@@ -111,6 +126,18 @@ enum Commands {
         /// Zstandard compression level when re-compressing .sqlite.zst
         #[arg(long, default_value_t = DEFAULT_ZSTD_LEVEL)]
         zstd_level: i32,
+
+        /// Write `<db>.sha256` checksum sidecar file atomically
+        #[arg(long, default_value_t = true)]
+        write_sha256: bool,
+
+        /// Optional server reload endpoint to POST after sync (e.g. http://localhost:8080/api/v1/secdb/reload)
+        #[arg(long)]
+        reload_url: Option<String>,
+
+        /// Optional Bearer token for `--reload-url`
+        #[arg(long)]
+        reload_token: Option<String>,
 
         /// Override CSAF VEX feed base URL
         #[arg(long, default_value = DEFAULT_VEX_FEED_BASE)]
@@ -185,7 +212,7 @@ enum Commands {
 
 fn build_http_client() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
-        .user_agent("rhel9-secdb/0.1")
+        .user_agent("rhel-secdb/0.1")
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(600))
         .build()
@@ -207,6 +234,9 @@ fn main() -> Result<()> {
             skip_repodata,
             skip_vex,
             skip_advisories,
+            write_sha256,
+            reload_url,
+            reload_token,
             repo_cpe_url,
             vex_base_url,
             advisories_base_url,
@@ -326,11 +356,31 @@ fn main() -> Result<()> {
                 std::fs::metadata(&output)?.len()
             };
 
+            let (_, sha256) = compute_file_sha256(&output)?;
+            if write_sha256 {
+                let sidecar = write_sha256_sidecar(&output, &sha256)?;
+                eprintln!("[Checksum] {} -> {}", sidecar.display(), sha256);
+            }
+
+            if let Some(url) = reload_url.as_deref() {
+                eprintln!("[Reload] Triggering server refresh -> {url}");
+                let resp = notify_server_reload(
+                    &client,
+                    url,
+                    reload_token.as_deref(),
+                    &output,
+                    final_size,
+                    &sha256,
+                )?;
+                eprintln!("[Reload] Server response: {}", resp.trim());
+            }
+
             eprintln!(
-                "\nBuild completed in {:.2}s -> {} ({:.2} MB)",
+                "\nBuild completed in {:.2}s -> {} ({:.2} MB, sha256={})",
                 total_start.elapsed().as_secs_f64(),
                 output.display(),
-                final_size as f64 / (1024.0 * 1024.0)
+                final_size as f64 / (1024.0 * 1024.0),
+                sha256
             );
             for (table, cnt) in counts {
                 eprintln!("  {table:<18}: {cnt}");
@@ -343,6 +393,9 @@ fn main() -> Result<()> {
             include_eus,
             incremental,
             zstd_level,
+            write_sha256,
+            reload_url,
+            reload_token,
             vex_base_url,
             advisories_base_url,
         } => {
@@ -380,13 +433,35 @@ fn main() -> Result<()> {
             finalize_for_archive(&conn)?;
             drop(conn);
 
-            if is_zst_path(&db) {
+            let final_size = if is_zst_path(&db) {
                 let size = compress_to_zst_and_remove(&sqlite_path, &db, zstd_level)?;
                 eprintln!(
                     "Re-compressed {} ({:.2} MB)",
                     db.display(),
                     size as f64 / (1024.0 * 1024.0)
                 );
+                size
+            } else {
+                std::fs::metadata(&db)?.len()
+            };
+
+            let (_, sha256) = compute_file_sha256(&db)?;
+            if write_sha256 {
+                let sidecar = write_sha256_sidecar(&db, &sha256)?;
+                eprintln!("[Checksum] {} -> {}", sidecar.display(), sha256);
+            }
+
+            if let Some(url) = reload_url.as_deref() {
+                eprintln!("[Reload] Triggering server refresh -> {url}");
+                let resp = notify_server_reload(
+                    &client,
+                    url,
+                    reload_token.as_deref(),
+                    &db,
+                    final_size,
+                    &sha256,
+                )?;
+                eprintln!("[Reload] Server response: {}", resp.trim());
             }
 
             eprintln!(
