@@ -1,6 +1,12 @@
-/target/
-/dist/
-/data/uploads/*.json
-*.tar.gz
+/target
+bin/
+data/uploads/*.json
+**/*.rs.bk
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite.zst
+*.db
+*.db.zst
 .DS_Store
 .env

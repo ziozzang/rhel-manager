@@ -1,0 +1,27 @@
+[package]
+name = "rhel-secdb-builder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Automated RHEL (8/9/10+) Sec-DB & RPM dependency graph downloader, builder, incremental sync, and CLI query tool"
+
+[[bin]]
+name = "rhel-secdb"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+flate2.workspace = true
+quick-xml.workspace = true
+reqwest.workspace = true
+rhel-core = { path = "../rhel-core" }
+rhel-secdb-core = { path = "../rhel-secdb-core" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+zstd.workspace = true
