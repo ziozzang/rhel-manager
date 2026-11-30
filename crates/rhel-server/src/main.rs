@@ -21,6 +21,7 @@ use rhel_core::sha256::sha256_hex;
 use rhel_graph::{
     analyze_impact, analyze_removal_impact, build_dependency_graph, find_unused_leaf_packages,
 };
+use rhel_repocache::config::{RepoConnectionSettings, RepoEntryConfig, RepoServerConfig};
 use rhel_repocache::sync::RepoSourceSpec;
 use rhel_repocache::RepoCacheStore;
 use rhel_rpmdb::parse_rpmdb_sqlite_bytes;
@@ -35,6 +36,8 @@ struct AppState {
     secdb_sha256: RwLock<String>,
     repo_idx: RwLock<RepoIndex>,
     repo_dir: RwLock<String>,
+    repo_config: RwLock<RepoServerConfig>,
+    repo_config_path: PathBuf,
     repocache: RepoCacheStore,
     reload_token: String,
     admins: AdminStore,
@@ -162,18 +165,116 @@ impl AppState {
             RepoIndex::load_sources("merged-sources", srcs)?
         } else {
             let target_dir = match new_dir.filter(|s| !s.trim().is_empty()) {
-                Some(d) => d.trim().to_string(),
+                Some(d) => {
+                    let s = d.trim().to_string();
+                    *self.repo_dir.write().unwrap() = s.clone();
+                    s
+                }
                 None => self.repo_dir.read().unwrap().clone(),
             };
-            let idx = RepoIndex::load(&target_dir)?;
-            *self.repo_dir.write().unwrap() = target_dir;
-            idx
+
+            let mut merged_sources: Vec<(String, PathBuf)> = Vec::new();
+            let mut seen_ids = std::collections::BTreeSet::new();
+            if let Ok(entries) = fs::read_dir(&target_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if p.is_dir() && !name.starts_with('.') {
+                        seen_ids.insert(name.clone());
+                        merged_sources.push((name, p));
+                    }
+                }
+            }
+            // Merge cached external repositories from `repocache/raw/<repo_id>` so external repos
+            // work seamlessly in cross-repo dependency resolution too!
+            for (rid, rpath) in self.repocache.enabled_cached_repo_dirs() {
+                if seen_ids.insert(rid.clone()) {
+                    merged_sources.push((rid, rpath));
+                }
+            }
+
+            if merged_sources.is_empty() {
+                RepoIndex::load(&target_dir)?
+            } else {
+                RepoIndex::load_sources(&target_dir, &merged_sources)?
+            }
         };
 
         let repos = new_idx.repos.clone();
         let pkg_count = new_idx.packages.len();
         *self.repo_idx.write().unwrap() = new_idx;
         Ok((repos, pkg_count))
+    }
+
+    /// Returns merged JSON view of `RepoServerConfig` (`repos.json`) + live SQLite `repo_sources` sync metadata.
+    fn get_repo_config_view(&self) -> JsonValue {
+        let cfg = self.repo_config.read().unwrap().clone();
+        let synced_val = self
+            .repocache
+            .list_sources()
+            .unwrap_or_else(|_| JsonValue::Array(Vec::new()));
+
+        let mut synced_map: BTreeMap<String, JsonValue> = BTreeMap::new();
+        if let Some(arr) = synced_val.as_array() {
+            for item in arr {
+                let id = item.get_str("repo_id");
+                if !id.is_empty() {
+                    synced_map.insert(id, item.clone());
+                }
+            }
+        }
+
+        let mut merged_repos: Vec<JsonValue> = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for r in &cfg.repositories {
+            seen.insert(r.repo_id.clone());
+            let resolved = cfg.resolve_url(&r.source_url);
+            let (pkg_cnt, sha, synced_at, kind) = match synced_map.get(&r.repo_id) {
+                Some(s) => (
+                    s.get_f64("pkg_count") as i64,
+                    s.get_str("primary_sha256"),
+                    s.get_str("synced_at"),
+                    s.get_str("kind"),
+                ),
+                None => (
+                    0,
+                    String::new(),
+                    String::new(),
+                    if resolved.starts_with("http") {
+                        "http".to_string()
+                    } else {
+                        "local".to_string()
+                    },
+                ),
+            };
+            merged_repos.push(obj(vec![
+                ("repo_id", JsonValue::String(r.repo_id.clone())),
+                ("name", JsonValue::String(r.name.clone())),
+                ("source_url", JsonValue::String(r.source_url.clone())),
+                ("resolved_url", JsonValue::String(resolved)),
+                ("kind", JsonValue::String(kind)),
+                ("priority", JsonValue::Number(r.priority as f64)),
+                ("enabled", JsonValue::Bool(r.enabled)),
+                ("pkg_count", JsonValue::Number(pkg_cnt as f64)),
+                ("primary_sha256", JsonValue::String(sha)),
+                ("synced_at", JsonValue::String(synced_at)),
+            ]));
+        }
+        // Include any ad-hoc synced sources not yet in `cfg.repositories`
+        for (id, s) in synced_map {
+            if !seen.contains(&id) {
+                merged_repos.push(s);
+            }
+        }
+
+        obj(vec![
+            (
+                "config_path",
+                JsonValue::String(self.repo_config_path.to_string_lossy().to_string()),
+            ),
+            ("settings", cfg.settings.to_json()),
+            ("repositories", JsonValue::Array(merged_repos)),
+        ])
     }
 
     /// Assigns an active administrator to a host across `AdminStore`, `AuthStore` (`AgentRecord`),
@@ -228,7 +329,6 @@ impl AppState {
             }
         }
 
-        // Also sync any AgentRecord matching `target_hostname` when called via `scan_id`
         if agent_id.is_none() && !target_hostname.is_empty() {
             for agt in self.auth.list_agents() {
                 if agt.hostname == target_hostname {
@@ -272,8 +372,6 @@ impl AppState {
         Ok((job, bytes, rpm_count))
     }
 
-    /// Processes a job completion/verification report from an agent, updates host system state,
-    /// computes `post_vuln_count`, advances or auto-pauses any linked `RolloutCampaign`, and logs Audit.
     fn process_job_report(
         &self,
         actor: &str,
@@ -347,9 +445,6 @@ impl AppState {
         Ok((job, updated_campaign))
     }
 
-    /// Executes a complete simulated host-agent closed loop on `job_id` (bundle build -> SHA256 verify
-    /// -> `rpm --test` -> apply -> `/proc` & `systemd` lifecycle -> `rpmdb` EVR check -> `HostScan` update
-    /// -> CVE re-evaluation -> Rollout gate).
     fn simulate_agent_execution(
         &self,
         actor: &str,
@@ -408,7 +503,6 @@ impl AppState {
         )
     }
 
-    /// Creates a Canary (Wave 0 = 1 host) -> Bulk Wave rollout campaign from `scan_ids` or explicit hosts.
     #[allow(clippy::too_many_arguments)]
     fn create_rollout_from_scans(
         &self,
@@ -426,7 +520,6 @@ impl AppState {
 
         let mut target_tuples: Vec<(String, String, String)> = Vec::new();
         if scan_ids.is_empty() {
-            // Default: include all hosts currently affected by at least one of `packages`
             let matcher = self.matcher.read().unwrap();
             for scan in scans.values() {
                 let sum = matcher.analyze(scan);
@@ -495,12 +588,20 @@ fn main() {
     let mut addr = "0.0.0.0:8080".to_string();
     let mut secdb_path = "data/sec-db/rhel9-sec-db.json".to_string();
     let mut repo_dir = "data/repos".to_string();
+    let mut repo_config_path =
+        env::var("RHEL_REPO_CONFIG").unwrap_or_else(|_| "data/config/repos.json".to_string());
     let mut repocache_dir = "data/repocache".to_string();
     let mut scan_dir = "data/uploads".to_string();
     let mut audit_path = "data/audit/audit.jsonl".to_string();
     let mut seed_sample = String::new();
     let mut seed_dir = "data/samples".to_string();
     let mut reload_token = env::var("RHEL_RELOAD_TOKEN").unwrap_or_default();
+
+    // Direct CLI external repo query/sync/probe flags (runs using `repos.json` and exits cleanly)
+    let mut cli_repo_probe = String::new();
+    let mut cli_repo_sync = String::new();
+    let mut cli_repo_query = String::new();
+    let mut cli_repo_filter = String::new();
 
     let mut i = 1;
     while i < args.len() {
@@ -515,6 +616,10 @@ fn main() {
             }
             "--repos" | "-repos" if i + 1 < args.len() => {
                 repo_dir = args[i + 1].clone();
+                i += 2;
+            }
+            "--repo-config" if i + 1 < args.len() => {
+                repo_config_path = args[i + 1].clone();
                 i += 2;
             }
             "--repocache" if i + 1 < args.len() => {
@@ -541,8 +646,94 @@ fn main() {
                 reload_token = args[i + 1].clone();
                 i += 2;
             }
+            "--repo-probe" if i + 1 < args.len() => {
+                cli_repo_probe = args[i + 1].clone();
+                i += 2;
+            }
+            "--repo-sync" if i + 1 < args.len() => {
+                cli_repo_sync = args[i + 1].clone();
+                i += 2;
+            }
+            "--repo-query" if i + 1 < args.len() => {
+                cli_repo_query = args[i + 1].clone();
+                i += 2;
+            }
+            "--repo-id" if i + 1 < args.len() => {
+                cli_repo_filter = args[i + 1].clone();
+                i += 2;
+            }
             _ => i += 1,
         }
+    }
+
+    let repo_cfg = RepoServerConfig::load_or_init(
+        Path::new(&repo_config_path),
+        Some(Path::new(&repo_dir)),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("[server] warning: repo config load failed ({}), using defaults", e);
+        RepoServerConfig::default_with_local_and_presets(Some(Path::new(&repo_dir)))
+    });
+
+    let repocache = RepoCacheStore::open(&repocache_dir).unwrap_or_else(|e| {
+        eprintln!("[server] failed to open repocache {}: {}", repocache_dir, e);
+        std::process::exit(1);
+    });
+
+    // Execute one-shot CLI repo probe / sync / query if requested
+    if !cli_repo_probe.is_empty() || !cli_repo_sync.is_empty() || !cli_repo_query.is_empty() {
+        if !cli_repo_probe.is_empty() {
+            let raw_url = repo_cfg
+                .repositories
+                .iter()
+                .find(|r| r.repo_id == cli_repo_probe)
+                .map(|r| r.source_url.clone())
+                .unwrap_or_else(|| cli_repo_probe.clone());
+            let resolved = repo_cfg.resolve_url(&raw_url);
+            match repocache.probe(&resolved, &repo_cfg.settings) {
+                Ok(res) => println!("{}", res.to_json_pretty()),
+                Err(e) => {
+                    eprintln!("[repo-probe] failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        if !cli_repo_sync.is_empty() {
+            let filter_ids: Vec<String> = if cli_repo_sync == "all" {
+                Vec::new()
+            } else {
+                cli_repo_sync
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            };
+            let specs = repo_cfg.to_sync_specs(filter_ids.is_empty(), &filter_ids);
+            match repocache.sync_sources_with_settings(&specs, &repo_cfg.settings, false) {
+                Ok(res) => println!("{}", res.to_json_pretty()),
+                Err(e) => {
+                    eprintln!("[repo-sync] failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        if !cli_repo_query.is_empty() {
+            let rf = if cli_repo_filter.is_empty() {
+                None
+            } else {
+                Some(cli_repo_filter.as_str())
+            };
+            match repocache.search_packages(&cli_repo_query, rf, None, 25) {
+                Ok(res) => println!("{}", res.to_json_pretty()),
+                Err(e) => {
+                    eprintln!("[repo-query] failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        return;
     }
 
     let secdb_sha = fs::read(&secdb_path).map(|b| sha256_hex(&b)).unwrap_or_default();
@@ -558,50 +749,26 @@ fn main() {
         &secdb_sha[..secdb_sha.len().min(12)]
     );
 
+    // Sync local repos on startup; sync remote HTTP repos on startup only if `auto_sync_on_startup` is true
+    let startup_specs: Vec<RepoSourceSpec> = repo_cfg
+        .to_sync_specs(true, &[])
+        .into_iter()
+        .filter(|s| {
+            let is_http = s.source_url.starts_with("http://") || s.source_url.starts_with("https://");
+            !is_http || repo_cfg.settings.auto_sync_on_startup
+        })
+        .collect();
+    if !startup_specs.is_empty() {
+        let _ = repocache.sync_sources_with_settings(&startup_specs, &repo_cfg.settings, false);
+    }
+
     let repo_idx = match RepoIndex::load(&repo_dir) {
-        Ok(idx) => {
-            println!(
-                "[server] indexed local repos {:?} ({} RPM packages)",
-                idx.repos,
-                idx.packages.len()
-            );
-            idx
-        }
+        Ok(idx) => idx,
         Err(e) => {
             eprintln!("[server] warning: repo index load failed ({}), using empty index", e);
             RepoIndex::empty(&repo_dir)
         }
     };
-
-    let repocache = RepoCacheStore::open(&repocache_dir).unwrap_or_else(|e| {
-        eprintln!("[server] failed to open repocache {}: {}", repocache_dir, e);
-        std::process::exit(1);
-    });
-    if let Ok(entries) = fs::read_dir(&repo_dir) {
-        let mut specs = Vec::new();
-        for e in entries.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().to_string();
-            if p.is_dir() && !name.starts_with('.') {
-                let prio = if name.eq_ignore_ascii_case("BaseOS") {
-                    10
-                } else if name.eq_ignore_ascii_case("AppStream") {
-                    20
-                } else {
-                    50
-                };
-                specs.push(RepoSourceSpec {
-                    repo_id: name,
-                    source_url: p.to_string_lossy().to_string(),
-                    priority: prio,
-                    enabled: true,
-                });
-            }
-        }
-        if !specs.is_empty() {
-            let _ = repocache.sync_sources(&specs, false);
-        }
-    }
 
     let _ = fs::create_dir_all(&scan_dir);
     let mut scans = BTreeMap::new();
@@ -617,7 +784,6 @@ fn main() {
 
     let admins = AdminStore::new_with_defaults();
     let auth = AuthStore::new();
-    // Pre-register seeded hosts as root-capable agents with default admin `ziozzang` so Canary/Wave rollouts work out of the box
     for s in scans.values_mut() {
         if s.meta.assigned_admin.is_empty() {
             s.meta.assigned_admin = "ziozzang".to_string();
@@ -638,20 +804,6 @@ fn main() {
     println!("[server] active host/container targets: {}", scans.len());
 
     let audit = AuditLog::open(&audit_path);
-    audit.record(
-        "system",
-        "server.start",
-        &addr,
-        "ok",
-        &format!(
-            "secdb={}({}), repos={:?}, targets={}",
-            matcher.version,
-            matcher.backend_kind,
-            repo_idx.repos,
-            scans.len()
-        ),
-    );
-
     let state = Arc::new(AppState {
         scans: RwLock::new(scans),
         matcher: RwLock::new(matcher),
@@ -659,6 +811,8 @@ fn main() {
         secdb_sha256: RwLock::new(secdb_sha),
         repo_idx: RwLock::new(repo_idx),
         repo_dir: RwLock::new(repo_dir),
+        repo_config: RwLock::new(repo_cfg),
+        repo_config_path: PathBuf::from(&repo_config_path),
         repocache,
         reload_token,
         admins,
@@ -668,6 +822,29 @@ fn main() {
         audit,
         scan_dir: PathBuf::from(scan_dir),
     });
+
+    let _ = state.reload_repos(None, None);
+    {
+        let r_idx = state.repo_idx.read().unwrap();
+        let m = state.matcher.read().unwrap();
+        let sc = state.scans.read().map(|s| s.len()).unwrap_or(0);
+        println!(
+            "[server] merged repos {:?} ({} packages), config={}",
+            r_idx.repos,
+            r_idx.packages.len(),
+            repo_config_path
+        );
+        state.audit.record(
+            "system",
+            "server.start",
+            &addr,
+            "ok",
+            &format!(
+                "secdb={}({}), repos={:?}, targets={}",
+                m.version, m.backend_kind, r_idx.repos, sc
+            ),
+        );
+    }
 
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
         eprintln!("[server] bind {} failed: {}", addr, e);
@@ -715,6 +892,32 @@ fn load_scans_from_dir(dir: &str, scans: &mut BTreeMap<String, HostScan>) {
     }
 }
 
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'+' {
+            out.push(b' ');
+            idx += 1;
+        } else if bytes[idx] == b'%' && idx + 2 < bytes.len() {
+            let hi = (bytes[idx + 1] as char).to_digit(16);
+            let lo = (bytes[idx + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                idx += 3;
+                continue;
+            }
+            out.push(bytes[idx]);
+            idx += 1;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn parse_query_params(raw_path: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     let Some((_, qs)) = raw_path.split_once('?') else {
@@ -722,7 +925,7 @@ fn parse_query_params(raw_path: &str) -> BTreeMap<String, String> {
     };
     for pair in qs.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
-            map.insert(k.to_string(), v.replace("%3A", ":").replace('+', " "));
+            map.insert(percent_decode(k), percent_decode(v));
         }
     }
     map
@@ -814,6 +1017,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 ("secdb_sha256", JsonValue::String(secdb_sha)),
                 ("advisory_count", JsonValue::Number(matcher.advisory_count as f64)),
                 ("repo_dir", JsonValue::String(repo_dir)),
+                (
+                    "repo_config_path",
+                    JsonValue::String(state.repo_config_path.to_string_lossy().to_string()),
+                ),
                 ("repos", str_array(&repo_idx.repos)),
                 ("repo_packages", JsonValue::Number(repo_idx.packages.len() as f64)),
                 ("loaded_scans", JsonValue::Number(scan_cnt as f64)),
@@ -826,7 +1033,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             ]);
             send_json(&mut stream, 200, &res);
         }
-        // --- External Sec-DB Reload & Direct Push Upload (.sqlite.zst / .sqlite / .json) ---
+        // --- External Sec-DB Reload & Direct Push Upload ---
         ("POST", "/api/v1/secdb/reload") => {
             if !state.reload_token.is_empty() && bearer_token != state.reload_token {
                 state
@@ -940,7 +1147,127 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
             }
         }
-        // --- External & Local Multi-Repo Management ---
+        // --- Configurable External & Local Repo Server Endpoints ---
+        ("GET", "/api/v1/repocache/config") => {
+            send_json(&mut stream, 200, &state.get_repo_config_view());
+        }
+        ("POST", "/api/v1/repocache/config") => {
+            let Ok(v) = json::parse(&body_str) else {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
+                );
+                return;
+            };
+
+            let save_res = {
+                let mut cfg = state.repo_config.write().unwrap();
+                if let Some(sv) = v.get("settings") {
+                    cfg.settings = RepoConnectionSettings::from_json(sv);
+                } else if !v.get_str("default_base_url").is_empty() || v.get("timeout_secs").is_some() {
+                    cfg.settings = RepoConnectionSettings::from_json(&v);
+                }
+
+                if let Some(rv) = v.get("repository") {
+                    if let Some(entry) = RepoEntryConfig::from_json(rv) {
+                        cfg.upsert_repo(entry);
+                    }
+                }
+                if let Some(arr) = v.get("repositories").and_then(|a| a.as_array()) {
+                    let replace_all = v.get_bool("replace_repositories");
+                    if replace_all {
+                        cfg.repositories.clear();
+                    }
+                    for item in arr {
+                        if let Some(entry) = RepoEntryConfig::from_json(item) {
+                            cfg.upsert_repo(entry);
+                        }
+                    }
+                }
+                cfg.save(&state.repo_config_path)
+            };
+
+            match save_res {
+                Ok(()) => {
+                    let cfg_snap = state.repo_config.read().unwrap().clone();
+                    state.audit.record(
+                        &admin_actor,
+                        "repocache.config.save",
+                        &state.repo_config_path.to_string_lossy(),
+                        "ok",
+                        &format!(
+                            "base_url={}, timeout={}s, tls_verify={}, repos={}",
+                            cfg_snap.settings.default_base_url,
+                            cfg_snap.settings.timeout_secs,
+                            cfg_snap.settings.verify_tls,
+                            cfg_snap.repositories.len()
+                        ),
+                    );
+                    send_json(&mut stream, 200, &state.get_repo_config_view());
+                }
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        ("POST", "/api/v1/repocache/probe") => {
+            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
+            let repo_id = v.get_str("repo_id");
+            let raw_url = {
+                let u = v.get_str("source_url");
+                if !u.is_empty() {
+                    u
+                } else if !repo_id.is_empty() {
+                    state
+                        .repo_config
+                        .read()
+                        .unwrap()
+                        .repositories
+                        .iter()
+                        .find(|r| r.repo_id == repo_id)
+                        .map(|r| r.source_url.clone())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            };
+            if raw_url.is_empty() {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("source_url or registered repo_id is required".to_string()),
+                    )]),
+                );
+                return;
+            }
+            let (resolved_url, settings) = {
+                let cfg = state.repo_config.read().unwrap();
+                (cfg.resolve_url(&raw_url), cfg.settings.clone())
+            };
+            match state.repocache.probe(&resolved_url, &settings) {
+                Ok(res) => {
+                    state.audit.record(
+                        &admin_actor,
+                        "repocache.probe",
+                        &resolved_url,
+                        "ok",
+                        &format!(
+                            "latency={}ms, sha256={}",
+                            res.get_f64("latency_ms") as u64,
+                            &res.get_str("primary_sha256")[..16.min(res.get_str("primary_sha256").len())]
+                        ),
+                    );
+                    send_json(&mut stream, 200, &res);
+                }
+                Err(e) => {
+                    state
+                        .audit
+                        .record(&admin_actor, "repocache.probe", &resolved_url, "failed", &e);
+                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                }
+            }
+        }
         ("POST", "/api/v1/repos/reload") => {
             if !state.reload_token.is_empty() && bearer_token != state.reload_token {
                 send_json(
@@ -1024,36 +1351,46 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             }
             let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
             let force = v.get_bool("force");
-            let specs: Vec<RepoSourceSpec> = v
+            let persist = v.get("persist").and_then(|b| b.as_bool()).unwrap_or(true);
+            let repo_ids = v.get_string_vec("repo_ids");
+
+            let explicit_entries: Vec<RepoEntryConfig> = v
                 .get("sources")
                 .and_then(|a| a.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| {
-                            let repo_id = item.get_str("repo_id");
-                            let url = {
-                                let u = item.get_str("source_url");
-                                if u.is_empty() { item.get_str("url") } else { u }
-                            };
-                            if repo_id.is_empty() || url.is_empty() {
-                                return None;
-                            }
-                            let p = item.get_f64("priority") as i32;
-                            let priority = if p == 0 { 50 } else { p };
-                            let enabled = item.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true);
-                            Some(RepoSourceSpec {
-                                repo_id,
-                                source_url: url,
-                                priority,
-                                enabled,
-                            })
-                        })
-                        .collect()
-                })
+                .map(|arr| arr.iter().filter_map(RepoEntryConfig::from_json).collect())
                 .unwrap_or_default();
 
-            match state.repocache.sync_sources(&specs, force) {
+            let (specs, settings) = {
+                let mut cfg = state.repo_config.write().unwrap();
+                if !explicit_entries.is_empty() {
+                    if persist {
+                        for e in &explicit_entries {
+                            cfg.upsert_repo(e.clone());
+                        }
+                        let _ = cfg.save(&state.repo_config_path);
+                    }
+                    let sp = explicit_entries
+                        .into_iter()
+                        .map(|e| RepoSourceSpec {
+                            repo_id: e.repo_id,
+                            source_url: cfg.resolve_url(&e.source_url),
+                            priority: e.priority,
+                            enabled: e.enabled,
+                        })
+                        .collect();
+                    (sp, cfg.settings.clone())
+                } else {
+                    let sp = cfg.to_sync_specs(repo_ids.is_empty(), &repo_ids);
+                    (sp, cfg.settings.clone())
+                }
+            };
+
+            match state
+                .repocache
+                .sync_sources_with_settings(&specs, &settings, force)
+            {
                 Ok(res) => {
+                    let _ = state.reload_repos(None, None);
                     state.audit.record(
                         &admin_actor,
                         "repocache.sync",
@@ -1716,6 +2053,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 ]),
             );
         }
+        _ if path.starts_with("/api/v1/repocache/sources/") => {
+            handle_repocache_source_action(&mut stream, method, path, &body_str, &admin_actor, &state);
+        }
         _ if path.starts_with("/api/v1/admins/") => {
             handle_admin_action(&mut stream, method, path, &admin_actor, &state);
         }
@@ -1756,6 +2096,76 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             );
         }
     }
+}
+
+fn handle_repocache_source_action(
+    stream: &mut TcpStream,
+    method: &str,
+    path: &str,
+    body_str: &str,
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let trimmed = path
+        .trim_start_matches("/api/v1/repocache/sources/")
+        .trim_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.is_empty() || parts[0].is_empty() {
+        send_json(
+            stream,
+            404,
+            &obj(vec![("error", JsonValue::String("invalid repo source endpoint".to_string()))]),
+        );
+        return;
+    }
+    let repo_id = percent_decode(parts[0]);
+    let action = if parts.len() > 1 { parts[1] } else { "" };
+
+    if (method == "DELETE" && action.is_empty()) || (method == "POST" && action == "remove") {
+        {
+            let mut cfg = state.repo_config.write().unwrap();
+            cfg.remove_repo(&repo_id);
+            let _ = cfg.save(&state.repo_config_path);
+        }
+        let _ = state.repocache.remove_source(&repo_id);
+        let _ = state.reload_repos(None, None);
+        state.audit.record(
+            admin_actor,
+            "repocache.source.remove",
+            &repo_id,
+            "ok",
+            "removed from config and repocache.sqlite",
+        );
+        send_json(stream, 200, &state.get_repo_config_view());
+        return;
+    }
+
+    if method == "POST" && action == "toggle" {
+        let v = json::parse(body_str).unwrap_or(JsonValue::Null);
+        let enabled = v.get_bool("enabled");
+        {
+            let mut cfg = state.repo_config.write().unwrap();
+            cfg.set_enabled(&repo_id, enabled);
+            let _ = cfg.save(&state.repo_config_path);
+        }
+        let _ = state.repocache.set_source_enabled(&repo_id, enabled);
+        let _ = state.reload_repos(None, None);
+        state.audit.record(
+            admin_actor,
+            "repocache.source.toggle",
+            &repo_id,
+            "ok",
+            &format!("enabled={}", enabled),
+        );
+        send_json(stream, 200, &state.get_repo_config_view());
+        return;
+    }
+
+    send_json(
+        stream,
+        404,
+        &obj(vec![("error", JsonValue::String("unknown repo source action".to_string()))]),
+    );
 }
 
 fn handle_admin_action(
@@ -1818,7 +2228,6 @@ fn handle_agent_action(
         String::new()
     };
 
-    // DELETE /api/v1/agents/{id} or POST /api/v1/agents/{id}/remove
     if (method == "DELETE" && action.is_empty()) || (method == "POST" && action == "remove") {
         let remove_scans = query.get("remove_scans").map(|v| v == "true").unwrap_or(false);
         match state.auth.remove_agent(agent_id) {
@@ -2142,7 +2551,6 @@ fn handle_scan_action(
         String::new()
     };
 
-    // DELETE /api/v1/scans/{id} or POST /api/v1/scans/{id}/remove
     if (method == "DELETE" && action.is_empty()) || (method == "POST" && action == "remove") {
         let removed = state.scans.write().ok().and_then(|mut m| m.remove(scan_id));
         match removed {
@@ -2382,6 +2790,9 @@ mod tests {
         let scan_dir = tmp.join("scans");
         fs::create_dir_all(&scan_dir).unwrap();
 
+        let cfg_path = tmp.join("config/repos.json");
+        let repo_cfg = RepoServerConfig::load_or_init(&cfg_path, Some(&repo_dir)).unwrap();
+
         let mut scans = BTreeMap::new();
         load_scans_from_dir(&root.join("data/samples").to_string_lossy(), &mut scans);
 
@@ -2392,6 +2803,8 @@ mod tests {
             secdb_sha256: RwLock::new(String::new()),
             repo_idx: RwLock::new(repo_idx),
             repo_dir: RwLock::new(repo_dir.to_string_lossy().to_string()),
+            repo_config: RwLock::new(repo_cfg),
+            repo_config_path: cfg_path,
             repocache: RepoCacheStore::open(tmp.join("repocache")).unwrap(),
             reload_token: String::new(),
             admins: AdminStore::new_with_defaults(),
@@ -2462,10 +2875,8 @@ mod tests {
         let zst_bytes = fs::read(&zst_path).unwrap();
         let zst_sha = sha256_hex(&zst_bytes);
 
-        // Point secdb_path inside tmp so upload_and_reload_secdb writes cleanly into tmp
         *state.secdb_path.write().unwrap() = tmp.path().join("active.sqlite.zst").to_string_lossy().to_string();
 
-        // Direct external push (`upload_and_reload_secdb`)!
         let (_, kind, cnt, _, _) = state
             .upload_and_reload_secdb(&zst_bytes, Some("external-rhel9.sqlite.zst"), Some(&zst_sha))
             .expect("upload and hot-reload external .sqlite.zst");
@@ -2523,7 +2934,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = make_test_state(tmp.path());
 
-        // 1. Create a new operator admin (`infra-ops`)
         let (adm, adm_key) = state
             .admins
             .create_admin("infra-ops", "Infra Operator", "infra@local", "operator")
@@ -2533,7 +2943,6 @@ mod tests {
             .audit
             .record("admin:ziozzang", "admin.create", &adm.username, "ok", "test");
 
-        // 2. Clone sample web01 scan into 3 distinct production hosts (`prod-web01`, `prod-web02`, `prod-web03`)
         let template_scan = state
             .scans
             .read()
@@ -2571,7 +2980,6 @@ mod tests {
             agent_ids.push(agt.agent_id);
         }
 
-        // 3. Reassign `prod-web01` responsible admin to `infra-ops` and verify sync across Agent + Scan
         let assigned = state
             .assign_admin_everywhere(Some(&agent_ids[0]), Some(&scan_ids[0]), None, "infra-ops")
             .expect("assign admin");
@@ -2585,7 +2993,6 @@ mod tests {
             "infra-ops"
         );
 
-        // Check pre-patch vulnerability count on `prod-web01`
         let pre_vuln = state
             .matcher
             .read()
@@ -2594,8 +3001,6 @@ mod tests {
             .vulnerable_packages;
         assert!(pre_vuln >= 2);
 
-        // 4. Start Canary (Wave 0 = 1 host: `prod-web01`) -> Bulk Wave 1 (`prod-web02`, `prod-web03`)
-        //    with manual gate (`auto_advance = false`)!
         let (camp, wave0_jobs) = state
             .create_rollout_from_scans(
                 "admin:infra-ops",
@@ -2612,7 +3017,6 @@ mod tests {
         assert_eq!(wave0_jobs.len(), 1);
         assert_eq!(wave0_jobs[0].hostname, "prod-web01");
 
-        // 5. Execute closed-loop agent patch + SHA256 verify + service restart + rpmdb EVR verify on Canary (`prod-web01`)
         let (canary_job, camp_after_canary) = state
             .simulate_agent_execution("admin:infra-ops", &wave0_jobs[0].job_id, true)
             .expect("execute canary patch");
@@ -2624,19 +3028,11 @@ mod tests {
         assert!(ver.applied_ok);
         assert!(ver.rpmdb_verified);
         assert!(ver.services_healthy);
-        // Confirm vulnerabilities actually dropped after patch!
-        assert!(
-            (ver.post_vuln_count as usize) < pre_vuln,
-            "expected post_vuln_count ({}) < pre_vuln ({})",
-            ver.post_vuln_count,
-            pre_vuln
-        );
+        assert!((ver.post_vuln_count as usize) < pre_vuln);
 
-        // Campaign must now pause at `canary_verified` awaiting operator approval for Bulk Wave 1!
         let camp_after_canary = camp_after_canary.expect("campaign state returned");
         assert_eq!(camp_after_canary.status, "canary_verified");
 
-        // 6. Operator approves Bulk Wave 1 -> dispatches `prod-web02` and `prod-web03` simultaneously!
         let (camp_w1, wave1_jobs) = state
             .rollouts
             .advance_next_wave(&state.jobs, &camp.campaign_id)
@@ -2655,7 +3051,6 @@ mod tests {
         assert_eq!(final_camp.status, "completed");
         assert_eq!(final_camp.targets.iter().filter(|t| t.status == "succeeded").count(), 3);
 
-        // 7. Deregister/remove `prod-web03` and verify Audit hash chain integrity!
         let removed_agt = state.auth.remove_agent(&agent_ids[2]).expect("remove host");
         assert_eq!(removed_agt.hostname, "prod-web03");
         assert!(state.auth.get_agent(&agent_ids[2]).is_none());

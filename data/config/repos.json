@@ -1,0 +1,47 @@
+{
+  "settings": {
+    "default_base_url": "https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/x86_64",
+    "timeout_secs": 30,
+    "verify_tls": true,
+    "proxy_url": "",
+    "user_agent": "rhel-manager-repocache/0.4",
+    "auto_sync_on_startup": false
+  },
+  "repositories": [
+    {
+      "repo_id": "BaseOS",
+      "name": "Local BaseOS Mirror",
+      "source_url": "data/repos/BaseOS",
+      "priority": 10,
+      "enabled": true
+    },
+    {
+      "repo_id": "AppStream",
+      "name": "Local AppStream Mirror",
+      "source_url": "data/repos/AppStream",
+      "priority": 20,
+      "enabled": true
+    },
+    {
+      "repo_id": "ubi9-codeready",
+      "name": "Red Hat UBI 9 CodeReady Builder (External)",
+      "source_url": "{default_base_url}/codeready-builder/os",
+      "priority": 35,
+      "enabled": true
+    },
+    {
+      "repo_id": "ubi9-baseos",
+      "name": "Red Hat UBI 9 BaseOS (External)",
+      "source_url": "{default_base_url}/baseos/os",
+      "priority": 40,
+      "enabled": true
+    },
+    {
+      "repo_id": "ubi9-appstream",
+      "name": "Red Hat UBI 9 AppStream (External)",
+      "source_url": "{default_base_url}/appstream/os",
+      "priority": 45,
+      "enabled": false
+    }
+  ]
+}

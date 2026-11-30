@@ -1,20 +1,24 @@
-//! Incremental repodata (`repomd.xml` + `primary.xml.gz/.zst`) fetcher, local disk cache,
-//! streaming XML parser, and cross-repository dependency graph materializer.
+//! Incremental repodata (`repomd.xml` + `primary.xml.gz/.zst`) fetcher, live upstream server probe,
+//! local disk cache, streaming XML parser, and cross-repository dependency graph materializer.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use flate2::read::GzDecoder;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
+use rhel_core::json::{obj, str_array, JsonValue};
 use rhel_core::rpmver::compare_evr;
 use rhel_core::sha256::sha256_hex;
 use rhel_secdb_core::rpmver::{check_evr_match, normalize_evr, parse_nevra};
 use rusqlite::{params, Connection};
+
+use crate::config::RepoConnectionSettings;
 
 #[derive(Debug, Clone)]
 pub struct RepoSourceSpec {
@@ -32,18 +36,179 @@ pub struct SyncOutcome {
     pub pkg_count: usize,
 }
 
-/// Syncs a single repository source into the raw cache directory and `repocache.sqlite`.
-/// Skips re-downloading & re-parsing if `repomd.xml`'s `primary` SHA-256 matches the cached DB state.
+pub fn build_http_client(settings: &RepoConnectionSettings) -> Result<reqwest::blocking::Client> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(settings.timeout_secs.max(3)))
+        .danger_accept_invalid_certs(!settings.verify_tls)
+        .user_agent(&settings.user_agent);
+
+    if !settings.proxy_url.trim().is_empty() {
+        let proxy = reqwest::Proxy::all(settings.proxy_url.trim())
+            .with_context(|| format!("invalid proxy_url '{}'", settings.proxy_url))?;
+        builder = builder.proxy(proxy);
+    }
+    Ok(builder.build()?)
+}
+
+/// Live-queries `<resolved_url>/repodata/repomd.xml` (external HTTP/HTTPS or local directory)
+/// without downloading the full `primary.xml.gz` payload, returning upstream metadata health & checksums.
+pub fn probe_repo_source(
+    resolved_url: &str,
+    settings: &RepoConnectionSettings,
+) -> Result<JsonValue> {
+    let started = Instant::now();
+    let is_http = resolved_url.starts_with("http://") || resolved_url.starts_with("https://");
+    let (repomd_bytes, endpoint) = if is_http {
+        let client = build_http_client(settings)?;
+        let url = format!("{}/repodata/repomd.xml", resolved_url.trim_end_matches('/'));
+        let resp = client
+            .get(&url)
+            .send()
+            .with_context(|| format!("GET {url}"))?
+            .error_for_status()
+            .with_context(|| format!("HTTP error from {url}"))?;
+        let b = resp.bytes()?.to_vec();
+        (b, url)
+    } else {
+        let clean = resolved_url.strip_prefix("file://").unwrap_or(resolved_url);
+        let p = Path::new(clean).join("repodata/repomd.xml");
+        let b = fs::read(&p).with_context(|| format!("read local {}", p.display()))?;
+        (b, p.to_string_lossy().to_string())
+    };
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    let info = parse_repomd_detailed(&repomd_bytes)?;
+    Ok(obj(vec![
+        ("reachable", JsonValue::Bool(true)),
+        ("kind", JsonValue::String(if is_http { "http" } else { "local" }.to_string())),
+        ("resolved_url", JsonValue::String(resolved_url.to_string())),
+        ("repomd_endpoint", JsonValue::String(endpoint)),
+        ("latency_ms", JsonValue::Number(latency_ms as f64)),
+        ("revision", JsonValue::String(info.revision)),
+        ("metadata_types", str_array(&info.data_types)),
+        ("primary_href", JsonValue::String(info.primary_href)),
+        ("primary_sha256", JsonValue::String(info.primary_sha256)),
+        ("primary_size_bytes", JsonValue::Number(info.primary_size as f64)),
+        ("primary_open_size_bytes", JsonValue::Number(info.primary_open_size as f64)),
+        ("primary_timestamp", JsonValue::String(info.primary_timestamp)),
+    ]))
+}
+
+#[derive(Default)]
+struct RepomdDetailed {
+    revision: String,
+    data_types: Vec<String>,
+    primary_href: String,
+    primary_sha256: String,
+    primary_size: u64,
+    primary_open_size: u64,
+    primary_timestamp: String,
+}
+
+fn parse_repomd_detailed(bytes: &[u8]) -> Result<RepomdDetailed> {
+    let mut xml = Reader::from_reader(bytes);
+    xml.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut out = RepomdDetailed::default();
+
+    let mut cur_data_type = String::new();
+    let mut cur_tag = String::new();
+    let mut is_sha256_chk = false;
+
+    loop {
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                match local.as_str() {
+                    "data" => {
+                        let dt = attr(e, b"type").unwrap_or_default();
+                        if !dt.is_empty() && !out.data_types.contains(&dt) {
+                            out.data_types.push(dt.clone());
+                        }
+                        cur_data_type = dt;
+                    }
+                    "checksum" => {
+                        cur_tag = "checksum".to_string();
+                        is_sha256_chk = attr(e, b"type").as_deref() == Some("sha256");
+                    }
+                    "location" if cur_data_type == "primary" => {
+                        out.primary_href = attr(e, b"href").unwrap_or_default();
+                    }
+                    _ => cur_tag = local,
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if cur_data_type == "primary" && e.local_name().as_ref() == b"location" {
+                    out.primary_href = attr(e, b"href").unwrap_or_default();
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                if let Ok(t) = e.unescape() {
+                    let val = t.trim();
+                    if cur_tag == "revision" && cur_data_type.is_empty() {
+                        out.revision = val.to_string();
+                    } else if cur_data_type == "primary" {
+                        match cur_tag.as_str() {
+                            "checksum" if is_sha256_chk => out.primary_sha256 = val.to_string(),
+                            "size" => out.primary_size = val.parse().unwrap_or(0),
+                            "open-size" => out.primary_open_size = val.parse().unwrap_or(0),
+                            "timestamp" => out.primary_timestamp = val.to_string(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => match e.local_name().as_ref() {
+                b"data" => {
+                    cur_data_type.clear();
+                    cur_tag.clear();
+                }
+                b"checksum" => {
+                    is_sha256_chk = false;
+                    cur_tag.clear();
+                }
+                _ => cur_tag.clear(),
+            },
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(anyhow!("repomd.xml parse error: {e}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if out.primary_href.is_empty() {
+        return Err(anyhow!("repomd.xml missing <data type=\"primary\"> location"));
+    }
+    Ok(out)
+}
+
 pub fn sync_repo_source(
     conn: &mut Connection,
     raw_cache_root: &Path,
     spec: &RepoSourceSpec,
     force: bool,
 ) -> Result<SyncOutcome> {
+    sync_repo_source_with_settings(
+        conn,
+        raw_cache_root,
+        spec,
+        &RepoConnectionSettings::default(),
+        force,
+    )
+}
+
+/// Syncs a single repository source into the raw cache directory and `repocache.sqlite`.
+/// Skips re-downloading & re-parsing if `repomd.xml`'s `primary` SHA-256 matches the cached DB state.
+pub fn sync_repo_source_with_settings(
+    conn: &mut Connection,
+    raw_cache_root: &Path,
+    spec: &RepoSourceSpec,
+    settings: &RepoConnectionSettings,
+    force: bool,
+) -> Result<SyncOutcome> {
     let is_http = spec.source_url.starts_with("http://") || spec.source_url.starts_with("https://");
     let kind = if is_http { "http" } else { "local" };
 
-    // Check existing SHA-256 in repo_sources
     let existing: Option<(String, i64)> = conn
         .query_row(
             "SELECT primary_sha256, pkg_count FROM repo_sources WHERE repo_id = ?1",
@@ -56,7 +221,13 @@ pub fn sync_repo_source(
     fs::create_dir_all(&raw_repo_dir)?;
 
     let (primary_file_path, primary_sha) = if is_http {
-        fetch_http_repodata(&spec.source_url, &raw_repo_dir, existing.as_ref().map(|x| x.0.as_str()), force)?
+        fetch_http_repodata(
+            &spec.source_url,
+            &raw_repo_dir,
+            existing.as_ref().map(|x| x.0.as_str()),
+            settings,
+            force,
+        )?
     } else {
         resolve_local_repodata(&spec.source_url, &raw_repo_dir)?
     };
@@ -112,11 +283,10 @@ fn fetch_http_repodata(
     base_url: &str,
     raw_repo_dir: &Path,
     cached_sha: Option<&str>,
+    settings: &RepoConnectionSettings,
     force: bool,
 ) -> Result<(PathBuf, String)> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()?;
+    let client = build_http_client(settings)?;
     let base = base_url.trim_end_matches('/');
     let repomd_url = format!("{base}/repodata/repomd.xml");
     let repomd_bytes = client
@@ -134,8 +304,7 @@ fn fetch_http_repodata(
         .unwrap_or("primary.xml.gz");
     let cached_primary_path = raw_repo_dir.join(file_name);
 
-    // Fast path: if repomd declares the exact SHA-256 we already ingested AND raw file is cached
-    if !force {
+    if !force && cached_primary_path.is_file() {
         if let (Some(decl), Some(prev)) = (declared_sha.as_deref(), cached_sha) {
             if !decl.is_empty() && decl.eq_ignore_ascii_case(prev) {
                 return Ok((cached_primary_path, decl.to_string()));
@@ -232,55 +401,13 @@ fn resolve_local_repodata(source_url: &str, raw_repo_dir: &Path) -> Result<(Path
 }
 
 fn parse_repomd_primary(bytes: &[u8]) -> Result<(String, Option<String>)> {
-    let mut xml = Reader::from_reader(bytes);
-    xml.config_mut().trim_text(true);
-    let mut buf = Vec::new();
-    let mut in_primary = false;
-    let mut in_checksum = false;
-    let mut is_sha256 = false;
-    let mut href: Option<String> = None;
-    let mut sha256: Option<String> = None;
-
-    loop {
-        match xml.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) => match e.local_name().as_ref() {
-                b"data" => in_primary = attr(e, b"type").as_deref() == Some("primary"),
-                b"checksum" if in_primary => {
-                    in_checksum = true;
-                    is_sha256 = attr(e, b"type").as_deref() == Some("sha256");
-                }
-                b"location" if in_primary => href = attr(e, b"href"),
-                _ => {}
-            },
-            Ok(Event::Empty(ref e)) => {
-                if in_primary && e.local_name().as_ref() == b"location" {
-                    href = attr(e, b"href");
-                }
-            }
-            Ok(Event::Text(ref e)) => {
-                if in_primary && in_checksum && is_sha256 {
-                    if let Ok(t) = e.unescape() {
-                        sha256 = Some(t.trim().to_string());
-                    }
-                }
-            }
-            Ok(Event::End(ref e)) => match e.local_name().as_ref() {
-                b"data" => in_primary = false,
-                b"checksum" => {
-                    in_checksum = false;
-                    is_sha256 = false;
-                }
-                _ => {}
-            },
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(anyhow!("repomd.xml parse error: {e}")),
-            _ => {}
-        }
-        buf.clear();
-    }
-
-    let loc = href.ok_or_else(|| anyhow!("repomd.xml missing primary location"))?;
-    Ok((loc, sha256))
+    let info = parse_repomd_detailed(bytes)?;
+    let sha = if info.primary_sha256.is_empty() {
+        None
+    } else {
+        Some(info.primary_sha256)
+    };
+    Ok((info.primary_href, sha))
 }
 
 #[derive(Default)]
@@ -320,7 +447,6 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
 
     let tx = conn.transaction()?;
 
-    // Upsert repo_sources and clear previous packages for this repo_id (CASCADE removes provides/requires/edges)
     tx.execute(
         "INSERT INTO repo_sources (repo_id, source_url, kind, priority, enabled, primary_sha256, pkg_count, synced_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
@@ -464,7 +590,13 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
                     b"checksum" => in_checksum = false,
                     b"package" if in_pkg => {
                         in_pkg = false;
-                        if !cur.name.is_empty() && !cur.version.is_empty() {
+                        // Skip debuginfo / debugsource packages to keep repo queries fast & clean
+                        if !cur.name.is_empty()
+                            && !cur.version.is_empty()
+                            && cur.arch != "src"
+                            && !cur.name.ends_with("-debuginfo")
+                            && !cur.name.ends_with("-debugsource")
+                        {
                             let ep = if cur.epoch.is_empty() { "0" } else { &cur.epoch };
                             let nevra = format!(
                                 "{}-{}:{}-{}.{}",
@@ -489,7 +621,6 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
                             )?;
                             count += 1;
 
-                            // Ensure package name itself is always registered in provides
                             let self_evr = normalize_evr(ep, &cur.version, &cur.release);
                             prov_stmt.execute(params![pkg_id, cur.name, Some("EQ"), self_evr])?;
                             for cap in &cur.provides {
@@ -528,9 +659,7 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
     Ok(count)
 }
 
-/// Recomputes `repo_resolved_deps` and `repo_missing_deps` across ALL enabled repositories,
-/// honoring repository priority (lower number = higher priority, e.g. BaseOS=10, AppStream=20, EPEL=50),
-/// architecture compatibility, and RPM EVR version comparators.
+/// Recomputes `repo_resolved_deps` and `repo_missing_deps` across ALL enabled repositories.
 pub fn rebuild_cross_repo_graph(conn: &mut Connection) -> Result<(usize, usize)> {
     #[derive(Clone)]
     struct ProvCand {
@@ -593,7 +722,6 @@ pub fn rebuild_cross_repo_graph(conn: &mut Connection) -> Result<(usize, usize)>
         }
     }
 
-    // Sort providers by highest repo priority (lowest int) first, then newest EVR first
     for list in providers.values_mut() {
         list.sort_by(|a, b| {
             a.priority.cmp(&b.priority).then_with(|| {
@@ -655,7 +783,6 @@ pub fn rebuild_cross_repo_graph(conn: &mut Connection) -> Result<(usize, usize)>
                             resolved.push(key);
                         }
                     }
-                    // Pick best-priority newest provider per capability
                     break;
                 }
             }

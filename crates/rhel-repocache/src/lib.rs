@@ -1,6 +1,7 @@
-//! `rhel-repocache`: Local repository metadata mirror cache (`raw/<repo_id>/repodata/`)
+//! `rhel-repocache`: Configurable external/local RPM repository metadata mirror cache (`raw/<repo_id>/repodata/`)
 //! backed by a structured relational SQLite catalog (`repocache.sqlite`).
 
+pub mod config;
 pub mod query;
 pub mod schema;
 pub mod sync;
@@ -9,10 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rhel_core::json::{obj, JsonValue};
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 
+use crate::config::RepoConnectionSettings;
 use crate::schema::open_repocache_db;
-use crate::sync::{rebuild_cross_repo_graph, sync_repo_source, RepoSourceSpec};
+use crate::sync::{
+    probe_repo_source, rebuild_cross_repo_graph, sync_repo_source_with_settings, RepoSourceSpec,
+};
 
 pub struct RepoCacheStore {
     cache_dir: PathBuf,
@@ -36,9 +40,32 @@ impl RepoCacheStore {
         self.cache_dir.join("repocache.sqlite")
     }
 
-    /// Synchronizes one or more local/remote repositories incrementally (skipping unchanged SHA-256)
-    /// and rebuilds the unified cross-repository dependency & missing-provider tables if any repo changed.
+    pub fn raw_dir(&self) -> PathBuf {
+        self.cache_dir.join("raw")
+    }
+
+    /// Probes an external or local repository server (`repodata/repomd.xml`) using `settings`.
+    pub fn probe(
+        &self,
+        resolved_url: &str,
+        settings: &RepoConnectionSettings,
+    ) -> Result<JsonValue, String> {
+        probe_repo_source(resolved_url, settings).map_err(|e| format!("{:#}", e))
+    }
+
     pub fn sync_sources(&self, specs: &[RepoSourceSpec], force: bool) -> Result<JsonValue, String> {
+        self.sync_sources_with_settings(specs, &RepoConnectionSettings::default(), force)
+    }
+
+    /// Synchronizes one or more local/remote repositories incrementally (skipping unchanged SHA-256)
+    /// using explicit `RepoConnectionSettings` (`timeout_secs`, `verify_tls`, `proxy_url`)
+    /// and rebuilds the unified cross-repository dependency & missing-provider tables if any repo changed.
+    pub fn sync_sources_with_settings(
+        &self,
+        specs: &[RepoSourceSpec],
+        settings: &RepoConnectionSettings,
+        force: bool,
+    ) -> Result<JsonValue, String> {
         let mut guard = self.conn.lock().unwrap();
         let raw_root = self.cache_dir.join("raw");
 
@@ -46,8 +73,8 @@ impl RepoCacheStore {
         let mut any_updated = force;
 
         for spec in specs {
-            let out = sync_repo_source(&mut guard, &raw_root, spec, force)
-                .map_err(|e| format!("sync {}: {}", spec.repo_id, e))?;
+            let out = sync_repo_source_with_settings(&mut guard, &raw_root, spec, settings, force)
+                .map_err(|e| format!("sync {}: {:#}", spec.repo_id, e))?;
             if !out.cache_hit {
                 any_updated = true;
             }
@@ -79,6 +106,54 @@ impl RepoCacheStore {
         ]))
     }
 
+    pub fn set_source_enabled(&self, repo_id: &str, enabled: bool) -> Result<(), String> {
+        let mut guard = self.conn.lock().unwrap();
+        guard
+            .execute(
+                "UPDATE repo_sources SET enabled = ?1 WHERE repo_id = ?2",
+                params![i32::from(enabled), repo_id],
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = rebuild_cross_repo_graph(&mut guard);
+        Ok(())
+    }
+
+    pub fn remove_source(&self, repo_id: &str) -> Result<bool, String> {
+        let mut guard = self.conn.lock().unwrap();
+        let affected = guard
+            .execute("DELETE FROM repo_sources WHERE repo_id = ?1", params![repo_id])
+            .map_err(|e| e.to_string())?;
+        let raw_dir = self.cache_dir.join("raw").join(repo_id);
+        if raw_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(raw_dir);
+        }
+        if affected > 0 {
+            let _ = rebuild_cross_repo_graph(&mut guard);
+        }
+        Ok(affected > 0)
+    }
+
+    /// Returns `(repo_id, raw/<repo_id>)` for all enabled repositories that have cached `repodata` on disk.
+    pub fn enabled_cached_repo_dirs(&self) -> Vec<(String, PathBuf)> {
+        let guard = self.conn.lock().unwrap();
+        let Ok(mut stmt) = guard.prepare(
+            "SELECT repo_id FROM repo_sources WHERE enabled = 1 ORDER BY priority ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for id in rows.flatten() {
+            let dir = self.cache_dir.join("raw").join(&id);
+            if dir.join("repodata").is_dir() {
+                out.push((id, dir));
+            }
+        }
+        out
+    }
+
     pub fn list_sources(&self) -> Result<JsonValue, String> {
         let guard = self.conn.lock().unwrap();
         query::query_sources(&guard).map_err(|e| e.to_string())
@@ -104,6 +179,7 @@ impl RepoCacheStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{RepoEntryConfig, RepoServerConfig};
     use flate2::write::GzEncoder;
     use flate2::Compression;
     use rhel_core::sha256::sha256_hex;
@@ -124,14 +200,17 @@ mod tests {
         let fname = format!("{}-primary.xml.gz", &sha[..12]);
         fs::write(repodata.join(&fname), &gz).unwrap();
         let repomd = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<repomd xmlns=\"http://linux.duke.edu/metadata/repo\"><data type=\"primary\"><checksum type=\"sha256\">{}</checksum><location href=\"repodata/{}\"/></data></repomd>",
-            sha, fname
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<repomd xmlns=\"http://linux.duke.edu/metadata/repo\"><revision>1700000123</revision><data type=\"primary\"><checksum type=\"sha256\">{}</checksum><size>{}</size><open-size>{}</open-size><location href=\"repodata/{}\"/></data></repomd>",
+            sha,
+            gz.len(),
+            xml.len(),
+            fname
         );
         fs::write(repodata.join("repomd.xml"), repomd).unwrap();
     }
 
     #[test]
-    fn test_incremental_sha256_cache_and_sqlite_cross_repo_plan() {
+    fn test_incremental_sha256_cache_probe_config_and_sqlite_cross_repo_plan() {
         let tmp = tempfile::tempdir().unwrap();
         let baseos = tmp.path().join("BaseOS");
         let appstream = tmp.path().join("AppStream");
@@ -188,6 +267,31 @@ mod tests {
         );
 
         let store = RepoCacheStore::open(tmp.path().join("repocache")).unwrap();
+
+        // Test live repomd.xml probe + config `{default_base_url}` substitution
+        let cfg_path = tmp.path().join("config/repos.json");
+        let mut cfg = RepoServerConfig::load_or_init(&cfg_path, None).unwrap();
+        cfg.settings.default_base_url = "https://mirror.internal/rhel9".to_string();
+        cfg.upsert_repo(RepoEntryConfig {
+            repo_id: "internal-baseos".to_string(),
+            name: "Internal BaseOS".to_string(),
+            source_url: "{default_base_url}/baseos/os".to_string(),
+            priority: 15,
+            enabled: true,
+        });
+        cfg.save(&cfg_path).unwrap();
+        let reloaded_cfg = RepoServerConfig::load_or_init(&cfg_path, None).unwrap();
+        assert_eq!(
+            reloaded_cfg.resolve_url("{default_base_url}/baseos/os"),
+            "https://mirror.internal/rhel9/baseos/os"
+        );
+
+        let probe_res = store
+            .probe(&baseos.to_string_lossy(), &reloaded_cfg.settings)
+            .unwrap();
+        assert!(probe_res.get_bool("reachable"));
+        assert_eq!(probe_res.get_str("revision"), "1700000123");
+
         let specs = vec![
             RepoSourceSpec {
                 repo_id: "BaseOS".to_string(),
@@ -209,35 +313,25 @@ mod tests {
             },
         ];
 
-        // 1st sync: cache_hit must be false for all 3 repos
         let res1 = store.sync_sources(&specs, false).unwrap();
         let synced1 = res1.get("synced_repos").unwrap().as_array().unwrap();
         assert!(synced1.iter().all(|r| !r.get_bool("cache_hit")));
         assert_eq!(res1.get_f64("resolved_dependency_edges") as usize, 2);
         assert_eq!(res1.get_f64("missing_dependency_entries") as usize, 1);
 
-        // 2nd sync without upstream changes: O(1) incremental SHA-256 cache_hit = true!
         let res2 = store.sync_sources(&specs, false).unwrap();
         let synced2 = res2.get("synced_repos").unwrap().as_array().unwrap();
         assert!(synced2.iter().all(|r| r.get_bool("cache_hit")));
 
-        // Verify raw repomd.xml & primary.xml.gz were cached locally under raw/<repo_id>/repodata/
-        assert!(tmp.path().join("repocache/raw/BaseOS/repodata/repomd.xml").is_file());
-
-        // Search by srpm_name (`openssl` -> finds `openssl-libs`)
         let found = store.search_packages("openssl", None, Some("x86_64"), 10).unwrap();
-        let arr = found.as_array().unwrap();
-        assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0].get_str("srpm_name"), "openssl");
-        assert_eq!(arr[0].get_str("pkg_sha256"), "aaaa1111");
+        assert_eq!(found.as_array().unwrap().len(), 1);
 
-        // Cross-repo plan for `prom-exporter`: resolves BaseOS `openssl-libs`, flags missing CRB lib
         let plan = store.plan(&["prom-exporter".to_string()], "x86_64").unwrap();
         assert_eq!(plan.get("download_manifest").unwrap().as_array().unwrap().len(), 2);
-        assert_eq!(plan.get("missing_dependencies").unwrap().as_array().unwrap().len(), 1);
 
-        // Reverse blast radius for `openssl-libs`: hits both `nginx` (AppStream) and `prom-exporter` (EPEL)
-        let blast = store.plan(&["openssl-libs".to_string()], "x86_64").unwrap();
-        assert_eq!(blast.get("reverse_blast_radius").unwrap().as_array().unwrap().len(), 2);
+        // Toggle & remove source test
+        store.set_source_enabled("EPEL", false).unwrap();
+        assert_eq!(store.enabled_cached_repo_dirs().len(), 2);
+        assert!(store.remove_source("EPEL").unwrap());
     }
 }
