@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rhel_core::model::PackageJob;
+use rhel_core::model::{PackageJob, PatchVerificationReport};
 
 pub struct JobQueue {
     jobs: Mutex<BTreeMap<String, PackageJob>>,
@@ -27,10 +27,42 @@ impl JobQueue {
         force: bool,
         created_by: &str,
     ) -> Result<PackageJob, String> {
-        if action != "upgrade" && action != "remove" {
-            return Err("action must be 'upgrade' or 'remove'".to_string());
+        self.enqueue_ext(
+            "",
+            "",
+            0,
+            agent_id,
+            hostname,
+            action,
+            packages,
+            "affected-services",
+            dry_run,
+            force,
+            created_by,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_ext(
+        &self,
+        scan_id: &str,
+        campaign_id: &str,
+        wave_index: usize,
+        agent_id: &str,
+        hostname: &str,
+        action: &str,
+        packages: Vec<String>,
+        restart_policy: &str,
+        dry_run: bool,
+        force: bool,
+        created_by: &str,
+    ) -> Result<PackageJob, String> {
+        if !matches!(action, "upgrade" | "remove" | "restart-services" | "reboot") {
+            return Err(
+                "action must be 'upgrade', 'remove', 'restart-services', or 'reboot'".to_string(),
+            );
         }
-        if packages.is_empty() {
+        if matches!(action, "upgrade" | "remove") && packages.is_empty() {
             return Err("packages list cannot be empty".to_string());
         }
 
@@ -42,12 +74,22 @@ impl JobQueue {
             format!("job-{}-{}", now, v)
         };
 
+        let rp = if restart_policy.trim().is_empty() {
+            "affected-services".to_string()
+        } else {
+            restart_policy.trim().to_string()
+        };
+
         let job = PackageJob {
             job_id: id.clone(),
+            scan_id: scan_id.to_string(),
+            campaign_id: campaign_id.to_string(),
+            wave_index,
             agent_id: agent_id.to_string(),
             hostname: hostname.to_string(),
             action: action.to_string(),
             packages,
+            restart_policy: rp,
             dry_run,
             force,
             status: "pending".to_string(),
@@ -56,6 +98,7 @@ impl JobQueue {
             updated_at: now,
             exit_code: 0,
             result_log: String::new(),
+            verification: None,
         };
 
         let mut guard = self.jobs.lock().unwrap();
@@ -76,12 +119,27 @@ impl JobQueue {
         None
     }
 
+    pub fn get(&self, job_id: &str) -> Option<PackageJob> {
+        self.jobs.lock().unwrap().get(job_id).cloned()
+    }
+
     pub fn report_result(
         &self,
         job_id: &str,
         status: &str,
         exit_code: i32,
         result_log: &str,
+    ) -> Result<PackageJob, String> {
+        self.report_result_ext(job_id, status, exit_code, result_log, None)
+    }
+
+    pub fn report_result_ext(
+        &self,
+        job_id: &str,
+        status: &str,
+        exit_code: i32,
+        result_log: &str,
+        verification: Option<PatchVerificationReport>,
     ) -> Result<PackageJob, String> {
         let mut guard = self.jobs.lock().unwrap();
         let job = guard
@@ -90,6 +148,9 @@ impl JobQueue {
         job.status = status.to_string();
         job.exit_code = exit_code;
         job.result_log = result_log.to_string();
+        if verification.is_some() {
+            job.verification = verification;
+        }
         job.updated_at = unix_now();
         Ok(job.clone())
     }

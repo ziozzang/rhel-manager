@@ -2,12 +2,13 @@ use crate::json::{obj, str_array, JsonValue};
 
 #[derive(Debug, Clone)]
 pub struct TargetMeta {
-    pub target_type: String,  // "host" | "container"
+    pub target_type: String, // "host" | "container"
     pub machine_id: String,
     pub container_id: String,
     pub image_ref: String,
     pub ip_addrs: Vec<String>,
     pub tags: Vec<String>,
+    pub assigned_admin: String,
 }
 
 impl Default for TargetMeta {
@@ -19,6 +20,7 @@ impl Default for TargetMeta {
             image_ref: String::new(),
             ip_addrs: Vec::new(),
             tags: Vec::new(),
+            assigned_admin: String::new(),
         }
     }
 }
@@ -33,6 +35,7 @@ impl TargetMeta {
             image_ref: v.get_str("image_ref"),
             ip_addrs: v.get_string_vec("ip_addrs"),
             tags: v.get_string_vec("tags"),
+            assigned_admin: v.get_str("assigned_admin"),
         }
     }
 
@@ -44,6 +47,7 @@ impl TargetMeta {
             ("image_ref", JsonValue::String(self.image_ref.clone())),
             ("ip_addrs", str_array(&self.ip_addrs)),
             ("tags", str_array(&self.tags)),
+            ("assigned_admin", JsonValue::String(self.assigned_admin.clone())),
         ])
     }
 }
@@ -277,7 +281,82 @@ pub struct BundlePlan {
     pub dry_run_command: String,
 }
 
-// --- Control Plane Models (Agents, Jobs, Audit) ---
+// --- Control Plane Models (Admins, Agents, Jobs, Verification, Audit) ---
+
+#[derive(Debug, Clone)]
+pub struct AdminUser {
+    pub admin_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub email: String,
+    pub role: String, // "super_admin" | "operator" | "auditor"
+    pub api_key_hash: String,
+    pub created_at: u64,
+    pub active: bool,
+}
+
+impl AdminUser {
+    pub fn to_json(&self) -> JsonValue {
+        obj(vec![
+            ("admin_id", JsonValue::String(self.admin_id.clone())),
+            ("username", JsonValue::String(self.username.clone())),
+            ("display_name", JsonValue::String(self.display_name.clone())),
+            ("email", JsonValue::String(self.email.clone())),
+            ("role", JsonValue::String(self.role.clone())),
+            ("created_at", JsonValue::Number(self.created_at as f64)),
+            ("active", JsonValue::Bool(self.active)),
+        ])
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PatchVerificationReport {
+    pub is_root: bool,
+    pub bundle_sha256_ok: bool,
+    pub dry_run_ok: bool,
+    pub applied_ok: bool,
+    pub rpmdb_verified: bool,
+    pub verified_packages: Vec<String>,
+    pub restarted_services: Vec<String>,
+    pub services_healthy: bool,
+    pub reboot_required: bool,
+    pub post_vuln_count: i32,
+    pub summary: String,
+}
+
+impl PatchVerificationReport {
+    pub fn from_json(v: &JsonValue) -> Self {
+        Self {
+            is_root: v.get_bool("is_root"),
+            bundle_sha256_ok: v.get_bool("bundle_sha256_ok"),
+            dry_run_ok: v.get_bool("dry_run_ok"),
+            applied_ok: v.get_bool("applied_ok"),
+            rpmdb_verified: v.get_bool("rpmdb_verified"),
+            verified_packages: v.get_string_vec("verified_packages"),
+            restarted_services: v.get_string_vec("restarted_services"),
+            services_healthy: v.get_bool("services_healthy"),
+            reboot_required: v.get_bool("reboot_required"),
+            post_vuln_count: v.get_f64("post_vuln_count") as i32,
+            summary: v.get_str("summary"),
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        obj(vec![
+            ("is_root", JsonValue::Bool(self.is_root)),
+            ("bundle_sha256_ok", JsonValue::Bool(self.bundle_sha256_ok)),
+            ("dry_run_ok", JsonValue::Bool(self.dry_run_ok)),
+            ("applied_ok", JsonValue::Bool(self.applied_ok)),
+            ("rpmdb_verified", JsonValue::Bool(self.rpmdb_verified)),
+            ("verified_packages", str_array(&self.verified_packages)),
+            ("restarted_services", str_array(&self.restarted_services)),
+            ("services_healthy", JsonValue::Bool(self.services_healthy)),
+            ("reboot_required", JsonValue::Bool(self.reboot_required)),
+            ("post_vuln_count", JsonValue::Number(self.post_vuln_count as f64)),
+            ("summary", JsonValue::String(self.summary.clone())),
+        ])
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AgentRecord {
@@ -288,6 +367,10 @@ pub struct AgentRecord {
     pub os_version: String,
     pub arch: String,
     pub meta: TargetMeta,
+    pub assigned_admin: String,
+    pub root_capable: bool,
+    pub reboot_required: bool,
+    pub pending_services: Vec<String>,
     pub enrolled_at: u64,
     pub last_seen: u64,
     pub revoked: bool,
@@ -302,6 +385,10 @@ impl AgentRecord {
             ("os_version", JsonValue::String(self.os_version.clone())),
             ("arch", JsonValue::String(self.arch.clone())),
             ("meta", self.meta.to_json()),
+            ("assigned_admin", JsonValue::String(self.assigned_admin.clone())),
+            ("root_capable", JsonValue::Bool(self.root_capable)),
+            ("reboot_required", JsonValue::Bool(self.reboot_required)),
+            ("pending_services", str_array(&self.pending_services)),
             ("enrolled_at", JsonValue::Number(self.enrolled_at as f64)),
             ("last_seen", JsonValue::Number(self.last_seen as f64)),
             ("revoked", JsonValue::Bool(self.revoked)),
@@ -312,28 +399,69 @@ impl AgentRecord {
 #[derive(Debug, Clone)]
 pub struct PackageJob {
     pub job_id: String,
+    pub scan_id: String,
+    pub campaign_id: String,
+    pub wave_index: usize,
     pub agent_id: String,
     pub hostname: String,
-    pub action: String, // "upgrade" | "remove"
+    pub action: String, // "upgrade" | "remove" | "restart-services" | "reboot"
     pub packages: Vec<String>,
+    pub restart_policy: String, // "none" | "affected-services" | "reboot-if-needed"
     pub dry_run: bool,
     pub force: bool,
-    pub status: String, // "pending" | "running" | "succeeded" | "failed" | "blocked"
+    pub status: String, // "pending" | "running" | "succeeded" | "failed" | "verification_failed" | "blocked"
     pub created_by: String,
     pub created_at: u64,
     pub updated_at: u64,
     pub exit_code: i32,
     pub result_log: String,
+    pub verification: Option<PatchVerificationReport>,
 }
 
 impl PackageJob {
+    pub fn from_json(v: &JsonValue) -> Self {
+        let verification = v
+            .get("verification")
+            .filter(|x| !matches!(x, JsonValue::Null))
+            .map(PatchVerificationReport::from_json);
+        let rp = v.get_str("restart_policy");
+        Self {
+            job_id: v.get_str("job_id"),
+            scan_id: v.get_str("scan_id"),
+            campaign_id: v.get_str("campaign_id"),
+            wave_index: v.get_f64("wave_index") as usize,
+            agent_id: v.get_str("agent_id"),
+            hostname: v.get_str("hostname"),
+            action: v.get_str("action"),
+            packages: v.get_string_vec("packages"),
+            restart_policy: if rp.is_empty() {
+                "affected-services".to_string()
+            } else {
+                rp
+            },
+            dry_run: v.get_bool("dry_run"),
+            force: v.get_bool("force"),
+            status: v.get_str("status"),
+            created_by: v.get_str("created_by"),
+            created_at: v.get_f64("created_at") as u64,
+            updated_at: v.get_f64("updated_at") as u64,
+            exit_code: v.get_f64("exit_code") as i32,
+            result_log: v.get_str("result_log"),
+            verification,
+        }
+    }
+
     pub fn to_json(&self) -> JsonValue {
         obj(vec![
             ("job_id", JsonValue::String(self.job_id.clone())),
+            ("scan_id", JsonValue::String(self.scan_id.clone())),
+            ("campaign_id", JsonValue::String(self.campaign_id.clone())),
+            ("wave_index", JsonValue::Number(self.wave_index as f64)),
             ("agent_id", JsonValue::String(self.agent_id.clone())),
             ("hostname", JsonValue::String(self.hostname.clone())),
             ("action", JsonValue::String(self.action.clone())),
             ("packages", str_array(&self.packages)),
+            ("restart_policy", JsonValue::String(self.restart_policy.clone())),
             ("dry_run", JsonValue::Bool(self.dry_run)),
             ("force", JsonValue::Bool(self.force)),
             ("status", JsonValue::String(self.status.clone())),
@@ -342,6 +470,13 @@ impl PackageJob {
             ("updated_at", JsonValue::Number(self.updated_at as f64)),
             ("exit_code", JsonValue::Number(self.exit_code as f64)),
             ("result_log", JsonValue::String(self.result_log.clone())),
+            (
+                "verification",
+                self.verification
+                    .as_ref()
+                    .map(|r| r.to_json())
+                    .unwrap_or(JsonValue::Null),
+            ),
         ])
     }
 }

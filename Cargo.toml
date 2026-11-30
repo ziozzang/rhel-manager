@@ -9,6 +9,7 @@ members = [
     "crates/rhel-bundler",
     "crates/rhel-control",
     "crates/rhel-scanner",
+    "crates/rhel-agent-exec",
     "crates/rhel-server",
     "crates/rhel-secdb-core",
     "crates/rhel-secdb-builder",

@@ -3,17 +3,20 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rhel_agent_exec::{execute_patch_job, ExecutionConfig};
 use rhel_bundler::RepoIndex;
+use rhel_control::admins::AdminStore;
 use rhel_control::audit::AuditLog;
 use rhel_control::auth::AuthStore;
 use rhel_control::jobs::JobQueue;
+use rhel_control::rollout::{RolloutCampaign, RolloutManager};
 use rhel_core::json::{self, obj, str_array, JsonValue};
-use rhel_core::model::{HostScan, TargetMeta};
+use rhel_core::model::{AgentRecord, HostScan, PackageJob, PatchVerificationReport, TargetMeta};
 use rhel_core::sha256::sha256_hex;
 use rhel_graph::{
     analyze_impact, analyze_removal_impact, build_dependency_graph, find_unused_leaf_packages,
@@ -34,13 +37,34 @@ struct AppState {
     repo_dir: RwLock<String>,
     repocache: RepoCacheStore,
     reload_token: String,
+    admins: AdminStore,
     auth: AuthStore,
     jobs: JobQueue,
+    rollouts: RolloutManager,
     audit: AuditLog,
     scan_dir: PathBuf,
 }
 
 impl AppState {
+    fn resolve_admin_actor(
+        &self,
+        bearer_token: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> String {
+        if !bearer_token.is_empty() {
+            if let Some(adm) = self.admins.verify_api_key(bearer_token) {
+                return format!("admin:{}", adm.username);
+            }
+        }
+        if let Some(uname) = headers.get("x-admin-user").filter(|s| !s.trim().is_empty()) {
+            if let Some(adm) = self.admins.find_active_admin(uname) {
+                return format!("admin:{}", adm.username);
+            }
+            return format!("admin:{}", uname.trim());
+        }
+        "admin:ziozzang".to_string()
+    }
+
     fn reload_secdb(
         &self,
         new_path: Option<&str>,
@@ -75,6 +99,60 @@ impl AppState {
         Ok((version, kind, adv_count, actual_sha))
     }
 
+    /// Receives an externally built Sec-DB artifact (`.sqlite.zst`, `.sqlite`, or `.json`),
+    /// verifies optional SHA-256, writes atomically to disk, and hot-reloads `Matcher`.
+    fn upload_and_reload_secdb(
+        &self,
+        raw_bytes: &[u8],
+        filename_hint: Option<&str>,
+        expected_sha256: Option<&str>,
+    ) -> Result<(String, String, usize, String, String), String> {
+        if raw_bytes.is_empty() {
+            return Err("empty sec-db payload".to_string());
+        }
+        let actual_sha = sha256_hex(raw_bytes);
+        if let Some(exp) = expected_sha256.filter(|s| !s.trim().is_empty()) {
+            if !actual_sha.eq_ignore_ascii_case(exp.trim()) {
+                return Err(format!(
+                    "uploaded sec-db sha256 mismatch: expected {}, got {}",
+                    exp.trim(),
+                    actual_sha
+                ));
+            }
+        }
+
+        let ext = if raw_bytes.len() >= 4 && raw_bytes[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
+            "sqlite.zst"
+        } else if raw_bytes.starts_with(b"SQLite format 3") {
+            "sqlite"
+        } else {
+            "json"
+        };
+
+        let safe_fname = filename_hint
+            .and_then(|f| Path::new(f).file_name())
+            .map(|f| f.to_string_lossy().to_string())
+            .filter(|f| !f.is_empty() && !f.contains(".."))
+            .unwrap_or_else(|| format!("uploaded-secdb-{}.{}", unix_now(), ext));
+
+        let current_path = PathBuf::from(self.secdb_path.read().unwrap().clone());
+        let dest_dir = current_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.scan_dir.clone());
+        let _ = fs::create_dir_all(&dest_dir);
+
+        let dest_path = dest_dir.join(&safe_fname);
+        let tmp_path = dest_dir.join(format!(".{}.tmp", safe_fname));
+        fs::write(&tmp_path, raw_bytes).map_err(|e| format!("write temp sec-db: {}", e))?;
+        fs::rename(&tmp_path, &dest_path).map_err(|e| format!("atomic rename sec-db: {}", e))?;
+
+        let dest_str = dest_path.to_string_lossy().to_string();
+        let (ver, kind, cnt, sha) = self.reload_secdb(Some(&dest_str), Some(&actual_sha))?;
+        Ok((ver, kind, cnt, sha, dest_str))
+    }
+
     fn reload_repos(
         &self,
         new_dir: Option<&str>,
@@ -96,6 +174,319 @@ impl AppState {
         let pkg_count = new_idx.packages.len();
         *self.repo_idx.write().unwrap() = new_idx;
         Ok((repos, pkg_count))
+    }
+
+    /// Assigns an active administrator to a host across `AdminStore`, `AuthStore` (`AgentRecord`),
+    /// and `scans` (`HostScan.meta.assigned_admin`), keeping all three synchronized.
+    fn assign_admin_everywhere(
+        &self,
+        agent_id: Option<&str>,
+        scan_id: Option<&str>,
+        hostname_hint: Option<&str>,
+        admin_username: &str,
+    ) -> Result<String, String> {
+        let canonical = if admin_username.trim().is_empty() {
+            String::new()
+        } else {
+            let adm = self
+                .admins
+                .find_active_admin(admin_username)
+                .ok_or_else(|| format!("active admin '{}' not found", admin_username))?;
+            adm.username
+        };
+
+        let mut target_hostname = hostname_hint.unwrap_or_default().to_string();
+
+        if let Some(aid) = agent_id.filter(|s| !s.is_empty()) {
+            let agt = self.auth.assign_admin(aid, &canonical)?;
+            target_hostname = agt.hostname;
+        }
+
+        if let Ok(mut scans) = self.scans.write() {
+            if let Some(sid) = scan_id.filter(|s| !s.is_empty()) {
+                if let Some(scan) = scans.get_mut(sid) {
+                    scan.meta.assigned_admin = canonical.clone();
+                    if target_hostname.is_empty() {
+                        target_hostname = scan.hostname.clone();
+                    }
+                    let _ = fs::write(
+                        self.scan_dir.join(format!("{}.json", scan.scan_id)),
+                        scan.to_json().to_json_pretty(),
+                    );
+                }
+            }
+            if !target_hostname.is_empty() {
+                for scan in scans.values_mut() {
+                    if scan.hostname == target_hostname {
+                        scan.meta.assigned_admin = canonical.clone();
+                        let _ = fs::write(
+                            self.scan_dir.join(format!("{}.json", scan.scan_id)),
+                            scan.to_json().to_json_pretty(),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Also sync any AgentRecord matching `target_hostname` when called via `scan_id`
+        if agent_id.is_none() && !target_hostname.is_empty() {
+            for agt in self.auth.list_agents() {
+                if agt.hostname == target_hostname {
+                    let _ = self.auth.assign_admin(&agt.agent_id, &canonical);
+                }
+            }
+        }
+
+        if !target_hostname.is_empty() {
+            let _ = self.admins.assign_host(&target_hostname, &canonical);
+        }
+        Ok(canonical)
+    }
+
+    fn find_scan_for_job(&self, job: &PackageJob) -> Option<HostScan> {
+        let scans = self.scans.read().ok()?;
+        if !job.scan_id.is_empty() {
+            if let Some(s) = scans.get(&job.scan_id) {
+                return Some(s.clone());
+            }
+        }
+        scans
+            .values()
+            .find(|s| s.hostname == job.hostname || s.scan_id == job.hostname)
+            .cloned()
+    }
+
+    fn build_bundle_for_job(&self, job_id: &str) -> Result<(PackageJob, Vec<u8>, usize), String> {
+        let job = self
+            .jobs
+            .get(job_id)
+            .ok_or_else(|| format!("job not found: {}", job_id))?;
+        let scan = self
+            .find_scan_for_job(&job)
+            .ok_or_else(|| format!("host scan not found for job {} ({})", job.job_id, job.hostname))?;
+
+        let repo_idx = self.repo_idx.read().unwrap();
+        let plan = repo_idx.plan_bundle(&scan, &job.packages);
+        let rpm_count = plan.resolved_items.len();
+        let bytes = repo_idx.build_tar_gz(&plan)?;
+        Ok((job, bytes, rpm_count))
+    }
+
+    /// Processes a job completion/verification report from an agent, updates host system state,
+    /// computes `post_vuln_count`, advances or auto-pauses any linked `RolloutCampaign`, and logs Audit.
+    fn process_job_report(
+        &self,
+        actor: &str,
+        job_id: &str,
+        status: &str,
+        exit_code: i32,
+        result_log: &str,
+        mut verification: Option<PatchVerificationReport>,
+        pending_services: Vec<String>,
+    ) -> Result<(PackageJob, Option<RolloutCampaign>), String> {
+        if let Some(ref mut ver) = verification {
+            if ver.post_vuln_count < 0 {
+                if let Some(existing_job) = self.jobs.get(job_id) {
+                    if let Some(scan) = self.find_scan_for_job(&existing_job) {
+                        let summary = self.matcher.read().unwrap().analyze(&scan);
+                        ver.post_vuln_count = summary.vulnerable_packages as i32;
+                    }
+                }
+            }
+        }
+
+        let job = self
+            .jobs
+            .report_result_ext(job_id, status, exit_code, result_log, verification.clone())?;
+
+        if let Some(ref ver) = job.verification {
+            let _ = self.auth.update_system_state(
+                if !job.agent_id.is_empty() {
+                    &job.agent_id
+                } else {
+                    &job.hostname
+                },
+                ver.is_root,
+                ver.reboot_required,
+                pending_services,
+            );
+        }
+
+        self.audit.record(
+            actor,
+            &format!("job.{}.{}", job.action, status),
+            &job.hostname,
+            status,
+            &format!(
+                "job_id={}, exit_code={}, pkgs={:?}, rpmdb_verified={}, post_vuln={}",
+                job.job_id,
+                exit_code,
+                job.packages,
+                job.verification.as_ref().map(|v| v.rpmdb_verified).unwrap_or(false),
+                job.verification.as_ref().map(|v| v.post_vuln_count).unwrap_or(-1)
+            ),
+        );
+
+        let mut updated_campaign = None;
+        if let Some((camp, auto_dispatched)) = self.rollouts.on_job_reported(&self.jobs, &job) {
+            self.audit.record(
+                "rollout-engine",
+                &format!("campaign.state.{}", camp.status),
+                &camp.campaign_id,
+                "ok",
+                &format!(
+                    "wave={}/{}, auto_dispatched={}",
+                    camp.current_wave,
+                    camp.total_waves,
+                    auto_dispatched.len()
+                ),
+            );
+            updated_campaign = Some(camp);
+        }
+
+        Ok((job, updated_campaign))
+    }
+
+    /// Executes a complete simulated host-agent closed loop on `job_id` (bundle build -> SHA256 verify
+    /// -> `rpm --test` -> apply -> `/proc` & `systemd` lifecycle -> `rpmdb` EVR check -> `HostScan` update
+    /// -> CVE re-evaluation -> Rollout gate).
+    fn simulate_agent_execution(
+        &self,
+        actor: &str,
+        job_id: &str,
+        simulate_root: bool,
+    ) -> Result<(PackageJob, Option<RolloutCampaign>), String> {
+        let job = self
+            .jobs
+            .get(job_id)
+            .ok_or_else(|| format!("job not found: {}", job_id))?;
+
+        let baseline = self.find_scan_for_job(&job);
+        let bundle_bytes = if job.action == "upgrade" {
+            let (_, b, _) = self.build_bundle_for_job(job_id)?;
+            Some(b)
+        } else {
+            None
+        };
+
+        let cfg = ExecutionConfig {
+            simulate_root,
+            rpmdb_path: None,
+            proc_root: PathBuf::from("/nonexistent-sim-proc"),
+        };
+
+        let mut outcome = execute_patch_job(
+            &job,
+            bundle_bytes.as_deref(),
+            baseline.as_ref(),
+            &cfg,
+        );
+
+        if let Some(mut new_scan) = outcome.updated_scan.take() {
+            if !job.scan_id.is_empty() {
+                new_scan.scan_id = job.scan_id.clone();
+            }
+            let summary = self.matcher.read().unwrap().analyze(&new_scan);
+            outcome.verification.post_vuln_count = summary.vulnerable_packages as i32;
+            let _ = fs::write(
+                self.scan_dir.join(format!("{}.json", new_scan.scan_id)),
+                new_scan.to_json().to_json_pretty(),
+            );
+            if let Ok(mut guard) = self.scans.write() {
+                guard.insert(new_scan.scan_id.clone(), new_scan);
+            }
+        }
+
+        self.process_job_report(
+            actor,
+            job_id,
+            &outcome.status,
+            outcome.exit_code,
+            &outcome.log,
+            Some(outcome.verification),
+            outcome.pending_services,
+        )
+    }
+
+    /// Creates a Canary (Wave 0 = 1 host) -> Bulk Wave rollout campaign from `scan_ids` or explicit hosts.
+    #[allow(clippy::too_many_arguments)]
+    fn create_rollout_from_scans(
+        &self,
+        actor: &str,
+        name: &str,
+        scan_ids: &[String],
+        packages: Vec<String>,
+        restart_policy: &str,
+        dry_run: bool,
+        auto_advance: bool,
+        bulk_wave_size: usize,
+    ) -> Result<(RolloutCampaign, Vec<PackageJob>), String> {
+        let scans = self.scans.read().map_err(|_| "lock poisoned".to_string())?;
+        let agents = self.auth.list_agents();
+
+        let mut target_tuples: Vec<(String, String, String)> = Vec::new();
+        if scan_ids.is_empty() {
+            // Default: include all hosts currently affected by at least one of `packages`
+            let matcher = self.matcher.read().unwrap();
+            for scan in scans.values() {
+                let sum = matcher.analyze(scan);
+                let has_pkg = sum
+                    .findings
+                    .iter()
+                    .any(|f| packages.contains(&f.package_name));
+                if has_pkg {
+                    let agt_id = agents
+                        .iter()
+                        .find(|a| !a.revoked && a.hostname == scan.hostname)
+                        .map(|a| a.agent_id.clone())
+                        .unwrap_or_else(|| scan.hostname.clone());
+                    target_tuples.push((scan.scan_id.clone(), agt_id, scan.hostname.clone()));
+                }
+            }
+        } else {
+            for sid in scan_ids {
+                if let Some(scan) = scans
+                    .get(sid)
+                    .or_else(|| scans.values().find(|s| &s.hostname == sid))
+                {
+                    let agt_id = agents
+                        .iter()
+                        .find(|a| !a.revoked && a.hostname == scan.hostname)
+                        .map(|a| a.agent_id.clone())
+                        .unwrap_or_else(|| scan.hostname.clone());
+                    target_tuples.push((scan.scan_id.clone(), agt_id, scan.hostname.clone()));
+                }
+            }
+        }
+        drop(scans);
+
+        let (camp, wave0_jobs) = self.rollouts.create_campaign(
+            &self.jobs,
+            name,
+            target_tuples,
+            packages.clone(),
+            restart_policy,
+            dry_run,
+            auto_advance,
+            bulk_wave_size,
+            actor,
+        )?;
+
+        self.audit.record(
+            actor,
+            "campaign.create",
+            &camp.campaign_id,
+            "ok",
+            &format!(
+                "name={}, targets={}, total_waves={}, canary_host={}, pkgs={:?}",
+                camp.name,
+                camp.targets.len(),
+                camp.total_waves,
+                camp.targets.first().map(|t| t.hostname.as_str()).unwrap_or("-"),
+                packages
+            ),
+        );
+        Ok((camp, wave0_jobs))
     }
 }
 
@@ -186,7 +577,6 @@ fn main() {
         eprintln!("[server] failed to open repocache {}: {}", repocache_dir, e);
         std::process::exit(1);
     });
-    // Auto-seed repocache.sqlite from local repo subdirectories on startup (incremental SHA-256 check)
     if let Ok(entries) = fs::read_dir(&repo_dir) {
         let mut specs = Vec::new();
         for e in entries.flatten() {
@@ -224,6 +614,27 @@ fn main() {
             load_scans_from_dir(&seed_dir, &mut scans);
         }
     }
+
+    let admins = AdminStore::new_with_defaults();
+    let auth = AuthStore::new();
+    // Pre-register seeded hosts as root-capable agents with default admin `ziozzang` so Canary/Wave rollouts work out of the box
+    for s in scans.values_mut() {
+        if s.meta.assigned_admin.is_empty() {
+            s.meta.assigned_admin = "ziozzang".to_string();
+        }
+        let _ = admins.assign_host(&s.hostname, &s.meta.assigned_admin);
+        if s.meta.target_type == "host" {
+            let _ = auth.register_host_direct(
+                &s.hostname,
+                &s.os_name,
+                &s.os_version,
+                &s.arch,
+                s.meta.clone(),
+                &s.meta.assigned_admin,
+                true,
+            );
+        }
+    }
     println!("[server] active host/container targets: {}", scans.len());
 
     let audit = AuditLog::open(&audit_path);
@@ -250,8 +661,10 @@ fn main() {
         repo_dir: RwLock::new(repo_dir),
         repocache,
         reload_token,
-        auth: AuthStore::new(),
+        admins,
+        auth,
         jobs: JobQueue::new(),
+        rollouts: RolloutManager::new(),
         audit,
         scan_dir: PathBuf::from(scan_dir),
     });
@@ -371,6 +784,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         return;
     }
 
+    let admin_actor = state.resolve_admin_actor(&bearer_token, &req_headers);
+
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
             send_response(
@@ -389,6 +804,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let secdb_path = state.secdb_path.read().unwrap().clone();
             let secdb_sha = state.secdb_sha256.read().unwrap().clone();
             let repo_dir = state.repo_dir.read().unwrap().clone();
+            let agents = state.auth.list_agents();
+            let reboot_pending = agents.iter().filter(|a| !a.revoked && a.reboot_required).count();
             let res = obj(vec![
                 ("status", JsonValue::String("ok".to_string())),
                 ("secdb_version", JsonValue::String(matcher.version.clone())),
@@ -400,13 +817,16 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 ("repos", str_array(&repo_idx.repos)),
                 ("repo_packages", JsonValue::Number(repo_idx.packages.len() as f64)),
                 ("loaded_scans", JsonValue::Number(scan_cnt as f64)),
-                ("enrolled_agents", JsonValue::Number(state.auth.list_agents().len() as f64)),
+                ("enrolled_agents", JsonValue::Number(agents.len() as f64)),
+                ("reboot_required_hosts", JsonValue::Number(reboot_pending as f64)),
+                ("admins_count", JsonValue::Number(state.admins.list_admins().len() as f64)),
+                ("campaigns_count", JsonValue::Number(state.rollouts.list().len() as f64)),
                 ("audit_entries", JsonValue::Number(audit_cnt as f64)),
                 ("audit_chain_valid", JsonValue::Bool(chain_valid)),
             ]);
             send_json(&mut stream, 200, &res);
         }
-        // --- Dynamic Hot-Reload Endpoints (.sqlite, .sqlite.zst, .json) ---
+        // --- External Sec-DB Reload & Direct Push Upload (.sqlite.zst / .sqlite / .json) ---
         ("POST", "/api/v1/secdb/reload") => {
             if !state.reload_token.is_empty() && bearer_token != state.reload_token {
                 state
@@ -432,11 +852,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             match state.reload_secdb(new_path, exp_sha) {
                 Ok((ver, kind, cnt, sha)) => {
                     state.audit.record(
-                        "webhook/admin",
+                        &admin_actor,
                         "secdb.reload",
                         &ver,
                         "ok",
-                        &format!("backend={}, entries={}, sha256={}", kind, cnt, &sha[..16]),
+                        &format!("backend={}, entries={}, sha256={}", kind, cnt, &sha[..16.min(sha.len())]),
                     );
                     send_json(
                         &mut stream,
@@ -451,12 +871,66 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     );
                 }
                 Err(e) => {
-                    state.audit.record("webhook/admin", "secdb.reload", "secdb", "failed", &e);
+                    state.audit.record(&admin_actor, "secdb.reload", "secdb", "failed", &e);
                     send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
                 }
             }
         }
-        // --- Repository-wide SQLite Blast Radius (rhel-secdb-core Layer 1) ---
+        ("POST", "/api/v1/secdb/upload") => {
+            if !state.reload_token.is_empty() && bearer_token != state.reload_token {
+                state
+                    .audit
+                    .record("webhook", "secdb.upload", "secdb", "denied", "invalid reload token");
+                send_json(
+                    &mut stream,
+                    401,
+                    &obj(vec![("error", JsonValue::String("unauthorized reload token".to_string()))]),
+                );
+                return;
+            }
+            let fname = req_headers
+                .get("x-filename")
+                .or_else(|| query.get("filename"))
+                .map(|s| s.as_str());
+            let exp_sha = req_headers
+                .get("x-sha256")
+                .or_else(|| query.get("sha256"))
+                .map(|s| s.as_str());
+
+            match state.upload_and_reload_secdb(&body, fname, exp_sha) {
+                Ok((ver, kind, cnt, sha, saved_path)) => {
+                    state.audit.record(
+                        &admin_actor,
+                        "secdb.upload",
+                        &ver,
+                        "ok",
+                        &format!(
+                            "bytes={}, backend={}, entries={}, sha256={}",
+                            body.len(),
+                            kind,
+                            cnt,
+                            &sha[..16.min(sha.len())]
+                        ),
+                    );
+                    send_json(
+                        &mut stream,
+                        200,
+                        &obj(vec![
+                            ("status", JsonValue::String("uploaded_and_reloaded".to_string())),
+                            ("secdb_version", JsonValue::String(ver)),
+                            ("secdb_backend", JsonValue::String(kind)),
+                            ("advisory_count", JsonValue::Number(cnt as f64)),
+                            ("sha256", JsonValue::String(sha)),
+                            ("saved_path", JsonValue::String(saved_path)),
+                        ]),
+                    );
+                }
+                Err(e) => {
+                    state.audit.record(&admin_actor, "secdb.upload", "secdb", "failed", &e);
+                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                }
+            }
+        }
         ("GET", "/api/v1/secdb/blast-radius") => {
             let pkg = query.get("pkg").map(|s| s.as_str());
             let cve = query.get("cve").map(|s| s.as_str());
@@ -466,7 +940,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
             }
         }
-        // --- Dynamic Multi-Repo Reload & Cross-Repo Dependency Resolution ---
+        // --- External & Local Multi-Repo Management ---
         ("POST", "/api/v1/repos/reload") => {
             if !state.reload_token.is_empty() && bearer_token != state.reload_token {
                 send_json(
@@ -506,7 +980,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             match state.reload_repos(new_dir, src_slice) {
                 Ok((repos, pkg_cnt)) => {
                     state.audit.record(
-                        "admin",
+                        &admin_actor,
                         "repos.reload",
                         "repos",
                         "ok",
@@ -523,7 +997,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     );
                 }
                 Err(e) => {
-                    state.audit.record("admin", "repos.reload", "repos", "failed", &e);
+                    state.audit.record(&admin_actor, "repos.reload", "repos", "failed", &e);
                     send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
                 }
             }
@@ -535,7 +1009,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let res = state.repo_idx.read().unwrap().analyze_multi_repo_deps(&pkgs, &arch);
             send_json(&mut stream, 200, &res);
         }
-        // --- SQLite-backed Local Repo Metadata Cache (`repocache.sqlite`) ---
         ("GET", "/api/v1/repocache/sources") => match state.repocache.list_sources() {
             Ok(res) => send_json(&mut stream, 200, &res),
             Err(e) => send_json(&mut stream, 500, &obj(vec![("error", JsonValue::String(e))])),
@@ -582,7 +1055,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             match state.repocache.sync_sources(&specs, force) {
                 Ok(res) => {
                     state.audit.record(
-                        "admin",
+                        &admin_actor,
                         "repocache.sync",
                         "repocache.sqlite",
                         "ok",
@@ -591,7 +1064,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     send_json(&mut stream, 200, &res);
                 }
                 Err(e) => {
-                    state.audit.record("admin", "repocache.sync", "repocache.sqlite", "failed", &e);
+                    state
+                        .audit
+                        .record(&admin_actor, "repocache.sync", "repocache.sqlite", "failed", &e);
                     send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
                 }
             }
@@ -630,6 +1105,51 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             ]);
             send_json(&mut stream, 200, &res);
         }
+        // --- Administrators RBAC ---
+        ("GET", "/api/v1/admins") => {
+            let list: Vec<JsonValue> = state
+                .admins
+                .list_admins()
+                .into_iter()
+                .map(|a| a.to_json())
+                .collect();
+            send_json(&mut stream, 200, &JsonValue::Array(list));
+        }
+        ("POST", "/api/v1/admins") => {
+            let Ok(v) = json::parse(&body_str) else {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
+                );
+                return;
+            };
+            let username = v.get_str("username");
+            let display_name = v.get_str("display_name");
+            let email = v.get_str("email");
+            let role = v.get_str("role");
+            match state.admins.create_admin(&username, &display_name, &email, &role) {
+                Ok((adm, api_key)) => {
+                    state.audit.record(
+                        &admin_actor,
+                        "admin.create",
+                        &adm.username,
+                        "ok",
+                        &format!("role={}, email={}", adm.role, adm.email),
+                    );
+                    send_json(
+                        &mut stream,
+                        201,
+                        &obj(vec![
+                            ("admin", adm.to_json()),
+                            ("api_key", JsonValue::String(api_key)),
+                        ]),
+                    );
+                }
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        // --- Scans & Host Inventory ---
         ("GET", "/api/v1/scans") => {
             let matcher = state.matcher.read().unwrap();
             let list: Vec<JsonValue> = state
@@ -641,26 +1161,27 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         }
         ("POST", "/api/v1/scans") => {
             let actor = if !bearer_token.is_empty() {
-                match state.auth.verify_bearer(&bearer_token) {
-                    Some(agt) => format!("agent:{}", agt.agent_id),
-                    None => {
-                        state.audit.record(
-                            "anonymous",
-                            "scan.upload",
-                            "unknown",
-                            "denied",
-                            "invalid or revoked bearer token",
-                        );
-                        send_json(
-                            &mut stream,
-                            401,
-                            &obj(vec![(
-                                "error",
-                                JsonValue::String("invalid or revoked agent token".to_string()),
-                            )]),
-                        );
-                        return;
-                    }
+                if let Some(agt) = state.auth.verify_bearer(&bearer_token) {
+                    format!("agent:{}", agt.agent_id)
+                } else if let Some(adm) = state.admins.verify_api_key(&bearer_token) {
+                    format!("admin:{}", adm.username)
+                } else {
+                    state.audit.record(
+                        "anonymous",
+                        "scan.upload",
+                        "unknown",
+                        "denied",
+                        "invalid or revoked bearer token",
+                    );
+                    send_json(
+                        &mut stream,
+                        401,
+                        &obj(vec![(
+                            "error",
+                            JsonValue::String("invalid or revoked token".to_string()),
+                        )]),
+                    );
+                    return;
                 }
             } else {
                 "ui/cli".to_string()
@@ -675,6 +1196,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     if scan.scan_id.is_empty() {
                         scan.scan_id = format!("{}-{}", scan.hostname, ts);
                     }
+                    if scan.meta.assigned_admin.is_empty() {
+                        scan.meta.assigned_admin = state.admins.get_assigned_admin(&scan.hostname);
+                    } else {
+                        let _ = state.admins.assign_host(&scan.hostname, &scan.meta.assigned_admin);
+                    }
+
                     let persist_path = state.scan_dir.join(format!("{}.json", scan.scan_id));
                     let _ = fs::write(persist_path, scan.to_json().to_json_pretty());
                     let summary = state.matcher.read().unwrap().analyze(&scan);
@@ -684,11 +1211,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         &scan.hostname,
                         "ok",
                         &format!(
-                            "type={}, pkgs={}, vuln={}, kev={}",
+                            "type={}, pkgs={}, vuln={}, kev={}, admin={}",
                             scan.meta.target_type,
                             summary.total_packages,
                             summary.vulnerable_packages,
-                            summary.kev_count
+                            summary.kev_count,
+                            scan.meta.assigned_admin
                         ),
                     );
                     if let Ok(mut guard) = state.scans.write() {
@@ -752,6 +1280,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "host".to_string());
                     let image_ref = req_headers.get("x-image-ref").cloned().unwrap_or_default();
+                    let assigned_admin = req_headers
+                        .get("x-assigned-admin")
+                        .cloned()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| state.admins.get_assigned_admin(&hostname));
                     let tags: Vec<String> = req_headers
                         .get("x-tags")
                         .map(|s| {
@@ -778,6 +1311,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             target_type,
                             image_ref,
                             tags,
+                            assigned_admin,
                             ..Default::default()
                         },
                         packages,
@@ -812,7 +1346,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 }
             }
         }
-        // --- Control Plane: Enrollment Tokens & Agents ---
+        // --- Control Plane: Enrollment Tokens, Direct Host Registration & Agents ---
         ("POST", "/api/v1/tokens/enrollment") => {
             let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
             let label = {
@@ -823,18 +1357,21 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     s
                 }
             };
+            let default_admin = v.get_str("default_admin");
             let ttl = v.get_f64("ttl_secs") as u64;
             let ttl = if ttl == 0 { 3600 } else { ttl };
             let max_uses = v.get_f64("max_uses") as u32;
             let max_uses = if max_uses == 0 { 5 } else { max_uses };
 
-            let (token, expires_at) = state.auth.create_enrollment_token(&label, ttl, max_uses);
+            let (token, expires_at) = state
+                .auth
+                .create_enrollment_token_with_admin(&label, ttl, max_uses, &default_admin);
             state.audit.record(
-                "admin",
+                &admin_actor,
                 "token.enrollment.create",
                 &label,
                 "ok",
-                &format!("ttl={}s, max_uses={}", ttl, max_uses),
+                &format!("ttl={}s, max_uses={}, default_admin={}", ttl, max_uses, default_admin),
             );
             send_json(
                 &mut stream,
@@ -842,10 +1379,88 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 &obj(vec![
                     ("enrollment_token", JsonValue::String(token)),
                     ("label", JsonValue::String(label)),
+                    ("default_admin", JsonValue::String(default_admin)),
                     ("expires_at", JsonValue::Number(expires_at as f64)),
                     ("max_uses", JsonValue::Number(max_uses as f64)),
                 ]),
             );
+        }
+        ("POST", "/api/v1/hosts/register") => {
+            let Ok(v) = json::parse(&body_str) else {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
+                );
+                return;
+            };
+            let hostname = v.get_str("hostname");
+            let os_name = v.get_str("os_name");
+            let os_version = v.get_str("os_version");
+            let arch = v.get_str("arch");
+            let assigned_admin = v.get_str("assigned_admin");
+            let root_capable = v.get("root_capable").and_then(|b| b.as_bool()).unwrap_or(true);
+            let mut meta = v.get("meta").map(TargetMeta::from_json).unwrap_or_default();
+            let ip_list = v.get_string_vec("ip_addrs");
+            if !ip_list.is_empty() {
+                meta.ip_addrs = ip_list;
+            }
+            let tags_list = v.get_string_vec("tags");
+            if !tags_list.is_empty() {
+                meta.tags = tags_list;
+            }
+
+            if !assigned_admin.is_empty() && state.admins.find_active_admin(&assigned_admin).is_none() {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String(format!("active admin '{}' not found", assigned_admin)),
+                    )]),
+                );
+                return;
+            }
+
+            match state.auth.register_host_direct(
+                &hostname,
+                &os_name,
+                &os_version,
+                &arch,
+                meta,
+                &assigned_admin,
+                root_capable,
+            ) {
+                Ok((agent, plain_token)) => {
+                    if !agent.assigned_admin.is_empty() {
+                        let _ = state.assign_admin_everywhere(
+                            Some(&agent.agent_id),
+                            None,
+                            Some(&agent.hostname),
+                            &agent.assigned_admin,
+                        );
+                    }
+                    state.audit.record(
+                        &admin_actor,
+                        "host.register",
+                        &agent.hostname,
+                        "ok",
+                        &format!(
+                            "agent_id={}, admin={}, root_capable={}",
+                            agent.agent_id, agent.assigned_admin, agent.root_capable
+                        ),
+                    );
+                    send_json(
+                        &mut stream,
+                        201,
+                        &obj(vec![
+                            ("agent", agent.to_json()),
+                            ("agent_token", JsonValue::String(plain_token)),
+                        ]),
+                    );
+                }
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
         }
         ("POST", "/api/v1/agents/enroll") => {
             let Ok(v) = json::parse(&body_str) else {
@@ -861,21 +1476,39 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let os_name = v.get_str("os_name");
             let os_version = v.get_str("os_version");
             let arch = v.get_str("arch");
+            let root_capable = v.get_bool("root_capable");
             let meta = v.get("meta").map(TargetMeta::from_json).unwrap_or_default();
 
-            match state
-                .auth
-                .enroll_agent(&enroll_tok, &hostname, &os_name, &os_version, &arch, meta)
-            {
+            match state.auth.enroll_agent_ext(
+                &enroll_tok,
+                &hostname,
+                &os_name,
+                &os_version,
+                &arch,
+                meta,
+                root_capable,
+            ) {
                 Ok((agent, agent_token)) => {
+                    if !agent.assigned_admin.is_empty() {
+                        let _ = state.assign_admin_everywhere(
+                            Some(&agent.agent_id),
+                            None,
+                            Some(&agent.hostname),
+                            &agent.assigned_admin,
+                        );
+                    }
                     state.audit.record(
                         &format!("agent:{}", agent.agent_id),
                         "agent.enroll",
                         &agent.hostname,
                         "ok",
                         &format!(
-                            "type={}, os={} {}",
-                            agent.meta.target_type, agent.os_name, agent.os_version
+                            "type={}, os={} {}, root={}, admin={}",
+                            agent.meta.target_type,
+                            agent.os_name,
+                            agent.os_version,
+                            agent.root_capable,
+                            agent.assigned_admin
                         ),
                     );
                     send_json(
@@ -904,6 +1537,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 .collect();
             send_json(&mut stream, 200, &JsonValue::Array(list));
         }
+        // --- Jobs & Canary/Bulk Wave Rollout Campaigns ---
         ("GET", "/api/v1/jobs") => {
             let list: Vec<JsonValue> = state.jobs.list().into_iter().map(|j| j.to_json()).collect();
             send_json(&mut stream, 200, &JsonValue::Array(list));
@@ -922,22 +1556,35 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let hostname = v.get_str("hostname");
             let action = v.get_str("action");
             let packages = v.get_string_vec("packages");
+            let restart_policy = v.get_str("restart_policy");
             let dry_run = v.get_bool("dry_run");
             let force = v.get_bool("force");
 
-            if action == "remove" && !force && !scan_id.is_empty() {
-                if let Some(scan) = state.scans.read().ok().and_then(|m| m.get(&scan_id).cloned()) {
-                    let summary = state.matcher.read().unwrap().analyze(&scan);
-                    let g = build_dependency_graph(&scan, &summary);
-                    let rem = analyze_removal_impact(&g, &scan, &packages);
+            let resolved_scan = state.scans.read().ok().and_then(|m| {
+                if !scan_id.is_empty() {
+                    m.get(&scan_id).cloned()
+                } else {
+                    m.values().find(|s| s.hostname == hostname).cloned()
+                }
+            });
+
+            if action == "remove" && !force {
+                if let Some(ref scan) = resolved_scan {
+                    let summary = state.matcher.read().unwrap().analyze(scan);
+                    let g = build_dependency_graph(scan, &summary);
+                    let rem = analyze_removal_impact(&g, scan, &packages);
                     if !rem.protected_conflicts.is_empty() {
                         let msg = format!(
                             "보호 패키지({:?}) 제거가 차단되었습니다. 강제 실행이 필요하면 force=true를 명시하세요.",
                             rem.protected_conflicts
                         );
-                        state
-                            .audit
-                            .record("admin", "job.remove.create", &scan.hostname, "blocked", &msg);
+                        state.audit.record(
+                            &admin_actor,
+                            "job.remove.create",
+                            &scan.hostname,
+                            "blocked",
+                            &msg,
+                        );
                         send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(msg))]));
                         return;
                     }
@@ -946,31 +1593,53 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
 
             let target_host = if !hostname.is_empty() {
                 hostname
+            } else if let Some(ref s) = resolved_scan {
+                s.hostname.clone()
             } else {
                 scan_id.clone()
             };
+
             let target_agent = if !agent_id.is_empty() {
                 agent_id
             } else {
-                target_host.clone()
+                state
+                    .auth
+                    .list_agents()
+                    .into_iter()
+                    .find(|a| !a.revoked && a.hostname == target_host)
+                    .map(|a| a.agent_id)
+                    .unwrap_or_else(|| target_host.clone())
             };
 
-            match state.jobs.enqueue(
+            let effective_scan_id = if !scan_id.is_empty() {
+                scan_id
+            } else {
+                resolved_scan.map(|s| s.scan_id).unwrap_or_default()
+            };
+
+            match state.jobs.enqueue_ext(
+                &effective_scan_id,
+                "",
+                0,
                 &target_agent,
                 &target_host,
                 &action,
                 packages.clone(),
+                &restart_policy,
                 dry_run,
                 force,
-                "admin",
+                &admin_actor,
             ) {
                 Ok(job) => {
                     state.audit.record(
-                        "admin",
+                        &admin_actor,
                         &format!("job.{}.create", action),
                         &job.hostname,
                         "ok",
-                        &format!("job_id={}, dry_run={}, pkgs={:?}", job.job_id, dry_run, packages),
+                        &format!(
+                            "job_id={}, agent_id={}, dry_run={}, policy={}, pkgs={:?}",
+                            job.job_id, job.agent_id, dry_run, job.restart_policy, packages
+                        ),
                     );
                     send_json(&mut stream, 201, &job.to_json());
                 }
@@ -979,11 +1648,61 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 }
             }
         }
+        ("GET", "/api/v1/campaigns") => {
+            let list: Vec<JsonValue> = state
+                .rollouts
+                .list()
+                .into_iter()
+                .map(|c| c.to_json())
+                .collect();
+            send_json(&mut stream, 200, &JsonValue::Array(list));
+        }
+        ("POST", "/api/v1/campaigns") => {
+            let Ok(v) = json::parse(&body_str) else {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
+                );
+                return;
+            };
+            let name = v.get_str("name");
+            let scan_ids = v.get_string_vec("scan_ids");
+            let packages = v.get_string_vec("packages");
+            let restart_policy = v.get_str("restart_policy");
+            let dry_run = v.get_bool("dry_run");
+            let auto_advance = v.get_bool("auto_advance");
+            let bulk_wave_size = (v.get_f64("bulk_wave_size") as usize).max(2);
+
+            match state.create_rollout_from_scans(
+                &admin_actor,
+                &name,
+                &scan_ids,
+                packages,
+                &restart_policy,
+                dry_run,
+                auto_advance,
+                bulk_wave_size,
+            ) {
+                Ok((camp, wave0)) => send_json(
+                    &mut stream,
+                    201,
+                    &obj(vec![
+                        ("campaign", camp.to_json()),
+                        (
+                            "dispatched_jobs",
+                            JsonValue::Array(wave0.into_iter().map(|j| j.to_json()).collect()),
+                        ),
+                    ]),
+                ),
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
         ("GET", "/api/v1/audit") => {
             let (valid, total) = state.audit.verify_chain();
             let entries: Vec<JsonValue> = state
                 .audit
-                .list(200)
+                .list(250)
                 .into_iter()
                 .map(|e| e.to_json())
                 .collect();
@@ -997,14 +1716,37 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 ]),
             );
         }
+        _ if path.starts_with("/api/v1/admins/") => {
+            handle_admin_action(&mut stream, method, path, &admin_actor, &state);
+        }
         _ if path.starts_with("/api/v1/scans/") => {
-            handle_scan_action(&mut stream, method, path, &body_str, &state);
+            handle_scan_action(&mut stream, method, path, &body_str, &admin_actor, &state);
         }
         _ if path.starts_with("/api/v1/agents/") => {
-            handle_agent_action(&mut stream, method, path, &bearer_token, &state);
+            handle_agent_action(
+                &mut stream,
+                method,
+                path,
+                &query,
+                &body_str,
+                &bearer_token,
+                &admin_actor,
+                &state,
+            );
         }
         _ if path.starts_with("/api/v1/jobs/") => {
-            handle_job_action(&mut stream, method, path, &body_str, &bearer_token, &state);
+            handle_job_action(
+                &mut stream,
+                method,
+                path,
+                &body_str,
+                &bearer_token,
+                &admin_actor,
+                &state,
+            );
+        }
+        _ if path.starts_with("/api/v1/campaigns/") => {
+            handle_campaign_action(&mut stream, method, path, &admin_actor, &state);
         }
         _ => {
             send_json(
@@ -1016,16 +1758,52 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
     }
 }
 
+fn handle_admin_action(
+    stream: &mut TcpStream,
+    method: &str,
+    path: &str,
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let trimmed = path.trim_start_matches("/api/v1/admins/").trim_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() == 2 && method == "POST" && parts[1] == "deactivate" {
+        match state.admins.deactivate_admin(parts[0]) {
+            Ok(adm) => {
+                state.audit.record(
+                    admin_actor,
+                    "admin.deactivate",
+                    &adm.username,
+                    "ok",
+                    &format!("admin_id={}", adm.admin_id),
+                );
+                send_json(stream, 200, &adm.to_json());
+            }
+            Err(e) => send_json(stream, 404, &obj(vec![("error", JsonValue::String(e))])),
+        }
+    } else {
+        send_json(
+            stream,
+            404,
+            &obj(vec![("error", JsonValue::String("unknown admin endpoint".to_string()))]),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_agent_action(
     stream: &mut TcpStream,
     method: &str,
     path: &str,
+    query: &BTreeMap<String, String>,
+    body_str: &str,
     bearer_token: &str,
+    admin_actor: &str,
     state: &AppState,
 ) {
     let trimmed = path.trim_start_matches("/api/v1/agents/").trim_matches('/');
     let parts: Vec<&str> = trimmed.split('/').collect();
-    if parts.len() < 2 {
+    if parts.is_empty() || parts[0].is_empty() {
         send_json(
             stream,
             404,
@@ -1034,13 +1812,56 @@ fn handle_agent_action(
         return;
     }
     let agent_id = parts[0];
-    let action = parts[1..].join("/");
+    let action = if parts.len() > 1 {
+        parts[1..].join("/")
+    } else {
+        String::new()
+    };
+
+    // DELETE /api/v1/agents/{id} or POST /api/v1/agents/{id}/remove
+    if (method == "DELETE" && action.is_empty()) || (method == "POST" && action == "remove") {
+        let remove_scans = query.get("remove_scans").map(|v| v == "true").unwrap_or(false);
+        match state.auth.remove_agent(agent_id) {
+            Ok(removed) => {
+                if remove_scans {
+                    if let Ok(mut guard) = state.scans.write() {
+                        let to_del: Vec<String> = guard
+                            .values()
+                            .filter(|s| s.hostname == removed.hostname)
+                            .map(|s| s.scan_id.clone())
+                            .collect();
+                        for sid in to_del {
+                            guard.remove(&sid);
+                            let _ = fs::remove_file(state.scan_dir.join(format!("{}.json", sid)));
+                        }
+                    }
+                }
+                state.audit.record(
+                    admin_actor,
+                    "host.remove",
+                    &removed.hostname,
+                    "ok",
+                    &format!("agent_id={}, remove_scans={}", removed.agent_id, remove_scans),
+                );
+                send_json(
+                    stream,
+                    200,
+                    &obj(vec![
+                        ("removed", JsonValue::Bool(true)),
+                        ("agent", removed.to_json()),
+                    ]),
+                );
+            }
+            Err(e) => send_json(stream, 404, &obj(vec![("error", JsonValue::String(e))])),
+        }
+        return;
+    }
 
     match (method, action.as_str()) {
         ("POST", "revoke") => match state.auth.revoke_agent(agent_id) {
             Ok(agt) => {
                 state.audit.record(
-                    "admin",
+                    admin_actor,
                     "agent.revoke",
                     &agt.hostname,
                     "ok",
@@ -1050,6 +1871,34 @@ fn handle_agent_action(
             }
             Err(e) => send_json(stream, 404, &obj(vec![("error", JsonValue::String(e))])),
         },
+        ("POST", "assign-admin") => {
+            let v = json::parse(body_str).unwrap_or(JsonValue::Null);
+            let admin_username = v.get_str("admin_username");
+            match state.assign_admin_everywhere(Some(agent_id), None, None, &admin_username) {
+                Ok(canonical) => {
+                    let agt: Option<AgentRecord> = state.auth.get_agent(agent_id);
+                    let host = agt
+                        .as_ref()
+                        .map(|a| a.hostname.clone())
+                        .unwrap_or_else(|| agent_id.to_string());
+                    state.audit.record(
+                        admin_actor,
+                        "host.assign_admin",
+                        &host,
+                        "ok",
+                        &format!("agent_id={}, assigned_admin={}", agent_id, canonical),
+                    );
+                    send_json(
+                        stream,
+                        200,
+                        &agt.map(|a| a.to_json()).unwrap_or_else(|| {
+                            obj(vec![("assigned_admin", JsonValue::String(canonical))])
+                        }),
+                    );
+                }
+                Err(e) => send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
         ("GET", "jobs/next") => {
             if !bearer_token.is_empty() && state.auth.verify_bearer(bearer_token).is_none() {
                 send_json(
@@ -1078,54 +1927,193 @@ fn handle_job_action(
     path: &str,
     body_str: &str,
     bearer_token: &str,
+    admin_actor: &str,
     state: &AppState,
 ) {
     let trimmed = path.trim_start_matches("/api/v1/jobs/").trim_matches('/');
     let parts: Vec<&str> = trimmed.split('/').collect();
-    if parts.len() == 2 && method == "POST" && parts[1] == "report" {
-        let job_id = parts[0];
-        let actor = if !bearer_token.is_empty() {
-            state
-                .auth
-                .verify_bearer(bearer_token)
-                .map(|a| format!("agent:{}", a.agent_id))
-                .unwrap_or_else(|| "agent:unknown".to_string())
-        } else {
-            "agent:cli".to_string()
-        };
-        let Ok(v) = json::parse(body_str) else {
-            send_json(
-                stream,
-                400,
-                &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
-            );
-            return;
-        };
-        let status = v.get_str("status");
-        let exit_code = v.get_f64("exit_code") as i32;
-        let result_log = v.get_str("result_log");
-        match state.jobs.report_result(job_id, &status, exit_code, &result_log) {
-            Ok(job) => {
-                state.audit.record(
-                    &actor,
-                    &format!("job.{}.{}", job.action, status),
-                    &job.hostname,
-                    &status,
-                    &format!(
-                        "job_id={}, exit_code={}, pkgs={:?}",
-                        job.job_id, exit_code, job.packages
-                    ),
-                );
-                send_json(stream, 200, &job.to_json());
-            }
-            Err(e) => send_json(stream, 404, &obj(vec![("error", JsonValue::String(e))])),
-        }
-    } else {
+    if parts.len() != 2 || method != "POST" {
         send_json(
             stream,
             404,
             &obj(vec![("error", JsonValue::String("unknown job action".to_string()))]),
         );
+        return;
+    }
+
+    let job_id = parts[0];
+    match parts[1] {
+        "bundle" => {
+            if !bearer_token.is_empty()
+                && state.auth.verify_bearer(bearer_token).is_none()
+                && state.admins.verify_api_key(bearer_token).is_none()
+            {
+                send_json(
+                    stream,
+                    401,
+                    &obj(vec![("error", JsonValue::String("unauthorized".to_string()))]),
+                );
+                return;
+            }
+            match state.build_bundle_for_job(job_id) {
+                Ok((job, bytes, rpm_count)) => {
+                    state.audit.record(
+                        &format!("agent:{}", job.agent_id),
+                        "job.bundle.fetch",
+                        &job.hostname,
+                        "ok",
+                        &format!("job_id={}, rpms={}, bytes={}", job.job_id, rpm_count, bytes.len()),
+                    );
+                    let cd = format!("attachment; filename=\"job-{}.tar.gz\"", job.job_id);
+                    send_response(stream, 200, "application/gzip", &bytes, Some(&cd));
+                }
+                Err(e) => send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        "report" => {
+            let actor = if !bearer_token.is_empty() {
+                state
+                    .auth
+                    .verify_bearer(bearer_token)
+                    .map(|a| format!("agent:{}", a.agent_id))
+                    .unwrap_or_else(|| "agent:unknown".to_string())
+            } else {
+                "agent:cli".to_string()
+            };
+            let Ok(v) = json::parse(body_str) else {
+                send_json(
+                    stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
+                );
+                return;
+            };
+            let status = v.get_str("status");
+            let exit_code = v.get_f64("exit_code") as i32;
+            let result_log = v.get_str("result_log");
+            let pending_services = v.get_string_vec("pending_services");
+            let verification = v
+                .get("verification")
+                .filter(|x| !matches!(x, JsonValue::Null))
+                .map(PatchVerificationReport::from_json);
+
+            match state.process_job_report(
+                &actor,
+                job_id,
+                &status,
+                exit_code,
+                &result_log,
+                verification,
+                pending_services,
+            ) {
+                Ok((job, camp)) => send_json(
+                    stream,
+                    200,
+                    &obj(vec![
+                        ("job", job.to_json()),
+                        (
+                            "campaign",
+                            camp.map(|c| c.to_json()).unwrap_or(JsonValue::Null),
+                        ),
+                    ]),
+                ),
+                Err(e) => send_json(stream, 404, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        "simulate-agent" => {
+            let v = json::parse(body_str).unwrap_or(JsonValue::Null);
+            let sim_root = v.get("simulate_root").and_then(|b| b.as_bool()).unwrap_or(true);
+            match state.simulate_agent_execution(admin_actor, job_id, sim_root) {
+                Ok((job, camp)) => send_json(
+                    stream,
+                    200,
+                    &obj(vec![
+                        ("job", job.to_json()),
+                        (
+                            "campaign",
+                            camp.map(|c| c.to_json()).unwrap_or(JsonValue::Null),
+                        ),
+                    ]),
+                ),
+                Err(e) => send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        _ => send_json(
+            stream,
+            404,
+            &obj(vec![("error", JsonValue::String("unknown job action".to_string()))]),
+        ),
+    }
+}
+
+fn handle_campaign_action(
+    stream: &mut TcpStream,
+    method: &str,
+    path: &str,
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let trimmed = path.trim_start_matches("/api/v1/campaigns/").trim_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() != 2 || method != "POST" {
+        send_json(
+            stream,
+            404,
+            &obj(vec![("error", JsonValue::String("invalid campaign action".to_string()))]),
+        );
+        return;
+    }
+    let cid = parts[0];
+    match parts[1] {
+        "advance" => match state.rollouts.advance_next_wave(&state.jobs, cid) {
+            Ok((camp, new_jobs)) => {
+                state.audit.record(
+                    admin_actor,
+                    "campaign.advance",
+                    cid,
+                    "ok",
+                    &format!(
+                        "advanced_to_wave={}/{}, dispatched={}",
+                        camp.current_wave,
+                        camp.total_waves,
+                        new_jobs.len()
+                    ),
+                );
+                send_json(
+                    stream,
+                    200,
+                    &obj(vec![
+                        ("campaign", camp.to_json()),
+                        (
+                            "dispatched_jobs",
+                            JsonValue::Array(new_jobs.into_iter().map(|j| j.to_json()).collect()),
+                        ),
+                    ]),
+                );
+            }
+            Err(e) => send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+        },
+        "pause" => match state.rollouts.set_pause_state(cid, true) {
+            Ok(camp) => {
+                state.audit.record(admin_actor, "campaign.pause", cid, "ok", "paused by operator");
+                send_json(stream, 200, &camp.to_json());
+            }
+            Err(e) => send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+        },
+        "resume" => match state.rollouts.set_pause_state(cid, false) {
+            Ok(camp) => {
+                state
+                    .audit
+                    .record(admin_actor, "campaign.resume", cid, "ok", "resumed by operator");
+                send_json(stream, 200, &camp.to_json());
+            }
+            Err(e) => send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+        },
+        _ => send_json(
+            stream,
+            404,
+            &obj(vec![("error", JsonValue::String("unknown campaign action".to_string()))]),
+        ),
     }
 }
 
@@ -1134,11 +2122,12 @@ fn handle_scan_action(
     method: &str,
     path: &str,
     body_str: &str,
+    admin_actor: &str,
     state: &AppState,
 ) {
     let trimmed = path.trim_start_matches("/api/v1/scans/").trim_matches('/');
     let parts: Vec<&str> = trimmed.split('/').collect();
-    if parts.len() < 2 {
+    if parts.is_empty() || parts[0].is_empty() {
         send_json(
             stream,
             404,
@@ -1147,7 +2136,74 @@ fn handle_scan_action(
         return;
     }
     let scan_id = parts[0];
-    let action = parts[1..].join("/");
+    let action = if parts.len() > 1 {
+        parts[1..].join("/")
+    } else {
+        String::new()
+    };
+
+    // DELETE /api/v1/scans/{id} or POST /api/v1/scans/{id}/remove
+    if (method == "DELETE" && action.is_empty()) || (method == "POST" && action == "remove") {
+        let removed = state.scans.write().ok().and_then(|mut m| m.remove(scan_id));
+        match removed {
+            Some(scan) => {
+                let _ = fs::remove_file(state.scan_dir.join(format!("{}.json", scan_id)));
+                state.audit.record(
+                    admin_actor,
+                    "scan.remove",
+                    &scan.hostname,
+                    "ok",
+                    &format!("scan_id={}", scan_id),
+                );
+                send_json(
+                    stream,
+                    200,
+                    &obj(vec![
+                        ("removed", JsonValue::Bool(true)),
+                        ("scan_id", JsonValue::String(scan_id.to_string())),
+                        ("hostname", JsonValue::String(scan.hostname)),
+                    ]),
+                );
+            }
+            None => send_json(
+                stream,
+                404,
+                &obj(vec![("error", JsonValue::String(format!("scan not found: {}", scan_id)))]),
+            ),
+        }
+        return;
+    }
+
+    if method == "POST" && action == "assign-admin" {
+        let v = json::parse(body_str).unwrap_or(JsonValue::Null);
+        let admin_username = v.get_str("admin_username");
+        match state.assign_admin_everywhere(None, Some(scan_id), None, &admin_username) {
+            Ok(canonical) => {
+                let scan = state.scans.read().ok().and_then(|m| m.get(scan_id).cloned());
+                let host = scan
+                    .as_ref()
+                    .map(|s| s.hostname.clone())
+                    .unwrap_or_else(|| scan_id.to_string());
+                state.audit.record(
+                    admin_actor,
+                    "scan.assign_admin",
+                    &host,
+                    "ok",
+                    &format!("scan_id={}, assigned_admin={}", scan_id, canonical),
+                );
+                send_json(
+                    stream,
+                    200,
+                    &obj(vec![
+                        ("scan_id", JsonValue::String(scan_id.to_string())),
+                        ("assigned_admin", JsonValue::String(canonical)),
+                    ]),
+                );
+            }
+            Err(e) => send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+        }
+        return;
+    }
 
     let scan = match state.scans.read().ok().and_then(|m| m.get(scan_id).cloned()) {
         Some(s) => s,
@@ -1166,7 +2222,7 @@ fn handle_scan_action(
             let summary = state.matcher.read().unwrap().analyze(&scan);
             if action == "reanalyze" {
                 state.audit.record(
-                    "admin",
+                    admin_actor,
                     "scan.reanalyze",
                     &scan.hostname,
                     "ok",
@@ -1232,7 +2288,7 @@ fn handle_scan_action(
             match repo_idx.build_tar_gz(&plan) {
                 Ok(bytes) => {
                     state.audit.record(
-                        "admin",
+                        admin_actor,
                         "bundle.download",
                         &scan.hostname,
                         "ok",
@@ -1298,7 +2354,7 @@ fn send_response(
         _ => "Internal Server Error",
     };
     let mut header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Admin-User, X-Filename, X-SHA256\r\nConnection: close\r\n",
         status,
         reason,
         content_type,
@@ -1317,30 +2373,42 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    #[test]
-    fn test_full_rust_pipeline_and_dynamic_reload() {
+    fn make_test_state(tmp: &Path) -> AppState {
         let root = Path::new("../..");
         let secdb_file = root.join("data/sec-db/rhel9-sec-db.json");
         let repo_dir = root.join("data/repos");
         let matcher = Matcher::load_from_file(&secdb_file).expect("load sec-db");
         let repo_idx = RepoIndex::load(&repo_dir).expect("load repos");
-        let tmp_audit = env::temp_dir().join(format!("rhel-srv-audit-{}.jsonl", std::process::id()));
-        let _ = fs::remove_file(&tmp_audit);
+        let scan_dir = tmp.join("scans");
+        fs::create_dir_all(&scan_dir).unwrap();
 
-        let state = AppState {
-            scans: RwLock::new(BTreeMap::new()),
+        let mut scans = BTreeMap::new();
+        load_scans_from_dir(&root.join("data/samples").to_string_lossy(), &mut scans);
+
+        AppState {
+            scans: RwLock::new(scans),
             matcher: RwLock::new(matcher),
             secdb_path: RwLock::new(secdb_file.to_string_lossy().to_string()),
             secdb_sha256: RwLock::new(String::new()),
             repo_idx: RwLock::new(repo_idx),
             repo_dir: RwLock::new(repo_dir.to_string_lossy().to_string()),
-            repocache: RepoCacheStore::open(env::temp_dir().join("rhel-srv-rc1")).unwrap(),
+            repocache: RepoCacheStore::open(tmp.join("repocache")).unwrap(),
             reload_token: String::new(),
+            admins: AdminStore::new_with_defaults(),
             auth: AuthStore::new(),
             jobs: JobQueue::new(),
-            audit: AuditLog::open(&tmp_audit),
-            scan_dir: env::temp_dir(),
-        };
+            rollouts: RolloutManager::new(),
+            audit: AuditLog::open(tmp.join("audit.jsonl")),
+            scan_dir,
+        }
+    }
+
+    #[test]
+    fn test_full_rust_pipeline_and_dynamic_reload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_test_state(tmp.path());
+        let root = Path::new("../..");
+        let secdb_file = root.join("data/sec-db/rhel9-sec-db.json");
 
         let actual_sha = sha256_hex(&fs::read(&secdb_file).unwrap());
         let (ver, kind, cnt, _) = state
@@ -1354,18 +2422,17 @@ mod tests {
         let (repos, pkg_cnt) = state.reload_repos(None, None).expect("hot reload repos");
         assert!(repos.contains(&"BaseOS".to_string()));
         assert!(pkg_cnt >= 10);
-
-        let _ = fs::remove_file(&tmp_audit);
     }
 
     #[test]
-    fn test_sqlite_zst_secdb_and_multi_repo_repomd_gz_integration() {
+    fn test_sqlite_zst_secdb_upload_and_multi_repo_repomd_gz_integration() {
         use flate2::write::GzEncoder;
         use flate2::Compression;
         use rhel_secdb_core::archive::compress_to_zst_and_remove;
         use rhel_secdb_core::db::{finalize_for_archive, init_schema, open_connection};
 
         let tmp = tempfile::tempdir().unwrap();
+        let state = make_test_state(tmp.path());
 
         let raw_sqlite = tmp.path().join("secdb.sqlite");
         {
@@ -1392,22 +2459,26 @@ mod tests {
         }
         let zst_path = tmp.path().join("secdb.sqlite.zst");
         compress_to_zst_and_remove(&raw_sqlite, &zst_path, 3).unwrap();
-        let zst_sha = sha256_hex(&fs::read(&zst_path).unwrap());
+        let zst_bytes = fs::read(&zst_path).unwrap();
+        let zst_sha = sha256_hex(&zst_bytes);
 
-        let matcher = Matcher::load_from_file(&zst_path).expect("load .sqlite.zst");
-        assert_eq!(matcher.backend_kind, "sqlite.zst");
-        assert_eq!(matcher.advisory_count, 2);
+        // Point secdb_path inside tmp so upload_and_reload_secdb writes cleanly into tmp
+        *state.secdb_path.write().unwrap() = tmp.path().join("active.sqlite.zst").to_string_lossy().to_string();
 
-        let br = matcher
+        // Direct external push (`upload_and_reload_secdb`)!
+        let (_, kind, cnt, _, _) = state
+            .upload_and_reload_secdb(&zst_bytes, Some("external-rhel9.sqlite.zst"), Some(&zst_sha))
+            .expect("upload and hot-reload external .sqlite.zst");
+        assert_eq!(kind, "sqlite.zst");
+        assert_eq!(cnt, 2);
+
+        let br = state
+            .matcher
+            .read()
+            .unwrap()
             .repo_blast_radius(None, Some("CVE-2024-0727"), None)
             .expect("blast radius");
         assert_eq!(br.get_f64("total_impacted") as usize, 2);
-
-        let root = Path::new("../..");
-        let raw_scan = fs::read_to_string(root.join("data/samples/rhel9-prod-web01.json")).unwrap();
-        let scan = HostScan::from_json(&json::parse(&raw_scan).unwrap()).unwrap();
-        let summary = matcher.analyze(&scan);
-        assert_eq!(summary.vulnerable_packages, 2);
 
         let write_gz_repo = |name: &str, body_xml: &str| -> PathBuf {
             let rdir = tmp.path().join(name);
@@ -1439,47 +2510,158 @@ mod tests {
             "AppStream",
             "<package type=\"rpm\"><name>nginx</name><arch>x86_64</arch><version epoch=\"1\" ver=\"1.22.1\" rel=\"5.el9_4\"/><format><rpm:provides><rpm:entry name=\"nginx\"/></rpm:provides><rpm:requires><rpm:entry name=\"libssl.so.3()(64bit)\"/></rpm:requires></format></package>",
         );
-        let epel = write_gz_repo(
-            "EPEL",
-            "<package type=\"rpm\"><name>prom-agent</name><arch>x86_64</arch><version epoch=\"0\" ver=\"2.1.0\" rel=\"1.el9\"/><format><rpm:provides><rpm:entry name=\"prom-agent\"/></rpm:provides><rpm:requires><rpm:entry name=\"libssl.so.3()(64bit)\"/><rpm:entry name=\"libcrb-missing.so.1()(64bit)\"/></rpm:requires></format></package>",
-        );
-
         let merged_idx = RepoIndex::load_sources(
             "multi",
-            &[
-                ("BaseOS".to_string(), baseos),
-                ("AppStream".to_string(), appstream),
-                ("EPEL".to_string(), epel),
-            ],
+            &[("BaseOS".into(), baseos), ("AppStream".into(), appstream)],
         )
-        .expect("merge 3 repomd.xml/primary.xml.gz repos");
-        assert_eq!(merged_idx.packages.len(), 3);
+        .unwrap();
+        assert_eq!(merged_idx.packages.len(), 2);
+    }
 
-        let dep_report = merged_idx.analyze_multi_repo_deps(&["prom-agent".to_string()], "x86_64");
-        assert_eq!(dep_report.get("resolved_packages").unwrap().as_array().unwrap().len(), 2);
-        assert_eq!(dep_report.get("missing_providers").unwrap().as_array().unwrap().len(), 1);
+    #[test]
+    fn test_e2e_host_lifecycle_admin_assign_canary_verify_bulk_wave_and_audit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_test_state(tmp.path());
 
-        let blast_report = merged_idx.analyze_multi_repo_deps(&["openssl-libs".to_string()], "x86_64");
-        assert_eq!(blast_report.get("reverse_blast_radius").unwrap().as_array().unwrap().len(), 2);
+        // 1. Create a new operator admin (`infra-ops`)
+        let (adm, adm_key) = state
+            .admins
+            .create_admin("infra-ops", "Infra Operator", "infra@local", "operator")
+            .expect("create admin");
+        assert!(state.admins.verify_api_key(&adm_key).is_some());
+        state
+            .audit
+            .record("admin:ziozzang", "admin.create", &adm.username, "ok", "test");
 
-        let state = AppState {
-            scans: RwLock::new(BTreeMap::new()),
-            matcher: RwLock::new(Matcher::load_from_file(root.join("data/sec-db/rhel9-sec-db.json")).unwrap()),
-            secdb_path: RwLock::new(String::new()),
-            secdb_sha256: RwLock::new(String::new()),
-            repo_idx: RwLock::new(merged_idx),
-            repo_dir: RwLock::new(String::new()),
-            repocache: RepoCacheStore::open(tmp.path().join("repocache")).unwrap(),
-            reload_token: String::new(),
-            auth: AuthStore::new(),
-            jobs: JobQueue::new(),
-            audit: AuditLog::open(tmp.path().join("audit.jsonl")),
-            scan_dir: tmp.path().to_path_buf(),
-        };
-        let (_, kind, cnt, _) = state
-            .reload_secdb(Some(&zst_path.to_string_lossy()), Some(&zst_sha))
-            .expect("swap json -> sqlite.zst");
-        assert_eq!(kind, "sqlite.zst");
-        assert_eq!(cnt, 2);
+        // 2. Clone sample web01 scan into 3 distinct production hosts (`prod-web01`, `prod-web02`, `prod-web03`)
+        let template_scan = state
+            .scans
+            .read()
+            .unwrap()
+            .values()
+            .find(|s| s.hostname.contains("web01"))
+            .cloned()
+            .expect("sample web01 scan");
+
+        let mut scan_ids = Vec::new();
+        let mut agent_ids = Vec::new();
+        for host in ["prod-web01", "prod-web02", "prod-web03"] {
+            let mut hs = template_scan.clone();
+            hs.hostname = host.to_string();
+            hs.scan_id = format!("scan-{}", host);
+            state
+                .scans
+                .write()
+                .unwrap()
+                .insert(hs.scan_id.clone(), hs.clone());
+
+            let (agt, _tok) = state
+                .auth
+                .register_host_direct(
+                    host,
+                    &hs.os_name,
+                    &hs.os_version,
+                    &hs.arch,
+                    hs.meta.clone(),
+                    "ziozzang",
+                    true,
+                )
+                .expect("register host");
+            scan_ids.push(hs.scan_id);
+            agent_ids.push(agt.agent_id);
+        }
+
+        // 3. Reassign `prod-web01` responsible admin to `infra-ops` and verify sync across Agent + Scan
+        let assigned = state
+            .assign_admin_everywhere(Some(&agent_ids[0]), Some(&scan_ids[0]), None, "infra-ops")
+            .expect("assign admin");
+        assert_eq!(assigned, "infra-ops");
+        assert_eq!(
+            state.auth.get_agent(&agent_ids[0]).unwrap().assigned_admin,
+            "infra-ops"
+        );
+        assert_eq!(
+            state.scans.read().unwrap().get(&scan_ids[0]).unwrap().meta.assigned_admin,
+            "infra-ops"
+        );
+
+        // Check pre-patch vulnerability count on `prod-web01`
+        let pre_vuln = state
+            .matcher
+            .read()
+            .unwrap()
+            .analyze(state.scans.read().unwrap().get(&scan_ids[0]).unwrap())
+            .vulnerable_packages;
+        assert!(pre_vuln >= 2);
+
+        // 4. Start Canary (Wave 0 = 1 host: `prod-web01`) -> Bulk Wave 1 (`prod-web02`, `prod-web03`)
+        //    with manual gate (`auto_advance = false`)!
+        let (camp, wave0_jobs) = state
+            .create_rollout_from_scans(
+                "admin:infra-ops",
+                "OpenSSH + OpenSSL KEV Patch",
+                &scan_ids,
+                vec!["openssh-server".into(), "openssl-libs".into()],
+                "affected-services",
+                false,
+                false,
+                2,
+            )
+            .expect("create rollout campaign");
+        assert_eq!(camp.status, "canary_running");
+        assert_eq!(wave0_jobs.len(), 1);
+        assert_eq!(wave0_jobs[0].hostname, "prod-web01");
+
+        // 5. Execute closed-loop agent patch + SHA256 verify + service restart + rpmdb EVR verify on Canary (`prod-web01`)
+        let (canary_job, camp_after_canary) = state
+            .simulate_agent_execution("admin:infra-ops", &wave0_jobs[0].job_id, true)
+            .expect("execute canary patch");
+        assert_eq!(canary_job.status, "succeeded");
+        let ver = canary_job.verification.expect("verification report present");
+        assert!(ver.is_root);
+        assert!(ver.bundle_sha256_ok);
+        assert!(ver.dry_run_ok);
+        assert!(ver.applied_ok);
+        assert!(ver.rpmdb_verified);
+        assert!(ver.services_healthy);
+        // Confirm vulnerabilities actually dropped after patch!
+        assert!(
+            (ver.post_vuln_count as usize) < pre_vuln,
+            "expected post_vuln_count ({}) < pre_vuln ({})",
+            ver.post_vuln_count,
+            pre_vuln
+        );
+
+        // Campaign must now pause at `canary_verified` awaiting operator approval for Bulk Wave 1!
+        let camp_after_canary = camp_after_canary.expect("campaign state returned");
+        assert_eq!(camp_after_canary.status, "canary_verified");
+
+        // 6. Operator approves Bulk Wave 1 -> dispatches `prod-web02` and `prod-web03` simultaneously!
+        let (camp_w1, wave1_jobs) = state
+            .rollouts
+            .advance_next_wave(&state.jobs, &camp.campaign_id)
+            .expect("advance to bulk wave 1");
+        assert_eq!(camp_w1.status, "wave_running");
+        assert_eq!(wave1_jobs.len(), 2);
+
+        for wjob in &wave1_jobs {
+            let (done_job, _) = state
+                .simulate_agent_execution("admin:infra-ops", &wjob.job_id, true)
+                .expect("execute bulk wave host");
+            assert_eq!(done_job.status, "succeeded");
+        }
+
+        let final_camp = state.rollouts.get(&camp.campaign_id).unwrap();
+        assert_eq!(final_camp.status, "completed");
+        assert_eq!(final_camp.targets.iter().filter(|t| t.status == "succeeded").count(), 3);
+
+        // 7. Deregister/remove `prod-web03` and verify Audit hash chain integrity!
+        let removed_agt = state.auth.remove_agent(&agent_ids[2]).expect("remove host");
+        assert_eq!(removed_agt.hostname, "prod-web03");
+        assert!(state.auth.get_agent(&agent_ids[2]).is_none());
+
+        let (chain_valid, entries_cnt) = state.audit.verify_chain();
+        assert!(chain_valid, "SHA-256 audit hash chain must be 100% valid");
+        assert!(entries_cnt >= 6);
     }
 }

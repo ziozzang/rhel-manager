@@ -2,11 +2,13 @@
 name = "rhel-scanner"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "rhel-sec-scanner"
 path = "src/main.rs"
 
 [dependencies]
+rhel-agent-exec = { path = "../rhel-agent-exec" }
 rhel-core = { path = "../rhel-core" }
 rhel-rpmdb = { path = "../rhel-rpmdb" }
