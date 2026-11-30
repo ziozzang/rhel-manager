@@ -1,0 +1,804 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>RHEL Security Patch & Dependency Analyzer</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --panel: #1e293b;
+    --panel-alt: #162032;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --kev: #ef4444;
+    --crit: #f97316;
+    --imp: #f59e0b;
+    --mod: #3b82f6;
+    --safe: #22c55e;
+    --blast: #c084fc;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 24px;
+    background: #0b1220;
+    border-bottom: 1px solid var(--border);
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 16px;
+  }
+  .brand-badge {
+    background: #dc2626;
+    color: #fff;
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    letter-spacing: 0.5px;
+  }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  select, button, input[type="text"] {
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 12px;
+    font-size: 13px;
+  }
+  button {
+    cursor: pointer;
+    font-weight: 500;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  button:hover { background: #293548; border-color: #475569; }
+  button.primary {
+    background: #0284c7;
+    border-color: #0369a1;
+    color: #fff;
+  }
+  button.primary:hover { background: #0369a1; }
+  button.danger {
+    background: #b91c1c;
+    border-color: #991b1b;
+    color: #fff;
+  }
+  main { padding: 20px 24px; max-width: 1440px; margin: 0 auto; }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+  }
+  .kpi {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .kpi-label { font-size: 12px; color: var(--muted); }
+  .kpi-val { font-size: 26px; font-weight: 700; margin-top: 4px; }
+  .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .tabs {
+    display: flex;
+    gap: 6px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 16px;
+  }
+  .tab {
+    padding: 10px 16px;
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--muted);
+    border-bottom: 2px solid transparent;
+  }
+  .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+  }
+  .toolbar-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td {
+    padding: 10px 12px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th { background: var(--panel-alt); color: var(--muted); font-weight: 600; font-size: 12px; }
+  tr:hover td { background: rgba(56, 189, 248, 0.05); }
+  .pill {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .pill-kev { background: rgba(239,68,68,0.2); color: #fca5a5; border: 1px solid #ef4444; }
+  .pill-critical { background: rgba(249,115,22,0.2); color: #fdba74; border: 1px solid #f97316; }
+  .pill-important { background: rgba(245,158,11,0.2); color: #fcd34d; border: 1px solid #f59e0b; }
+  .pill-moderate { background: rgba(59,130,246,0.2); color: #93c5fd; border: 1px solid #3b82f6; }
+  .pill-safe { background: rgba(34,197,94,0.18); color: #86efac; border: 1px solid #22c55e; }
+  .pill-dep { background: rgba(56,189,248,0.15); color: #7dd3fc; border: 1px solid #38bdf8; }
+  .pill-blast { background: rgba(192,132,252,0.18); color: #e9d5ff; border: 1px solid #c084fc; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; }
+  .graph-layout {
+    display: grid;
+    grid-template-columns: 1fr 350px;
+    gap: 14px;
+  }
+  @media (max-width: 1024px) {
+    .graph-layout { grid-template-columns: 1fr; }
+  }
+  .graph-canvas-wrap {
+    background: #0b1220;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    position: relative;
+    overflow: auto;
+    min-height: 540px;
+  }
+  .graph-legend {
+    display: flex;
+    gap: 14px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+    flex-wrap: wrap;
+  }
+  .legend-dot {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    margin-right: 5px;
+    vertical-align: middle;
+  }
+  .inspector {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .inspector h3 { margin: 0; font-size: 15px; }
+  .chip-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+  .chip {
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-size: 12px;
+  }
+  .code-box {
+    background: #0b1220;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    overflow-x: auto;
+    color: #7dd3fc;
+  }
+  .status-banner {
+    font-size: 12px;
+    color: var(--muted);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    padding: 4px 10px;
+    border-radius: 6px;
+  }
+  svg text { user-select: none; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="brand-badge">RHEL SEC</span>
+    <span>패치 취약점 분석 · 의존성 그래프 · 오프라인 번들러</span>
+  </div>
+  <div class="controls">
+    <span id="repoStatus" class="status-banner">Repo 로딩 중...</span>
+    <select id="hostSelect" title="스캔된 호스트 선택"></select>
+    <label style="cursor:pointer;">
+      <input type="file" id="scanFileInput" accept=".json" style="display:none;" />
+      <span style="display:inline-block;background:var(--panel);border:1px solid var(--border);padding:7px 12px;border-radius:6px;font-size:13px;">+ 스캔 JSON 업로드</span>
+    </label>
+  </div>
+</header>
+
+<main>
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">설치 패키지 수</div>
+      <div class="kpi-val" id="kpiTotal">-</div>
+      <div class="kpi-sub" id="kpiHostMeta">-</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">취약 / 업데이트 대상 패키지</div>
+      <div class="kpi-val" id="kpiVuln" style="color:var(--crit);">-</div>
+      <div class="kpi-sub" id="kpiFindings">-</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">CISA KEV (실제 악용/오남용)</div>
+      <div class="kpi-val" id="kpiKev" style="color:var(--kev);">-</div>
+      <div class="kpi-sub">최우선 패치 권고</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">선택된 패치 패키지</div>
+      <div class="kpi-val" id="kpiSelected" style="color:var(--accent);">0</div>
+      <div class="kpi-sub">영향도 검토 및 번들 생성 대상</div>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <div class="tab active" data-tab="vuln">1. CVE / CVSS / 오남용 매칭</div>
+    <div class="tab" data-tab="graph">2. 의존성 그래프 & 업그레이드 영향도</div>
+    <div class="tab" data-tab="bundle">3. 오프라인 Repo 번들러 (tar.gz)</div>
+  </div>
+
+  <!-- TAB 1: Vulnerabilities -->
+  <section id="tab-vuln" class="tab-panel active">
+    <div class="toolbar">
+      <div class="toolbar-group">
+        <button onclick="setFilter('all')" id="flt-all">전체</button>
+        <button onclick="setFilter('kev')" id="flt-kev">KEV 악용만</button>
+        <button onclick="setFilter('critical')" id="flt-critical">Critical</button>
+        <button onclick="setFilter('important')" id="flt-important">Important</button>
+        <input type="text" id="searchInput" placeholder="패키지명 / CVE / RHSA 검색..." oninput="renderFindings()" />
+      </div>
+      <div class="toolbar-group">
+        <button onclick="selectByCriteria('kev')">KEV 패키지 선택</button>
+        <button onclick="selectByCriteria('high')">Critical+Important 선택</button>
+        <button onclick="clearSelection()">선택 해제</button>
+        <button class="primary" onclick="goAnalyzeImpact()">선택 패키지 영향도 분석 →</button>
+      </div>
+    </div>
+    <div class="card">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:36px;">선택</th>
+            <th>패키지</th>
+            <th>현재 EVR → 패치 EVR</th>
+            <th>Advisory</th>
+            <th>심각도 / CVSS</th>
+            <th>오남용(KEV) / EPSS</th>
+            <th>CVE 상세</th>
+            <th>작업</th>
+          </tr>
+        </thead>
+        <tbody id="findingsBody">
+          <tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">데이터 로딩 중...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- TAB 2: Dependency Graph & Impact -->
+  <section id="tab-graph" class="tab-panel">
+    <div class="toolbar">
+      <div class="toolbar-group">
+        <span style="font-size:13px;color:var(--muted);">노드를 클릭하거나 Tab 1에서 패키지를 선택하면 업그레이드 영향도(Blast Radius)가 계산됩니다.</span>
+      </div>
+      <div class="toolbar-group">
+        <button onclick="runImpactForSelected()">선택 패키지 영향도 재계산</button>
+        <button class="primary" onclick="goBundleTab()">오프라인 번들 계획 보기 →</button>
+      </div>
+    </div>
+    <div class="graph-layout">
+      <div class="graph-canvas-wrap">
+        <div class="graph-legend">
+          <span><i class="legend-dot" style="background:var(--kev);"></i>KEV 악용</span>
+          <span><i class="legend-dot" style="background:var(--crit);"></i>Critical</span>
+          <span><i class="legend-dot" style="background:var(--imp);"></i>Important</span>
+          <span><i class="legend-dot" style="background:var(--mod);"></i>Moderate</span>
+          <span><i class="legend-dot" style="background:var(--safe);"></i>Safe</span>
+          <span><i class="legend-dot" style="background:var(--accent);border:2px solid #fff;"></i>업그레이드 대상</span>
+          <span><i class="legend-dot" style="background:var(--blast);"></i>상위 영향(역의존)</span>
+        </div>
+        <svg id="depSvg" width="960" height="520"></svg>
+      </div>
+      <div class="inspector" id="impactPanel">
+        <h3>업그레이드 영향도 분석</h3>
+        <div style="font-size:13px;color:var(--muted);">그래프에서 패키지를 클릭하거나 체크박스로 선택하세요.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: Offline Repo Bundler -->
+  <section id="tab-bundle" class="tab-panel">
+    <div class="toolbar">
+      <div class="toolbar-group">
+        <span id="bundleSummaryText" style="font-size:13px;color:var(--muted);">선택된 패키지를 로컬 BaseOS/AppStream 저장소에서 의존성까지 추출합니다.</span>
+      </div>
+      <div class="toolbar-group">
+        <button onclick="planBundle()">의존성 재계산</button>
+        <button class="primary" id="downloadBtn" onclick="downloadBundle()">패치 번들 (.tar.gz) 다운로드</button>
+      </div>
+    </div>
+    <div class="card" style="margin-bottom:14px;">
+      <table>
+        <thead>
+          <tr>
+            <th>패키지명</th>
+            <th>구분</th>
+            <th>작업</th>
+            <th>저장소</th>
+            <th>버전 전환 (현재 → 타겟)</th>
+            <th>RPM 파일명</th>
+            <th>크기</th>
+          </tr>
+        </thead>
+        <tbody id="bundleBody">
+          <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:24px;">먼저 패키지를 선택하세요.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="card" style="padding:16px;">
+      <div style="font-weight:600;margin-bottom:8px;">폐쇄망 RHEL 서버 적용 명령어 (번들 내부 install.sh 포함)</div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:4px;">1) 사전 영향 검증 (Dry-run / rpm --test):</div>
+      <div class="code-box" id="dryRunCmd">-</div>
+      <div style="font-size:12px;color:var(--muted);margin:10px 0 4px;">2) 실제 오프라인 RPM 패치 적용:</div>
+      <div class="code-box" id="installCmd">-</div>
+    </div>
+  </section>
+</main>
+
+<script>
+const state = {
+  scans: [],
+  currentScanId: null,
+  summary: null,
+  graph: null,
+  impact: null,
+  bundlePlan: null,
+  selectedPkgs: new Set(),
+  filter: 'all'
+};
+
+document.querySelectorAll('.tab').forEach(tab => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+    tab.classList.add('active');
+    document.getElementById('tab-' + tab.dataset.tab).classList.add('active');
+    if (tab.dataset.tab === 'graph' && state.graph) renderGraph();
+    if (tab.dataset.tab === 'bundle') planBundle();
+  });
+});
+
+document.getElementById('hostSelect').addEventListener('change', (e) => {
+  loadScan(e.target.value);
+});
+
+document.getElementById('scanFileInput').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const text = await file.text();
+  const res = await fetch('/api/v1/scans', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: text
+  });
+  if (!res.ok) {
+    alert('업로드 실패: ' + await res.text());
+    return;
+  }
+  const created = await res.json();
+  await init(created.scan_id);
+});
+
+async function init(selectId) {
+  const [health, scans] = await Promise.all([
+    fetch('/api/v1/health').then(r => r.json()),
+    fetch('/api/v1/scans').then(r => r.json())
+  ]);
+  document.getElementById('repoStatus').textContent =
+    `Sec-DB ${health.secdb_version} (${health.advisory_count} Advisories) · Repos: ${(health.repos||[]).join(', ')} (${health.repo_packages} RPMs)`;
+
+  state.scans = scans || [];
+  const sel = document.getElementById('hostSelect');
+  sel.innerHTML = '';
+  state.scans.forEach(s => {
+    const opt = document.createElement('option');
+    opt.value = s.scan_id;
+    opt.textContent = `${s.hostname} (${s.os_name} ${s.os_version} · 취약 ${s.vulnerable_packages}건)`;
+    sel.appendChild(opt);
+  });
+
+  if (state.scans.length > 0) {
+    const targetId = selectId || state.scans[0].scan_id;
+    sel.value = targetId;
+    await loadScan(targetId);
+  }
+}
+
+async function loadScan(scanId) {
+  state.currentScanId = scanId;
+  state.selectedPkgs.clear();
+  state.impact = null;
+  state.bundlePlan = null;
+
+  const [summary, graph] = await Promise.all([
+    fetch(`/api/v1/scans/${scanId}/summary`).then(r => r.json()),
+    fetch(`/api/v1/scans/${scanId}/graph`).then(r => r.json())
+  ]);
+  state.summary = summary;
+  state.graph = graph;
+
+  document.getElementById('kpiTotal').textContent = summary.total_packages;
+  document.getElementById('kpiHostMeta').textContent = `${summary.hostname} · ${summary.os_name} ${summary.os_version} (${summary.arch})`;
+  document.getElementById('kpiVuln').textContent = summary.vulnerable_packages;
+  document.getElementById('kpiFindings').textContent = `총 ${summary.total_findings}건 (Crit ${summary.critical_count} / Imp ${summary.important_count} / Mod ${summary.moderate_count})`;
+  document.getElementById('kpiKev').textContent = summary.kev_count;
+  updateSelectedKPI();
+
+  renderFindings();
+  renderGraph();
+}
+
+function updateSelectedKPI() {
+  document.getElementById('kpiSelected').textContent = state.selectedPkgs.size;
+}
+
+function setFilter(f) {
+  state.filter = f;
+  renderFindings();
+}
+
+function togglePkg(pkgName) {
+  if (state.selectedPkgs.has(pkgName)) state.selectedPkgs.delete(pkgName);
+  else state.selectedPkgs.add(pkgName);
+  updateSelectedKPI();
+  renderFindings();
+}
+
+function selectByCriteria(mode) {
+  if (!state.summary) return;
+  (state.summary.findings || []).forEach(f => {
+    if (mode === 'kev' && f.has_kev) state.selectedPkgs.add(f.package_name);
+    if (mode === 'high' && (f.severity === 'Critical' || f.severity === 'Important' || f.has_kev)) {
+      state.selectedPkgs.add(f.package_name);
+    }
+  });
+  updateSelectedKPI();
+  renderFindings();
+}
+
+function clearSelection() {
+  state.selectedPkgs.clear();
+  state.impact = null;
+  updateSelectedKPI();
+  renderFindings();
+  renderGraph();
+}
+
+function renderFindings() {
+  const tbody = document.getElementById('findingsBody');
+  const findings = (state.summary && state.summary.findings) || [];
+  const q = document.getElementById('searchInput').value.trim().toLowerCase();
+
+  const filtered = findings.filter(f => {
+    if (state.filter === 'kev' && !f.has_kev) return false;
+    if (state.filter === 'critical' && f.severity.toLowerCase() !== 'critical') return false;
+    if (state.filter === 'important' && f.severity.toLowerCase() !== 'important') return false;
+    if (q) {
+      const hay = [f.package_name, f.advisory_id, f.title, ...(f.cves||[]).map(c => c.id)].join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">조건에 해당하는 취약점 항목이 없습니다.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = filtered.map(f => {
+    const checked = state.selectedPkgs.has(f.package_name) ? 'checked' : '';
+    const sevClass = 'pill-' + f.severity.toLowerCase();
+    const kevHtml = f.has_kev
+      ? `<span class="pill pill-kev">CISA KEV 악용됨</span><div style="font-size:11px;color:#fca5a5;margin-top:3px;">EPSS ${(f.max_epss*100).toFixed(1)}%</div>`
+      : `<span style="font-size:12px;color:var(--muted);">EPSS ${(f.max_epss*100).toFixed(1)}%</span>`;
+    const cveHtml = (f.cves || []).map(c =>
+      `<div style="margin-bottom:4px;"><span class="mono" style="color:var(--accent);">${c.id}</span> (${c.cvss_score})<div style="font-size:11px;color:var(--muted);">${c.exploit_note || c.summary}</div></div>`
+    ).join('') || `<span style="color:var(--muted);font-size:12px;">${f.title}</span>`;
+
+    return `<tr>
+      <td><input type="checkbox" ${checked} onchange="togglePkg('${f.package_name}')" /></td>
+      <td><strong>${f.package_name}</strong><div style="font-size:11px;color:var(--muted);">Risk ${f.risk_score}</div></td>
+      <td class="mono">${f.installed_evr}<br/><span style="color:var(--safe);">→ ${f.fixed_evr}</span></td>
+      <td><span class="mono">${f.advisory_id}</span><div style="font-size:11px;color:var(--muted);">${f.advisory_type}</div></td>
+      <td><span class="pill ${sevClass}">${f.severity}</span><div class="mono" style="margin-top:4px;">CVSS ${f.max_cvss.toFixed(1)}</div></td>
+      <td>${kevHtml}</td>
+      <td>${cveHtml}</td>
+      <td><button onclick="inspectSingleInGraph('${f.package_name}')">영향도</button></td>
+    </tr>`;
+  }).join('');
+}
+
+async function inspectSingleInGraph(pkgName) {
+  state.selectedPkgs.add(pkgName);
+  updateSelectedKPI();
+  renderFindings();
+  goAnalyzeImpact();
+}
+
+async function goAnalyzeImpact() {
+  document.querySelector('.tab[data-tab="graph"]').click();
+  await runImpactForSelected();
+}
+
+function goBundleTab() {
+  document.querySelector('.tab[data-tab="bundle"]').click();
+}
+
+async function runImpactForSelected() {
+  const pkgs = Array.from(state.selectedPkgs);
+  if (pkgs.length === 0 || !state.currentScanId) {
+    state.impact = null;
+    renderGraph();
+    return;
+  }
+  const res = await fetch(`/api/v1/scans/${state.currentScanId}/impact`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ packages: pkgs })
+  });
+  state.impact = await res.json();
+  renderGraph();
+  renderImpactPanel();
+}
+
+function renderImpactPanel() {
+  const panel = document.getElementById('impactPanel');
+  const imp = state.impact;
+  if (!imp) {
+    panel.innerHTML = '<h3>업그레이드 영향도 분석</h3><div style="font-size:13px;color:var(--muted);">패키지를 선택하면 영향도가 표시됩니다.</div>';
+    return;
+  }
+  const riskColor = imp.risk_level === 'High' ? 'var(--kev)' : imp.risk_level === 'Medium' ? 'var(--imp)' : 'var(--safe)';
+  const chips = (arr, cls='') => arr && arr.length
+    ? arr.map(x => `<span class="chip ${cls}">${x}</span>`).join('')
+    : '<span style="color:var(--muted);font-size:12px;">없음</span>';
+
+  panel.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;">
+      <h3>업그레이드 영향도 (Blast Radius)</h3>
+      <span class="pill" style="border:1px solid ${riskColor};color:${riskColor};">위험도: ${imp.risk_level}</span>
+    </div>
+    <div style="font-size:12px;color:var(--muted);">${imp.summary}</div>
+    <div>
+      <div style="font-size:12px;font-weight:600;">업그레이드 대상 (${imp.target_packages.length})</div>
+      <div class="chip-list">${chips(imp.target_packages)}</div>
+    </div>
+    <div>
+      <div style="font-size:12px;font-weight:600;color:var(--accent);">하위 의존 패키지 (함께 검토: ${imp.required_upgrades.length})</div>
+      <div class="chip-list">${chips(imp.required_upgrades)}</div>
+    </div>
+    <div>
+      <div style="font-size:12px;font-weight:600;color:var(--blast);">상위 역의존 패키지 (영향 받음: ${imp.reverse_dependents.length})</div>
+      <div class="chip-list">${chips(imp.reverse_dependents)}</div>
+    </div>
+    <div>
+      <div style="font-size:12px;font-weight:600;color:var(--imp);">재시작 검토 서비스 (${(imp.impacted_services||[]).length})</div>
+      <div class="chip-list">${chips(imp.impacted_services)}</div>
+    </div>
+    <div>
+      <div style="font-size:12px;font-weight:600;">권장 설치 순서 (Topological Order)</div>
+      <div class="mono" style="font-size:11px;color:var(--muted);margin-top:4px;">${(imp.upgrade_order||[]).join(' → ')}</div>
+    </div>
+  `;
+}
+
+function renderGraph() {
+  const svg = document.getElementById('depSvg');
+  if (!state.graph) return;
+
+  const nodes = state.graph.nodes || [];
+  const edges = state.graph.edges || [];
+
+  // Group nodes by dependency layer
+  const layers = {};
+  let maxLayer = 0;
+  nodes.forEach(n => {
+    if (!layers[n.layer]) layers[n.layer] = [];
+    layers[n.layer].push(n);
+    if (n.layer > maxLayer) maxLayer = n.layer;
+  });
+
+  const colWidth = 220;
+  const rowHeight = 76;
+  let maxRows = 1;
+  Object.values(layers).forEach(arr => { if (arr.length > maxRows) maxRows = arr.length; });
+
+  const width = Math.max(920, (maxLayer + 1) * colWidth + 80);
+  const height = Math.max(500, maxRows * rowHeight + 80);
+  svg.setAttribute('width', width);
+  svg.setAttribute('height', height);
+
+  const pos = {};
+  Object.keys(layers).sort((a,b) => a-b).forEach(l => {
+    const arr = layers[l];
+    const x = 40 + Number(l) * colWidth;
+    const totalH = arr.length * rowHeight;
+    const startY = (height - totalH) / 2 + 24;
+    arr.forEach((n, idx) => {
+      pos[n.id] = { x, y: startY + idx * rowHeight };
+    });
+  });
+
+  const targetSet = new Set((state.impact && state.impact.target_packages) || Array.from(state.selectedPkgs));
+  const reqSet = new Set((state.impact && state.impact.required_upgrades) || []);
+  const revSet = new Set((state.impact && state.impact.reverse_dependents) || []);
+
+  const sevColor = {
+    KEV: '#ef4444',
+    Critical: '#f97316',
+    Important: '#f59e0b',
+    Moderate: '#3b82f6',
+    Safe: '#22c55e'
+  };
+
+  let html = `<defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569" />
+    </marker>
+    <marker id="arrow-hi" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+    </marker>
+  </defs>`;
+
+  // Draw edges (From requires To => arrow from dependent to dependency)
+  edges.forEach(e => {
+    const a = pos[e.from];
+    const b = pos[e.to];
+    if (!a || !b) return;
+    const x1 = a.x;
+    const y1 = a.y + 22;
+    const x2 = b.x + 156;
+    const y2 = b.y + 22;
+    const isHi = (targetSet.has(e.from) || targetSet.has(e.to) || revSet.has(e.from));
+    const stroke = isHi ? '#38bdf8' : '#334155';
+    const op = isHi ? '0.9' : '0.45';
+    const mx = (x1 + x2) / 2;
+    html += `<path d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}" fill="none" stroke="${stroke}" stroke-width="${isHi ? 2 : 1.2}" stroke-opacity="${op}" marker-end="url(#${isHi ? 'arrow-hi' : 'arrow'})" />`;
+  });
+
+  // Draw nodes
+  nodes.forEach(n => {
+    const p = pos[n.id];
+    const fillDot = sevColor[n.severity] || '#64748b';
+    let border = '#334155';
+    let strokeW = 1.5;
+    if (targetSet.has(n.id)) { border = '#38bdf8'; strokeW = 3; }
+    else if (revSet.has(n.id)) { border = '#c084fc'; strokeW = 2.5; }
+    else if (reqSet.has(n.id)) { border = '#0ea5e9'; strokeW = 2; }
+
+    html += `<g transform="translate(${p.x},${p.y})" style="cursor:pointer;" onclick="onGraphNodeClick('${n.id}')">
+      <rect width="156" height="44" rx="7" fill="#1e293b" stroke="${border}" stroke-width="${strokeW}" />
+      <circle cx="14" cy="16" r="5" fill="${fillDot}" />
+      <text x="25" y="19" fill="#f8fafc" font-size="12" font-weight="600">${n.name}</text>
+      <text x="12" y="35" fill="#94a3b8" font-size="10" font-family="monospace">${n.evr.slice(0,22)}</text>
+    </g>`;
+  });
+
+  svg.innerHTML = html;
+}
+
+async function onGraphNodeClick(pkgName) {
+  if (state.selectedPkgs.has(pkgName)) state.selectedPkgs.delete(pkgName);
+  else state.selectedPkgs.add(pkgName);
+  updateSelectedKPI();
+  renderFindings();
+  await runImpactForSelected();
+}
+
+async function planBundle() {
+  const pkgs = Array.from(state.selectedPkgs);
+  const tbody = document.getElementById('bundleBody');
+  if (pkgs.length === 0 || !state.currentScanId) {
+    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:24px;">Tab 1 또는 Tab 2에서 패치할 패키지를 먼저 선택하세요.</td></tr>';
+    document.getElementById('dryRunCmd').textContent = '-';
+    document.getElementById('installCmd').textContent = '-';
+    return;
+  }
+
+  const res = await fetch(`/api/v1/scans/${state.currentScanId}/bundle/plan`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ packages: pkgs })
+  });
+  const plan = await res.json();
+  state.bundlePlan = plan;
+
+  const items = plan.resolved_items || [];
+  document.getElementById('bundleSummaryText').textContent =
+    `요청 ${plan.requested_packages.length}개 → 의존성 포함 총 ${items.length}개 RPM 추출 (${(plan.total_size_bytes/1024).toFixed(1)} KB)`;
+
+  if (items.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:24px;">로컬 Repo에서 업그레이드 가능한 패키지가 없습니다.</td></tr>';
+  } else {
+    tbody.innerHTML = items.map(it => `<tr>
+      <td><strong>${it.name}</strong></td>
+      <td><span class="pill ${it.reason === 'target' ? 'pill-critical' : 'pill-dep'}">${it.reason === 'target' ? '대상' : '의존성'}</span></td>
+      <td>${it.action}</td>
+      <td class="mono">${it.repo_name}</td>
+      <td class="mono">${it.installed_evr || '(미설치)'} → <span style="color:var(--safe);">${it.target_evr}</span></td>
+      <td class="mono">${it.filename}</td>
+      <td class="mono">${(it.size_bytes/1024).toFixed(1)} KB</td>
+    </tr>`).join('');
+  }
+
+  document.getElementById('dryRunCmd').textContent = plan.dry_run_command;
+  document.getElementById('installCmd').textContent = plan.install_command;
+}
+
+async function downloadBundle() {
+  const pkgs = Array.from(state.selectedPkgs);
+  if (pkgs.length === 0 || !state.currentScanId) {
+    alert('먼저 패치할 패키지를 선택하세요.');
+    return;
+  }
+  const res = await fetch(`/api/v1/scans/${state.currentScanId}/bundle/download`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ packages: pkgs })
+  });
+  if (!res.ok) {
+    alert('번들 생성 실패: ' + await res.text());
+    return;
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `rhel-patch-${state.summary.hostname}.tar.gz`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+init();
+</script>
+</body>
+</html>

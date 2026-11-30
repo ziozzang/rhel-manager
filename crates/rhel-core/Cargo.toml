@@ -1,0 +1,6 @@
+[package]
+name = "rhel-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

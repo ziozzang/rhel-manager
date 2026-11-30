@@ -1,0 +1,11 @@
+[package]
+name = "rhel-scanner"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rhel-sec-scanner"
+path = "src/main.rs"
+
+[dependencies]
+rhel-core = { path = "../rhel-core" }

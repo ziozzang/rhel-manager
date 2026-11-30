@@ -1,0 +1,14 @@
+[package]
+name = "rhel-server"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rhel-sec-server"
+path = "src/main.rs"
+
+[dependencies]
+rhel-core = { path = "../rhel-core" }
+rhel-secdb = { path = "../rhel-secdb" }
+rhel-graph = { path = "../rhel-graph" }
+rhel-bundler = { path = "../rhel-bundler" }

@@ -1,0 +1,126 @@
+{
+  "scan_id": "rhel9-prod-web01-sample",
+  "hostname": "rhel9-prod-web01.internal",
+  "os_name": "Red Hat Enterprise Linux",
+  "os_version": "9.3",
+  "arch": "x86_64",
+  "kernel": "5.14.0-362.24.1.el9_3.x86_64",
+  "scanned_at": "2026-11-30T05:00:00Z",
+  "scanner_version": "0.1.0",
+  "services": [
+    { "unit": "sshd.service", "state": "running", "packages": ["openssh-server", "openssh", "openssl-libs", "glibc"] },
+    { "unit": "nginx.service", "state": "running", "packages": ["nginx", "openssl-libs", "pcre2", "zlib"] },
+    { "unit": "monitoring-agent.service", "state": "running", "packages": ["curl", "libcurl", "openssl-libs"] },
+    { "unit": "postgresql.service", "state": "running", "packages": ["postgresql-server", "openssl-libs", "glibc"] }
+  ],
+  "packages": [
+    {
+      "name": "glibc",
+      "epoch": "0",
+      "version": "2.34",
+      "release": "83.el9_3.7",
+      "arch": "x86_64",
+      "provides": ["libc.so.6()(64bit)", "glibc"],
+      "requires": []
+    },
+    {
+      "name": "zlib",
+      "epoch": "0",
+      "version": "1.2.11",
+      "release": "34.el9",
+      "arch": "x86_64",
+      "provides": ["libz.so.1()(64bit)", "zlib"],
+      "requires": ["libc.so.6()(64bit)"]
+    },
+    {
+      "name": "pcre2",
+      "epoch": "0",
+      "version": "10.40",
+      "release": "5.el9",
+      "arch": "x86_64",
+      "provides": ["libpcre2-8.so.0()(64bit)", "pcre2"],
+      "requires": ["libc.so.6()(64bit)"]
+    },
+    {
+      "name": "openssl-libs",
+      "epoch": "1",
+      "version": "3.0.7",
+      "release": "17.el9_2",
+      "arch": "x86_64",
+      "provides": ["libcrypto.so.3()(64bit)", "libssl.so.3()(64bit)", "openssl-libs"],
+      "requires": ["libc.so.6()(64bit)", "libz.so.1()(64bit)"]
+    },
+    {
+      "name": "openssl",
+      "epoch": "1",
+      "version": "3.0.7",
+      "release": "17.el9_2",
+      "arch": "x86_64",
+      "provides": ["openssl"],
+      "requires": ["openssl-libs >= 1:3.0.7-17.el9_2", "libc.so.6()(64bit)"]
+    },
+    {
+      "name": "libcurl",
+      "epoch": "0",
+      "version": "7.76.1",
+      "release": "26.el9_3",
+      "arch": "x86_64",
+      "provides": ["libcurl.so.4()(64bit)", "libcurl"],
+      "requires": ["libssl.so.3()(64bit)", "libz.so.1()(64bit)", "libc.so.6()(64bit)"]
+    },
+    {
+      "name": "curl",
+      "epoch": "0",
+      "version": "7.76.1",
+      "release": "26.el9_3",
+      "arch": "x86_64",
+      "provides": ["curl"],
+      "requires": ["libcurl >= 7.76.1-26.el9_3", "libc.so.6()(64bit)"]
+    },
+    {
+      "name": "openssh",
+      "epoch": "0",
+      "version": "8.7p1",
+      "release": "34.el9",
+      "arch": "x86_64",
+      "provides": ["openssh"],
+      "requires": ["libcrypto.so.3()(64bit)", "libz.so.1()(64bit)", "libc.so.6()(64bit)"]
+    },
+    {
+      "name": "openssh-server",
+      "epoch": "0",
+      "version": "8.7p1",
+      "release": "34.el9",
+      "arch": "x86_64",
+      "provides": ["openssh-server"],
+      "requires": ["openssh = 8.7p1-34.el9", "libcrypto.so.3()(64bit)"]
+    },
+    {
+      "name": "openssh-clients",
+      "epoch": "0",
+      "version": "8.7p1",
+      "release": "34.el9",
+      "arch": "x86_64",
+      "provides": ["openssh-clients"],
+      "requires": ["openssh = 8.7p1-34.el9", "libcrypto.so.3()(64bit)"]
+    },
+    {
+      "name": "nginx",
+      "epoch": "1",
+      "version": "1.22.1",
+      "release": "2.el9",
+      "arch": "x86_64",
+      "provides": ["nginx"],
+      "requires": ["libssl.so.3()(64bit)", "libpcre2-8.so.0()(64bit)", "libz.so.1()(64bit)"]
+    },
+    {
+      "name": "postgresql-server",
+      "epoch": "0",
+      "version": "15.5",
+      "release": "1.el9_3",
+      "arch": "x86_64",
+      "provides": ["postgresql-server"],
+      "requires": ["libssl.so.3()(64bit)", "libc.so.6()(64bit)"]
+    }
+  ]
+}
