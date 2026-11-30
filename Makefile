@@ -1,4 +1,4 @@
-.PHONY: build test run docker-up clean
+.PHONY: build test run secdb-build secdb-sync docker-up clean
 
 build:
 	cargo build --release --workspace
@@ -13,6 +13,12 @@ run: build
 		--repos data/repos \
 		--scans data/uploads \
 		--seed-sample data/samples/rhel9-prod-web01.json
+
+secdb-build: build
+	./target/release/rhel-secdb build-all --rhel-versions 9 -o rhel9-secdb.sqlite.zst
+
+secdb-sync: build
+	./target/release/rhel-secdb sync --db rhel9-secdb.sqlite.zst --incremental
 
 docker-up:
 	docker compose up --build
