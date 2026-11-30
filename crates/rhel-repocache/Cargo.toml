@@ -1,0 +1,18 @@
+[package]
+name = "rhel-repocache"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true }
+flate2 = { workspace = true }
+quick-xml = { workspace = true }
+reqwest = { workspace = true }
+rhel-core = { path = "../rhel-core" }
+rhel-secdb-core = { path = "../rhel-secdb-core" }
+rusqlite = { workspace = true }
+zstd = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

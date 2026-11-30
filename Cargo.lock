@@ -1037,6 +1037,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhel-repocache"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "flate2",
+ "quick-xml",
+ "reqwest",
+ "rhel-core",
+ "rhel-secdb-core",
+ "rusqlite",
+ "tempfile",
+ "zstd",
+]
+
+[[package]]
 name = "rhel-rpmdb"
 version = "0.1.0"
 dependencies = [
@@ -1102,6 +1118,7 @@ dependencies = [
  "rhel-control",
  "rhel-core",
  "rhel-graph",
+ "rhel-repocache",
  "rhel-rpmdb",
  "rhel-secdb",
  "rhel-secdb-core",

@@ -18,6 +18,8 @@ use rhel_core::sha256::sha256_hex;
 use rhel_graph::{
     analyze_impact, analyze_removal_impact, build_dependency_graph, find_unused_leaf_packages,
 };
+use rhel_repocache::sync::RepoSourceSpec;
+use rhel_repocache::RepoCacheStore;
 use rhel_rpmdb::parse_rpmdb_sqlite_bytes;
 use rhel_secdb::Matcher;
 
@@ -30,6 +32,7 @@ struct AppState {
     secdb_sha256: RwLock<String>,
     repo_idx: RwLock<RepoIndex>,
     repo_dir: RwLock<String>,
+    repocache: RepoCacheStore,
     reload_token: String,
     auth: AuthStore,
     jobs: JobQueue,
@@ -101,6 +104,7 @@ fn main() {
     let mut addr = "0.0.0.0:8080".to_string();
     let mut secdb_path = "data/sec-db/rhel9-sec-db.json".to_string();
     let mut repo_dir = "data/repos".to_string();
+    let mut repocache_dir = "data/repocache".to_string();
     let mut scan_dir = "data/uploads".to_string();
     let mut audit_path = "data/audit/audit.jsonl".to_string();
     let mut seed_sample = String::new();
@@ -120,6 +124,10 @@ fn main() {
             }
             "--repos" | "-repos" if i + 1 < args.len() => {
                 repo_dir = args[i + 1].clone();
+                i += 2;
+            }
+            "--repocache" if i + 1 < args.len() => {
+                repocache_dir = args[i + 1].clone();
                 i += 2;
             }
             "--scans" | "-scans" if i + 1 < args.len() => {
@@ -174,6 +182,37 @@ fn main() {
         }
     };
 
+    let repocache = RepoCacheStore::open(&repocache_dir).unwrap_or_else(|e| {
+        eprintln!("[server] failed to open repocache {}: {}", repocache_dir, e);
+        std::process::exit(1);
+    });
+    // Auto-seed repocache.sqlite from local repo subdirectories on startup (incremental SHA-256 check)
+    if let Ok(entries) = fs::read_dir(&repo_dir) {
+        let mut specs = Vec::new();
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() && !name.starts_with('.') {
+                let prio = if name.eq_ignore_ascii_case("BaseOS") {
+                    10
+                } else if name.eq_ignore_ascii_case("AppStream") {
+                    20
+                } else {
+                    50
+                };
+                specs.push(RepoSourceSpec {
+                    repo_id: name,
+                    source_url: p.to_string_lossy().to_string(),
+                    priority: prio,
+                    enabled: true,
+                });
+            }
+        }
+        if !specs.is_empty() {
+            let _ = repocache.sync_sources(&specs, false);
+        }
+    }
+
     let _ = fs::create_dir_all(&scan_dir);
     let mut scans = BTreeMap::new();
     load_scans_from_dir(&scan_dir, &mut scans);
@@ -209,6 +248,7 @@ fn main() {
         secdb_sha256: RwLock::new(secdb_sha),
         repo_idx: RwLock::new(repo_idx),
         repo_dir: RwLock::new(repo_dir),
+        repocache,
         reload_token,
         auth: AuthStore::new(),
         jobs: JobQueue::new(),
@@ -494,6 +534,89 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let arch = v.get_str("arch");
             let res = state.repo_idx.read().unwrap().analyze_multi_repo_deps(&pkgs, &arch);
             send_json(&mut stream, 200, &res);
+        }
+        // --- SQLite-backed Local Repo Metadata Cache (`repocache.sqlite`) ---
+        ("GET", "/api/v1/repocache/sources") => match state.repocache.list_sources() {
+            Ok(res) => send_json(&mut stream, 200, &res),
+            Err(e) => send_json(&mut stream, 500, &obj(vec![("error", JsonValue::String(e))])),
+        },
+        ("POST", "/api/v1/repocache/sync") => {
+            if !state.reload_token.is_empty() && bearer_token != state.reload_token {
+                send_json(
+                    &mut stream,
+                    401,
+                    &obj(vec![("error", JsonValue::String("unauthorized reload token".to_string()))]),
+                );
+                return;
+            }
+            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
+            let force = v.get_bool("force");
+            let specs: Vec<RepoSourceSpec> = v
+                .get("sources")
+                .and_then(|a| a.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let repo_id = item.get_str("repo_id");
+                            let url = {
+                                let u = item.get_str("source_url");
+                                if u.is_empty() { item.get_str("url") } else { u }
+                            };
+                            if repo_id.is_empty() || url.is_empty() {
+                                return None;
+                            }
+                            let p = item.get_f64("priority") as i32;
+                            let priority = if p == 0 { 50 } else { p };
+                            let enabled = item.get("enabled").and_then(|b| b.as_bool()).unwrap_or(true);
+                            Some(RepoSourceSpec {
+                                repo_id,
+                                source_url: url,
+                                priority,
+                                enabled,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            match state.repocache.sync_sources(&specs, force) {
+                Ok(res) => {
+                    state.audit.record(
+                        "admin",
+                        "repocache.sync",
+                        "repocache.sqlite",
+                        "ok",
+                        &format!("sources={}, force={}", specs.len(), force),
+                    );
+                    send_json(&mut stream, 200, &res);
+                }
+                Err(e) => {
+                    state.audit.record("admin", "repocache.sync", "repocache.sqlite", "failed", &e);
+                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                }
+            }
+        }
+        ("GET", "/api/v1/repocache/packages") => {
+            let q = query.get("q").map(|s| s.as_str()).unwrap_or("");
+            let repo = query.get("repo").map(|s| s.as_str());
+            let arch = query.get("arch").map(|s| s.as_str());
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(100);
+            match state.repocache.search_packages(q, repo, arch, limit) {
+                Ok(res) => send_json(&mut stream, 200, &res),
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        ("POST", "/api/v1/repocache/plan") => {
+            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
+            let pkgs = v.get_string_vec("packages");
+            let arch = v.get_str("arch");
+            match state.repocache.plan(&pkgs, &arch) {
+                Ok(res) => send_json(&mut stream, 200, &res),
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
         }
         ("GET", "/api/v1/repos") => {
             let repo_idx = state.repo_idx.read().unwrap();
@@ -1211,6 +1334,7 @@ mod tests {
             secdb_sha256: RwLock::new(String::new()),
             repo_idx: RwLock::new(repo_idx),
             repo_dir: RwLock::new(repo_dir.to_string_lossy().to_string()),
+            repocache: RepoCacheStore::open(env::temp_dir().join("rhel-srv-rc1")).unwrap(),
             reload_token: String::new(),
             auth: AuthStore::new(),
             jobs: JobQueue::new(),
@@ -1345,6 +1469,7 @@ mod tests {
             secdb_sha256: RwLock::new(String::new()),
             repo_idx: RwLock::new(merged_idx),
             repo_dir: RwLock::new(String::new()),
+            repocache: RepoCacheStore::open(tmp.path().join("repocache")).unwrap(),
             reload_token: String::new(),
             auth: AuthStore::new(),
             jobs: JobQueue::new(),

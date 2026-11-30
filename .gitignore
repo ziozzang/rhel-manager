@@ -13,3 +13,4 @@ data/uploads/*.json
 
 __pycache__/
 *.pyc
+data/repocache/

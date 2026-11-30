@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 rhel-core = { path = "../rhel-core" }
 rhel-rpmdb = { path = "../rhel-rpmdb" }
+rhel-repocache = { path = "../rhel-repocache" }
 rhel-secdb = { path = "../rhel-secdb" }
 rhel-graph = { path = "../rhel-graph" }
 rhel-bundler = { path = "../rhel-bundler" }
