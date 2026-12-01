@@ -1,7 +1,5 @@
 use crypto::Document;
-use rhel_bundler::airgap::{
-    self, Clock, Error, Limits, Manifest, RpmTrust, Signer, Validity, Verifier,
-};
+use rhel_bundler::airgap::{self, Clock, Error, Limits, Manifest, RpmTrust, Signer, Validity};
 use rhel_cas::{Repository, StageEvidence, Store};
 use rhel_crypto as crypto;
 use std::{
@@ -16,10 +14,11 @@ use std::{
 
 struct Keys {
     key: crypto::SigningKey,
-    policy: crypto::TrustedPolicy,
+    policy: crypto::SignedPolicy,
+    verifier: rhel_trust_store::LocalPolicy,
 }
 impl Keys {
-    fn new() -> Self {
+    fn new(dir: &std::path::Path) -> Self {
         let root = crypto::SigningKey::from_bytes(&[1; 32]);
         let key = crypto::SigningKey::from_bytes(&[2; 32]);
         let signed = crypto::KeyPolicy {
@@ -33,48 +32,28 @@ impl Keys {
         }
         .sign(&root)
         .unwrap();
-        let policy = crypto::Root::from_public(crypto::key_id(&root))
-            .unwrap()
-            .restore(signed)
-            .unwrap();
-        Self { key, policy }
+        fs::write(
+            dir.join("root.pub"),
+            serde_json::to_value(crypto::key_id(&root))
+                .unwrap()
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        fs::write(dir.join("policy.json"), crypto::encode(&signed).unwrap()).unwrap();
+        Self {
+            key,
+            policy: signed,
+            verifier: rhel_trust_store::LocalPolicy::open(dir).unwrap(),
+        }
     }
 }
 impl Signer for Keys {
     fn sign(&self, m: &Manifest) -> airgap::Result<Vec<u8>> {
         let payload: crypto::BundleManifest =
             serde_json::from_slice(&serde_json::to_vec(m).unwrap()).unwrap();
-        let signed = payload
-            .sign(&self.key, self.policy.checkpoint().clone())
-            .unwrap();
+        let signed = payload.sign(&self.key, self.policy.clone()).unwrap();
         Ok(crypto::encode(&signed).unwrap())
-    }
-}
-impl Verifier for Keys {
-    fn authenticate(
-        &self,
-        wire: &[u8],
-        now: u64,
-        previous: rhel_cas::Checkpoint,
-    ) -> airgap::Result<Manifest> {
-        let fail = |e: crypto::Error| match e {
-            crypto::Error::Expired(_) => Error::Expired,
-            crypto::Error::Sequence => Error::Store(rhel_cas::Error::Sequence),
-            crypto::Error::TimeRollback => Error::Store(rhel_cas::Error::TimeRollback),
-            other => Error::Signature(other.to_string()),
-        };
-        let signed = crypto::decode_bundle(wire).map_err(fail)?;
-        let verified = signed
-            .verify_bundle(
-                &self.policy,
-                now,
-                &crypto::BundleHistory::from_checkpoint(
-                    previous.sequence_number,
-                    previous.created_at,
-                ),
-            )
-            .map_err(fail)?;
-        Ok(serde_json::from_value(serde_json::to_value(verified.manifest()).unwrap()).unwrap())
     }
 }
 struct Time(Cell<u64>);
@@ -146,11 +125,12 @@ impl Fixture {
         );
         let rpm = RpmTrust::new(&db).unwrap();
         let store = Store::open(&tmp.path().join("cas")).unwrap();
+        let keys = Keys::new(tmp.path());
         Self {
             tmp,
             repo,
             store,
-            keys: Keys::new(),
+            keys,
             rpm,
             clock: Time(Cell::new(CREATED + 10)),
         }
@@ -172,7 +152,7 @@ impl Fixture {
         airgap::import(
             bytes,
             &self.store,
-            &self.keys,
+            &self.keys.verifier,
             &self.rpm,
             &self.clock,
             Limits::default(),
@@ -367,7 +347,14 @@ fn rejects_replay_expiration_and_past_creation_after_restart() {
     let reopened = Store::open(&t.tmp.path().join("cas")).unwrap();
     for old in [bytes.as_slice(), t.bundle(3).as_slice()] {
         assert!(matches!(
-            airgap::import(old, &reopened, &t.keys, &t.rpm, &t.clock, Limits::default()),
+            airgap::import(
+                old,
+                &reopened,
+                &t.keys.verifier,
+                &t.rpm,
+                &t.clock,
+                Limits::default()
+            ),
             Err(Error::Store(rhel_cas::Error::Sequence))
         ));
     }
@@ -388,6 +375,8 @@ fn rejects_replay_expiration_and_past_creation_after_restart() {
         t.import(&back),
         Err(Error::Store(rhel_cas::Error::TimeRollback))
     ));
+    t.clock.0.set(CREATED - 1);
+    assert!(matches!(t.import(&t.bundle(5)), Err(Error::Future)));
     t.clock.0.set(CREATED + 100);
     assert!(matches!(t.import(&t.bundle(5)), Err(Error::Expired)));
     assert_eq!(reopened.checkpoint().unwrap().sequence_number, 4);
@@ -410,7 +399,7 @@ fn unsigned_and_foreign_rpms_are_quarantined() {
         airgap::import(
             t.bundle(1).as_slice(),
             &t.store,
-            &t.keys,
+            &t.keys.verifier,
             &unknown,
             &t.clock,
             Limits::default()
@@ -461,7 +450,7 @@ fn rechecks_expiry_before_publication_and_can_retry_interrupted_media() {
     let result = airgap::import(
         bundle.as_slice(),
         &t.store,
-        &t.keys,
+        &t.keys.verifier,
         &t.rpm,
         &Advancing(Cell::new(false)),
         Limits::default(),

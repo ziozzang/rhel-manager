@@ -216,6 +216,8 @@ pub fn revisions(
             r.raw.len() <= 32 << 20 && r.advisory.len() <= 512,
             "oversized source record"
         );
+        // Persist the document's own withdrawal even when it names no CVEs.
+        // An omitted alias below retires only its projection, never this document.
         tx.execute("INSERT OR IGNORE INTO source_document_raw(source,advisory,modified_us,raw_hash,raw,withdrawn) VALUES (?,?,?,?,?,?)",
             params![source.as_str(),r.advisory.trim(),r.modified_us,raw_hash,r.raw.as_bytes(),r.withdrawn])?;
         tx.execute(

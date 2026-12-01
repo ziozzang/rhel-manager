@@ -115,7 +115,13 @@ impl Verifier for rhel_trust_store::LocalPolicy {
             previous.sequence_number,
             previous.created_at,
         );
-        let fail = |e: rhel_crypto::Error| Error::Signature(e.to_string());
+        let fail = |e: rhel_crypto::Error| match e {
+            rhel_crypto::Error::Expired(_) => Error::Expired,
+            rhel_crypto::Error::Future(_) => Error::Future,
+            rhel_crypto::Error::Sequence => Error::Store(rhel_cas::Error::Sequence),
+            rhel_crypto::Error::TimeRollback => Error::Store(rhel_cas::Error::TimeRollback),
+            other => Error::Signature(other.to_string()),
+        };
         let signed = rhel_crypto::decode_bundle(envelope).map_err(fail)?;
         let verified = signed.verify_bundle(&trust, now, &history).map_err(fail)?;
         serde_json::to_value(verified.manifest())

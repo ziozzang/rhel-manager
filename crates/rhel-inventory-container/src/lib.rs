@@ -43,6 +43,42 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
     }
     bounded(f, LIMIT)
 }
+fn trusted_owner(m: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    m.uid() == 0 || m.uid() == rustix::process::geteuid().as_raw()
+}
+
+// Only the standard EL directory links are accepted. Verify their literal
+// targets and both sets of ancestors. The final file still requires NOFOLLOW.
+fn trusted_directories(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    for parent in dir.ancestors() {
+        let m = fs::symlink_metadata(parent)?;
+        if m.is_dir() && trusted_owner(&m) && (m.mode() & 0o022 == 0 || m.mode() & 0o1000 != 0) {
+            continue;
+        }
+        if m.is_symlink() && m.uid() == 0 {
+            let alias = match parent.to_str() {
+                Some("/var/run") => Some(("../run", "/run")),
+                Some("/bin") => Some(("usr/bin", "/usr/bin")),
+                _ => None,
+            };
+            if let Some((relative, absolute)) = alias {
+                let target = fs::read_link(parent)?;
+                if target == Path::new(relative) || target == Path::new(absolute) {
+                    trusted_directories(Path::new(absolute))?;
+                    continue;
+                }
+            }
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "untrusted credential directory",
+        ));
+    }
+    Ok(())
+}
+
 /// Accept only paths controlled by the collector or root. A sticky directory
 /// such as /tmp cannot be used to replace another owner's existing child.
 fn trusted_path(path: &Path) -> Result<fs::File> {
@@ -54,17 +90,7 @@ fn trusted_path(path: &Path) -> Result<fs::File> {
     {
         return Err(invalid("parent traversal in protected path"));
     }
-    let trusted_owner =
-        |m: &fs::Metadata| m.uid() == 0 || m.uid() == rustix::process::geteuid().as_raw();
-    for parent in path.ancestors().skip(1) {
-        let m = fs::symlink_metadata(parent)?;
-        if !m.is_dir() || !trusted_owner(&m) || (m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "untrusted credential directory",
-            ));
-        }
-    }
+    trusted_directories(path.parent().ok_or_else(|| invalid("missing file name"))?)?;
     let f = fs::File::from(rustix::fs::open(
         &path,
         rustix::fs::OFlags::RDONLY
@@ -199,6 +225,24 @@ mod corruption_tests {
 #[cfg(test)]
 mod file_trust_tests {
     use super::*;
+    #[test]
+    fn standard_el_directory_aliases_accept_trusted_files_only() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+        trusted_path(Path::new("/bin/cat"))?;
+        trusted_directories(Path::new("/var/run"))?;
+        let dir = tempfile::tempdir()?;
+        symlink("/usr/bin", dir.path().join("alias"))?;
+        assert_eq!(
+            trusted_path(&dir.path().join("alias/cat"))
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+        symlink("/usr/bin/cat", dir.path().join("file"))?;
+        assert!(trusted_path(&dir.path().join("file")).is_err());
+        Ok(())
+    }
+
     #[test]
     fn world_writable_config_or_executable_is_refused() -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;

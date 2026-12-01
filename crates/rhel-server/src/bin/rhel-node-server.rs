@@ -7,8 +7,9 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde::Deserialize;
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
+    collections::BTreeMap,
     fs,
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
@@ -37,6 +38,33 @@ fn now() -> Result<i64> {
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
     )?)
 }
+struct PeerSlot<'a> {
+    counts: &'a Mutex<BTreeMap<IpAddr, usize>>,
+    ip: IpAddr,
+}
+impl<'a> PeerSlot<'a> {
+    fn acquire(counts: &'a Mutex<BTreeMap<IpAddr, usize>>, ip: IpAddr) -> Option<Self> {
+        let mut peers = counts.lock().unwrap();
+        let count = peers.entry(ip).or_default();
+        if *count >= 3 {
+            return None;
+        }
+        *count += 1;
+        Some(Self { counts, ip })
+    }
+}
+impl Drop for PeerSlot<'_> {
+    fn drop(&mut self) {
+        let mut peers = self.counts.lock().unwrap();
+        if let Some(count) = peers.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                peers.remove(&self.ip);
+            }
+        }
+    }
+}
+
 struct Service {
     nodes: Server,
     registry: Arc<Registry>,
@@ -376,7 +404,7 @@ fn main() -> Result<()> {
     // Fixed independent pools bound open connections and isolate registration from the work endpoint.
     thread::scope(|scope| {
         for (listener, bootstrap) in &sockets {
-            let active = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+            let active = Arc::new(Mutex::new(BTreeMap::new()));
             for _ in 0..8 {
                 let service = service.clone();
                 let listeners = &listeners;
@@ -386,14 +414,9 @@ fn main() -> Result<()> {
                     for sock in listener.incoming().flatten() {
                         let Ok(peer) = sock.peer_addr() else { continue };
                         let ip = peer.ip();
-                        {
-                            let mut peers = active.lock().unwrap();
-                            let count = peers.entry(ip).or_insert(0usize);
-                            if *count >= 3 {
-                                continue;
-                            }
-                            *count += 1;
-                        }
+                        let Some(_slot) = PeerSlot::acquire(&active, ip) else {
+                            continue;
+                        };
                         let result = (|| -> Result<()> {
                             let tls = {
                                 let at = now()?;
@@ -414,13 +437,6 @@ fn main() -> Result<()> {
                         if result.is_err() {
                             eprintln!("node TLS session from {ip} failed");
                         }
-                        let mut peers = active.lock().unwrap();
-                        if let Some(count) = peers.get_mut(&ip) {
-                            *count -= 1;
-                            if *count == 0 {
-                                peers.remove(&ip);
-                            }
-                        }
                     }
                 });
             }
@@ -432,6 +448,77 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn peer_slot_is_released_when_session_unwinds() {
+        let counts = Mutex::new(BTreeMap::new());
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let one = PeerSlot::acquire(&counts, ip).unwrap();
+        let two = PeerSlot::acquire(&counts, ip).unwrap();
+        let three = PeerSlot::acquire(&counts, ip).unwrap();
+        assert!(PeerSlot::acquire(&counts, ip).is_none());
+        let result = std::panic::catch_unwind(move || {
+            let _slot = three;
+            panic!("session failed");
+        });
+        assert!(result.is_err());
+        let three = PeerSlot::acquire(&counts, ip).unwrap();
+        drop((one, two, three));
+        assert!(counts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn delegated_signer_delivers_a_target_bound_plan_to_local_verifier() -> Result<()> {
+        use rhel_agent_exec::{LocalPlanVerifier, PlanVerifier};
+        use rhel_control::control::{PatchPlan, Signer};
+        use rhel_crypto::{key_id, KeyPolicy, Role, SigningKey, Validity};
+        let dir = tempfile::tempdir()?;
+        let root = SigningKey::from_bytes(&[1; 32]);
+        let key = SigningKey::from_bytes(&[2; 32]);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let validity = Validity {
+            created_at: now - 1,
+            expires_at: now + 600,
+        };
+        let policy = KeyPolicy {
+            generation: 1,
+            validity,
+            active: [(key_id(&key), Role::Plan)].into(),
+            revoked: Default::default(),
+        }
+        .sign(&root)?;
+        fs::write(
+            dir.path().join("root.pub"),
+            serde_json::from_value::<String>(serde_json::to_value(key_id(&root))?)?,
+        )?;
+        fs::write(
+            dir.path().join("policy.json"),
+            rhel_crypto::encode(&policy)?,
+        )?;
+        let vector: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../rhel-control/tests/fixtures/signed-plan-v1.json"
+        ))?;
+        let mut plan: PatchPlan = serde_json::from_value(vector["payload"].clone())?;
+        plan.validity.created_at = validity.created_at;
+        plan.validity.expires_at = validity.expires_at;
+        let envelope = DelegatedSigner { key, policy }.sign(&plan)?;
+        let mut verifier = LocalPlanVerifier {
+            policy: LocalPolicy::open(dir.path())?,
+            host: plan.action.host_id.clone(),
+            snapshot: plan.snapshot_id.clone(),
+        };
+        let verified = verifier.verify(&envelope).map_err(anyhow::Error::msg)?;
+        assert_eq!(verified.plan_id, plan.plan_id);
+        assert_eq!(verified.snapshot_id, plan.snapshot_id);
+        assert_eq!(verified.expires_at, plan.validity.expires_at);
+        assert_eq!(
+            serde_json::to_value(verified.action)?,
+            serde_json::to_value(&plan.action)?
+        );
+        verifier.host.push_str("-other");
+        assert!(verifier.verify(&envelope).is_err());
+        Ok(())
+    }
+
     #[test]
     fn readable_peer_does_not_extend_session_past_deadline() -> std::io::Result<()> {
         use std::io::{Read, Write};

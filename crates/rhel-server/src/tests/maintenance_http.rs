@@ -30,6 +30,15 @@ pub(super) fn response(
 }
 
 fn exchange(state: &Arc<AppState>, wire: &[u8]) -> (u16, String) {
+    let response = exchange_wire(state, wire);
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    (
+        head.split_whitespace().nth(1).unwrap().parse().unwrap(),
+        body.to_owned(),
+    )
+}
+
+fn exchange_wire(state: &Arc<AppState>, wire: &[u8]) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let state = Arc::clone(state);
@@ -40,11 +49,7 @@ fn exchange(state: &Arc<AppState>, wire: &[u8]) -> (u16, String) {
     let mut response = String::new();
     client.read_to_string(&mut response).unwrap();
     worker.join().unwrap();
-    let (head, body) = response.split_once("\r\n\r\n").unwrap();
-    (
-        head.split_whitespace().nth(1).unwrap().parse().unwrap(),
-        body.to_owned(),
-    )
+    response
 }
 
 fn configured(dir: &Path) -> AppState {
@@ -986,4 +991,28 @@ fn console_serves_only_external_scripts_and_uses_inert_action_arguments() {
     }
     assert!(js.contains("escapeHtml(job.result_log"));
     assert!(js.contains("escapeHtml(e.detail"));
+}
+
+#[test]
+fn console_response_restricts_script_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(configured(tmp.path()));
+    for path in ["/", "/console.js"] {
+        let response = exchange_wire(
+            &state,
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+        );
+        let (headers, _) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "));
+        let policy = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Security-Policy: "))
+            .unwrap();
+        let directives: Vec<_> = policy.split(';').map(str::trim).collect();
+        assert!(directives.contains(&"script-src 'self'"));
+        assert!(directives.contains(&"default-src 'none'"));
+        assert!(headers
+            .lines()
+            .any(|line| line == "X-Content-Type-Options: nosniff"));
+    }
 }

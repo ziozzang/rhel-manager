@@ -125,6 +125,8 @@ def main():
     emit(value=catalog)
     del catalog
     jobs = json.loads(sys.stdin.readline())
+    # Policy selects from the visible catalog. Use its final IDs for dependency
+    # providers as well as roots before building the solver indexes.
     pool.set_considered_list(jobs["allowed"])
     pool.addfileprovides()
     pool.createwhatprovides()

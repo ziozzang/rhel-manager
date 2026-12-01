@@ -7,6 +7,7 @@ publish = false
 license.workspace = true
 
 [dev-dependencies]
+rhel-trust-store = { path = "../../../rhel-trust-store" }
 rhel-crypto = { path = "../../../rhel-crypto" }
 rhel-bundler = { path = "../.." }
 rhel-cas = { path = "../../../rhel-cas" }

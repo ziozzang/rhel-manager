@@ -2061,6 +2061,7 @@ dependencies = [
  "rhel-bundler",
  "rhel-cas",
  "rhel-crypto",
+ "rhel-trust-store",
  "serde_json",
  "tar",
  "tempfile",

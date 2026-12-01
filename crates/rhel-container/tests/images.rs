@@ -551,14 +551,26 @@ fn overlay2_image_chain_matches_config_order_and_validates_cache_ids() {
 
 #[test]
 fn image_inventory_reads_release_from_visible_top_layer() {
-    let old = tar(&[("usr/lib/os-release", b"ID=old", F), (DB, b"rpm", F)]);
-    let new = tar(&[("usr/lib/os-release", b"ID=rhel\nVERSION_ID=9", F)]);
+    let old = tar(&[
+        ("etc/os-release", b"ID=stale", F),
+        ("usr/lib/os-release", b"ID=old", F),
+        (DB, b"rpm", F),
+    ]);
+    let new = tar(&[
+        (
+            "etc/os-release",
+            b"../usr/lib/os-release",
+            EntryType::Symlink,
+        ),
+        ("usr/lib/os-release", b"ID=rhel\nVERSION_ID=9", F),
+    ]);
     let (_, _, mut files) = rhel_container::scan_image_inventory(
         &mut Cursor::new(save(vec![old, new], None, false)),
         ArchiveFormat::Auto,
         Limits::default(),
     )
     .unwrap();
+    assert!(!files.contains_key(Path::new("etc/os-release")));
     let mut release = String::new();
     files
         .remove(Path::new("usr/lib/os-release"))

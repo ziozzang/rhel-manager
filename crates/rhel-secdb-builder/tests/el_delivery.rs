@@ -196,10 +196,11 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
     let inventory_digest = String::from_utf8(published.stdout)?.trim().to_owned();
     ensure!(control.read_inventory(admin, host, &inventory_digest)? == snapshot.stdout);
     let cpe = "cpe:/o:example:el:fixture";
-    let issue = "CVE-2099-10001";
+    let issue = "CVE-2099-10002";
+    let removed = "CVE-2099-10001";
     let header = json!({"schema_version":1,"schema":"rhel-manager/source-revisions/v1","publisher":"CSAF","collected_us":ms*1000,"count":1});
     let product = json!({"package":"rhm-exec-probe","cpe":cpe,"module_stream":"","arch":"noarch","status":"fixed","fixed_nevra":"rhm-exec-probe-0:2-1.noarch","action":"vendor_fix","erratum":"fixture"});
-    let row = json!({"source":"CSAF","publisher":"CSAF","advisory":"fixture","modified_us":ms*1000-2,"withdrawn":false,"raw":"synthetic signed test advisory","facts":[{"vulnerabilities":[issue,"CVE-2099-10002"],"products":[product],"ranges":[],"metrics":[]}]});
+    let row = json!({"source":"CSAF","publisher":"CSAF","advisory":"fixture","modified_us":ms*1000-2,"withdrawn":false,"raw":"synthetic signed test advisory","facts":[{"vulnerabilities":[issue,removed],"products":[product],"ranges":[],"metrics":[]}]});
     let raw = format!("{header}\n{row}\n");
     let path = dir.path().join("source.jsonl");
     fs::write(&path, &raw)?;
@@ -221,7 +222,7 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
     };
     ensure!(ingest(&mut db, &signed)? == 1);
     ensure!(ingest(&mut db, &signed).is_err());
-    for id in [issue, "CVE-2099-10002"] {
+    for id in [issue, removed] {
         db.execute("INSERT INTO cves(cve_id) VALUES (?)", [id])?;
         db.execute("INSERT INTO vuln_status(cve_id,cpe,pkg_name,status,fixed_nevra) VALUES (?,?,'rhm-exec-probe','fixed','rhm-exec-probe-0:2-1.noarch')",[id,cpe])?;
     }
@@ -229,7 +230,7 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
     let finding = get(issue)?;
     ensure!(
         finding.verdict.to_string() == "VULNERABLE"
-            && get("CVE-2099-10002")?.verdict.to_string() == "VULNERABLE"
+            && get(removed)?.verdict.to_string() == "VULNERABLE"
     );
     ensure!(finding.compared_fix.as_deref() == Some("rhm-exec-probe-0:2-1.noarch"));
     let changes = transitions(ctl::ChangeKind::Upgrade, ctl::ChangeKind::Upgraded);
@@ -361,12 +362,18 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
     ensure!(ingest(&mut db, &signed).is_err());
     ensure!(ingest(&mut db, &sign_data(&next, 2)?)? == 1);
     ensure!(
-        vendor::assess(&db, &installed, "CVE-2099-10002", cpe, "")?
+        vendor::assess(&db, &installed, removed, cpe, "")?
             .verdict
             .to_string()
             == "UNKNOWN"
     );
-    let retired = rhel_secdb_core::evidence::current(&db, "CVE-2099-10002")?;
+    ensure!(
+        vendor::assess(&db, &installed, issue, cpe, "")?
+            .verdict
+            .to_string()
+            == "VULNERABLE"
+    );
+    let retired = rhel_secdb_core::evidence::current(&db, removed)?;
     ensure!(retired.iter().any(|r| r.withdrawn && !r.conflicting));
     let mut withdrawn = replacement;
     withdrawn["modified_us"] = json!(ms * 1000);
@@ -385,7 +392,7 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
     ensure!(rhel_secdb_core::evidence::current(&db, issue)?
         .iter()
         .any(|citation| citation.withdrawn));
-    for id in [issue, "CVE-2099-10002"] {
+    for id in [issue, removed] {
         let rows = rhel_secdb_core::query::check_package_cve(
             &db,
             "rhm-exec-probe-1-1.noarch",
@@ -482,5 +489,97 @@ fn authenticated_batch_keeps_valid_evidence_and_persists_policy_generation() -> 
     drop(trust);
     fs::write(dir.join("policy.json"), crypto::encode(&original)?)?;
     ensure!(LocalPolicy::open(dir)?.current(now).is_err());
+    Ok(())
+}
+
+#[test]
+fn csaf_document_and_alias_withdrawals_are_independent_of_order() -> Result<()> {
+    use rhel_secdb_core::evidence;
+    let dir = tempfile::tempdir()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let validity = crypto::Validity {
+        created_at: now - 1,
+        expires_at: now + 600,
+    };
+    let root = fresh()?;
+    let key = fresh()?;
+    let policy = crypto::KeyPolicy {
+        generation: 1,
+        validity,
+        active: [(crypto::key_id(&key), crypto::Role::Bundle)].into(),
+        revoked: Default::default(),
+    }
+    .sign(&root)?;
+    fs::write(
+        dir.path().join("root.pub"),
+        serde_json::from_value::<String>(serde_json::to_value(crypto::key_id(&root))?)?,
+    )?;
+    fs::write(dir.path().join("policy.json"), crypto::encode(&policy)?)?;
+    let trust = LocalPolicy::open(dir.path())?;
+    let removed = "CVE-2023-1111";
+    let kept = "CVE-2024-2222";
+    let cpe = "cpe:/o:example:el:fixture";
+    let product = json!({"package":"probe","cpe":cpe,"module_stream":"","arch":"noarch","status":"fixed","fixed_nevra":"probe-0:2-1.noarch","action":"vendor_fix","erratum":"fixture"});
+    let notice = |advisory: &str, time: u64, ids: &[&str]| {
+        let facts = if ids.is_empty() {
+            vec![]
+        } else {
+            vec![json!({"vulnerabilities":ids,"products":[product],"ranges":[],"metrics":[]})]
+        };
+        json!({"source":"CSAF","publisher":"CSAF","advisory":advisory,"modified_us":time,"withdrawn":ids.is_empty(),"raw":format!("{advisory} revision {time}"),"facts":facts})
+    };
+    let old = notice("partial", 1, &[removed, kept]);
+    let new = notice("partial", 2, &[kept]);
+    for rows in [[&old, &new], [&new, &old]] {
+        let late = "CVE-2023-3333";
+        let rows = [
+            rows[0],
+            rows[1],
+            &notice("retired", 2, &[]),
+            &notice("retired", 1, &[late]),
+        ];
+        let header = json!({"schema_version":1,"schema":"rhel-manager/source-revisions/v1","publisher":"CSAF","collected_us":now*1_000_000,"count":rows.len()});
+        let mut raw = format!("{header}\n");
+        for row in rows {
+            raw.push_str(&format!("{row}\n"));
+        }
+        let feed = dir.path().join("feed");
+        fs::write(&feed, &raw)?;
+        let signed = crypto::BundleManifest {
+            snapshot_id: "source-revisions-CSAF".into(),
+            sequence_number: 1,
+            validity,
+            blobs: [(crypto::sha256(raw.as_bytes()), raw.len() as u64)].into(),
+        }
+        .sign(&key, policy.clone())?;
+        let mut db = db::open_in_memory()?;
+        assert_eq!(
+            rhel_secdb_builder::import::revisions(
+                &mut db,
+                &feed,
+                &crypto::encode(&signed)?,
+                &trust
+            )?,
+            4
+        );
+        for (id, withdrawn, verdict) in [
+            (kept, false, "VULNERABLE"),
+            (removed, true, "UNKNOWN"),
+            (late, true, "UNKNOWN"),
+        ] {
+            let current = evidence::current(&db, id)?;
+            assert!(
+                matches!(current.as_slice(), [c] if c.modified_us == 2 && !c.conflicting && c.withdrawn == withdrawn),
+                "{id}: {current:?}"
+            );
+            assert_eq!(
+                vendor::assess(&db, "probe-1-1.noarch", id, cpe, "")?
+                    .verdict
+                    .to_string(),
+                verdict,
+                "{id}"
+            );
+        }
+    }
     Ok(())
 }

@@ -207,17 +207,41 @@ fn modular_repository_needs_target_visibility_even_when_a_root_matches() {
         .unwrap_err()
         .to_string()
         .contains("DNF visibility"));
-    let mask = [(
-        "test".into(),
-        RepositoryMetadata {
-            visible_checksums: Some(Default::default()),
-            ..Default::default()
-        },
-    )]
-    .into();
-    assert!(!resolve_with_metadata(&policy, &repos, &mask)
-        .unwrap()
-        .is_complete());
+    // Include the root and its selected closure, then hide its sole file provider.
+    let baseline = plan(&rule("include", "app", "app", "kind='all'"), false);
+    assert!(baseline.is_complete());
+    let visible: BTreeSet<_> = baseline
+        .selected
+        .values()
+        .map(|s| s.package.checksum.clone())
+        .collect();
+    let file_owner = baseline
+        .selected
+        .values()
+        .find(|s| s.package.name == "file-owner")
+        .unwrap();
+    let solve = |visible_checksums| {
+        let metadata = [(
+            "test".into(),
+            RepositoryMetadata {
+                visible_checksums: Some(visible_checksums),
+                ..Default::default()
+            },
+        )]
+        .into();
+        resolve_with_metadata(&policy, &repos, &metadata).unwrap()
+    };
+    assert!(solve(visible.clone()).is_complete());
+    let mut restricted = visible;
+    assert!(restricted.remove(&file_owner.package.checksum));
+    let blocked = solve(restricted);
+    assert_eq!(names(&blocked), BTreeSet::from(["app"]));
+    assert!(blocked.unmatched_rules.is_empty());
+    assert!(
+        matches!(blocked.transactions.as_slice(), [Transaction::Unresolved { problems, .. }] if problems.iter().any(|p| p.contains("/usr/bin/tool")))
+    );
+    assert!(!blocked.is_complete());
+    assert_eq!(solve(BTreeSet::new()).unmatched_rules, ["app"]);
 }
 
 #[test]
