@@ -1,0 +1,3 @@
+72 35 253:0 / /srv/a\040b rw,relatime shared:7 - xfs /dev/dm-0 rw,attr2
+73 35 0:3 / /mnt/database ro - cifs //example.invalid/private rw,password=SECRET
+bad mount row

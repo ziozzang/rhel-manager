@@ -1,0 +1,2 @@
+<?xml version="1.0"?>
+<zone><service name="ssh"/><port protocol="tcp" port="443"/><rule><source address="127.0.0.1"/><accept/></rule></zone>
