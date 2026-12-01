@@ -111,6 +111,7 @@ fn rejects_invalid_dependency_graphs() -> Result<(), Box<dyn Error>> {
     let text = std::str::from_utf8(JSON)?;
     for bad in [
         text.replace("[1]", "[8]"),
+        text.replace(r#""app""#, r#""""#),
         text.replace("[1]", "[0]"),
         text.replace("\"tool\"", "\"tool\",\"root\":true"),
     ] {
@@ -169,5 +170,125 @@ fn skips_unrelated_executable_sections() -> Result<(), Box<dyn Error>> {
     };
     assert!(rust_metadata(&mut meter)?.is_some());
     assert!(meter.read < 4096, "inspection read {} bytes", meter.read);
+    Ok(())
+}
+
+type File64 = object::elf::FileHeader64<object::LittleEndian>;
+type Section64 = object::elf::SectionHeader64<object::LittleEndian>;
+
+// Edit actual ELF fields so malformed fixtures still exercise the section parser.
+fn file_header(bytes: &mut [u8]) -> Result<&mut File64, Box<dyn Error>> {
+    Ok(object::pod::from_bytes_mut(bytes)
+        .map_err(|_| "bad fixture header")?
+        .0)
+}
+
+fn section_header(bytes: &mut [u8], index: usize) -> Result<&mut Section64, Box<dyn Error>> {
+    let file = file_header(bytes)?;
+    let offset = usize::try_from(file.e_shoff.get(object::LittleEndian))?
+        + index * usize::from(file.e_shentsize.get(object::LittleEndian));
+    Ok(
+        object::pod::from_bytes_mut(bytes.get_mut(offset..).ok_or("bad fixture offset")?)
+            .map_err(|_| "short fixture section")?
+            .0,
+    )
+}
+
+#[test]
+fn sectionless_elf_and_inconsistent_counts() -> Result<(), Box<dyn Error>> {
+    // ART-06, Q-02: missing metadata is distinct from a damaged or oversized table.
+    use object::LittleEndian as LE;
+    let mut bytes = with_payload(&compress_to_vec_zlib(JSON, 1))?;
+    file_header(&mut bytes)?.e_shstrndx.set(LE, 0);
+    assert!(rust_metadata(Cursor::new(&bytes))?.is_none());
+    file_header(&mut bytes)?.e_shnum.set(LE, 0); // Extended count is in section zero.
+    assert!(matches!(
+        rust_metadata(Cursor::new(&bytes)),
+        Err(ArtifactError::Elf { .. })
+    ));
+    section_header(&mut bytes, 0)?.sh_size.set(LE, 65537);
+    assert!(matches!(
+        rust_metadata(Cursor::new(&bytes)),
+        Err(ArtifactError::Limit { .. })
+    ));
+    file_header(&mut bytes)?.e_shoff.set(LE, 0);
+    assert!(rust_metadata(Cursor::new(&bytes))?.is_none());
+    file_header(&mut bytes)?.e_shnum.set(LE, 1);
+    assert!(matches!(
+        rust_metadata(Cursor::new(&bytes)),
+        Err(ArtifactError::Elf { offset: 0, .. })
+    ));
+    assert!(rust_metadata(Cursor::new(b"not an ELF")).is_err());
+    Ok(())
+}
+
+#[test]
+fn rejects_bad_name_tables_and_out_of_range_payloads() -> Result<(), Box<dyn Error>> {
+    // ART-06, Q-02: bound sizes before allocating or reading their declared range.
+    use object::LittleEndian as LE;
+    let bytes = with_payload(&compress_to_vec_zlib(JSON, 1))?;
+    let mut copy = bytes.clone();
+    let names = usize::from(file_header(&mut copy)?.e_shstrndx.get(LE));
+    let original_count = file_header(&mut copy)?.e_shnum.get(LE);
+    file_header(&mut copy)?.e_shnum.set(LE, 0);
+    file_header(&mut copy)?
+        .e_shstrndx
+        .set(LE, object::elf::SHN_XINDEX);
+    section_header(&mut copy, 0)?
+        .sh_size
+        .set(LE, u64::from(original_count));
+    section_header(&mut copy, 0)?
+        .sh_link
+        .set(LE, u32::try_from(names)?);
+    assert!(rust_metadata(Cursor::new(&copy))?.is_some());
+    section_header(&mut copy, 0)?.sh_link.set(LE, 0);
+    assert!(rust_metadata(Cursor::new(&copy)).is_err());
+    file_header(&mut copy)?.e_shentsize.set(LE, 1);
+    assert!(rust_metadata(Cursor::new(&copy)).is_err());
+    let mut copy = bytes.clone();
+    let names_offset = section_header(&mut copy, names)?.sh_offset.get(LE);
+    section_header(&mut copy, names)?.sh_size.set(LE, u64::MAX);
+    assert!(
+        matches!(rust_metadata(Cursor::new(copy)), Err(ArtifactError::Limit{offset,..}) if offset == names_offset)
+    );
+    let mut copy = bytes.clone();
+    section_header(&mut copy, names)?
+        .sh_offset
+        .set(LE, u64::MAX);
+    assert!(matches!(
+        rust_metadata(Cursor::new(copy)),
+        Err(ArtifactError::Elf {
+            offset: u64::MAX,
+            ..
+        })
+    ));
+    let mut copy = bytes.clone();
+    *copy
+        .get_mut(usize::try_from(names_offset)?)
+        .ok_or("missing string table")? = b'X';
+    assert!(
+        matches!(rust_metadata(Cursor::new(copy)), Err(ArtifactError::Elf{offset,..}) if offset == names_offset)
+    );
+    let mut copy = bytes.clone();
+    file_header(&mut copy)?.e_shstrndx.set(LE, 32000);
+    assert!(rust_metadata(Cursor::new(copy)).is_err());
+    let mut copy = bytes.clone();
+    section_header(&mut copy, 1)?.sh_name.set(LE, u32::MAX);
+    assert!(rust_metadata(Cursor::new(copy)).is_err());
+    let mut copy = bytes.clone();
+    section_header(&mut copy, 1)?.sh_size.set(LE, u64::MAX);
+    assert!(matches!(
+        rust_metadata(Cursor::new(copy)),
+        Err(ArtifactError::Limit { .. })
+    ));
+    let mut copy = bytes;
+    section_header(&mut copy, 1)?.sh_offset.set(LE, u64::MAX);
+    assert!(matches!(
+        rust_metadata(Cursor::new(copy)),
+        Err(ArtifactError::Elf {
+            offset: u64::MAX,
+            ..
+        })
+    ));
     Ok(())
 }
