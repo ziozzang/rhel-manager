@@ -1,0 +1,20 @@
+architecture = "x86_64"
+weak_dependencies = false
+
+[[include]]
+id = "cuda-12.9"
+repo = "cuda"
+name = "cuda"
+select = { kind = "prefix", series = "12.9" }
+
+[[include]]
+id = "cuda-13.2"
+repo = "cuda"
+name = "cuda"
+select = { kind = "prefix", series = "13.2" }
+
+[[include]]
+id = "latest-cuda-13"
+repo = "cuda"
+name = "cuda"
+select = { kind = "latest-in-series", series = "13" }
