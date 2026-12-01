@@ -43,6 +43,8 @@ pub enum Status {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExecutionReport {
     pub plan_id: Option<String>,
+    #[serde(default)]
+    pub envelope_sha256: Option<String>,
     pub host_id: String,
     pub snapshot_id: String,
     pub status: Status,
@@ -183,6 +185,7 @@ impl<V: PlanVerifier> Executor<V> {
     pub fn execute(&self, delivery: Delivery, envelope: &[u8]) -> ExecutionReport {
         let mut r = ExecutionReport {
             plan_id: None,
+            envelope_sha256: None,
             host_id: self.host_id.clone(),
             snapshot_id: self.snapshot_id.clone(),
             status: Status::Rejected,
@@ -221,6 +224,7 @@ impl<V: PlanVerifier> Executor<V> {
     ) -> io::Result<()> {
         let p = self.authenticate(delivery, e).map_err(io::Error::other)?;
         r.plan_id = Some(p.plan_id.clone());
+        r.envelope_sha256 = Some(rhel_core::sha256::sha256_hex(e));
         if !system::is_effective_root() {
             return Err(invalid("insufficient_privilege"));
         }

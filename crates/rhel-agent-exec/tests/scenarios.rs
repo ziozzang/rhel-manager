@@ -238,6 +238,29 @@ fn real_dnf() {
     oracle("2");
     assert_eq!(r.after, vec![pkg("2")]);
     assert_eq!(run(&e, &upgrade("up")).reason, "replayed_plan");
+    let desired = e.verifier.sign(&upgrade("up"));
+    let bytes = serde_json::to_vec(&desired).unwrap();
+    let replay = e.reconcile(DesiredPlan {
+        resource_version: "opaque-v2",
+        delivery: Delivery::AuthenticatedTls,
+        envelope: &bytes,
+    });
+    assert_eq!(replay.resource_version, "opaque-v2");
+    assert_eq!(replay.execution.transaction_id, r.transaction_id);
+    assert_eq!(replay.execution.status, Status::Completed);
+    let mut changed = upgrade("up");
+    changed.action.restart = RestartPolicy::ApprovalRequired;
+    let bytes = serde_json::to_vec(&e.verifier.sign(&changed)).unwrap();
+    assert_eq!(
+        e.reconcile(DesiredPlan {
+            resource_version: "v3",
+            delivery: Delivery::AuthenticatedTls,
+            envelope: &bytes
+        })
+        .execution
+        .reason,
+        "replayed_plan"
+    );
     let down = success(&e, &downgrade());
     oracle("1");
     let p = plan(

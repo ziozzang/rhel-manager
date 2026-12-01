@@ -5,6 +5,8 @@ mod dnf;
 mod executor;
 mod plan;
 mod process;
+mod reconcile;
+pub use reconcile::*;
 pub mod socket;
 pub mod system;
 pub use executor::*;
