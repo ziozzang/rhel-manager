@@ -346,7 +346,10 @@ impl<'a> Parser<'a> {
                 // Handle UTF-8 multi-byte character cleanly
                 let rest = std::str::from_utf8(&self.bytes[self.pos..])
                     .map_err(|e| format!("invalid utf-8: {}", e))?;
-                let ch = rest.chars().next().ok_or_else(|| "eof in string".to_string())?;
+                let ch = rest
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "eof in string".to_string())?;
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }
@@ -378,7 +381,9 @@ impl<'a> Parser<'a> {
             }
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|e| e.to_string())?;
-        let n = s.parse::<f64>().map_err(|e| format!("bad number '{}': {}", s, e))?;
+        let n = s
+            .parse::<f64>()
+            .map_err(|e| format!("bad number '{}': {}", s, e))?;
         Ok(JsonValue::Number(n))
     }
 }

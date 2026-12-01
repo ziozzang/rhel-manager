@@ -29,7 +29,12 @@ impl AuthStore {
         }
     }
 
-    pub fn create_enrollment_token(&self, label: &str, ttl_secs: u64, max_uses: u32) -> (String, u64) {
+    pub fn create_enrollment_token(
+        &self,
+        label: &str,
+        ttl_secs: u64,
+        max_uses: u32,
+    ) -> (String, u64) {
         self.create_enrollment_token_with_admin(label, ttl_secs, max_uses, "")
     }
 
@@ -73,7 +78,15 @@ impl AuthStore {
         arch: &str,
         meta: TargetMeta,
     ) -> Result<(AgentRecord, String), String> {
-        self.enroll_agent_ext(enrollment_token, hostname, os_name, os_version, arch, meta, false)
+        self.enroll_agent_ext(
+            enrollment_token,
+            hostname,
+            os_name,
+            os_version,
+            arch,
+            meta,
+            false,
+        )
     }
 
     /// Enrolls a host or container agent using a valid bootstrap token, recording root capability
@@ -117,7 +130,8 @@ impl AuthStore {
         let agent_id = format!("agt-{}-{}", sanitize(hostname), seq);
         let plain_agent_token = format!(
             "rhel_agt_{}",
-            &sha256_hex(format!("agent|{}|{}|{}|{}", agent_id, hostname, now, seq).as_bytes())[..36]
+            &sha256_hex(format!("agent|{}|{}|{}|{}", agent_id, hostname, now, seq).as_bytes())
+                [..36]
         );
         let token_hash = sha256_hex(plain_agent_token.as_bytes());
 
@@ -162,7 +176,8 @@ impl AuthStore {
         let agent_id = format!("agt-{}-{}", sanitize(hostname), seq);
         let plain_agent_token = format!(
             "rhel_agt_{}",
-            &sha256_hex(format!("direct|{}|{}|{}|{}", agent_id, hostname, now, seq).as_bytes())[..36]
+            &sha256_hex(format!("direct|{}|{}|{}|{}", agent_id, hostname, now, seq).as_bytes())
+                [..36]
         );
         let token_hash = sha256_hex(plain_agent_token.as_bytes());
         meta.assigned_admin = assigned_admin.trim().to_string();
@@ -231,7 +246,11 @@ impl AuthStore {
     }
 
     /// Assigns or updates the responsible administrator for an agent.
-    pub fn assign_admin(&self, agent_id: &str, admin_username: &str) -> Result<AgentRecord, String> {
+    pub fn assign_admin(
+        &self,
+        agent_id: &str,
+        admin_username: &str,
+    ) -> Result<AgentRecord, String> {
         let mut agents = self.agents.lock().unwrap();
         let rec = agents
             .get_mut(agent_id)

@@ -63,9 +63,15 @@ fn test_server_reload_http_trigger() {
 
     let client = reqwest::blocking::Client::new();
     let url = format!("http://{addr}/api/v1/secdb/reload");
-    let resp_body =
-        notify_server_reload(&client, &url, Some("secret-token-123"), &fake_db, size, &digest)
-            .unwrap();
+    let resp_body = notify_server_reload(
+        &client,
+        &url,
+        Some("secret-token-123"),
+        &fake_db,
+        size,
+        &digest,
+    )
+    .unwrap();
     assert!(resp_body.contains("\"reloaded\": true"));
 
     let captured = rx.recv().unwrap();

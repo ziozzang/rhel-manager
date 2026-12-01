@@ -144,7 +144,8 @@ pub fn open_repocache_db(path: &Path) -> Result<Connection> {
                  WHERE type IN ('view', 'table') AND name NOT LIKE 'sqlite_%'
                  ORDER BY CASE WHEN type = 'view' THEN 0 ELSE 1 END",
             )?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         for (obj_type, obj_name) in existing_objects {
@@ -161,7 +162,10 @@ pub fn open_repocache_db(path: &Path) -> Result<Connection> {
 
     conn.execute_batch(REPOCACHE_DDL)
         .context("failed to initialize optimized repocache v2 schema")?;
-    conn.execute_batch(&format!("PRAGMA user_version = {};", REPOCACHE_SCHEMA_VERSION))?;
+    conn.execute_batch(&format!(
+        "PRAGMA user_version = {};",
+        REPOCACHE_SCHEMA_VERSION
+    ))?;
     Ok(conn)
 }
 

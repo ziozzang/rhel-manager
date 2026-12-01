@@ -198,10 +198,7 @@ fn strip_leading_zeros(bytes: &[u8]) -> &[u8] {
 }
 
 /// Compare two `(epoch, version, release)` tuples matching `rpm.labelCompare`.
-pub fn label_compare(
-    evr1: (&str, &str, &str),
-    evr2: (&str, &str, &str),
-) -> Ordering {
+pub fn label_compare(evr1: (&str, &str, &str), evr2: (&str, &str, &str)) -> Ordering {
     let e1 = if evr1.0.is_empty() { "0" } else { evr1.0 };
     let e2 = if evr2.0.is_empty() { "0" } else { evr2.0 };
 
@@ -259,7 +256,10 @@ pub fn parse_evr(raw: &str) -> Evr {
 pub fn evr_compare(evr_a: &str, evr_b: &str) -> Ordering {
     let a = parse_evr(evr_a);
     let b = parse_evr(evr_b);
-    label_compare((&a.epoch, &a.version, &a.release), (&b.epoch, &b.version, &b.release))
+    label_compare(
+        (&a.epoch, &a.version, &a.release),
+        (&b.epoch, &b.version, &b.release),
+    )
 }
 
 /// Check if a provided EVR satisfies a required `(flag, evr)` constraint.

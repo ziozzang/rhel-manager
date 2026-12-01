@@ -21,12 +21,7 @@ impl AdminStore {
             host_assignments: Mutex::new(BTreeMap::new()),
             seq: Mutex::new(1),
         };
-        let _ = store.create_admin(
-            "ziozzang",
-            "Jioh Jung",
-            "ziozzang@gmail.com",
-            "super_admin",
-        );
+        let _ = store.create_admin("ziozzang", "Jioh Jung", "ziozzang@gmail.com", "super_admin");
         let _ = store.create_admin(
             "secops-lead",
             "SecOps Lead",
@@ -60,7 +55,10 @@ impl AdminStore {
         };
 
         let mut guard = self.admins.lock().unwrap();
-        if guard.values().any(|a| a.username.eq_ignore_ascii_case(uname)) {
+        if guard
+            .values()
+            .any(|a| a.username.eq_ignore_ascii_case(uname))
+        {
             return Err(format!("admin username '{}' already exists", uname));
         }
 
@@ -124,7 +122,11 @@ impl AdminStore {
     pub fn list_admins(&self) -> Vec<AdminUser> {
         let guard = self.admins.lock().unwrap();
         let mut out: Vec<AdminUser> = guard.values().cloned().collect();
-        out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.username.cmp(&b.username)));
+        out.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.username.cmp(&b.username))
+        });
         out
     }
 
