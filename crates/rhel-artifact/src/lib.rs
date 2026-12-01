@@ -1,6 +1,7 @@
 // Design source: bongsu2/crates/bongsu-node-mini/src/{elf.rs,lang/binary.rs}
 // at f6f9e6aa88d14c5b3fbbe4659a1d458e0d25fedd. Independent implementation.
 #![forbid(unsafe_code)]
+// Q-01: keep unchecked access and panic paths out of the file parser.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,

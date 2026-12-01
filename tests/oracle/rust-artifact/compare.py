@@ -15,6 +15,7 @@ def compare(scanner, oracle, directory):
     for name in ("pie", "shared.so", "stripped", "static", "baseline-scanner"):
         path = root / name
         raw = run(scanner, "--rust-artifact", path)
+        # Q-05: the same file must produce byte-identical inventory JSON.
         if raw != run(scanner, "--rust-artifact", path):
             raise ValueError(f"{name}: output changed on repeat inspection")
         report = json.loads(raw)
