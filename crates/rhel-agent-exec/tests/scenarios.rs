@@ -341,7 +341,13 @@ fn interrupted_transaction() {
         .commands
         .iter()
         .any(|c| c.phase == "apply" && !c.timed_out && c.exit_code == Some(0)));
-    assert!(r.transaction_id.is_none());
+    assert!(r.transaction_id.is_some_and(|id| id > 0), "{r:#?}");
+    assert_eq!(
+        fs::read_to_string("/usr/share/rhm-exec-probe/version")
+            .unwrap()
+            .trim(),
+        "1"
+    );
     assert_eq!(
         e.status("down").unwrap().unwrap().status,
         Status::NeedsReview
