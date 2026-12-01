@@ -1,0 +1,13 @@
+architecture = "x86_64"
+
+[[include]]
+id = "runtime"
+repo = "cuda"
+name = "cuda-cudart-12-9"
+select = {kind = "latest-n", count = 1}
+
+[[include]]
+id = "compiler"
+repo = "cuda"
+name = "cuda-nvcc-13-2"
+select = {kind = "latest-n", count = 1}
