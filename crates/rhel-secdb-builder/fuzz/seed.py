@@ -19,7 +19,7 @@ def dump(value):
     return json.dumps(value, separators=(",", ":")).encode()
 
 
-for name, tag in [("osv", 1), ("go", 1), ("rustsec", 1), ("ghsa", 2)]:
+for name, tag in [("osv", 1), ("pypi", 1), ("maven", 1), ("go", 1), ("rustsec", 1), ("ghsa", 2)]:
     seed(name, tag, (fixtures / (name + ".json")).read_bytes())
 doc = json.loads((fixtures / "cve-2024-3094.json").read_bytes())
 tree = doc["product_tree"]

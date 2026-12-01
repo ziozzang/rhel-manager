@@ -6,15 +6,29 @@ use std::collections::BTreeMap;
 
 type Nodes<'a> = BTreeMap<&'a str, &'a Value>;
 
-fn branches<'a>(node: &'a Value, products: &mut Nodes<'a>) -> Result<()> {
+fn branches<'a>(
+    node: &'a Value,
+    products: &mut Nodes<'a>,
+    platforms: &mut BTreeMap<&'a str, &'a str>,
+    inherited: Option<&'a str>,
+) -> Result<()> {
     for branch in list(node, "branches")? {
+        let cpe = branch
+            .pointer("/product/product_identification_helper/cpe")
+            .and_then(Value::as_str)
+            .or(inherited);
         if let Some(p) = branch.get("product") {
             let id = field(p, "product_id")?;
+            if let Some(cpe) = cpe {
+                if let Some(old) = platforms.insert(id, cpe) {
+                    ensure!(old == cpe, "ambiguous CSAF platform");
+                }
+            }
             if let Some(old) = products.insert(id, p) {
                 ensure!(old == p, "conflicting CSAF product {id}");
             }
         }
-        branches(branch, products)?;
+        branches(branch, products, platforms, cpe)?;
     }
     Ok(())
 }
@@ -31,12 +45,23 @@ fn rpm(purl: &str, component: &str) -> Result<Option<Rpm>> {
     let Some(path) = purl.strip_prefix("pkg:rpm/") else {
         return Ok(None);
     };
+    let path = path.split('#').next().unwrap_or(path);
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let nv = path.rsplit('/').next().context("empty RPM purl")?;
     let (name, version) = nv.split_once('@').map_or((nv, None), |(n, v)| (n, Some(v)));
     let package = percent_decode_str(name).decode_utf8()?.into_owned();
     ensure!(!package.is_empty(), "empty RPM name");
-    let q: BTreeMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    let q: BTreeMap<_, _> = query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| -> Result<_> {
+            let (k, v) = pair.split_once('=').context("invalid purl qualifier")?;
+            Ok((
+                percent_decode_str(k).decode_utf8()?,
+                percent_decode_str(v).decode_utf8()?,
+            ))
+        })
+        .collect::<Result<_>>()?;
     let arch = q.get("arch").map(|v| v.to_string());
     let module = q
         .get("rpmmod")
@@ -75,9 +100,22 @@ pub fn parse_csaf(bytes: &[u8]) -> Result<Document> {
         .pointer("/document/tracking")
         .context("missing CSAF tracking")?;
     let id = field(tracking, "id")?;
-    let tree = d.get("product_tree").context("missing product tree")?;
+    let tree = d.get("product_tree").unwrap_or(&Value::Null);
     let mut products = Nodes::new();
-    branches(tree, &mut products)?;
+    let mut platforms = BTreeMap::new();
+    branches(tree, &mut products, &mut platforms, None)?;
+    for p in list(tree, "full_product_names")? {
+        let id = field(p, "product_id")?;
+        if let Some(old) = products.insert(id, p) {
+            ensure!(old == p, "conflicting CSAF product");
+        }
+        if let Some(cpe) = p
+            .pointer("/product_identification_helper/cpe")
+            .and_then(Value::as_str)
+        {
+            platforms.insert(id, cpe);
+        }
+    }
     let mut relationships = Nodes::new();
     for rel in list(tree, "relationships")? {
         let id = field(
@@ -115,26 +153,26 @@ pub fn parse_csaf(bytes: &[u8]) -> Result<Document> {
             ] {
                 for pid in list(statuses, status)? {
                     let pid = pid.as_str().context("invalid status product")?;
-                    let Some(rel) = relationships.get(pid) else {
-                        ensure!(
-                            products.contains_key(pid),
-                            "unresolved status product {pid}"
-                        );
-                        continue;
+                    let (component, parent) = if let Some(rel) = relationships.get(pid) {
+                        if !matches!(
+                            field(rel, "category")?,
+                            "default_component_of" | "optional_component_of"
+                        ) {
+                            continue;
+                        }
+                        (
+                            field(rel, "product_reference")?,
+                            field(rel, "relates_to_product_reference")?,
+                        )
+                    } else {
+                        (pid, pid)
                     };
-                    if field(rel, "category")? != "default_component_of" {
-                        continue;
-                    }
-                    let component = field(rel, "product_reference")?;
-                    let parent = field(rel, "relates_to_product_reference")?;
                     let prod = products.get(component).context("missing CSAF component")?;
-                    let parent = products.get(parent).context("missing CSAF parent")?;
+                    ensure!(products.contains_key(parent), "missing CSAF parent");
                     let (Some(purl), Some(cpe)) = (
                         prod.pointer("/product_identification_helper/purl")
                             .and_then(Value::as_str),
-                        parent
-                            .pointer("/product_identification_helper/cpe")
-                            .and_then(Value::as_str),
+                        platforms.get(parent).copied(),
                     ) else {
                         continue;
                     };
@@ -151,7 +189,8 @@ pub fn parse_csaf(bytes: &[u8]) -> Result<Document> {
                             .and_then(|v| v.get("url"))
                             .and_then(Value::as_str)
                             .and_then(|url| url.rsplit('/').next())
-                            .filter(|id| id.starts_with("RHSA-"));
+                            .filter(|id| id.starts_with("RHSA-"))
+                            .or_else(|| id.starts_with("RHSA-").then_some(id));
                         super::push_fact(
                             &mut rows,
                             &mut budget,

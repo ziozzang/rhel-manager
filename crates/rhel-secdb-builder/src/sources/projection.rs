@@ -34,7 +34,13 @@ pub(crate) fn project(
 ) -> Result<(Value, Value)> {
     let mut groups = Vec::new();
     let empty = |ids: Vec<String>, metrics: Vec<Value>, products: Value, ranges: Value| json!({"vulnerabilities":ids,"metrics":metrics,"products":products,"ranges":ranges});
-    if source == Source::Csaf && !withdrawn {
+    if source == Source::Csaf {
+        if withdrawn {
+            if super::fetch::valid_cve(id) {
+                groups.push(empty(vec![id.to_owned()], vec![], json!([]), json!([])));
+            }
+            return Ok((json!(groups), Value::Null));
+        }
         for (cve, v) in f.as_object_mut().context("missing CSAF groups")?.iter_mut() {
             let mut metrics = Vec::new();
             for s in list(v, "scores")? {
@@ -69,6 +75,21 @@ pub(crate) fn project(
     } else {
         aliases.into_iter().map(str::to_owned).collect()
     };
+    if withdrawn {
+        if let Some(obj) = f.as_object_mut() {
+            for key in [
+                "cvss",
+                "cvss_severities",
+                "severity",
+                "metrics",
+                "configurations",
+                "ranges",
+            ] {
+                obj.remove(key);
+            }
+        }
+        return Ok((json!([empty(ids, vec![], json!([]), json!([]))]), f));
+    }
     let mut metrics = Vec::new();
     match source {
         Source::Kev => metrics.push(metric("KEV", f.get("listed"), None, None, "CISA")),
@@ -99,6 +120,12 @@ pub(crate) fn project(
         Source::Ghsa => {
             if let Some(severities) = f.get("cvss_severities").and_then(Value::as_object) {
                 for (kind, v) in severities {
+                    if v.get("vector_string")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+                    {
+                        continue;
+                    }
                     metrics.push(metric(
                         kind,
                         v.get("score"),
@@ -107,7 +134,11 @@ pub(crate) fn project(
                         "GitHub",
                     ))
                 }
-            } else if let Some(v) = f.get("cvss").filter(|v| !v.is_null()) {
+            } else if let Some(v) = f.get("cvss").filter(|v| {
+                v.get("vector_string")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            }) {
                 metrics.push(metric(
                     "CVSS",
                     v.get("score"),

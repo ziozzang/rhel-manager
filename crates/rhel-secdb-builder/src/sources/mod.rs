@@ -11,11 +11,13 @@ mod advisory;
 mod archive;
 mod csaf;
 mod fetch;
+mod maven;
 mod projection;
 mod ranges;
+mod resume;
 mod stage;
 
-pub use fetch::{collect, Feed};
+pub use fetch::{collect, collect_with_budget, Feed};
 use stage::Stage;
 pub use stage::{Document, Source};
 
