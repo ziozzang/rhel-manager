@@ -48,13 +48,20 @@ fn nonblocking(fd: impl AsFd) -> io::Result<()> {
     fcntl_setfl(&fd, fcntl_getfl(&fd)? | OFlags::NONBLOCK)?;
     Ok(())
 }
-fn drain(pipe: &mut impl Read, bytes: &mut Vec<u8>, truncated: &mut bool) -> io::Result<()> {
+fn drain(
+    pipe: &mut impl Read,
+    bytes: &mut Vec<u8>,
+    truncated: &mut bool,
+    mut budget: usize,
+) -> io::Result<()> {
     let mut buf = [0u8; 8192];
     // Bound each drain pass so a noisy child cannot starve its deadline.
-    for _ in 0..32 {
-        match pipe.read(&mut buf) {
+    while budget > 0 {
+        let size = budget.min(buf.len());
+        match pipe.read(&mut buf[..size]) {
             Ok(0) => break,
             Ok(n) => {
+                budget -= n;
                 let keep = (LIMIT - bytes.len()).min(n);
                 bytes.extend_from_slice(&buf[..keep]);
                 *truncated |= keep < n;
@@ -100,11 +107,13 @@ pub(crate) fn run(cmd: &mut Command, phase: &str, deadline: Instant) -> io::Resu
         let mut stderr = Vec::new();
         let mut truncated = false;
         loop {
-            drain(&mut out, &mut stdout, &mut truncated)?;
-            drain(&mut err, &mut stderr, &mut truncated)?;
+            drain(&mut out, &mut stdout, &mut truncated, 256 * 1024)?;
+            drain(&mut err, &mut stderr, &mut truncated, 256 * 1024)?;
             if let Some(status) = child.try_wait()? {
-                drain(&mut out, &mut stdout, &mut truncated)?;
-                drain(&mut err, &mut stderr, &mut truncated)?;
+                // A large pipe can still contain a full report when a fast child exits.
+                // One extra byte distinguishes a complete report from truncated output.
+                drain(&mut out, &mut stdout, &mut truncated, LIMIT + 1)?;
+                drain(&mut err, &mut stderr, &mut truncated, LIMIT + 1)?;
                 return Ok(CommandResult {
                     phase: phase.into(),
                     exit_code: status.code(),
