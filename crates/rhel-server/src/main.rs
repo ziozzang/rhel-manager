@@ -430,7 +430,7 @@ impl AppState {
     fn build_bundle_for_job(&self, job_id: &str) -> Result<(PackageJob, Vec<u8>, usize), String> {
         let job = self
             .jobs
-            .get(job_id)
+            .get(job_id)?
             .ok_or_else(|| format!("job not found: {}", job_id))?;
         let scan = self.find_scan_for_job(&job).ok_or_else(|| {
             format!(
@@ -464,7 +464,7 @@ impl AppState {
     ) -> Result<(PackageJob, Option<RolloutCampaign>), String> {
         if let Some(ref mut ver) = verification {
             if ver.post_vuln_count < 0 {
-                if let Some(existing_job) = self.jobs.get(job_id) {
+                if let Some(existing_job) = self.jobs.get(job_id)? {
                     if let Some(scan) = self.find_scan_for_job(&existing_job) {
                         let summary = self.matcher.read().unwrap().analyze(&scan);
                         ver.post_vuln_count = summary.vulnerable_packages as i32;
@@ -516,7 +516,7 @@ impl AppState {
         );
 
         let mut updated_campaign = None;
-        if let Some((camp, auto_dispatched)) = self.rollouts.on_job_reported(&self.jobs, &job) {
+        if let Some((camp, auto_dispatched)) = self.rollouts.on_job_reported(&self.jobs, &job)? {
             self.audit.record(
                 "rollout-engine",
                 &format!("campaign.state.{}", camp.status),
@@ -543,7 +543,7 @@ impl AppState {
     ) -> Result<(PackageJob, Option<RolloutCampaign>), String> {
         let job = self
             .jobs
-            .get(job_id)
+            .get(job_id)?
             .ok_or_else(|| format!("job not found: {}", job_id))?;
 
         let baseline = self.find_scan_for_job(&job);
@@ -1784,7 +1784,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 ),
                 (
                     "campaigns_count",
-                    JsonValue::Number(state.rollouts.list().len() as f64),
+                    state
+                        .rollouts
+                        .list()
+                        .map(|list| JsonValue::Number(list.len() as f64))
+                        .unwrap_or(JsonValue::Null),
                 ),
                 ("audit_entries", JsonValue::Number(audit_cnt as f64)),
                 ("audit_chain_valid", JsonValue::Bool(chain_valid)),
@@ -2678,12 +2682,22 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let max_uses = v.get_f64("max_uses") as u32;
             let max_uses = if max_uses == 0 { 5 } else { max_uses };
 
-            let (token, expires_at) = state.auth.create_enrollment_token_with_admin(
+            let (token, expires_at) = match state.auth.create_enrollment_token_with_admin(
                 &label,
                 ttl,
                 max_uses,
                 &default_admin,
-            );
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    send_json(
+                        &mut stream,
+                        500,
+                        &obj(vec![("error", JsonValue::String(e))]),
+                    );
+                    return;
+                }
+            };
             state.audit.record(
                 &admin_actor,
                 "token.enrollment.create",
@@ -2878,10 +2892,18 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             send_json(&mut stream, 200, &JsonValue::Array(list));
         }
         // --- Jobs & Canary/Bulk Wave Rollout Campaigns ---
-        ("GET", "/api/v1/jobs") => {
-            let list: Vec<JsonValue> = state.jobs.list().into_iter().map(|j| j.to_json()).collect();
-            send_json(&mut stream, 200, &JsonValue::Array(list));
-        }
+        ("GET", "/api/v1/jobs") => match state.jobs.list() {
+            Ok(list) => send_json(
+                &mut stream,
+                200,
+                &JsonValue::Array(list.into_iter().map(|v| v.to_json()).collect()),
+            ),
+            Err(e) => send_json(
+                &mut stream,
+                410,
+                &obj(vec![("error", JsonValue::String(e))]),
+            ),
+        },
         ("POST", "/api/v1/jobs") => {
             let Ok(v) = json::parse(&body_str) else {
                 send_json(
@@ -2999,15 +3021,18 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 }
             }
         }
-        ("GET", "/api/v1/campaigns") => {
-            let list: Vec<JsonValue> = state
-                .rollouts
-                .list()
-                .into_iter()
-                .map(|c| c.to_json())
-                .collect();
-            send_json(&mut stream, 200, &JsonValue::Array(list));
-        }
+        ("GET", "/api/v1/campaigns") => match state.rollouts.list() {
+            Ok(list) => send_json(
+                &mut stream,
+                200,
+                &JsonValue::Array(list.into_iter().map(|v| v.to_json()).collect()),
+            ),
+            Err(e) => send_json(
+                &mut stream,
+                410,
+                &obj(vec![("error", JsonValue::String(e))]),
+            ),
+        },
         ("POST", "/api/v1/campaigns") => {
             let Ok(v) = json::parse(&body_str) else {
                 send_json(
@@ -3365,8 +3390,9 @@ fn handle_agent_action(
                 return;
             }
             match state.jobs.poll_next(agent_id) {
-                Some(job) => send_json(stream, 200, &job.to_json()),
-                None => send_response(stream, 204, "application/json", &[], None),
+                Err(e) => send_json(stream, 410, &obj(vec![("error", JsonValue::String(e))])),
+                Ok(Some(job)) => send_json(stream, 200, &job.to_json()),
+                Ok(None) => send_response(stream, 204, "application/json", &[], None),
             }
         }
         _ => send_json(
@@ -3887,6 +3913,7 @@ fn send_response(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        410 => "Gone",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
@@ -4105,7 +4132,7 @@ mod tests {
     }
 
     #[test]
-    fn test_e2e_host_lifecycle_admin_assign_canary_verify_bulk_wave_and_audit() {
+    fn test_host_lifecycle_rejects_unsigned_campaign_and_preserves_audit() {
         let tmp = tempfile::tempdir().unwrap();
         let state = make_test_state(tmp.path());
 
@@ -4187,7 +4214,7 @@ mod tests {
             .vulnerable_packages;
         assert!(pre_vuln >= 2);
 
-        let (camp, wave0_jobs) = state
+        let error = state
             .create_rollout_from_scans(
                 "admin:infra-ops",
                 "OpenSSH + OpenSSL KEV Patch",
@@ -4198,60 +4225,14 @@ mod tests {
                 false,
                 2,
             )
-            .expect("create rollout campaign");
-        assert_eq!(camp.status, "canary_running");
-        assert_eq!(wave0_jobs.len(), 1);
-        assert_eq!(wave0_jobs[0].hostname, "prod-web01");
-
-        let (canary_job, camp_after_canary) = state
-            .simulate_agent_execution("admin:infra-ops", &wave0_jobs[0].job_id, true)
-            .expect("execute canary patch");
-        assert_eq!(canary_job.status, "succeeded");
-        let ver = canary_job
-            .verification
-            .expect("verification report present");
-        assert!(ver.is_root);
-        assert!(ver.bundle_sha256_ok);
-        assert!(ver.dry_run_ok);
-        assert!(ver.applied_ok);
-        assert!(ver.rpmdb_verified);
-        assert!(ver.services_healthy);
-        assert!((ver.post_vuln_count as usize) < pre_vuln);
-
-        let camp_after_canary = camp_after_canary.expect("campaign state returned");
-        assert_eq!(camp_after_canary.status, "canary_verified");
-
-        let (camp_w1, wave1_jobs) = state
-            .rollouts
-            .advance_next_wave(&state.jobs, &camp.campaign_id)
-            .expect("advance to bulk wave 1");
-        assert_eq!(camp_w1.status, "wave_running");
-        assert_eq!(wave1_jobs.len(), 2);
-
-        for wjob in &wave1_jobs {
-            let (done_job, _) = state
-                .simulate_agent_execution("admin:infra-ops", &wjob.job_id, true)
-                .expect("execute bulk wave host");
-            assert_eq!(done_job.status, "succeeded");
-        }
-
-        let final_camp = state.rollouts.get(&camp.campaign_id).unwrap();
-        assert_eq!(final_camp.status, "completed");
-        assert_eq!(
-            final_camp
-                .targets
-                .iter()
-                .filter(|t| t.status == "succeeded")
-                .count(),
-            3
-        );
-
+            .unwrap_err();
+        assert!(error.contains("unsigned campaigns are disabled"));
         let removed_agt = state.auth.remove_agent(&agent_ids[2]).expect("remove host");
         assert_eq!(removed_agt.hostname, "prod-web03");
         assert!(state.auth.get_agent(&agent_ids[2]).is_none());
 
         let (chain_valid, entries_cnt) = state.audit.verify_chain();
         assert!(chain_valid, "SHA-256 audit hash chain must be 100% valid");
-        assert!(entries_cnt >= 6);
+        assert!(entries_cnt >= 1);
     }
 }

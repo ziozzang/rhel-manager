@@ -1,185 +1,70 @@
-use std::collections::BTreeMap;
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
-
+//! Compatibility surface for the original HTTP handlers. An unsigned request
+//! cannot be converted into an executable host job.
 use rhel_core::model::{PackageJob, PatchVerificationReport};
 
-pub struct JobQueue {
-    jobs: Mutex<BTreeMap<String, PackageJob>>,
-    seq: Mutex<u64>,
-}
+#[derive(Default)]
+pub struct JobQueue;
 
 impl JobQueue {
     pub fn new() -> Self {
-        Self {
-            jobs: Mutex::new(BTreeMap::new()),
-            seq: Mutex::new(1),
-        }
+        Self
     }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Preserve the existing control-plane call contract"
-    )]
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue(
         &self,
-        agent_id: &str,
-        hostname: &str,
-        action: &str,
-        packages: Vec<String>,
-        dry_run: bool,
-        force: bool,
-        created_by: &str,
+        _agent_id: &str,
+        _hostname: &str,
+        _action: &str,
+        _packages: Vec<String>,
+        _dry_run: bool,
+        _force: bool,
+        _created_by: &str,
     ) -> Result<PackageJob, String> {
-        self.enqueue_ext(
-            "",
-            "",
-            0,
-            agent_id,
-            hostname,
-            action,
-            packages,
-            "affected-services",
-            dry_run,
-            force,
-            created_by,
-        )
+        Err("unsigned jobs are disabled; submit an approved host-bound plan".into())
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_ext(
         &self,
-        scan_id: &str,
-        campaign_id: &str,
-        wave_index: usize,
-        agent_id: &str,
-        hostname: &str,
-        action: &str,
-        packages: Vec<String>,
-        restart_policy: &str,
-        dry_run: bool,
-        force: bool,
-        created_by: &str,
+        _scan_id: &str,
+        _campaign_id: &str,
+        _wave_index: usize,
+        _agent_id: &str,
+        _hostname: &str,
+        _action: &str,
+        _packages: Vec<String>,
+        _restart_policy: &str,
+        _dry_run: bool,
+        _force: bool,
+        _created_by: &str,
     ) -> Result<PackageJob, String> {
-        if !matches!(action, "upgrade" | "remove" | "restart-services" | "reboot") {
-            return Err(
-                "action must be 'upgrade', 'remove', 'restart-services', or 'reboot'".to_string(),
-            );
-        }
-        if matches!(action, "upgrade" | "remove") && packages.is_empty() {
-            return Err("packages list cannot be empty".to_string());
-        }
-
-        let now = unix_now();
-        let id = {
-            let mut s = self.seq.lock().unwrap();
-            let v = *s;
-            *s += 1;
-            format!("job-{}-{}", now, v)
-        };
-
-        let rp = if restart_policy.trim().is_empty() {
-            "affected-services".to_string()
-        } else {
-            restart_policy.trim().to_string()
-        };
-
-        let job = PackageJob {
-            job_id: id.clone(),
-            scan_id: scan_id.to_string(),
-            campaign_id: campaign_id.to_string(),
-            wave_index,
-            agent_id: agent_id.to_string(),
-            hostname: hostname.to_string(),
-            action: action.to_string(),
-            packages,
-            restart_policy: rp,
-            dry_run,
-            force,
-            status: "pending".to_string(),
-            created_by: created_by.to_string(),
-            created_at: now,
-            updated_at: now,
-            exit_code: 0,
-            result_log: String::new(),
-            verification: None,
-        };
-
-        let mut guard = self.jobs.lock().unwrap();
-        guard.insert(id, job.clone());
-        Ok(job)
+        Err("unsigned jobs are disabled; submit an approved host-bound plan".into())
     }
-
-    pub fn poll_next(&self, agent_id: &str) -> Option<PackageJob> {
-        let mut guard = self.jobs.lock().unwrap();
-        let now = unix_now();
-        for job in guard.values_mut() {
-            if (job.agent_id == agent_id || job.hostname == agent_id) && job.status == "pending" {
-                job.status = "running".to_string();
-                job.updated_at = now;
-                return Some(job.clone());
-            }
-        }
-        None
+    pub fn poll_next(&self, _agent_id: &str) -> Result<Option<PackageJob>, String> {
+        Err("unsigned dispatch disabled; migrate the server adapter".into())
     }
-
-    pub fn get(&self, job_id: &str) -> Option<PackageJob> {
-        self.jobs.lock().unwrap().get(job_id).cloned()
+    pub fn get(&self, _job_id: &str) -> Result<Option<PackageJob>, String> {
+        Err("unsigned dispatch disabled; migrate the server adapter".into())
     }
-
     pub fn report_result(
         &self,
-        job_id: &str,
-        status: &str,
-        exit_code: i32,
-        result_log: &str,
+        _job_id: &str,
+        _status: &str,
+        _exit_code: i32,
+        _result_log: &str,
     ) -> Result<PackageJob, String> {
-        self.report_result_ext(job_id, status, exit_code, result_log, None)
+        Err("unsigned job not found".into())
     }
-
     pub fn report_result_ext(
         &self,
-        job_id: &str,
-        status: &str,
-        exit_code: i32,
-        result_log: &str,
-        verification: Option<PatchVerificationReport>,
+        _job_id: &str,
+        _status: &str,
+        _exit_code: i32,
+        _result_log: &str,
+        _verification: Option<PatchVerificationReport>,
     ) -> Result<PackageJob, String> {
-        let mut guard = self.jobs.lock().unwrap();
-        let job = guard
-            .get_mut(job_id)
-            .ok_or_else(|| format!("job not found: {}", job_id))?;
-        job.status = status.to_string();
-        job.exit_code = exit_code;
-        job.result_log = result_log.to_string();
-        if verification.is_some() {
-            job.verification = verification;
-        }
-        job.updated_at = unix_now();
-        Ok(job.clone())
+        Err("unsigned job not found".into())
     }
-
-    pub fn list(&self) -> Vec<PackageJob> {
-        let guard = self.jobs.lock().unwrap();
-        let mut list: Vec<PackageJob> = guard.values().cloned().collect();
-        list.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| b.job_id.cmp(&a.job_id))
-        });
-        list
+    pub fn list(&self) -> Result<Vec<PackageJob>, String> {
+        Err("unsigned dispatch disabled; migrate the server adapter".into())
     }
-}
-
-impl Default for JobQueue {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }

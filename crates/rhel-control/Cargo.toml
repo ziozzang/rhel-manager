@@ -4,8 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[dependencies]
-rhel-core = { path = "../rhel-core" }
-
 [lints]
 workspace = true
+
+[dependencies]
+zeroize.workspace = true
+rhel-core = { path = "../rhel-core" }
+getrandom.workspace = true
+hex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+ed25519-dalek.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+tempfile.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
