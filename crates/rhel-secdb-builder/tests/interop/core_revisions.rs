@@ -57,7 +57,7 @@ fn apply(db: &mut Connection, row: &Value, source: evidence::Source) {
             advisory: row["advisory"].as_str().unwrap(),
             vulnerability: group["vulnerabilities"][0].as_str().unwrap(),
             modified_us: row["modified_us"].as_i64().unwrap(),
-            collected_us: ts().timestamp_micros(),
+            collected_us: ts().as_microsecond(),
             withdrawn: row["withdrawn"].as_bool().unwrap(),
             raw: row["raw"].as_str().unwrap().as_bytes(),
         },
@@ -75,7 +75,7 @@ fn public_revisions_replace_products_and_probability_in_core() {
         (29, include_str!("../fixtures/epss-previous.csv"), "0.72601"),
         (30, EPSS, "0.63769"),
     ] {
-        let date = NaiveDate::from_ymd_opt(2026, 11, day).unwrap();
+        let date = Date::new(2026, 11, day).unwrap();
         let file = dir.path().join(day.to_string());
         run(
             &Replay::new(vec![gzip(csv)]),

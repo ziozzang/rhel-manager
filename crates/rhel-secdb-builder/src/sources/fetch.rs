@@ -4,7 +4,7 @@ use crate::sources::{
     DOCUMENT, RESPONSE,
 };
 use anyhow::{bail, ensure, Context, Result};
-use chrono::{DateTime, NaiveDate, Utc};
+use jiff::{civil::Date, Timestamp};
 use reqwest::blocking::Client;
 use reqwest::header::{CONTENT_ENCODING, LINK, RETRY_AFTER};
 use serde::Deserialize;
@@ -17,34 +17,17 @@ use url::Url;
 
 /// KEV accepts a previously verified complete catalog to emit explicit removals.
 pub enum Feed<'a> {
-    CsafVex {
-        cve: &'a str,
-    },
-    CsafChanges {
-        advisories: bool,
-        since: DateTime<Utc>,
-    },
-    Kev {
-        previous: Option<&'a [u8]>,
-    },
-    Epss {
-        date: NaiveDate,
-    },
-    Osv {
-        ecosystem: &'a str,
-    },
+    CsafVex { cve: &'a str },
+    CsafChanges { advisories: bool, since: Timestamp },
+    Kev { previous: Option<&'a [u8]> },
+    Epss { date: Date },
+    Osv { ecosystem: &'a str },
     RustSec,
     GoVulnDb,
     Ghsa,
     Nvd,
-    NvdChanges {
-        since: DateTime<Utc>,
-        until: DateTime<Utc>,
-    },
-    GhsaChanges {
-        since: DateTime<Utc>,
-        until: DateTime<Utc>,
-    },
+    NvdChanges { since: Timestamp, until: Timestamp },
+    GhsaChanges { since: Timestamp, until: Timestamp },
 }
 
 pub(super) struct Page {
@@ -88,7 +71,7 @@ fn retry_delay(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
     base: Duration,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Duration> {
     let quota = url.host_str() == Some("api.github.com")
         && matches!(status.as_u16(), 403 | 429)
@@ -110,7 +93,7 @@ fn retry_delay(
             let seconds = reset
                 .to_str()?
                 .parse::<i64>()?
-                .saturating_sub(now.timestamp())
+                .saturating_sub(now.as_second())
                 .saturating_add(1)
                 .max(1);
             delay = delay.max(Duration::from_secs(seconds as u64));
@@ -120,9 +103,10 @@ fn retry_delay(
         let v = value.to_str()?;
         let secs = match v.parse::<u64>() {
             Ok(n) => n,
-            Err(_) => DateTime::parse_from_rfc2822(v)?
+            Err(_) => jiff::fmt::rfc2822::parse(v)?
                 .timestamp()
-                .saturating_sub(now.timestamp())
+                .as_second()
+                .saturating_sub(now.as_second())
                 .max(0) as u64,
         };
         delay = delay.max(Duration::from_secs(secs));
@@ -167,7 +151,8 @@ impl Get for Https {
                             Err(e) => return Err(e),
                         }
                     } else {
-                        delay = retry_delay(url, status, response.headers(), delay, Utc::now())?;
+                        delay =
+                            retry_delay(url, status, response.headers(), delay, Timestamp::now())?;
                     }
                 }
                 Err(e) if e.is_connect() || e.is_timeout() => (),
@@ -206,7 +191,7 @@ fn redirect_allowed(origin: &Url, target: &Url, hops: usize) -> bool {
 
 pub fn collect(
     feed: Feed<'_>,
-    collected: DateTime<Utc>,
+    collected: Timestamp,
     destination: &Path,
 ) -> std::result::Result<usize, super::SourceError> {
     collect_with_budget(feed, collected, destination, Duration::from_secs(600))
@@ -214,7 +199,7 @@ pub fn collect(
 
 pub fn collect_with_budget(
     feed: Feed<'_>,
-    collected: DateTime<Utc>,
+    collected: Timestamp,
     destination: &Path,
     budget: Duration,
 ) -> std::result::Result<usize, super::SourceError> {
@@ -272,7 +257,7 @@ pub(super) fn valid_cve(s: &str) -> bool {
 pub(super) fn run(
     get: &impl Get,
     feed: Feed<'_>,
-    collected: DateTime<Utc>,
+    collected: Timestamp,
     dest: &Path,
 ) -> Result<usize> {
     let mode = match feed {
@@ -298,7 +283,8 @@ pub(super) fn run(
         Feed::Epss { date } => (Source::Epss, date.to_string()),
         Feed::NvdChanges { since, until } | Feed::GhsaChanges { since, until } => {
             ensure!(
-                since < until && until - since <= chrono::Duration::days(120),
+                since < until
+                    && until.duration_since(since) <= jiff::SignedDuration::from_hours(120 * 24),
                 "invalid modification window"
             );
             (
@@ -395,7 +381,7 @@ pub(super) fn run(
 #[derive(Deserialize)]
 struct Catalog<'a> {
     #[serde(rename = "dateReleased")]
-    released: DateTime<Utc>,
+    released: Timestamp,
     count: usize,
     #[serde(borrow)]
     vulnerabilities: Vec<&'a RawValue>,
@@ -412,7 +398,7 @@ fn catalog(bytes: &[u8]) -> Result<Catalog<'_>> {
 }
 
 /// Read the previous collector output so one day's file can seed the next run.
-fn kev_baseline(bytes: &[u8]) -> Result<(DateTime<Utc>, BTreeSet<String>)> {
+fn kev_baseline(bytes: &[u8]) -> Result<(Timestamp, BTreeSet<String>)> {
     ensure!(bytes.len() <= RESPONSE, "KEV baseline exceeds budget");
     let mut lines = std::str::from_utf8(bytes)?.lines();
     let header = lines
@@ -436,7 +422,7 @@ fn kev_baseline(bytes: &[u8]) -> Result<(DateTime<Utc>, BTreeSet<String>)> {
             let modified = d
                 .get("modified_us")
                 .and_then(Value::as_i64)
-                .and_then(DateTime::from_timestamp_micros)
+                .and_then(|us| Timestamp::from_microsecond(us).ok())
                 .context("invalid baseline date")?;
             ensure!(
                 field(&d, "source")? == "KEV"
@@ -528,7 +514,7 @@ struct Numbered<'a> {
     data: Vec<&'a RawValue>,
 }
 
-type Window = Option<(DateTime<Utc>, DateTime<Utc>)>;
+type Window = Option<(Timestamp, Timestamp)>;
 fn nvd_pages(get: &impl Get, stage: &mut Stage, window: Window) -> Result<()> {
     let mut start = 0;
     let mut ids = BTreeSet::new();
@@ -539,14 +525,8 @@ fn nvd_pages(get: &impl Get, stage: &mut Stage, window: Window) -> Result<()> {
             .append_pair("resultsPerPage", "2000");
         if let Some((since, until)) = window {
             url.query_pairs_mut()
-                .append_pair(
-                    "lastModStartDate",
-                    &since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                )
-                .append_pair(
-                    "lastModEndDate",
-                    &until.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                );
+                .append_pair("lastModStartDate", &format!("{since:.3}"))
+                .append_pair("lastModEndDate", &format!("{until:.3}"));
         }
         let response = download(get, &url, RESPONSE)?;
         let p: Numbered = serde_json::from_slice(&response.body)?;
@@ -581,11 +561,7 @@ fn nvd_pages(get: &impl Get, stage: &mut Stage, window: Window) -> Result<()> {
     Ok(())
 }
 
-fn epss_day(
-    bytes: &[u8],
-    date: NaiveDate,
-    mut emit: impl FnMut(Document) -> Result<()>,
-) -> Result<()> {
+fn epss_day(bytes: &[u8], date: Date, mut emit: impl FnMut(Document) -> Result<()>) -> Result<()> {
     let data = bounded(flate2::read::MultiGzDecoder::new(bytes), RESPONSE)?;
     let mut lines = std::str::from_utf8(&data)?.lines();
     let first = lines.next().context("empty EPSS CSV")?;
@@ -594,10 +570,12 @@ fn epss_day(
             .split_once(",score_date:")
             .context("invalid EPSS metadata")?;
         ensure!(!model.is_empty() && model.len() < 64, "invalid EPSS model");
-        let time = super::instant(time).or_else(|_| {
-            DateTime::parse_from_str(time, "%Y-%m-%dT%H:%M:%S%z").map(|d| d.to_utc())
-        })?;
-        ensure!(time.date_naive() == date, "EPSS release date mismatch");
+        let time =
+            super::instant(time).or_else(|_| Timestamp::strptime("%Y-%m-%dT%H:%M:%S%z", time))?;
+        ensure!(
+            time.to_zoned_datetime(jiff::tz::TimeZone::UTC).date() == date,
+            "EPSS release date mismatch"
+        );
         (
             lines.next().context("missing EPSS header")?,
             Some(model),
@@ -605,13 +583,13 @@ fn epss_day(
         )
     } else {
         ensure!(
-            date < NaiveDate::from_ymd_opt(2022, 2, 4).context("invalid model epoch")?,
+            date < Date::new(2022, 2, 4).context("invalid model epoch")?,
             "missing EPSS release metadata"
         );
         (
             first,
             None,
-            date.and_hms_opt(0, 0, 0).context("invalid date")?.and_utc(),
+            date.to_zoned_datetime(jiff::tz::TimeZone::UTC)?.timestamp(),
         )
     };
     ensure!(
@@ -727,11 +705,7 @@ fn github(get: &impl Get, stage: &mut Stage, window: Window) -> Result<()> {
     if let Some((since, until)) = window {
         url.query_pairs_mut().append_pair(
             "updated",
-            &format!(
-                "{}..{}",
-                since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            ),
+            &format!("{}..{}", format!("{since:.0}"), format!("{until:.0}")),
         );
     }
     let mut visited = BTreeSet::new();
@@ -790,7 +764,7 @@ fn csaf_changes(
     get: &impl Get,
     stage: &mut Stage,
     advisories: bool,
-    since: DateTime<Utc>,
+    since: Timestamp,
 ) -> Result<()> {
     let base = Url::parse(if advisories {
         "https://security.access.redhat.com/data/csaf/v2/advisories/"
@@ -855,7 +829,7 @@ fn csaf_changes(
             let body = download(get, &base.join(&path)?, DOCUMENT)?.body;
             match parse_csaf(&body) {
                 Ok(mut d) if d.advisory.eq_ignore_ascii_case(&id) => {
-                    d.modified_us = modified.timestamp_micros();
+                    d.modified_us = modified.as_microsecond();
                     stage.push(d)?
                 }
                 Ok(_) => stage.rejected.push((path, "CSAF identity mismatch".into())),
@@ -876,7 +850,7 @@ fn csaf_changes(
 
 #[cfg(feature = "fuzzing")]
 pub(super) fn exercise(tag: u8, bytes: &[u8]) {
-    let day = NaiveDate::from_ymd_opt(2026, 11, 30);
+    let day = Date::new(2026, 11, 30);
     match tag {
         5 => {
             let _ = kev_baseline(bytes);

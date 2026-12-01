@@ -35,7 +35,7 @@ impl Get for Replay {
     }
 }
 const T: &str = "2026-12-01T00:00:00Z";
-fn ts() -> DateTime<Utc> {
+fn ts() -> Timestamp {
     crate::sources::instant(T).unwrap()
 }
 fn read(path: &Path) -> Vec<Value> {
@@ -146,7 +146,7 @@ const EPSS: &str = include_str!("../../tests/fixtures/epss.csv");
 
 #[test]
 fn epss_keeps_lower_daily_probability_and_exact_decimals() {
-    let date = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+    let date = Date::new(2026, 11, 30).unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let dest = tmp.path().join("epss");
     assert_eq!(
@@ -187,7 +187,7 @@ fn epss_keeps_lower_daily_probability_and_exact_decimals() {
             );
         }
     }
-    let next = date.succ_opt().unwrap();
+    let next = date.tomorrow().unwrap();
     let new = tmp.path().join("later");
     let revised = EPSS
         .replace("2026-11-30", "2026-12-01")
@@ -210,7 +210,7 @@ fn epss_keeps_lower_daily_probability_and_exact_decimals() {
 
 #[test]
 fn epss_rejects_broken_gzip_wrong_date_and_preserves_legacy_missing_percentile() {
-    let day = NaiveDate::from_ymd_opt(2021, 4, 14).unwrap();
+    let day = Date::new(2021, 4, 14).unwrap();
     let mut old = Vec::new();
     epss_day(&gzip("cve,epss\nCVE-2020-5902,0.65117\n"), day, |d| {
         old.push(d);
@@ -272,7 +272,7 @@ fn shuffled_daily_rows_give_identical_bytes() {
         run(
             &Replay::new(vec![gzip(raw)]),
             Feed::Epss {
-                date: NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+                date: Date::new(2026, 11, 30).unwrap(),
             },
             ts(),
             &dest,
@@ -366,7 +366,7 @@ fn retry_headers_respect_quota_for_both_responses_and_run_deadline() {
     headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
     headers.insert(
         "x-ratelimit-reset",
-        (ts().timestamp() + 3600).to_string().parse().unwrap(),
+        (ts().as_second() + 3600).to_string().parse().unwrap(),
     );
     headers.insert(RETRY_AFTER, "90".parse().unwrap());
     let http = Https(Client::new(), Instant::now() + Duration::from_secs(5));
@@ -419,7 +419,7 @@ fn interrupted_nvd_reuses_first_page_and_accepts_a_growing_catalog() {
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("bundle");
     let window = || Feed::NvdChanges {
-        since: ts() - chrono::Duration::hours(1),
+        since: ts() - jiff::SignedDuration::from_hours(1),
         until: ts(),
     };
     assert!(
@@ -454,7 +454,7 @@ fn csaf_skips_nonsecurity_and_quarantines_one_bad_document_in_a_small_batch() {
     let dest = dir.path().join("delta");
     let changes=b"2024/cve-2024-3094.json,2026-12-01T00:00:00Z\n2024/cve-2024-3095.json,2026-12-01T00:00:00Z\n";
     let pages = Replay::new(vec![changes.to_vec(), vec![], good.to_vec(), good.to_vec()]);
-    let since = ts() - chrono::Duration::hours(1);
+    let since = ts() - jiff::SignedDuration::from_hours(1);
     assert_eq!(
         run(
             &pages,
@@ -469,7 +469,7 @@ fn csaf_skips_nonsecurity_and_quarantines_one_bad_document_in_a_small_batch() {
         1
     );
     assert_eq!(read(&dest)[0]["rejected"][0][0], "2024/cve-2024-3095.json");
-    assert_eq!(read(&dest)[1]["modified_us"], ts().timestamp_micros());
+    assert_eq!(read(&dest)[1]["modified_us"], ts().as_microsecond());
     let pages = Replay::new(vec![
         b"2024/rhba-2024_1234.json,2026-12-01T00:00:00Z\n".to_vec(),
         b"2024/rhsa-2024_1234.json,2026-12-01T00:00:00Z\n".to_vec(),

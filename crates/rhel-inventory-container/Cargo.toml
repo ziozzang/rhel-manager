@@ -14,7 +14,7 @@ pathrs = "0.2.7"
 rustix = { version = "1", features = ["fs", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml_ng = "0.10"
+serde-saphyr.workspace = true
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]

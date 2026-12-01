@@ -24,7 +24,7 @@ use std::path::Path;
 fn collect_vex() -> Result<usize, SourceError> {
     collect(
         Feed::CsafVex { cve: "CVE-2024-3094" },
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
         Path::new("CVE-2024-3094.jsonl"),
     )
 }

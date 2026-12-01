@@ -13,8 +13,7 @@ path = "src/main.rs"
 rhel-crypto = { path = "../rhel-crypto" }
 rhel-trust-store = { path = "../rhel-trust-store" }
 anyhow.workspace = true
-jiff.workspace = true
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+jiff = { workspace = true, features = ["serde"] }
 clap.workspace = true
 flate2.workspace = true
 quick-xml.workspace = true

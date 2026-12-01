@@ -21,7 +21,7 @@ pub enum Error {
     #[error(transparent)]
     Toml(#[from] toml::de::Error),
     #[error(transparent)]
-    Yaml(#[from] serde_yaml::Error),
+    Yaml(#[from] serde_saphyr::Error),
     #[error(transparent)]
     Pattern(#[from] glob::PatternError),
     #[error("solver process I/O: {0}")]

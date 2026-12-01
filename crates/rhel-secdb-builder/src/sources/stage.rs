@@ -1,5 +1,5 @@
 use crate::sources::{ensure, Result, Value, MIB};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -58,7 +58,7 @@ impl Document {
     pub(crate) fn new(
         source: Source,
         id: &str,
-        modified: DateTime<Utc>,
+        modified: Timestamp,
         withdrawn: bool,
         raw: &[u8],
         facts: Value,
@@ -73,7 +73,7 @@ impl Document {
             source: source.family(),
             publisher: source,
             advisory: id.to_owned(),
-            modified_us: modified.timestamp_micros(),
+            modified_us: modified.as_microsecond(),
             withdrawn,
             raw: std::str::from_utf8(raw)?.to_owned(),
             facts,
@@ -93,10 +93,10 @@ pub(super) struct Stage {
 }
 
 impl Stage {
-    pub fn new(source: Source, collected: DateTime<Utc>, parent: &Path) -> Result<Self> {
+    pub fn new(source: Source, collected: Timestamp, parent: &Path) -> Result<Self> {
         Ok(Self {
             source,
-            collected_us: collected.timestamp_micros(),
+            collected_us: collected.as_microsecond(),
             spool: tempfile::tempfile_in(parent)?,
             offsets: BTreeMap::new(),
             bytes: 0,
@@ -211,7 +211,7 @@ mod tests {
         } else {
             tempfile::tempdir()?
         };
-        let stage = Stage::new(Source::Nvd, Utc::now(), dir.path())?;
+        let stage = Stage::new(Source::Nvd, Timestamp::now(), dir.path())?;
         assert_eq!(
             stage.spool.metadata()?.dev(),
             std::fs::metadata(dir.path())?.dev()

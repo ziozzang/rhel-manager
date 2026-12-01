@@ -2,11 +2,7 @@ use crate::sources::{decode, field, instant, list, ranges, Document, Source};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
-fn revision_time(
-    d: &Value,
-    modified: &str,
-    withdrawal: &str,
-) -> Result<(chrono::DateTime<chrono::Utc>, bool)> {
+fn revision_time(d: &Value, modified: &str, withdrawal: &str) -> Result<(jiff::Timestamp, bool)> {
     let updated = instant(field(d, modified)?)?;
     match d.get(withdrawal) {
         None | Some(Value::Null) => Ok((updated, false)),

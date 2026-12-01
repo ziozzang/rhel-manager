@@ -2,7 +2,7 @@
 //! are committed. Exclusive ownership prevents two writers publishing one job.
 use super::fetch::{run, Feed, Get, Page};
 use anyhow::{ensure, Context, Result};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{cell::Cell, fs::OpenOptions, path::Path};
 use url::Url;
@@ -59,7 +59,7 @@ pub(super) fn checkpoint_path(dest: &Path) -> std::path::PathBuf {
 pub(super) fn collect(
     get: impl Get,
     feed: Feed<'_>,
-    collected: DateTime<Utc>,
+    collected: Timestamp,
     dest: &Path,
 ) -> Result<usize> {
     ensure!(!dest.exists(), "destination already exists");

@@ -152,7 +152,7 @@ impl Policy {
     }
 
     pub fn from_yaml(input: &str) -> Result<Self, Error> {
-        Self::compile(serde_yaml::from_str(input)?)
+        Self::compile(serde_saphyr::from_str(input)?)
     }
 
     fn compile(d: Document) -> Result<Self, Error> {

@@ -47,7 +47,7 @@ fn json(bytes: &[u8]) -> Result<Value> {
     serde_json::from_slice(bytes).map_err(|_| invalid("invalid JSON"))
 }
 fn yaml(bytes: &[u8]) -> Result<Value> {
-    serde_yaml_ng::from_slice(bytes).map_err(|_| invalid("invalid YAML"))
+    serde_saphyr::from_slice(bytes).map_err(|_| invalid("invalid YAML"))
 }
 fn field<'a>(v: &'a Value, key: &str) -> &'a Value {
     v.get(key).unwrap_or(&Value::Null)

@@ -22,7 +22,7 @@ use stage::Stage;
 pub use stage::{Document, Source};
 
 use anyhow::{ensure, Context, Result};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 use std::io::Read;
 
@@ -126,8 +126,8 @@ fn list<'a>(v: &'a Value, key: &str) -> Result<&'a [Value]> {
     }
 }
 
-fn instant(s: &str) -> Result<DateTime<Utc>> {
-    Ok(DateTime::parse_from_rfc3339(s)?.to_utc())
+fn instant(s: &str) -> Result<Timestamp> {
+    Ok(s.parse()?)
 }
 
 fn decode(bytes: &[u8]) -> Result<Value> {

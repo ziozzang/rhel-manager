@@ -1,7 +1,7 @@
 //! Public HTTPS source export for signing and offline import.
 use anyhow::{ensure, Result};
-use chrono::{DateTime, NaiveDate, Utc};
 use clap::{Args, Subcommand};
+use jiff::{civil::Date, Timestamp};
 use rhel_secdb_builder::sources::{collect_with_budget, Feed};
 use std::{path::PathBuf, time::Duration};
 
@@ -27,14 +27,14 @@ enum PublicFeed {
         #[arg(long)]
         advisories: bool,
         #[arg(long)]
-        since: DateTime<Utc>,
+        since: Timestamp,
     },
     Kev {
         #[arg(long)]
         previous: Option<PathBuf>,
     },
     Epss {
-        date: NaiveDate,
+        date: Date,
     },
     Osv {
         ecosystem: String,
@@ -46,9 +46,9 @@ enum PublicFeed {
 #[derive(Args)]
 struct Window {
     #[arg(long, requires = "until")]
-    since: Option<DateTime<Utc>>,
+    since: Option<Timestamp>,
     #[arg(long, requires = "since")]
-    until: Option<DateTime<Utc>>,
+    until: Option<Timestamp>,
 }
 
 impl Collect {
@@ -91,7 +91,7 @@ impl Collect {
         };
         let n = collect_with_budget(
             feed,
-            Utc::now(),
+            Timestamp::now(),
             &self.output,
             Duration::from_secs(self.timeout_seconds),
         )?;

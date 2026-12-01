@@ -1,7 +1,7 @@
 //! libsolv has fatal allocation failures and no interruptible solve API. Run each
 //! request in a fresh executable so killing it cannot damage the server's heap.
 use super::*;
-use bincode::Options;
+
 use std::{
     borrow::Cow,
     io::{Read, Write},
@@ -18,10 +18,21 @@ const RESPONSE_BYTES: u64 = 16 << 20;
 const ITEMS: usize = 100_000;
 const WALL_TIME: Duration = Duration::from_secs(15);
 
-fn codec(limit: u64) -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_limit(limit)
-        .reject_trailing_bytes()
+// The private worker protocol is bounded before allocation; trailing bytes are invalid.
+fn encode(value: &impl Serialize, limit: u64) -> Result<Vec<u8>, postcard::Error> {
+    let size = postcard::experimental::serialized_size(value)?;
+    if size as u64 > limit {
+        return Err(postcard::Error::SerializeBufferFull);
+    }
+    postcard::to_allocvec(value)
+}
+
+fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, postcard::Error> {
+    let (value, trailing) = postcard::take_from_bytes(bytes)?;
+    if !trailing.is_empty() {
+        return Err(postcard::Error::DeserializeBadEncoding);
+    }
+    Ok(value)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -83,11 +94,10 @@ pub fn worker_main() -> Result<(), Box<dyn std::error::Error>> {
     if input.len() as u64 > REQUEST_BYTES {
         return Err(Error::Limit.into());
     }
-    let request: Request<'_> = codec(REQUEST_BYTES).deserialize(&input)?;
+    let request: Request<'_> = decode(&input)?;
     let result = request.solve();
-    let output = codec(RESPONSE_BYTES)
-        .serialize(&result)
-        .or_else(|_| codec(RESPONSE_BYTES).serialize(&Result::<Preview, _>::Err(Error::Limit)))?;
+    let output = encode(&result, RESPONSE_BYTES)
+        .or_else(|_| encode(&Result::<Preview, _>::Err(Error::Limit), RESPONSE_BYTES))?;
     std::io::stdout().write_all(&output)?;
     Ok(())
 }
@@ -172,9 +182,7 @@ pub(super) fn run(
         target,
         erase,
     };
-    let input = codec(REQUEST_BYTES)
-        .serialize(&request)
-        .map_err(|_| Error::Limit)?;
+    let input = encode(&request, REQUEST_BYTES).map_err(|_| Error::Limit)?;
     if !path.is_absolute() {
         return Err(Error::Worker);
     }
@@ -222,9 +230,7 @@ pub(super) fn run(
     let status = wait(&mut child, deadline);
     let bytes = result?;
     status?;
-    codec(RESPONSE_BYTES)
-        .deserialize(&bytes)
-        .map_err(|_| Error::NativeResult)?
+    decode(&bytes).map_err(|_| Error::NativeResult)?
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, Error> {
