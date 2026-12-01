@@ -246,6 +246,12 @@ fn rejects_bad_name_tables_and_out_of_range_payloads() -> Result<(), Box<dyn Err
     file_header(&mut copy)?.e_shentsize.set(LE, 1);
     assert!(rust_metadata(Cursor::new(&copy)).is_err());
     let mut copy = bytes.clone();
+    file_header(&mut copy)?.e_ehsize.set(LE, 0);
+    assert!(matches!(
+        rust_metadata(Cursor::new(&copy)),
+        Err(ArtifactError::Elf { offset: 0, .. })
+    ));
+    let mut copy = bytes.clone();
     let names_offset = section_header(&mut copy, names)?.sh_offset.get(LE);
     section_header(&mut copy, names)?.sh_size.set(LE, u64::MAX);
     assert!(
@@ -290,5 +296,83 @@ fn rejects_bad_name_tables_and_out_of_range_payloads() -> Result<(), Box<dyn Err
             ..
         })
     ));
+    Ok(())
+}
+
+#[test]
+fn diagnostics_identify_the_structure_and_offset() -> Result<(), Box<dyn Error>> {
+    // Q-02: pin operator-visible messages as well as error variants.
+    let prefix = rust_metadata(Cursor::new(b"ELF!".as_slice()))
+        .err()
+        .ok_or("expected a rejected fixture")?;
+    assert_eq!(
+        prefix.to_string(),
+        "invalid ELF at byte 0: truncated identification"
+    );
+    let bad = with_payload(b"bad")?;
+    let err = rust_metadata(Cursor::new(bad))
+        .err()
+        .ok_or("expected a rejected fixture")?;
+    let ArtifactError::Metadata { offset, .. } = err else {
+        return Err("expected a metadata error".into());
+    };
+    assert!(offset > 0);
+    assert_eq!(
+        err.to_string(),
+        format!("invalid .dep-v0 at byte {offset}: damaged zlib stream")
+    );
+    let mut file = with_payload(&compress_to_vec_zlib(JSON, 1))?;
+    section_header(&mut file, 1)?
+        .sh_size
+        .set(object::LittleEndian, u64::MAX);
+    let limit = rust_metadata(Cursor::new(file))
+        .err()
+        .ok_or("expected a rejected fixture")?;
+    assert_eq!(
+        limit.to_string(),
+        format!("compressed .dep-v0 at byte {offset} exceeds the inspection limit")
+    );
+    Ok(())
+}
+
+#[test]
+fn big_endian_elf32_rejects_truncated_and_oversized_tables() -> Result<(), Box<dyn Error>> {
+    // ART-06, Q-03. ELF32 stores offsets and extended counts in different fields.
+    use object::elf::{FileHeader32, SectionHeader32};
+    use object::BigEndian as BE;
+    let mut bytes = elf(
+        Architecture::PowerPc,
+        Endianness::Big,
+        &[(b".dep-v0", &compress_to_vec_zlib(JSON, 1))],
+    )?;
+    for n in 0..bytes.len() {
+        assert!(rust_metadata(Cursor::new(bytes.get(..n).ok_or("invalid prefix")?)).is_err());
+    }
+    let (hdr, _) = object::pod::from_bytes_mut::<FileHeader32<BE>>(&mut bytes)
+        .map_err(|_| "short ELF32 header")?;
+    let table = hdr.e_shoff.get(BE) as usize;
+    hdr.e_shnum.set(BE, 0);
+    let (null, _) = object::pod::from_bytes_mut::<SectionHeader32<BE>>(
+        bytes.get_mut(table..).ok_or("missing table")?,
+    )
+    .map_err(|_| "short ELF32 table")?;
+    null.sh_size.set(BE, u32::MAX);
+    assert!(matches!(
+        rust_metadata(Cursor::new(&bytes)),
+        Err(ArtifactError::Limit { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn shared_dependencies_are_visited_once() -> Result<(), Box<dyn Error>> {
+    // ART-06: two packages can legitimately reference the same dependency.
+    let json = br#"{"packages":[
+        {"name":"a","source":"local","version":"1.0.0","dependencies":[1,2]},
+        {"name":"b","source":"local","version":"1.0.0","dependencies":[2]},
+        {"name":"common","source":"registry","version":"2.0.0"}]}"#;
+    let file = with_payload(&compress_to_vec_zlib(json, 1))?;
+    let data = rust_metadata(Cursor::new(file))?.ok_or("missing graph")?;
+    assert_eq!(data.packages.len(), 3);
     Ok(())
 }

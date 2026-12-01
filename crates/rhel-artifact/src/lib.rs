@@ -11,6 +11,7 @@
 //! Read cargo-auditable metadata without opening files or scanning executable code.
 use std::io::{Read, Seek};
 
+pub use auditable_serde::DependencyKind;
 use auditable_serde::Package;
 use miniz_oxide::inflate::{decompress_to_vec_zlib_with_limit, TINFLStatus};
 use object::elf;
@@ -65,14 +66,22 @@ pub fn rust_metadata(input: impl Read + Seek) -> Result<Option<RustMetadata>, Ar
     }
 }
 
-fn inspect<'a, H: FileHeader, R: ReadRef<'a>>(
+fn inspect<'a, H: FileHeader<Endian = Endianness>, R: ReadRef<'a>>(
     input: R,
 ) -> Result<Option<RustMetadata>, ArtifactError> {
     let at_header = |reason| ArtifactError::Elf { offset: 0, reason };
     let header = H::parse(input).map_err(|_| at_header("invalid header"))?;
-    let order = header
-        .endian()
-        .map_err(|_| at_header("invalid byte order"))?;
+    // FileHeader::parse has already verified the ELF identification bytes.
+    let order = if header.is_big_endian() {
+        Endianness::Big
+    } else {
+        Endianness::Little
+    };
+    if header.e_version(order) != u32::from(elf::EV_CURRENT)
+        || usize::from(header.e_ehsize(order)) != size_of::<H>()
+    {
+        return Err(at_header("invalid ELF version or header size"));
+    }
     let offset = header.e_shoff(order).into();
     let at_table = |reason| ArtifactError::Elf { offset, reason };
     if offset == 0 {
@@ -188,35 +197,28 @@ fn validate(metadata: &RustMetadata, offset: u64) -> Result<(), ArtifactError> {
     if packages.is_empty() || packages.iter().filter(|p| p.root).count() > 1 {
         return Err(invalid("empty inventory or multiple roots"));
     }
-    let mut incoming = vec![0usize; packages.len()];
+    let mut nodes: Vec<_> = packages.iter().map(|p| (0usize, p)).collect();
+    let bad_edge = || invalid("dependency index out of range");
     for pkg in packages {
         if pkg.name.is_empty() {
             return Err(invalid("empty package name"));
         }
         for dep in &pkg.dependencies {
-            *incoming
-                .get_mut(*dep)
-                .ok_or_else(|| invalid("dependency index out of range"))? += 1;
+            nodes.get_mut(*dep).ok_or_else(bad_edge)?.0 += 1;
         }
     }
-    let mut ready: Vec<_> = incoming
+    let mut ready: Vec<_> = nodes
         .iter()
-        .enumerate()
-        .filter_map(|(i, &n)| (n == 0).then_some(i))
+        .filter_map(|&(n, p)| (n == 0).then_some(p))
         .collect();
     let mut visited = 0;
-    while let Some(i) = ready.pop() {
+    while let Some(package) = ready.pop() {
         visited += 1;
-        let package = packages
-            .get(i)
-            .ok_or_else(|| invalid("invalid package index"))?;
         for dep in &package.dependencies {
-            let count = incoming
-                .get_mut(*dep)
-                .ok_or_else(|| invalid("dependency index out of range"))?;
-            *count -= 1;
-            if *count == 0 {
-                ready.push(*dep);
+            let (incoming, dependency) = nodes.get_mut(*dep).ok_or_else(bad_edge)?;
+            *incoming -= 1;
+            if *incoming == 0 {
+                ready.push(*dependency);
             }
         }
     }
