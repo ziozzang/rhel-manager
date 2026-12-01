@@ -537,3 +537,6 @@ fn redirects_accept_official_https_delivery_and_reject_unrelated_origins() {
     }
     assert!(!redirect_allowed(&origin, &origin, 6));
 }
+
+#[path = "../../tests/interop/core_revisions.rs"]
+mod core_revisions;

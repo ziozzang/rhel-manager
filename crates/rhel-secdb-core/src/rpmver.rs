@@ -58,7 +58,7 @@ impl Nevra {
     }
 }
 
-pub use rhel_core::rpmver::compare_segments as rpmvercmp;
+pub use rhel_core::rpmver::{compare_segments as rpmvercmp, parse_epoch};
 
 /// Compare two (epoch, version, release) triples with the workspace comparator.
 pub fn label_compare(a: (&str, &str, &str), b: (&str, &str, &str)) -> Ordering {

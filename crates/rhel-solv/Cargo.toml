@@ -7,8 +7,6 @@ license = "Apache-2.0"
 description = "Read-only server-side preview of pinned RPM snapshot transactions"
 links = "rhel_solv_preview"
 
-[workspace]
-
 [dependencies]
 sha2 = "0.10.9"
 quick-xml = "0.37"

@@ -5,11 +5,6 @@ edition = "2021"
 license = "Apache-2.0"
 description = "Pinned node enrollment and authenticated outbound list/watch protocol"
 
-[workspace]
-members = ["fuzz"]
-default-members = ["."]
-resolver = "2"
-
 [features]
 default = []
 server = ["dep:rusqlite", "dep:tokio"]

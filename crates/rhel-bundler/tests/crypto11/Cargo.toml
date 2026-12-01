@@ -4,8 +4,6 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
-[workspace]
-
 [dev-dependencies]
 rhel-crypto = { path = "../../../rhel-crypto" }
 rhel-bundler = { path = "../.." }

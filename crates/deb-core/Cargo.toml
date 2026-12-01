@@ -6,9 +6,6 @@ license = "MIT"
 publish = false
 description = "Read-only Debian package metadata prototype"
 
-# Keep the spike buildable independently of the RHEL workspace.
-[workspace]
-
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 

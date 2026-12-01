@@ -13,3 +13,6 @@ sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 flate2 = "1"
+
+[lints]
+workspace = true

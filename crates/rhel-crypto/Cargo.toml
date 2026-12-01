@@ -6,11 +6,6 @@ edition = "2021"
 license = "Apache-2.0"
 description = "Authenticated RPM patch plans, bundle inventories and offline key delegations"
 
-[workspace]
-members = ["fuzz"]
-default-members = ["."]
-resolver = "2"
-
 [dependencies]
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
 hex = "0.4"

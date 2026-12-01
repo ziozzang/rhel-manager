@@ -5,8 +5,6 @@ edition = "2021"
 license = "Apache-2.0"
 description = "Read RPM databases from immutable container image storage"
 
-[workspace]
-
 [dependencies]
 flate2 = "1"
 hex = "0.4"

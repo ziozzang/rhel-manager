@@ -248,7 +248,7 @@ pub fn record(
     if new_receipt != 0 && inserted == 0 {
         let too_many: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM source_receipt WHERE revision=?1 LIMIT 1 OFFSET ?2)",
-            params![id, MAX_ROWS],
+            params![id, i64::try_from(MAX_ROWS)?],
             |row| row.get(0),
         )?;
         if too_many {
@@ -256,7 +256,7 @@ pub fn record(
                 "DELETE FROM source_receipt WHERE revision=?1 AND collected_us IN
                 (SELECT collected_us FROM source_receipt WHERE revision=?1
                  ORDER BY collected_us DESC LIMIT -1 OFFSET ?2)",
-                params![id, MAX_ROWS],
+                params![id, i64::try_from(MAX_ROWS)?],
             )?;
         }
     }
@@ -355,7 +355,7 @@ pub struct Detail {
 pub fn detail(conn: &Connection, id: i64) -> Result<Detail> {
     let raw = conn.query_row(
         "SELECT raw FROM source_revision WHERE id=?1 AND typeof(raw)='blob' AND length(raw)<=?2",
-        params![id, MAX_RAW],
+        params![id, i64::try_from(MAX_RAW)?],
         |r| r.get(0),
     )?;
     let mut stmt = conn.prepare(
@@ -367,7 +367,7 @@ pub fn detail(conn: &Connection, id: i64) -> Result<Detail> {
             CASE WHEN octet_length(issuer)>?3 THEN x'' ELSE issuer END
          FROM source_metric WHERE revision=?1 LIMIT ?2",
     )?;
-    let mut rows = stmt.query(params![id, MAX_ROWS + 1, MAX_FIELD])?;
+    let mut rows = stmt.query(params![id, i64::try_from(MAX_ROWS + 1)?, i64::try_from(MAX_FIELD)?])?;
     let mut metrics = Vec::new();
     let mut budget = MAX_TEXT;
     while let Some(row) = rows.next()? {
@@ -394,7 +394,7 @@ pub fn detail(conn: &Connection, id: i64) -> Result<Detail> {
         "SELECT collected_us FROM source_receipt WHERE revision=?1 ORDER BY collected_us LIMIT ?2",
     )?;
     let collected_us: Vec<i64> = receipts
-        .query_map(params![id, MAX_ROWS + 1], |r| r.get(0))?
+        .query_map(params![id, i64::try_from(MAX_ROWS + 1)?], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     ensure!(collected_us.len() <= MAX_ROWS, "too many receipts");
     Ok(Detail {

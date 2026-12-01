@@ -6,10 +6,6 @@ rust-version = "1.85"
 license = "Apache-2.0"
 description = "Read-only Linux container and Kubernetes node inventory"
 
-# Independently buildable until the integration change enrolls this crate.
-[workspace]
-resolver = "2"
-
 [dependencies]
 base64 = "0.22"
 chunked_transfer = "1"

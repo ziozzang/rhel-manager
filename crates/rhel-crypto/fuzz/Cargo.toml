@@ -17,3 +17,5 @@ path = "fuzz_targets/wire.rs"
 test = false
 doc = false
 bench = false
+
+[workspace]
