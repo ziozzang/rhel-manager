@@ -9,6 +9,15 @@ name = "rhel-sec-scanner"
 path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
+clap.workspace = true
+jiff.workspace = true
+uuid = { version = "1", features = ["v4"] }
+rhel-container = { path = "../rhel-container" }
+rhel-inventory-container = { path = "../rhel-inventory-container" }
+rhel-inventory-host = { path = "../rhel-inventory-host" }
+rhel-proc = { path = "../rhel-proc" }
+rhel-sbom = { path = "../rhel-sbom" }
 rhel-agent-exec = { path = "../rhel-agent-exec" }
 rhel-core = { path = "../rhel-core" }
 rhel-rpmdb = { path = "../rhel-rpmdb" }

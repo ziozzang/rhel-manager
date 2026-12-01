@@ -7,7 +7,7 @@ mod layer;
 mod native;
 mod records;
 mod zstd;
-pub use archive::{scan_archive, ArchiveFormat};
+pub use archive::{scan_archive, scan_identified_archive, ArchiveFormat};
 pub use native::{scan_containers_storage, scan_diff_dirs, scan_overlay2, OverlayNamespace};
 use std::{collections::BTreeMap, fs::File, io, path::PathBuf};
 

@@ -142,7 +142,10 @@ struct Source {
     compressed_digest: Option<String>,
     compression: Option<Compression>,
 }
-fn oci<R: Read + Seek>(c: &mut Catalog<R>, limits: &Limits) -> Result<(Vec<Source>, Config)> {
+fn oci<R: Read + Seek>(
+    c: &mut Catalog<R>,
+    limits: &Limits,
+) -> Result<(Vec<Source>, Config, String)> {
     let layout: Layout = c.json(c.span(Path::new("oci-layout"))?, None)?;
     if layout.version != "1.0.0" {
         return Err(Error::Unsupported("OCI layout version"));
@@ -189,9 +192,12 @@ fn oci<R: Read + Seek>(c: &mut Catalog<R>, limits: &Limits) -> Result<(Vec<Sourc
             compression: Some(compression),
         });
     }
-    Ok((sources, config))
+    Ok((sources, config, desc.digest.clone()))
 }
-fn docker<R: Read + Seek>(c: &mut Catalog<R>, limits: &Limits) -> Result<(Vec<Source>, Config)> {
+fn docker<R: Read + Seek>(
+    c: &mut Catalog<R>,
+    limits: &Limits,
+) -> Result<(Vec<Source>, Config, String)> {
     let list: Vec<Docker> = c.json(c.span(Path::new("manifest.json"))?, None)?;
     let [m] = list.as_slice() else {
         return Err(Error::Unsupported("expected one Docker image"));
@@ -215,7 +221,7 @@ fn docker<R: Read + Seek>(c: &mut Catalog<R>, limits: &Limits) -> Result<(Vec<So
             compression: None,
         });
     }
-    Ok((sources, config))
+    Ok((sources, config, format!("sha256:{hash}")))
 }
 struct HashReader<R> {
     inner: R,
@@ -281,6 +287,15 @@ pub fn scan_archive<R: Read + Seek>(
     format: ArchiveFormat,
     limits: Limits,
 ) -> Result<Databases> {
+    scan_identified_archive(input, format, limits).map(|(_, db)| db)
+}
+
+/// Returns the verified OCI manifest digest or the Docker-save configuration digest.
+pub fn scan_identified_archive<R: Read + Seek>(
+    input: &mut R,
+    format: ArchiveFormat,
+    limits: Limits,
+) -> Result<(String, Databases)> {
     if input.seek(SeekFrom::End(0))? > limits.archive_bytes {
         return Err(Error::Limit("outer archive"));
     }
@@ -332,7 +347,7 @@ pub fn scan_archive<R: Read + Seek>(
     }
     let is_oci = c.spans.contains_key(Path::new("index.json"))
         || c.spans.contains_key(Path::new("oci-layout"));
-    let (sources, config) = match format {
+    let (sources, config, digest) = match format {
         ArchiveFormat::DockerSave => docker(&mut c, &limits)?,
         ArchiveFormat::Auto if !is_oci => docker(&mut c, &limits)?,
         _ => oci(&mut c, &limits)?,
@@ -402,5 +417,5 @@ pub fn scan_archive<R: Read + Seek>(
         }
         view.apply(layer)?;
     }
-    Ok(view.finish())
+    Ok((digest, view.finish()))
 }

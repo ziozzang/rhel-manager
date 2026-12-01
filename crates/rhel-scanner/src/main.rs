@@ -1,4 +1,5 @@
 mod artifact;
+mod inventory;
 
 use std::collections::BTreeSet;
 use std::env;
@@ -20,6 +21,13 @@ const SCANNER_VERSION: &str = "0.4.0-agent-patch-exec";
 const DEFAULT_RPMDB_SQLITE: &str = "/var/lib/rpm/rpmdb.sqlite";
 
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("inventory")) {
+        if let Err(e) = inventory::run() {
+            eprintln!("[inventory] {e:#}");
+            process::exit(1);
+        }
+        return;
+    }
     let mut os_args = env::args_os().skip(1);
     if os_args.next().as_deref() == Some(std::ffi::OsStr::new("--rust-artifact")) {
         let Some(path) = os_args.next().filter(|_| os_args.next().is_none()) else {
@@ -604,6 +612,7 @@ fn collect_current_host_scan(
 }
 
 fn print_usage() {
+    println!("rhel-sec-scanner inventory --help  (host, running container and image package inventories)");
     println!(
         "rhel-sec-scanner {}\nUsage:\n  \
         rhel-sec-scanner --rust-artifact <ELF>\n  \
