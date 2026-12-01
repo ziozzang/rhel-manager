@@ -1,0 +1,1 @@
+{"schema_version":1,"payload":{"state":{"host":"node-a","resourceVersion":1,"generation":0,"desired":{"plan_sha256":null},"status":{"observed_generation":0,"phase":"unknown"}}}}
