@@ -1,7 +1,11 @@
 //! Server-only simulation against one authenticated, immutable repository snapshot.
-//! All data is caller-supplied. No network, command execution or host RPM database access.
+//! A resource-limited local worker reads caller-supplied data and returns a preview.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod metadata;
+mod worker;
+use serde::{Deserialize, Serialize};
+#[doc(hidden)]
+pub use worker::worker_main;
 mod native;
 
 use sha2::{Digest, Sha256};
@@ -9,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 /// Canonical DNF spelling is name-epoch:version-release.arch (including epoch zero).
-#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct Nevra {
     pub name: String,
     pub epoch: u32,
@@ -59,13 +63,15 @@ impl Nevra {
 }
 
 /// Uncompressed, authenticated RPM-MD buffers. Filelists extend primary by package checksum.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct RpmMd<'a> {
+    #[serde(borrow, with = "serde_bytes")]
     pub primary: &'a [u8],
+    #[serde(borrow, with = "serde_bytes")]
     pub filelists: Option<&'a [u8]>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ModuleContext {
     /// Resolved name:stream:version:context:arch from modulemd, also used by HostSnapshot.
     pub id: String,
@@ -103,14 +109,18 @@ pub enum Upgrade<'a> {
     Exact(&'a Nevra),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     /// Stable libsolv SolverRuleinfo code.
     pub kind: i32,
     pub description: String,
 }
-#[derive(Debug, Error)]
+#[derive(Debug, Error, Serialize, Deserialize)]
 pub enum Error {
+    #[error("isolated solver unavailable or terminated")]
+    Worker,
+    #[error("preview resource limit exceeded")]
+    Limit,
     #[error("invalid or incomplete snapshot: {0}")]
     Input(String),
     #[error("upgrade has dependency conflicts: {0:?}")]
@@ -121,14 +131,14 @@ pub enum Error {
     NativeResult,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct Change {
     /// DNF transaction action, including the outgoing side of replacements.
     pub kind: String,
     pub package: Nevra,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preview {
     pub host_id: String,
     pub snapshot_id: String,
@@ -166,26 +176,29 @@ fn security_jobs(
             *best = *id;
         }
     }
-    let mut applicable = BTreeMap::<_, Vec<_>>::new();
+    let mut applicable = BTreeMap::<_, std::ffi::CString>::new();
     for fix in fixes {
         let key = (&fix.name, &fix.arch);
-        let Some(best) = newest.get(&key) else {
-            continue;
-        };
         let evr = format!("{}:{}-{}", fix.epoch, fix.version, fix.release);
         if Nevra::from_parts(&fix.name, &evr, &fix.arch).as_ref() != Some(fix) {
             return Err(Error::Input("invalid security advisory NEVRA".into()));
         }
         let evr =
             std::ffi::CString::new(evr).map_err(|_| Error::Input("invalid advisory EVR".into()))?;
-        if pool.compare_evr(*best, &evr) >= 0 {
-            applicable.entry(key).or_default().push(evr);
+        if newest
+            .get(&key)
+            .is_some_and(|best| pool.compare_evr(*best, &evr) >= 0)
+            && applicable
+                .get(&key)
+                .is_none_or(|prev| pool.compare_versions(&evr, prev) > 0)
+        {
+            applicable.insert(key, evr);
         }
     }
     for (pkg, id) in installed {
         if applicable
             .get(&(&pkg.name, &pkg.arch))
-            .is_some_and(|versions| versions.iter().any(|evr| pool.compare_evr(*id, evr) < 0))
+            .is_some_and(|evr| pool.compare_evr(*id, evr) < 0)
         {
             pool.update(*id);
         }
@@ -198,8 +211,30 @@ fn load_packages(
     host: &HostSnapshot<'_>,
     repo: &RepositorySnapshot<'_>,
 ) -> Result<(PackageIndex, PackageIndex), Error> {
-    pool.load(host.installed_metadata.unwrap_or(repo.metadata), true)?;
+    let shared = host.installed_metadata.is_none().then_some(host.installed);
+    let primary = metadata::inspect(repo.metadata.primary, false, shared)?;
+    let files = repo
+        .metadata
+        .filelists
+        .map(|xml| metadata::inspect(xml, true, shared))
+        .transpose()?;
+    if let Some(installed) = host.installed_metadata {
+        metadata::inspect(installed.primary, false, None)?;
+        if let Some(f) = installed.filelists {
+            metadata::inspect(f, true, None)?;
+        }
+        pool.load(installed, true)?;
+    } else {
+        pool.load(
+            RpmMd {
+                primary: &primary,
+                filelists: files.as_deref(),
+            },
+            true,
+        )?;
+    }
     pool.load(repo.metadata, false)?;
+    pool.index_files();
     let mut installed = BTreeMap::new();
     let mut available = BTreeMap::new();
     for id in pool.ids() {
@@ -281,10 +316,11 @@ fn apply_filters(
         } else {
             shadowed.get(*id as usize) == Some(&1) || shadow_names.contains(p.name.as_str())
         };
-        let locked_out = match host.versionlocks.get(&p.name) {
-            Some(allowed) => !allowed.contains(p),
-            None => obsoleters.get(*id as usize) == Some(&1),
-        };
+        let locked_out = obsoleters.get(*id as usize) == Some(&1)
+            || host
+                .versionlocks
+                .get(&p.name)
+                .is_some_and(|allowed| !allowed.contains(p));
         if excluded || locked_out {
             pool.remove(*id);
             false
@@ -297,6 +333,29 @@ fn apply_filters(
 
 /// Calculate a read-only preview. A conflict has no partial transaction or hash.
 pub fn preview(
+    host: &HostSnapshot<'_>,
+    repo: &RepositorySnapshot<'_>,
+    upgrade: Upgrade<'_>,
+    allow_erasing: bool,
+) -> Result<Preview, Error> {
+    let path = std::env::current_exe()
+        .map_err(|_| Error::Worker)?
+        .with_file_name("rhel-solv-worker");
+    preview_with_worker(&path, host, repo, upgrade, allow_erasing)
+}
+
+/// Use the matching worker installed at this administrator-controlled absolute path.
+pub fn preview_with_worker(
+    path: &std::path::Path,
+    host: &HostSnapshot<'_>,
+    repo: &RepositorySnapshot<'_>,
+    upgrade: Upgrade<'_>,
+    allow_erasing: bool,
+) -> Result<Preview, Error> {
+    worker::run(path, host, repo, upgrade, allow_erasing)
+}
+
+fn calculate(
     host: &HostSnapshot<'_>,
     repo: &RepositorySnapshot<'_>,
     upgrade: Upgrade<'_>,
@@ -316,6 +375,11 @@ pub fn preview(
     let mut pool = native::Pool::new(host.architecture)?;
     let (installed, mut available) = load_packages(&mut pool, host, repo)?;
     apply_filters(&mut pool, host, repo, &installed, &mut available)?;
+    for (pkg, id) in &available {
+        if host.installonly_names.contains(&pkg.name) {
+            pool.multiversion(*id);
+        }
+    }
     match upgrade {
         Upgrade::Package(name) => {
             let targets: Vec<_> = installed.iter().filter(|(p, _)| p.name == name).collect();
@@ -330,6 +394,9 @@ pub fn preview(
             let to = *available
                 .get(p)
                 .ok_or_else(|| Error::Input(format!("target absent or masked: {p}")))?;
+            if !pool.compatible(to) {
+                return Err(Error::Input(format!("incompatible architecture: {p}")));
+            }
             let mut same = installed
                 .iter()
                 .filter(|(i, _)| i.name == p.name && i.arch == p.arch)
@@ -339,8 +406,21 @@ pub fn preview(
                     "target is not an upgrade of an installed RPM: {p}"
                 )));
             }
-            if !installed.contains_key(p) {
-                pool.install_target(to);
+            // DNF synchronizes installed multilib variants when the requested
+            // build is available for both arches. Never pull in an uninstalled arch.
+            for (old, id) in &installed {
+                if old.name != p.name || old.arch == "noarch" && p.arch != "noarch" {
+                    continue;
+                }
+                let sibling = Nevra {
+                    arch: old.arch.clone(),
+                    ..p.clone()
+                };
+                if let Some(&target) = available.get(&sibling) {
+                    if pool.compatible(target) && pool.compare(*id, target) < 0 {
+                        pool.install_target(target);
+                    }
+                }
             }
         }
         Upgrade::Security => {

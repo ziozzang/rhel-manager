@@ -35,7 +35,7 @@ pubkey = work / "key.asc"
 pubkey.write_bytes(run(["gpg", "--armor", "--export", "RHM Fixture"], capture_output=True).stdout)
 
 
-def rpm(name, version, fields="", stream=None):
+def rpm(name, version, fields="", stream=None, arch="noarch", path=None):
     name = "rhm-" + name
     spec = work / "fixture.spec"
     label = f"Modularitylabel: demo:{stream}:1:cafe\n" if stream else ""
@@ -44,15 +44,18 @@ Version: {version}
 Release: 1
 Summary: Offline dependency solver test
 License: MIT
-BuildArch: noarch
+{("BuildArch: noarch" if arch == "noarch" else "")}
 {label}{fields}
 %description
 Local test fixture.
+%install
+{("mkdir -p %{buildroot}" + str(Path(path).parent) + " && touch %{buildroot}" + path) if path else ""}
 %files
+{path or ""}
 """)
-    run(["rpmbuild", "--define", f"_topdir {top}", "-bb", spec],
+    run(["rpmbuild", "--define", f"_topdir {top}", "--target", arch, "-bb", spec],
         stdout=subprocess.DEVNULL)
-    shutil.copy(top / "RPMS/noarch" / f"{name}-{version}-1.noarch.rpm", repo)
+    shutil.copy(top / "RPMS" / arch / f"{name}-{version}-1.{arch}.rpm", repo)
 
 
 for name in ("security", "ordinary", "tool", "breaker"):
@@ -60,8 +63,8 @@ for name in ("security", "ordinary", "tool", "breaker"):
 rpm("security", 2)
 rpm("ordinary", 2)
 rpm("tool", 2, "Requires: rhm-helper >= 1")
-rpm("helper", 1, "Requires: rhm-leaf")
-rpm("leaf", 1)
+rpm("helper", 1, "Requires: (/opt/rhm/data or rhm-absent)")
+rpm("leaf", 1, path="/opt/rhm/data")
 rpm("breaker", 2, "Conflicts: rhm-blocker")
 rpm("blocker", 1)
 for stream, versions in fixture_streams.items():
@@ -74,8 +77,32 @@ for stream, versions in fixture_streams.items():
         artifacts={"rpms": [f"rhm-mod-0:{v}-1.noarch" for v in versions]})))
 # A newer non-modular package with the same name must also be masked.
 rpm("mod", 10)
+rpm("demod", 1, stream="stable")
+rpm("demod", 3)
+rpm("provider", 1)
+rpm("provider", 2)
+rpm("provider", 3, "Provides: rhm-mod")
+modules[0]["data"]["artifacts"]["rpms"].append("rhm-demod-0:1-1.noarch")
+modules[0]["data"]["demodularized"] = {"rpms": ["rhm-demod"]}
+for arch in ("i686", "x86_64"):
+    for version in (1, 2, 3):
+        rpm("arch", version, "Epoch: 1", arch=arch)
+rpm("kept", 1)
+rpm("replacement", 1, "Obsoletes: rhm-kept < 2")
+rpm("client", 1)
+rpm("client", 2, "Requires: rhm-replacement")
 run(["rpmsign", "--define", "_gpg_name RHM Fixture", "--define", "__gpg /usr/bin/gpg",
      "--addsign", *sorted(repo.glob("*.rpm"))])
+installed_repo = work / "installed-repo"
+installed_repo.mkdir()
+shutil.copy(repo / "rhm-arch-1-1.x86_64.rpm", installed_repo)
+shutil.copy(repo / "rhm-arch-1-1.i686.rpm", installed_repo)
+run(["createrepo_c", installed_repo], stdout=subprocess.DEVNULL)
+for kind in ("primary", "filelists"):
+    archive, = (installed_repo / "repodata").glob(f"*-{kind}.xml.gz")
+    (work / f"installed-{kind}.xml").write_bytes(gzip.decompress(archive.read_bytes()))
+for path in installed_repo.glob("*.rpm"):
+    (repo / path.name).unlink()
 run(["createrepo_c", repo], stdout=subprocess.DEVNULL)
 module_file = work / "modules.yaml"
 module_file.write_text(yaml.safe_dump_all(modules, explicit_start=True))
@@ -115,6 +142,13 @@ cases = [
     ("security", ["security", "ordinary"], ["--security", "upgrade"], 2),
     ("package", ["tool", "ordinary"], ["upgrade", "rhm-tool"], 4),
     ("module", ["mod"], ["upgrade", "rhm-mod"], 2),
+    ("demod", ["demod"], ["upgrade", "rhm-demod"], 2),
+    ("provider", ["provider"], ["upgrade", "rhm-provider"], 2),
+    ("exact", [], ["upgrade", "rhm-arch-1:2-1.x86_64"], 4),
+    ("obsolete", ["kept", "client"], ["upgrade", "rhm-client"], 4),
+    ("locked", ["kept", "client"], ["upgrade", "rhm-client"], 0),
+    ("strict-lock", ["kept", "client"], ["--exclude=rhm-replacement", "upgrade", "rhm-client"], 0),
+    ("double-lock", ["kept", "client"], ["upgrade", "rhm-client"], 4),
     ("conflict", ["breaker", "blocker"], ["upgrade", "rhm-breaker"], 0),
     ("erase", ["breaker", "blocker"], ["--allowerasing", "upgrade", "rhm-breaker"], 3),
 ]
@@ -125,8 +159,10 @@ for case, seeds, args, count in cases:
     root.mkdir()
     run(["rpm", "--root", root, "--initdb"])
     run(["rpm", "--root", root, "--import", pubkey])
+    if case == "security":
+        run(["rpmkeys", "--root", root, "--checksig", *sorted(repo.glob("*.rpm")), *sorted(installed_repo.glob("*.rpm"))])
     run(["rpm", "--root", root, "-i", "--nodeps", "--noscripts",
-         *[repo / f"rhm-{s}-1-1.noarch.rpm" for s in seeds]])
+         *([repo / f"rhm-{s}-1-1.noarch.rpm" for s in seeds] or sorted(installed_repo.glob("*.rpm")))])
     def installed():
         return run(["rpm", "--root", root, "-qa", "--qf",
                     "%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n"],
@@ -136,16 +172,28 @@ for case, seeds, args, count in cases:
                                                   if not row.startswith("gpg-pubkey-")))
     flags = ["dnf", "-C", "--releasever=9", f"--installroot={root}",
              "--disablerepo=*", f"--repofrompath=fixture,{repo.as_uri()}",
-             "--enablerepo=fixture", "--setopt=module_platform_id=platform:el9",
+             "--enablerepo=fixture", "--setopt=fixture.gpgcheck=1", f"--setopt=fixture.gpgkey={pubkey.as_uri()}", "--setopt=module_platform_id=platform:el9",
              "--setopt=best=True", "--setopt=metadata_expire=never",
              "--setopt=reposdir=/dev/null"]
     # Warm from file://; the measured run reuses the pinned cache.
     run([a for a in flags if a != "-C"] + ["--noplugins", "makecache"],
         stdout=subprocess.DEVNULL)
-    if case == "module":
+    if case in ("module", "demod", "provider"):
         run(flags + ["--noplugins", "-y", "module", "enable", "demo:stable"])
     rows = directory / "rows.tsv"
-    result = subprocess.run(flags + [f"--setopt=pluginpath={plugin}", "--assumeno", *args],
+    plugin_path = str(plugin)
+    if case in ("locked", "double-lock", "strict-lock"):
+        plugin_dir = directory / "plugins"
+        shutil.copytree(plugin, plugin_dir)
+        versionlock, = Path("/usr/lib").glob("python*/site-packages/dnf-plugins/versionlock.py")
+        shutil.copy(versionlock, plugin_dir)
+        plugin_path = str(plugin_dir)
+        locks = directory / "locks"
+        locks.write_text("rhm-kept-0:1-1.noarch\n" +
+                         ("rhm-replacement-0:1-1.noarch\n" if case != "locked" else ""))
+        (plugin_dir / "versionlock.conf").write_text(f"[main]\nenabled=1\nlocklist={locks}\n")
+        flags.append(f"--setopt=pluginconfpath={plugin_dir}")
+    result = subprocess.run(flags + [f"--setopt=pluginpath={plugin_path}", "--assumeno", *args],
                             env=dict(env, RHM_ORACLE_ROWS=str(rows)), capture_output=True, text=True)
     output = result.stdout + result.stderr
     (directory / "dnf.log").write_text(output)
@@ -153,6 +201,8 @@ for case, seeds, args, count in cases:
     assert result.returncode == 1, (case, output)
     if case == "conflict":
         assert "conflicts with" in output and "rhm-blocker" in output and not rows.exists(), output
+    elif case in ("strict-lock", "locked"):
+        assert "filtered out" in output and not rows.exists(), output
     else:
         assert "Operation aborted." in output and rows.exists(), (case, output)
         records = sorted(rows.read_bytes().splitlines(keepends=True))
