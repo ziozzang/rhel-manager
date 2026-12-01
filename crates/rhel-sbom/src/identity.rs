@@ -85,6 +85,7 @@ pub(crate) fn coordinates(
             if let Some(value) = rpm
                 .source_rpm
                 .as_deref()
+                .or(p.source_rpm.as_deref())
                 .filter(|s| !matches!(*s, "" | "(none)"))
             {
                 url.add_qualifier("upstream", value)?;

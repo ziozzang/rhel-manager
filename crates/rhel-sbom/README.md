@@ -8,9 +8,10 @@ documents keyed by host ID or immutable image digest. It combines runtime
 observations and coverage gaps across instances of the same image. Conflicting
 installed package sets require the collector to reconcile writable-layer changes.
 
-Construct each RPM with `Rpm::new(InstalledPackage, has_explicit_epoch)`. Read
-the boolean from the header. The v1 core model normalizes missing epochs to
-zero. Supply the actual rpmdb path, source RPM, vendor, license, known CPEs,
+Pass `package.has_explicit_epoch()` to `Rpm::new` for a Step 1 header. For older
+inputs, use the original epoch tag when available. The encoder uses the source
+RPM from the package unless the caller supplies an override. Supply the actual
+rpmdb path, vendor, license, known CPEs,
 runtime observations and any areas the collector could not read. List missing
 areas and failure reasons in `coverage_gaps`. Package IDs use a sanitized
 readable name and a SHA-256 hash of the canonical identity.

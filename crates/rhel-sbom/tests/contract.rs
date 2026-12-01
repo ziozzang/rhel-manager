@@ -89,6 +89,7 @@ fn inventory() -> Inventory {
 fn rpm(name: &str) -> Rpm {
     Rpm::new(
         InstalledPackage {
+            source_rpm: None,
             name: name.into(),
             epoch: "0".into(),
             version: "1".into(),
@@ -165,7 +166,7 @@ fn six_rpm_inventories_match_pinned_syft_and_official_schemas() {
             r.package.release = rel.into();
             r.package.arch = opt(arch).unwrap_or_default();
             r.has_explicit_epoch = raw_epoch != "(none)";
-            r.source_rpm = opt(source);
+            r.package.source_rpm = opt(source);
             r.license = opt(license);
             r.vendor = opt(vendor);
             inv.packages.push(r);
