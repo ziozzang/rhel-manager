@@ -120,3 +120,21 @@ fn missing_fields_match_librpm_sort_order() -> Result<(), Box<dyn std::error::Er
     }
     Ok(())
 }
+
+#[test]
+fn long_shared_prefix_preserves_the_last_incomplete_rpm_segment() {
+    let prefix = "1a.".repeat(32);
+    for left in [
+        "", "a", "aaa", "0009", "09a", "1", "~", "^", ".^", "12", "0123", "é",
+    ] {
+        for right in [
+            "", "aa", "a0", "9", "10", "001", "~.", "^", "1.", "123", "012", "è",
+        ] {
+            assert_eq!(
+                rpmvercmp(&format!("{prefix}{left}"), &format!("{prefix}{right}")),
+                rpmvercmp(left, right),
+                "{left} / {right}"
+            );
+        }
+    }
+}

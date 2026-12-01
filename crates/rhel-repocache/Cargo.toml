@@ -1,4 +1,5 @@
 [package]
+rust-version.workspace = true
 name = "rhel-repocache"
 version.workspace = true
 edition.workspace = true
@@ -10,7 +11,8 @@ jiff = { workspace = true }
 flate2 = { workspace = true }
 quick-xml = { workspace = true }
 reqwest = { workspace = true }
-rhel-core = { path = "../rhel-core", features = ["quick-xml"] }
+rhel-core = { path = "../rhel-core" }
+rhel-repodata = { path = "../rhel-repodata" }
 rhel-secdb-core = { path = "../rhel-secdb-core" }
 rusqlite = { workspace = true }
 zstd = { workspace = true }

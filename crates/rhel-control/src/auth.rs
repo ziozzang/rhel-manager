@@ -20,6 +20,12 @@ pub struct AuthStore {
     counter: Mutex<u64>,
 }
 
+impl Default for AuthStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AuthStore {
     pub fn new() -> Self {
         Self {
@@ -34,7 +40,7 @@ impl AuthStore {
         label: &str,
         ttl_secs: u64,
         max_uses: u32,
-    ) -> (String, u64) {
+    ) -> Result<(String, u64), String> {
         self.create_enrollment_token_with_admin(label, ttl_secs, max_uses, "")
     }
 
@@ -45,15 +51,12 @@ impl AuthStore {
         ttl_secs: u64,
         max_uses: u32,
         default_admin: &str,
-    ) -> (String, u64) {
+    ) -> Result<(String, u64), String> {
         let now = unix_now();
-        let seq = self.next_seq();
-        let raw = format!(
-            "rhel_enroll_{}",
-            &sha256_hex(format!("enroll|{}|{}|{}", now, seq, label).as_bytes())[..28]
-        );
+        let secret = crate::control::Secret::generate().map_err(|e| e.to_string())?;
+        let raw = format!("rhel_enroll_{}", secret.expose());
         let hash = sha256_hex(raw.as_bytes());
-        let expires_at = now + ttl_secs.max(60);
+        let expires_at = now.saturating_add(ttl_secs.max(60));
 
         let mut guard = self.enroll_tokens.lock().unwrap();
         guard.insert(
@@ -66,7 +69,7 @@ impl AuthStore {
                 remaining_uses: max_uses.max(1),
             },
         );
-        (raw, expires_at)
+        Ok((raw, expires_at))
     }
 
     pub fn enroll_agent(
@@ -91,10 +94,7 @@ impl AuthStore {
 
     /// Enrolls a host or container agent using a valid bootstrap token, recording root capability
     /// and inheriting any pre-assigned administrator from the enrollment token or metadata.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Preserve the existing control-plane call contract"
-    )]
+    #[allow(clippy::too_many_arguments)] // Existing server API.
     pub fn enroll_agent_ext(
         &self,
         enrollment_token: &str,
@@ -108,6 +108,7 @@ impl AuthStore {
         let now = unix_now();
         let e_hash = sha256_hex(enrollment_token.as_bytes());
 
+        let secret = crate::control::Secret::generate().map_err(|e| e.to_string())?;
         let inherited_admin = {
             let mut tokens = self.enroll_tokens.lock().unwrap();
             let tok = tokens
@@ -132,11 +133,7 @@ impl AuthStore {
 
         let seq = self.next_seq();
         let agent_id = format!("agt-{}-{}", sanitize(hostname), seq);
-        let plain_agent_token = format!(
-            "rhel_agt_{}",
-            &sha256_hex(format!("agent|{}|{}|{}|{}", agent_id, hostname, now, seq).as_bytes())
-                [..36]
-        );
+        let plain_agent_token = format!("rhel_agt_{}", secret.expose());
         let token_hash = sha256_hex(plain_agent_token.as_bytes());
 
         let record = AgentRecord {
@@ -162,10 +159,7 @@ impl AuthStore {
     }
 
     /// Direct admin-initiated host registration without requiring a separate enrollment token step.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Preserve the existing control-plane call contract"
-    )]
+    #[allow(clippy::too_many_arguments)] // Existing server API.
     pub fn register_host_direct(
         &self,
         hostname: &str,
@@ -182,11 +176,8 @@ impl AuthStore {
         let now = unix_now();
         let seq = self.next_seq();
         let agent_id = format!("agt-{}-{}", sanitize(hostname), seq);
-        let plain_agent_token = format!(
-            "rhel_agt_{}",
-            &sha256_hex(format!("direct|{}|{}|{}|{}", agent_id, hostname, now, seq).as_bytes())
-                [..36]
-        );
+        let secret = crate::control::Secret::generate().map_err(|e| e.to_string())?;
+        let plain_agent_token = format!("rhel_agt_{}", secret.expose());
         let token_hash = sha256_hex(plain_agent_token.as_bytes());
         meta.assigned_admin = assigned_admin.trim().to_string();
 
@@ -307,12 +298,6 @@ impl AuthStore {
     }
 }
 
-impl Default for AuthStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -340,8 +325,9 @@ mod tests {
     #[test]
     fn test_enroll_assign_revoke_and_remove() {
         let store = AuthStore::new();
-        let (enroll_tok, _) =
-            store.create_enrollment_token_with_admin("prod-wave1", 3600, 1, "ziozzang");
+        let (enroll_tok, _) = store
+            .create_enrollment_token_with_admin("prod-wave1", 3600, 1, "ziozzang")
+            .unwrap();
         let (agent, bearer) = store
             .enroll_agent_ext(
                 &enroll_tok,

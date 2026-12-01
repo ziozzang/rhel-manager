@@ -1,4 +1,5 @@
 [package]
+rust-version.workspace = true
 name = "rhel-secdb-builder"
 version.workspace = true
 edition.workspace = true
@@ -10,21 +11,40 @@ name = "rhel-secdb"
 path = "src/main.rs"
 
 [dependencies]
+rhel-crypto = { path = "../rhel-crypto" }
+rhel-trust-store = { path = "../rhel-trust-store" }
 anyhow.workspace = true
-jiff.workspace = true
+jiff = { workspace = true, features = ["serde"] }
 clap.workspace = true
 flate2.workspace = true
 quick-xml.workspace = true
 reqwest.workspace = true
-rhel-core = { path = "../rhel-core", features = ["quick-xml"] }
+rhel-core = { path = "../rhel-core" }
+rhel-repodata = { path = "../rhel-repodata" }
 rhel-secdb-core = { path = "../rhel-secdb-core" }
 rusqlite.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serde-saphyr.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 zstd.workspace = true
+
+csv = "1"
+percent-encoding = "2"
+url = "2"
+zip = { version = "9.3", default-features = false, features = ["deflate-flate2"] }
+semver = "1"
+pep440_rs = "0.7"
+
+[dev-dependencies]
+rhel-nodelink = { path = "../rhel-nodelink", features = ["server"] }
+rhel-control = { path = "../rhel-control" }
+rhel-agent-exec = { path = "../rhel-agent-exec" }
+proptest = "1"
+
+[features]
+fuzzing = []
 
 [lints]
 workspace = true

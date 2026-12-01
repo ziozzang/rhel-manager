@@ -1,4 +1,5 @@
 [package]
+rust-version.workspace = true
 name = "rhel-secdb-core"
 version.workspace = true
 edition.workspace = true
@@ -12,6 +13,14 @@ serde.workspace = true
 tempfile.workspace = true
 zstd.workspace = true
 rhel-core = { path = "../rhel-core" }
+cvss = "=2.2.0"
+pep440_rs = "=0.7.3"
+semver = "1"
+serde_json.workspace = true
+sha2 = "0.10"
+
+[dev-dependencies]
+proptest = "1"
 
 [lints]
 workspace = true

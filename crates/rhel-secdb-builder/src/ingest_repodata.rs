@@ -4,8 +4,8 @@
 use anyhow::{anyhow, Context, Result};
 use flate2::read::GzDecoder;
 use quick_xml::events::Event;
-use quick_xml::Reader;
-use rhel_core::repodata_text::element;
+use rhel_repodata::element;
+use rhel_repodata::Reader;
 use rhel_secdb_core::rpmver::{check_evr_match, normalize_evr, parse_nevra};
 use rusqlite::{params, Connection};
 use serde::Deserialize;

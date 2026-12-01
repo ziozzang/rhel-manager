@@ -1,0 +1,18 @@
+[package]
+name = "rhel-nodelink-fuzz"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rhel-nodelink = { path = "..", features = ["server"] }
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

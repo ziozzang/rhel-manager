@@ -1,0 +1,24 @@
+[package]
+rust-version.workspace = true
+name = "rhel-sbom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "In-memory SPDX 2.3 and CycloneDX 1.6 encoders for RHEL inventories"
+
+[dependencies]
+rhel-core = { path = "../rhel-core" }
+jiff.workspace = true
+clap.workspace = true
+packageurl = "0.7.1"
+serde.workspace = true
+serde_json.workspace = true
+spdx = "0.13"
+thiserror = "2"
+uuid = { version = "1", default-features = false }
+
+[dev-dependencies]
+jsonschema = { version = "0.64", default-features = false }
+
+[lints]
+workspace = true

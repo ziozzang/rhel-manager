@@ -1,0 +1,14 @@
+---
+document: modulemd
+version: 2
+data:
+  name: rhmfixture
+  stream: stable
+  version: 1
+  context: deadbeef
+  arch: x86_64
+  summary: Offline module fixture
+  description: Checks that the offline repository advertises module metadata.
+  license:
+    module: [MIT]
+...

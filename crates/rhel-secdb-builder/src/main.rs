@@ -2,6 +2,8 @@
 //! server hot-reload trigger, CVE checking, and reverse dependency Blast Radius analysis
 //! with `.sqlite.zst` compressed output.
 
+mod collect_cli;
+
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use rhel_secdb_builder::archive::{
@@ -43,6 +45,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Collect public advisory revisions into a new JSON Lines file.
+    Collect(collect_cli::Collect),
+    /// Verify a signed source-revisions file and apply all its records atomically.
+    ImportRevisions {
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        revisions: PathBuf,
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long, default_value = "/etc/rhel-manager")]
+        trust_dir: PathBuf,
+    },
     /// Full automated download and build of RHEL Sec-DB + dependency graph (.sqlite.zst)
     BuildAll {
         /// Output database path (ends with .sqlite.zst; raw .sqlite is deleted after compression)
@@ -237,6 +252,27 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::ImportRevisions {
+            db,
+            revisions,
+            manifest,
+            trust_dir,
+        } => {
+            let trust = rhel_trust_store::LocalPolicy::open(&trust_dir)?;
+            let wire = rhel_trust_store::bounded_file(&manifest, rhel_crypto::MAX_WIRE_BYTES)?;
+            anyhow::ensure!(
+                !is_zst_path(&db),
+                "decompress .sqlite.zst before importing revisions"
+            );
+            rhel_secdb_builder::import::authenticate_manifest(&wire, &trust)?;
+            let mut conn = rhel_secdb_core::db::open_connection(&db, false)?;
+            rhel_secdb_core::db::init_schema(&conn)?;
+            let count =
+                rhel_secdb_builder::import::revisions(&mut conn, &revisions, &wire, &trust)?;
+            println!("Imported {count} signed source documents");
+            return Ok(());
+        }
+        Commands::Collect(args) => return args.run(),
         Commands::BuildAll {
             output,
             rhel_versions,

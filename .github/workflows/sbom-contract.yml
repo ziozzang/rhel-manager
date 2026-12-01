@@ -1,0 +1,26 @@
+name: Verify SBOM encoders
+on:
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/rhel-core/**'
+      - 'crates/rhel-sbom/**'
+      - 'tests/fixtures/rpmdb/**'
+      - 'tests/golden/**'
+      - 'tests/schemas/**'
+      - 'tests/oracle/**'
+      - '.github/workflows/sbom-contract.yml'
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: 4
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update && rustup component add rustfmt clippy --toolchain stable
+      - run: cargo +stable fmt -p rhel-sbom -- --check
+      - run: cargo +stable clippy --locked -p rhel-sbom --all-targets --no-deps -- -D warnings
+      - run: cargo +stable test --locked -p rhel-sbom

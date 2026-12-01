@@ -1,0 +1,399 @@
+<?xml version='1.0' encoding='utf-8'?>
+<metadata xmlns:rpm="http://linux.duke.edu/metadata/rpm" xmlns="http://linux.duke.edu/metadata/common" packages="29">
+  <package type="rpm">
+    <name>app</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">13678dffea6764d073475c5ae7ad24df3a65bc7592b531a7bae5f4019415e152</checksum>
+    <location href="app-1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="app" flags="EQ" ver="1" rel="1" />
+      </rpm:provides>
+      <rpm:requires>
+        <rpm:entry name="api" flags="EQ" ver="2" />
+        <rpm:entry name="/usr/bin/tool" />
+        <rpm:entry name="(codec-a or codec-b)" />
+        <rpm:entry name="(extras if trigger)" />
+        <rpm:entry name="(feature-a with feature-b)" />
+        <rpm:entry name="(mandatory unless absent)" />
+        <rpm:entry name="cycle-a" />
+        <rpm:entry name="trigger" />
+      </rpm:requires>
+      <rpm:recommends>
+        <rpm:entry name="help" />
+        <rpm:entry name="no-provider-for-optional" />
+      </rpm:recommends>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>api-impl</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="3" rel="1" />
+    <checksum type="sha256" pkgid="YES">723003721b928af7b537d3da947c2ff476b82902a72bc55703a70b46d08853a5</checksum>
+    <location href="api-impl-3-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="api-impl" flags="EQ" ver="3" rel="1" />
+        <rpm:entry name="api" flags="EQ" ver="2" rel="7" />
+      </rpm:provides>
+      <rpm:requires>
+        <rpm:entry name="missing-in-new-build" />
+      </rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>api-impl</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="2" rel="1" />
+    <checksum type="sha256" pkgid="YES">250e5f599d6f925e8fff45910646deb4f3cc4c9da0dde50363bfc731707a1200</checksum>
+    <location href="api-impl-2-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="api-impl" flags="EQ" ver="2" rel="1" />
+        <rpm:entry name="api" flags="EQ" ver="2" rel="6" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>old-api</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">4413479eaee4a00c661908967bfd6a067e935490ea5eb2833a76df9afe9184e3</checksum>
+    <location href="old-api-1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="old-api" flags="EQ" ver="1" rel="1" />
+        <rpm:entry name="api" flags="EQ" ver="1" rel="9" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>file-owner</name>
+    <arch>noarch</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">842165cba3c3dd4386ad25094d19fa9aef6cd571a463fce7ba27d1f054729649</checksum>
+    <location href="file-owner-1-1.noarch.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="file-owner" flags="EQ" ver="1" rel="1" />
+      </rpm:provides>
+      <file>/usr/bin/tool</file>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>codec-a</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">0d8bccde891c4ba9eeffa6f89854a731052c0407d5e43a5785f67925917b8a8c</checksum>
+    <location href="codec-a-1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="codec-a" flags="EQ" ver="1" rel="1" />
+      </rpm:provides>
+      <rpm:requires>
+        <rpm:entry name="missing-codec" />
+      </rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>codec-b</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">729710ab223aa4a2038f4e1292b2f9f44a86b1d2d82f919c78a611325075d8a4</checksum>
+    <location href="codec-b-1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="codec-b" flags="EQ" ver="1" rel="1" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>trigger</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">3f0d8615f6f9faaed5cd9308d79ab32fc4c4b9c06ceb828fded0d2364af3997e</checksum>
+    <location href="trigger-1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="trigger" flags="EQ" ver="1" rel="1" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>extras</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">4e87a519ca9f503d5614af496574625e7261f7acf6d5a0cba97bd981fa06ff6b</checksum>
+    <location href="extras-1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="extras" flags="EQ" ver="1" rel="1" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>mandatory</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">c07926dc5756d39342ffdb1b2bfea949de1df081c09126b9c1d70a9b2206b6d3</checksum>
+    <location href="mandatory-1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="mandatory" flags="EQ" ver="1" rel="1" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>split-a</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">f12c114deb6920fca3d0d243ddab0e7cc95be0f2627202b9ac9372045f7bffc6</checksum>
+    <location href="split-a-1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="split-a" flags="EQ" ver="1" rel="1" />
+        <rpm:entry name="feature-a" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>split-b</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">818c8fff9fe7603f041e17605701cbd77bf6f7687854deccc5856dc93698f2c1</checksum>
+    <location href="split-b-1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="split-b" flags="EQ" ver="1" rel="1" />
+        <rpm:entry name="feature-b" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>both</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">6a989e6a14a2e6a83bffbd63c2af3969ceb15d75ad07c3e4e037f0529263f34c</checksum>
+    <location href="both-1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="both" flags="EQ" ver="1" rel="1" />
+        <rpm:entry name="feature-a" />
+        <rpm:entry name="feature-b" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>cycle-a</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">ef788cef1985825e1c9f7604e663c252f61fbcea5ff63d0398b65365879757c3</checksum>
+    <location href="cycle-a-1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="cycle-a" flags="EQ" ver="1" rel="1" />
+      </rpm:provides>
+      <rpm:requires>
+        <rpm:entry name="cycle-b" />
+      </rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>cycle-b</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">2e04342735ab55c46bd533f57c0c8ca2fde6cfc4508c80916593c530cbbfc0bf</checksum>
+    <location href="cycle-b-1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="cycle-b" flags="EQ" ver="1" rel="1" />
+      </rpm:provides>
+      <rpm:requires>
+        <rpm:entry name="cycle-a" />
+      </rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>help</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">6734cec7b29692eacbdc73f9752e0f64f6aa0ed1b2bdbc4982410711ca433ca9</checksum>
+    <location href="help-1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="help" flags="EQ" ver="1" rel="1" />
+      </rpm:provides>
+      <rpm:recommends>
+        <rpm:entry name="help-index" />
+      </rpm:recommends>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>help-index</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">d8ce8d9f4ba4c187b29a64e74c53577884c971275135d01f2fc40701deb1978f</checksum>
+    <location href="help-index-1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="help-index" flags="EQ" ver="1" rel="1" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>addon</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">0793f1ce6fbf22e684e4ee7392b5196ee4cd630d20e637167a1d39f6454da98a</checksum>
+    <location href="addon-1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="addon" flags="EQ" ver="1" rel="1" />
+      </rpm:provides>
+      <rpm:supplements>
+        <rpm:entry name="app" />
+      </rpm:supplements>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>wrong-arch</name>
+    <arch>aarch64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">b418eb48ee701fdb4a672e2a7e7cf7a323bc1c972f35ebf41b6aed54db1abf36</checksum>
+    <location href="wrong-arch-1-1.aarch64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="wrong-arch" flags="EQ" ver="1" rel="1" />
+        <rpm:entry name="api" flags="EQ" ver="2" rel="3" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>conflict-root</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1" rel="1" />
+    <checksum type="sha256" pkgid="YES">cd029d933ae2bafaa22017ae4cc49025a1a83d5149c4086103be9f820c7b5dc6</checksum>
+    <location href="conflict-root-1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="conflict-root" flags="EQ" ver="1" rel="1" />
+      </rpm:provides>
+      <rpm:requires>
+        <rpm:entry name="codec-b" />
+        <rpm:entry name="file-owner" />
+      </rpm:requires>
+      <rpm:conflicts>
+        <rpm:entry name="codec-b" />
+      </rpm:conflicts>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>series</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="12.9" rel="1" />
+    <checksum type="sha256" pkgid="YES">a34d15ba1689a2f6ecaf6c89e2a78cb328c5aef958427d9d8268364822ed8ef6</checksum>
+    <location href="series-12.9-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="series" flags="EQ" ver="12.9" rel="1" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>series</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="12.9.1" rel="1" />
+    <checksum type="sha256" pkgid="YES">09601e713e6ae1e3d5bdf46c104baf1848a95d5079478f3852dc6c621a43f0ef</checksum>
+    <location href="series-12.9.1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="series" flags="EQ" ver="12.9.1" rel="1" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>series</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="12.90" rel="1" />
+    <checksum type="sha256" pkgid="YES">a44334da639d55781801febdc6b90aa64320e886000c247437ee16f8207401f3</checksum>
+    <location href="series-12.90-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="series" flags="EQ" ver="12.90" rel="1" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>series</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="13.0" rel="1" />
+    <checksum type="sha256" pkgid="YES">eadf5c84318fbe13da81cc88703e080440fa603889173e5a34d6c8f880fa0cb4</checksum>
+    <location href="series-13.0-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="series" flags="EQ" ver="13.0" rel="1" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>series</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="13.2" rel="1" />
+    <checksum type="sha256" pkgid="YES">c38184ff8a3ed93c0e58e9b5f4c661d405c3501304def8554d9cbdcab7494bb7</checksum>
+    <location href="series-13.2-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="series" flags="EQ" ver="13.2" rel="1" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>series</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="13.2.1" rel="1" />
+    <checksum type="sha256" pkgid="YES">b565c0301e67161d3e7ca503d8cb93170ab93deda750b2b89d2417d73f7d2290</checksum>
+    <location href="series-13.2.1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="series" flags="EQ" ver="13.2.1" rel="1" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>series</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="13.10" rel="1" />
+    <checksum type="sha256" pkgid="YES">c7f84a6426646665c70a092f25e03ea7a29736c6bb597247e0ba9ea1588b822b</checksum>
+    <location href="series-13.10-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="series" flags="EQ" ver="13.10" rel="1" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>series</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="13.10^git" rel="1" />
+    <checksum type="sha256" pkgid="YES">0b003915cb52e8d2885e18498b9f33cf272349837d680d412d4db54f24dd5ee1</checksum>
+    <location href="series-13.10^git-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="series" flags="EQ" ver="13.10^git" rel="1" />
+      </rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>series</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="13.10.1" rel="1" />
+    <checksum type="sha256" pkgid="YES">2ac275674e8c8572807467dfd3341141708c53cf7f94738d6ac44b9ae1826297</checksum>
+    <location href="series-13.10.1-1.x86_64.rpm" />
+    <format>
+      <rpm:provides>
+        <rpm:entry name="series" flags="EQ" ver="13.10.1" rel="1" />
+      </rpm:provides>
+    </format>
+  </package>
+</metadata>

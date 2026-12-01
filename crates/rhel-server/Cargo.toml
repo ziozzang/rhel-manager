@@ -1,4 +1,5 @@
 [package]
+rust-version.workspace = true
 name = "rhel-server"
 version.workspace = true
 edition.workspace = true
@@ -9,6 +10,18 @@ name = "rhel-sec-server"
 path = "src/main.rs"
 
 [dependencies]
+zeroize.workspace = true
+rustix = { version = "1", features = ["fs"] }
+rhel-solv = { path = "../rhel-solv" }
+rhel-mirror-policy = { path = "../rhel-mirror-policy" }
+anyhow.workspace = true
+rhel-nodelink = { path = "../rhel-nodelink", features = ["server"] }
+rustls = { version = "0.23", default-features = false, features = ["std","ring"] }
+rusqlite.workspace = true
+rhel-crypto = { path = "../rhel-crypto" }
+rhel-trust-store = { path = "../rhel-trust-store" }
+serde.workspace = true
+serde_json.workspace = true
 flate2 = { workspace = true }
 reqwest = { workspace = true }
 rhel-agent-exec = { path = "../rhel-agent-exec" }
@@ -24,7 +37,6 @@ tempfile = { workspace = true }
 
 [dev-dependencies]
 rhel-secdb-core = { path = "../rhel-secdb-core" }
-rusqlite = { workspace = true }
 
 [lints]
 workspace = true

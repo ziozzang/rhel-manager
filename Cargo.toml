@@ -1,26 +1,50 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/rhel-core",
-    "crates/rhel-rpmdb",
-    "crates/rhel-repocache",
-    "crates/rhel-secdb",
-    "crates/rhel-graph",
-    "crates/rhel-bundler",
-    "crates/rhel-control",
-    "crates/rhel-scanner",
+    "crates/rhel-trust-store",
+    "crates/deb-core",
     "crates/rhel-agent-exec",
-    "crates/rhel-server",
-    "crates/rhel-secdb-core",
+    "crates/rhel-artifact",
+    "crates/rhel-bundler",
+    "crates/rhel-cas",
+    "crates/rhel-container",
+    "crates/rhel-control",
+    "crates/rhel-core",
+    "crates/rhel-crypto",
+    "crates/rhel-graph",
+    "crates/rhel-inventory-container",
+    "crates/rhel-inventory-host",
+    "crates/rhel-mirror-policy",
+    "crates/rhel-nodelink",
+    "crates/rhel-proc",
+    "crates/rhel-repocache",
+    "crates/rhel-repodata",
+    "crates/rhel-rpmdb",
+    "crates/rhel-rpmdb-files",
+    "crates/rhel-sbom",
+    "crates/rhel-scanner",
+    "crates/rhel-secdb",
     "crates/rhel-secdb-builder",
+    "crates/rhel-secdb-core",
+    "crates/rhel-server",
+    "crates/rhel-solv",
+    "crates/rhel-bundler/tests/crypto11",
 ]
 
 [workspace.package]
+rust-version = "1.89"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
+getrandom = "0.2"
+hex = "0.4"
+ed25519-dalek = "3"
+sha2 = "0.10"
+thiserror = "2"
+proptest = "1"
+zeroize = "1"
 anyhow = "1.0"
 jiff = { version = "1", default-features = false, features = ["std"] }
 clap = { version = "4.5", features = ["derive"] }

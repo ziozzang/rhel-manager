@@ -1,5 +1,6 @@
 mod lifecycle;
 mod maintenance;
+mod secdb_import;
 use maintenance::{Credentials, SecDbVerifier};
 mod updater;
 
@@ -42,11 +43,14 @@ use updater::{
     CURRENT_SERVER_VERSION, DEFAULT_UPDATER_CONFIG_PATH,
 };
 
-const INDEX_HTML: &str = include_str!("../../../web/index.html");
+const MAX_SECDB_BYTES: u64 = 128 * 1024 * 1024;
+const INDEX_HTML: &str = include_str!("../web/index.html");
 
 struct AppState {
     scans: RwLock<BTreeMap<String, HostScan>>,
     matcher: RwLock<Matcher>,
+    secdb_source: PathBuf,
+    secdb_import_dir: PathBuf,
     secdb_path: RwLock<String>,
     secdb_sha256: RwLock<String>,
     repo_dir: RwLock<String>,
@@ -71,95 +75,6 @@ struct AppState {
 }
 
 impl AppState {
-    fn resolve_admin_actor(
-        &self,
-        bearer_token: &str,
-        headers: &BTreeMap<String, String>,
-    ) -> String {
-        if !bearer_token.is_empty() {
-            if let Some(adm) = self.admins.verify_api_key(bearer_token) {
-                return format!("admin:{}", adm.username);
-            }
-        }
-        if let Some(uname) = headers.get("x-admin-user").filter(|s| !s.trim().is_empty()) {
-            if let Some(adm) = self.admins.find_active_admin(uname) {
-                return format!("admin:{}", adm.username);
-            }
-        }
-        "anonymous".to_string()
-    }
-
-    fn reload_secdb(
-        &self,
-        new_path: Option<&str>,
-        expected_sha256: Option<&str>,
-        manifest: &str,
-    ) -> Result<(String, String, usize, String), String> {
-        let path = new_path
-            .map(String::from)
-            .unwrap_or_else(|| self.secdb_path.read().unwrap().clone());
-        let bytes = fs::read(&path).map_err(|e| format!("read Sec-DB: {e}"))?;
-        let (version, kind, count, digest, _) =
-            self.upload_and_reload_secdb(&bytes, expected_sha256, manifest)?;
-        Ok((version, kind, count, digest))
-    }
-
-    fn upload_and_reload_secdb(
-        &self,
-        bytes: &[u8],
-        expected_sha256: Option<&str>,
-        manifest: &str,
-    ) -> Result<(String, String, usize, String, String), String> {
-        let verifier = self
-            .secdb_verifier
-            .as_ref()
-            .ok_or("Sec-DB verifier unavailable")?;
-        if manifest.trim().is_empty() {
-            return Err("signed manifest required".into());
-        }
-        verifier.verify(bytes, manifest)?;
-        let digest = sha256_hex(bytes);
-        if expected_sha256.is_some_and(|hash| !digest.eq_ignore_ascii_case(hash)) {
-            return Err("Sec-DB SHA-256 mismatch".into());
-        }
-
-        // The matcher opens by path. Stage the verified buffer in a private file
-        // with its real format suffix, and only publish after parsing succeeds.
-        let suffix = if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-            ".sqlite.zst"
-        } else if bytes.starts_with(b"SQLite format 3") {
-            ".sqlite"
-        } else {
-            ".json"
-        };
-        let current = PathBuf::from(self.secdb_path.read().unwrap().clone());
-        let dir = current
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let dest = dir.join(format!("secdb-{digest}{suffix}"));
-        let mut staged = tempfile::Builder::new()
-            .suffix(suffix)
-            .tempfile_in(dir)
-            .map_err(|e| e.to_string())?;
-        staged.write_all(bytes).map_err(|e| e.to_string())?;
-        let next = Matcher::load_from_file(staged.path())?;
-        let path = dest.to_string_lossy().into_owned();
-        let result = (
-            next.version.clone(),
-            next.backend_kind.clone(),
-            next.advisory_count,
-            digest.clone(),
-            path.clone(),
-        );
-        let mut matcher = self.matcher.write().unwrap();
-        staged.persist(&dest).map_err(|e| e.to_string())?;
-        *self.secdb_path.write().unwrap() = path;
-        *self.secdb_sha256.write().unwrap() = digest;
-        *matcher = next;
-        Ok(result)
-    }
-
     /// Incrementally synchronizes configured & local repository metadata directly into
     /// the normalized SQLite catalog (`repocache.sqlite`) without holding raw XML in RAM.
     fn reload_repos(
@@ -430,7 +345,7 @@ impl AppState {
     fn build_bundle_for_job(&self, job_id: &str) -> Result<(PackageJob, Vec<u8>, usize), String> {
         let job = self
             .jobs
-            .get(job_id)
+            .get(job_id)?
             .ok_or_else(|| format!("job not found: {}", job_id))?;
         let scan = self.find_scan_for_job(&job).ok_or_else(|| {
             format!(
@@ -464,7 +379,7 @@ impl AppState {
     ) -> Result<(PackageJob, Option<RolloutCampaign>), String> {
         if let Some(ref mut ver) = verification {
             if ver.post_vuln_count < 0 {
-                if let Some(existing_job) = self.jobs.get(job_id) {
+                if let Some(existing_job) = self.jobs.get(job_id)? {
                     if let Some(scan) = self.find_scan_for_job(&existing_job) {
                         let summary = self.matcher.read().unwrap().analyze(&scan);
                         ver.post_vuln_count = summary.vulnerable_packages as i32;
@@ -516,7 +431,7 @@ impl AppState {
         );
 
         let mut updated_campaign = None;
-        if let Some((camp, auto_dispatched)) = self.rollouts.on_job_reported(&self.jobs, &job) {
+        if let Some((camp, auto_dispatched)) = self.rollouts.on_job_reported(&self.jobs, &job)? {
             self.audit.record(
                 "rollout-engine",
                 &format!("campaign.state.{}", camp.status),
@@ -543,7 +458,7 @@ impl AppState {
     ) -> Result<(PackageJob, Option<RolloutCampaign>), String> {
         let job = self
             .jobs
-            .get(job_id)
+            .get(job_id)?
             .ok_or_else(|| format!("job not found: {}", job_id))?;
 
         let baseline = self.find_scan_for_job(&job);
@@ -1302,11 +1217,22 @@ fn main() {
         std::process::exit(1);
     });
 
-    let secdb_sha = fs::read(&secdb_path)
-        .map(|b| sha256_hex(&b))
-        .unwrap_or_default();
-    let matcher = Matcher::load_from_file(&secdb_path).unwrap_or_else(|e| {
-        eprintln!("[server] failed to load sec-db: {}", e);
+    let trust_dir = env::var_os("RHEL_TRUST_DIR").map(PathBuf::from);
+    let verifier = trust_dir
+        .as_deref()
+        .map(rhel_trust_store::LocalPolicy::open)
+        .transpose()
+        .unwrap_or_else(|e| {
+            eprintln!("cannot load configured signing policy: {e}");
+            std::process::exit(1)
+        });
+    let (active_path, secdb_sha) =
+        secdb_import::restore(Path::new(&scan_dir), Path::new(&secdb_path)).unwrap_or_else(|e| {
+            eprintln!("cannot restore active security database: {e}");
+            std::process::exit(1)
+        });
+    let matcher = Matcher::load_from_file(&active_path).unwrap_or_else(|e| {
+        eprintln!("[server] failed to load sec-db: {e}");
         std::process::exit(1);
     });
     println!(
@@ -1371,7 +1297,11 @@ fn main() {
     let state = Arc::new(AppState {
         scans: RwLock::new(scans),
         matcher: RwLock::new(matcher),
-        secdb_path: RwLock::new(secdb_path),
+        secdb_import_dir: env::var_os("RHEL_SECDB_IMPORT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| secdb_import::parent_dir(Path::new(&secdb_path)).to_owned()),
+        secdb_source: PathBuf::from(&secdb_path),
+        secdb_path: RwLock::new(active_path.to_string_lossy().into_owned()),
         secdb_sha256: RwLock::new(secdb_sha),
         repo_dir: RwLock::new(repo_dir),
         repo_config: RwLock::new(repo_cfg),
@@ -1385,7 +1315,7 @@ fn main() {
             &env::var("RHEL_SUPER_ADMIN_TOKEN").unwrap_or_default(),
             &env::var("RHEL_SUPER_ADMIN_USER").unwrap_or_default(),
         ),
-        secdb_verifier: None,
+        secdb_verifier: verifier.map(|p| Box::new(p) as Box<dyn SecDbVerifier>),
         admins,
         auth,
         jobs: JobQueue::new(),
@@ -1567,7 +1497,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
 
     let mut content_len: usize = 0;
     let mut bearer_token = String::new();
-    let mut duplicate_credential = false;
+    let mut duplicate_authorization = false;
+    let mut duplicate_manifest = false;
     let mut req_headers: BTreeMap<String, String> = BTreeMap::new();
     loop {
         let mut line = String::new();
@@ -1582,23 +1513,72 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let key_lower = k.trim().to_ascii_lowercase();
             let val_trim = v.trim().to_string();
             if key_lower == "content-length" {
-                content_len = val_trim.parse().unwrap_or(0);
+                let length = val_trim.parse::<usize>().ok().filter(|_| {
+                    !req_headers.contains_key(&key_lower)
+                        && val_trim.bytes().all(|byte| byte.is_ascii_digit())
+                });
+                let Some(length) = length else {
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![(
+                            "error",
+                            JsonValue::String("invalid Content-Length".into()),
+                        )]),
+                    );
+                    return;
+                };
+                content_len = length;
+            } else if key_lower == "transfer-encoding" {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("unsupported request framing".into()),
+                    )]),
+                );
+                return;
             } else if key_lower == "authorization" {
                 if let Some(tok) = val_trim.strip_prefix("Bearer ") {
                     bearer_token = tok.trim().to_string();
                 }
             }
-            if matches!(key_lower.as_str(), "authorization" | "x-secdb-manifest")
-                && req_headers.contains_key(&key_lower)
-            {
-                duplicate_credential = true;
+            if req_headers.contains_key(&key_lower) {
+                duplicate_authorization |= key_lower == "authorization";
+                duplicate_manifest |= key_lower == "x-secdb-manifest";
             }
             req_headers.insert(key_lower, val_trim);
         }
     }
 
-    let admin_actor = if let Some((required, action)) = maintenance::policy(method, path) {
-        let token = if duplicate_credential {
+    if !method.bytes().all(|byte| byte.is_ascii_uppercase())
+        || path.contains("//")
+        || (path.ends_with('/') && path != "/")
+        || path.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        send_json(
+            &mut stream,
+            404,
+            &obj(vec![(
+                "error",
+                JsonValue::String("unknown endpoint".into()),
+            )]),
+        );
+        return;
+    }
+    if method == "OPTIONS" {
+        send_response(&mut stream, 204, "text/plain", &[], None);
+        return;
+    }
+    let scan_upload = method == "POST" && matches!(path, "/api/v1/scans" | "/api/v1/scans/rpmdb");
+    let scan_agent = (scan_upload && !duplicate_authorization)
+        .then(|| state.auth.verify_bearer(&bearer_token))
+        .flatten();
+    let admin_actor = if let Some(agent) = scan_agent {
+        format!("agent:{}", agent.agent_id)
+    } else if let Some((required, action)) = maintenance::policy(method, path) {
+        let token = if duplicate_authorization {
             ""
         } else {
             &bearer_token
@@ -1647,8 +1627,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 503,
                 "server binary changes disabled pending signed releases",
             )),
+            "secdb.upload" | "secdb.reload" if duplicate_manifest => {
+                Some((400, "duplicate signed manifest"))
+            }
             "secdb.upload" | "secdb.reload" if state.secdb_verifier.is_none() => {
-                Some((503, "Sec-DB verifier unavailable"))
+                secdb_import::ImportError::Unavailable.respond(&mut stream, &state, &actor, action);
+                return;
             }
             "secdb.upload" | "secdb.reload"
                 if req_headers
@@ -1656,6 +1640,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     .is_none_or(String::is_empty) =>
             {
                 Some((400, "signed manifest required"))
+            }
+            "secdb.upload" if content_len as u64 > MAX_SECDB_BYTES => {
+                Some((413, "Sec-DB size limit exceeded"))
+            }
+            "secdb.reload" if content_len > 16 * 1024 => {
+                Some((413, "Sec-DB reload request too large"))
             }
             _ => None,
         };
@@ -1672,7 +1662,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         }
         actor
     } else {
-        state.resolve_admin_actor(&bearer_token, &req_headers)
+        "anonymous".to_owned()
     };
 
     let mut body = vec![0u8; content_len];
@@ -1681,12 +1671,16 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
     }
     let body_str = String::from_utf8_lossy(&body);
 
-    if method == "OPTIONS" {
-        send_response(&mut stream, 204, "text/plain", &[], None);
-        return;
-    }
-
     match (method, path) {
+        ("GET", "/console.js") => {
+            send_response(
+                &mut stream,
+                200,
+                "text/javascript; charset=utf-8",
+                include_bytes!("../web/console.js"),
+                None,
+            );
+        }
         ("GET", "/") | ("GET", "/index.html") => {
             send_response(
                 &mut stream,
@@ -1710,11 +1704,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     db_size_bytes: 0,
                 },
             );
-            let secdb_path = state.secdb_path.read().unwrap().clone();
-            let secdb_sha = state.secdb_sha256.read().unwrap().clone();
-            let repo_dir = state.repo_dir.read().unwrap().clone();
-            let upd_mode = state.updater_config.read().unwrap().mode.clone();
-            let live_priv = current_privilege_status(state.privilege.dropped_from_root);
             let agents = state.auth.list_agents();
             let reboot_pending = agents
                 .iter()
@@ -1726,33 +1715,18 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     "server_version",
                     JsonValue::String(CURRENT_SERVER_VERSION.to_string()),
                 ),
-                ("pid", JsonValue::Number(std::process::id() as f64)),
-                ("euid", JsonValue::Number(live_priv.euid as f64)),
-                ("is_non_root", JsonValue::Bool(live_priv.is_non_root)),
-                (
-                    "session_detached",
-                    JsonValue::Bool(live_priv.session_detached),
-                ),
-                (
-                    "pid_file",
-                    JsonValue::String(state.pid_file.to_string_lossy().to_string()),
-                ),
-                ("update_mode", JsonValue::String(upd_mode)),
                 ("secdb_version", JsonValue::String(matcher.version.clone())),
                 (
                     "secdb_backend",
                     JsonValue::String(matcher.backend_kind.clone()),
                 ),
-                ("secdb_path", JsonValue::String(secdb_path)),
-                ("secdb_sha256", JsonValue::String(secdb_sha)),
+                (
+                    "secdb_sha256",
+                    JsonValue::String(state.secdb_sha256.read().unwrap().clone()),
+                ),
                 (
                     "advisory_count",
                     JsonValue::Number(matcher.advisory_count as f64),
-                ),
-                ("repo_dir", JsonValue::String(repo_dir)),
-                (
-                    "repo_config_path",
-                    JsonValue::String(state.repo_config_path.to_string_lossy().to_string()),
                 ),
                 ("repo_engine", JsonValue::String("sqlite-v2".to_string())),
                 ("repos", str_array(&rstats.enabled_repos)),
@@ -1784,7 +1758,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 ),
                 (
                     "campaigns_count",
-                    JsonValue::Number(state.rollouts.list().len() as f64),
+                    state
+                        .rollouts
+                        .list()
+                        .map(|list| JsonValue::Number(list.len() as f64))
+                        .unwrap_or(JsonValue::Null),
                 ),
                 ("audit_entries", JsonValue::Number(audit_cnt as f64)),
                 ("audit_chain_valid", JsonValue::Bool(chain_valid)),
@@ -1826,16 +1804,21 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 let mut cfg = state.updater_config.write().unwrap();
                 let prev_tok = cfg.github_token.clone();
                 let mut next = UpdaterConfig::from_json(payload);
-                if next.github_token == "********"
-                    || (next.github_token.is_empty() && payload.get("github_token").is_none())
-                {
+                if next.github_token == "********" || next.github_token.is_empty() {
                     next.github_token = prev_tok;
                 }
                 if payload.get_bool("clear_github_token") {
                     next.github_token.clear();
                 }
-                *cfg = next;
-                cfg.save(&state.updater_config_path)
+                if payload.get_bool("clear_proxy_url") {
+                    next.proxy_url.clear();
+                } else if next.proxy_url == "********"
+                    || next.proxy_url == cfg.display_proxy_url()
+                    || matches!(payload.get("proxy_url"), None | Some(JsonValue::Null))
+                {
+                    next.proxy_url.clone_from(&cfg.proxy_url);
+                }
+                next.save(&state.updater_config_path).map(|()| *cfg = next)
             };
             match save_res {
                 Ok(()) => {
@@ -1957,16 +1940,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         ]),
                     );
                 }
-                Err(e) => {
-                    state
-                        .audit
-                        .record(&admin_actor, "secdb.reload", "secdb", "failed", &e);
-                    send_json(
-                        &mut stream,
-                        400,
-                        &obj(vec![("error", JsonValue::String(e))]),
-                    );
-                }
+                Err(e) => e.respond(&mut stream, &state, &admin_actor, "secdb.reload"),
             }
         }
         ("POST", "/api/v1/secdb/upload") => {
@@ -2012,16 +1986,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         ]),
                     );
                 }
-                Err(e) => {
-                    state
-                        .audit
-                        .record(&admin_actor, "secdb.upload", "secdb", "failed", &e);
-                    send_json(
-                        &mut stream,
-                        400,
-                        &obj(vec![("error", JsonValue::String(e))]),
-                    );
-                }
+                Err(e) => e.respond(&mut stream, &state, &admin_actor, "secdb.upload"),
             }
         }
         ("GET", "/api/v1/secdb/blast-radius") => {
@@ -2448,32 +2413,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             send_json(&mut stream, 200, &JsonValue::Array(list));
         }
         ("POST", "/api/v1/scans") => {
-            let actor = if !bearer_token.is_empty() {
-                if let Some(agt) = state.auth.verify_bearer(&bearer_token) {
-                    format!("agent:{}", agt.agent_id)
-                } else if let Some(adm) = state.admins.verify_api_key(&bearer_token) {
-                    format!("admin:{}", adm.username)
-                } else {
-                    state.audit.record(
-                        "anonymous",
-                        "scan.upload",
-                        "unknown",
-                        "denied",
-                        "invalid or revoked bearer token",
-                    );
-                    send_json(
-                        &mut stream,
-                        401,
-                        &obj(vec![(
-                            "error",
-                            JsonValue::String("invalid or revoked token".to_string()),
-                        )]),
-                    );
-                    return;
-                }
-            } else {
-                "ui/cli".to_string()
-            };
+            let actor = admin_actor.clone();
 
             match json::parse(&body_str).and_then(|v| HostScan::from_json(&v)) {
                 Ok(mut scan) => {
@@ -2529,31 +2469,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             }
         }
         ("POST", "/api/v1/scans/rpmdb") => {
-            let actor = if !bearer_token.is_empty() {
-                match state.auth.verify_bearer(&bearer_token) {
-                    Some(agt) => format!("agent:{}", agt.agent_id),
-                    None => {
-                        state.audit.record(
-                            "anonymous",
-                            "rpmdb.upload",
-                            "unknown",
-                            "denied",
-                            "invalid or revoked bearer token",
-                        );
-                        send_json(
-                            &mut stream,
-                            401,
-                            &obj(vec![(
-                                "error",
-                                JsonValue::String("invalid or revoked agent token".to_string()),
-                            )]),
-                        );
-                        return;
-                    }
-                }
-            } else {
-                "ui/cli".to_string()
-            };
+            let actor = admin_actor.clone();
 
             match parse_rpmdb_report(&body) {
                 Ok(report) => {
@@ -2678,12 +2594,22 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let max_uses = v.get_f64("max_uses") as u32;
             let max_uses = if max_uses == 0 { 5 } else { max_uses };
 
-            let (token, expires_at) = state.auth.create_enrollment_token_with_admin(
+            let (token, expires_at) = match state.auth.create_enrollment_token_with_admin(
                 &label,
                 ttl,
                 max_uses,
                 &default_admin,
-            );
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    send_json(
+                        &mut stream,
+                        500,
+                        &obj(vec![("error", JsonValue::String(e))]),
+                    );
+                    return;
+                }
+            };
             state.audit.record(
                 &admin_actor,
                 "token.enrollment.create",
@@ -2727,7 +2653,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 .get("root_capable")
                 .and_then(|b| b.as_bool())
                 .unwrap_or(true);
-            let mut meta = v.get("meta").map(TargetMeta::from_json).unwrap_or_default();
+            let mut meta = match v.get("meta").map(TargetMeta::checked_from_json).transpose() {
+                Ok(meta) => meta.unwrap_or_default(),
+                Err(e) => {
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![("error", JsonValue::String(e))]),
+                    );
+                    return;
+                }
+            };
             let ip_list = v.get_string_vec("ip_addrs");
             if !ip_list.is_empty() {
                 meta.ip_addrs = ip_list;
@@ -2813,7 +2749,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let os_version = v.get_str("os_version");
             let arch = v.get_str("arch");
             let root_capable = v.get_bool("root_capable");
-            let meta = v.get("meta").map(TargetMeta::from_json).unwrap_or_default();
+            let meta = match v.get("meta").map(TargetMeta::checked_from_json).transpose() {
+                Ok(meta) => meta.unwrap_or_default(),
+                Err(e) => {
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![("error", JsonValue::String(e))]),
+                    );
+                    return;
+                }
+            };
 
             match state.auth.enroll_agent_ext(
                 &enroll_tok,
@@ -2878,10 +2824,18 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             send_json(&mut stream, 200, &JsonValue::Array(list));
         }
         // --- Jobs & Canary/Bulk Wave Rollout Campaigns ---
-        ("GET", "/api/v1/jobs") => {
-            let list: Vec<JsonValue> = state.jobs.list().into_iter().map(|j| j.to_json()).collect();
-            send_json(&mut stream, 200, &JsonValue::Array(list));
-        }
+        ("GET", "/api/v1/jobs") => match state.jobs.list() {
+            Ok(list) => send_json(
+                &mut stream,
+                200,
+                &JsonValue::Array(list.into_iter().map(|v| v.to_json()).collect()),
+            ),
+            Err(e) => send_json(
+                &mut stream,
+                410,
+                &obj(vec![("error", JsonValue::String(e))]),
+            ),
+        },
         ("POST", "/api/v1/jobs") => {
             let Ok(v) = json::parse(&body_str) else {
                 send_json(
@@ -2999,15 +2953,18 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 }
             }
         }
-        ("GET", "/api/v1/campaigns") => {
-            let list: Vec<JsonValue> = state
-                .rollouts
-                .list()
-                .into_iter()
-                .map(|c| c.to_json())
-                .collect();
-            send_json(&mut stream, 200, &JsonValue::Array(list));
-        }
+        ("GET", "/api/v1/campaigns") => match state.rollouts.list() {
+            Ok(list) => send_json(
+                &mut stream,
+                200,
+                &JsonValue::Array(list.into_iter().map(|v| v.to_json()).collect()),
+            ),
+            Err(e) => send_json(
+                &mut stream,
+                410,
+                &obj(vec![("error", JsonValue::String(e))]),
+            ),
+        },
         ("POST", "/api/v1/campaigns") => {
             let Ok(v) = json::parse(&body_str) else {
                 send_json(
@@ -3138,7 +3095,7 @@ fn handle_repocache_source_action(
         .trim_start_matches("/api/v1/repocache/sources/")
         .trim_matches('/');
     let parts: Vec<&str> = trimmed.split('/').collect();
-    if parts.is_empty() || parts[0].is_empty() {
+    if parts.len() > 2 || parts[0].is_empty() {
         send_json(
             stream,
             404,
@@ -3364,10 +3321,16 @@ fn handle_agent_action(
                 );
                 return;
             }
-            match state.jobs.poll_next(agent_id) {
-                Some(job) => send_json(stream, 200, &job.to_json()),
-                None => send_response(stream, 204, "application/json", &[], None),
-            }
+            send_json(
+                stream,
+                410,
+                &obj(vec![(
+                    "error",
+                    JsonValue::String(
+                        "unsigned job dispatch retired; use the authenticated node endpoint".into(),
+                    ),
+                )]),
+            );
         }
         _ => send_json(
             stream,
@@ -3884,9 +3847,11 @@ fn send_response(
         201 => "Created",
         204 => "No Content",
         400 => "Bad Request",
+        413 => "Payload Too Large",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        410 => "Gone",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
@@ -3897,6 +3862,7 @@ fn send_response(
         content_type,
         body.len()
     );
+    header.push_str("X-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n");
     if let Some(cd) = content_disposition {
         header.push_str(&format!("Content-Disposition: {}\r\n", cd));
     }
@@ -3914,11 +3880,21 @@ mod tests {
     struct FixtureVerifier(String);
 
     impl SecDbVerifier for FixtureVerifier {
-        fn verify(&self, artifact: &[u8], manifest: &str) -> Result<(), String> {
+        fn verify(
+            &self,
+            artifact: &[u8],
+            manifest: &str,
+            previous: &rhel_crypto::BundleHistory,
+        ) -> Result<rhel_crypto::BundleHistory, maintenance::SignatureError> {
             if manifest == "fixture" && self.0 == sha256_hex(artifact) {
-                Ok(())
+                Ok(previous.clone())
             } else {
-                Err("fixture signature rejected".into())
+                Err(match manifest {
+                    "expired" => maintenance::SignatureError::Expired,
+                    "unknown" => maintenance::SignatureError::UnknownKey,
+                    "malformed" => maintenance::SignatureError::Malformed,
+                    _ => maintenance::SignatureError::Invalid,
+                })
             }
         }
     }
@@ -3953,6 +3929,8 @@ mod tests {
         AppState {
             scans: RwLock::new(scans),
             matcher: RwLock::new(matcher),
+            secdb_source: secdb_file.clone(),
+            secdb_import_dir: tmp.to_owned(),
             secdb_path: RwLock::new(secdb_file.to_string_lossy().to_string()),
             secdb_sha256: RwLock::new(String::new()),
             repo_dir: RwLock::new(repo_dir.to_string_lossy().to_string()),
@@ -4049,18 +4027,28 @@ mod tests {
             .to_string();
 
         state.secdb_verifier = Some(Box::new(FixtureVerifier(zst_sha.clone())));
-        let (_, kind, cnt, _, _) = state
-            .upload_and_reload_secdb(&zst_bytes, Some(&zst_sha), "fixture")
-            .expect("upload and hot-reload external .sqlite.zst");
-        assert_eq!(kind, "sqlite.zst");
-        assert_eq!(cnt, 2);
-
-        let br = state
-            .matcher
-            .read()
-            .unwrap()
-            .repo_blast_radius(None, Some("CVE-2024-0727"), None)
-            .expect("blast radius");
+        state.maintenance = Credentials::new("fixture-reload", "", "");
+        let state = Arc::new(state);
+        let (code, body) = maintenance_http::response(
+            &state,
+            "POST",
+            "/api/v1/secdb/upload",
+            "Authorization: Bearer fixture-reload\r\nX-SecDB-Manifest: fixture\r\n",
+            &zst_bytes,
+        );
+        assert_eq!(code, 200);
+        let published = json::parse(&body).unwrap();
+        assert_eq!(published.get_str("secdb_backend"), "sqlite.zst");
+        assert_eq!(published.get_f64("advisory_count"), 2.0);
+        let (code, body) = maintenance_http::response(
+            &state,
+            "GET",
+            "/api/v1/secdb/blast-radius?cve=CVE-2024-0727",
+            "",
+            b"",
+        );
+        assert_eq!(code, 200);
+        let br = json::parse(&body).unwrap();
         assert_eq!(br.get_f64("total_impacted") as usize, 2);
 
         let write_gz_repo = |name: &str, body_xml: &str| -> PathBuf {
@@ -4105,7 +4093,7 @@ mod tests {
     }
 
     #[test]
-    fn test_e2e_host_lifecycle_admin_assign_canary_verify_bulk_wave_and_audit() {
+    fn test_host_lifecycle_rejects_unsigned_campaign_and_preserves_audit() {
         let tmp = tempfile::tempdir().unwrap();
         let state = make_test_state(tmp.path());
 
@@ -4187,7 +4175,7 @@ mod tests {
             .vulnerable_packages;
         assert!(pre_vuln >= 2);
 
-        let (camp, wave0_jobs) = state
+        let error = state
             .create_rollout_from_scans(
                 "admin:infra-ops",
                 "OpenSSH + OpenSSL KEV Patch",
@@ -4198,60 +4186,14 @@ mod tests {
                 false,
                 2,
             )
-            .expect("create rollout campaign");
-        assert_eq!(camp.status, "canary_running");
-        assert_eq!(wave0_jobs.len(), 1);
-        assert_eq!(wave0_jobs[0].hostname, "prod-web01");
-
-        let (canary_job, camp_after_canary) = state
-            .simulate_agent_execution("admin:infra-ops", &wave0_jobs[0].job_id, true)
-            .expect("execute canary patch");
-        assert_eq!(canary_job.status, "succeeded");
-        let ver = canary_job
-            .verification
-            .expect("verification report present");
-        assert!(ver.is_root);
-        assert!(ver.bundle_sha256_ok);
-        assert!(ver.dry_run_ok);
-        assert!(ver.applied_ok);
-        assert!(ver.rpmdb_verified);
-        assert!(ver.services_healthy);
-        assert!((ver.post_vuln_count as usize) < pre_vuln);
-
-        let camp_after_canary = camp_after_canary.expect("campaign state returned");
-        assert_eq!(camp_after_canary.status, "canary_verified");
-
-        let (camp_w1, wave1_jobs) = state
-            .rollouts
-            .advance_next_wave(&state.jobs, &camp.campaign_id)
-            .expect("advance to bulk wave 1");
-        assert_eq!(camp_w1.status, "wave_running");
-        assert_eq!(wave1_jobs.len(), 2);
-
-        for wjob in &wave1_jobs {
-            let (done_job, _) = state
-                .simulate_agent_execution("admin:infra-ops", &wjob.job_id, true)
-                .expect("execute bulk wave host");
-            assert_eq!(done_job.status, "succeeded");
-        }
-
-        let final_camp = state.rollouts.get(&camp.campaign_id).unwrap();
-        assert_eq!(final_camp.status, "completed");
-        assert_eq!(
-            final_camp
-                .targets
-                .iter()
-                .filter(|t| t.status == "succeeded")
-                .count(),
-            3
-        );
-
+            .unwrap_err();
+        assert!(error.contains("unsigned campaigns are disabled"));
         let removed_agt = state.auth.remove_agent(&agent_ids[2]).expect("remove host");
         assert_eq!(removed_agt.hostname, "prod-web03");
         assert!(state.auth.get_agent(&agent_ids[2]).is_none());
 
         let (chain_valid, entries_cnt) = state.audit.verify_chain();
         assert!(chain_valid, "SHA-256 audit hash chain must be 100% valid");
-        assert!(entries_cnt >= 6);
+        assert!(entries_cnt >= 1);
     }
 }

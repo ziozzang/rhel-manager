@@ -1,0 +1,30 @@
+[package]
+name = "rhel-solv"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+license = "Apache-2.0"
+description = "Read-only server-side preview of pinned RPM snapshot transactions"
+links = "rhel_solv_preview"
+
+[dependencies]
+sha2 = "0.10.9"
+quick-xml.workspace = true
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[dev-dependencies]
+tempfile = { version = "3", default-features = false }
+
+[[bin]]
+name = "rhel-solv-worker"
+path = "src/worker_main.rs"

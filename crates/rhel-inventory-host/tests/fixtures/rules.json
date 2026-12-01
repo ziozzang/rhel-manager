@@ -1,0 +1,1 @@
+{"nftables":[{"metainfo":{"json_schema_version":1}},{"table":{"family":"inet","name":"filter"}},{"chain":{"family":"inet","table":"filter","name":"input","hook":"input","policy":"drop"}},{"rule":{"family":"inet","table":"filter","chain":"input","expr":[{"accept":null}],"comment":"SECRET"}},{"rule":{"family":"inet","table":"filter","chain":"input","expr":[{"drop":null}]}}]}

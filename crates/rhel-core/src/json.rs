@@ -191,6 +191,7 @@ impl fmt::Display for JsonValue {
 
 pub fn parse(input: &str) -> Result<JsonValue, String> {
     let mut p = Parser {
+        input,
         bytes: input.as_bytes(),
         pos: 0,
     };
@@ -203,6 +204,7 @@ pub fn parse(input: &str) -> Result<JsonValue, String> {
 }
 
 struct Parser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -348,9 +350,7 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 // Handle UTF-8 multi-byte character cleanly
-                let rest =
-                    std::str::from_utf8(self.bytes.get(self.pos..).ok_or("invalid string offset")?)
-                        .map_err(|e| format!("invalid utf-8: {}", e))?;
+                let rest = self.input.get(self.pos..).ok_or("invalid string offset")?;
                 let ch = rest
                     .chars()
                     .next()

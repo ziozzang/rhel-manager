@@ -16,18 +16,16 @@ pub struct AdminStore {
 
 impl Default for AdminStore {
     fn default() -> Self {
+        Self::new_with_defaults()
+    }
+}
+impl AdminStore {
+    pub fn new_with_defaults() -> Self {
         Self {
             admins: Mutex::new(BTreeMap::new()),
             host_assignments: Mutex::new(BTreeMap::new()),
             seq: Mutex::new(1),
         }
-    }
-}
-
-impl AdminStore {
-    /// Compatibility constructor. New stores have no provisioned accounts.
-    pub fn new_with_defaults() -> Self {
-        Self::default()
     }
 
     pub fn create_admin(
@@ -62,10 +60,8 @@ impl AdminStore {
         }
 
         let admin_id = format!("adm-{}-{}", sanitize(uname), n);
-        let raw_key = format!(
-            "rhel_adm_{}",
-            &sha256_hex(format!("admin|{}|{}|{}", admin_id, now, n).as_bytes())[..32]
-        );
+        let secret = crate::control::Secret::generate().map_err(|e| e.to_string())?;
+        let raw_key = format!("rhel_adm_{}", secret.expose());
         let api_key_hash = sha256_hex(raw_key.as_bytes());
 
         let user = AdminUser {
@@ -184,8 +180,8 @@ mod tests {
 
     #[test]
     fn test_admin_create_assign_and_deactivate() {
-        let store = AdminStore::default();
-        assert!(store.list_admins().is_empty()); // AUTH-05
+        let store = AdminStore::new_with_defaults();
+        assert!(store.list_admins().is_empty());
 
         let (op, key) = store
             .create_admin("infra-kim", "Kim Infra", "kim@internal", "operator")

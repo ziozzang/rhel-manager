@@ -1,15 +1,20 @@
 [package]
+rust-version.workspace = true
 name = "rhel-agent-exec"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-flate2 = { workspace = true }
+rhel-crypto = { path = "../rhel-crypto" }
+rhel-trust-store = { path = "../rhel-trust-store" }
 rhel-core = { path = "../rhel-core" }
-rhel-rpmdb = { path = "../rhel-rpmdb" }
-tar = { workspace = true }
+rustix = { version = "1", features = ["process", "fs"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]
 workspace = true
+[dev-dependencies]
+ring = "0.17"

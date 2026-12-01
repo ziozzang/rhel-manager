@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -6,7 +7,5 @@
 )]
 pub mod json;
 pub mod model;
-#[cfg(feature = "quick-xml")]
-pub mod repodata_text;
 pub mod rpmver;
 pub mod sha256;

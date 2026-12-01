@@ -41,3 +41,7 @@ Measured on 2026-12-01 from the Step 1 changes to base 890e649, on x86_64 Linux 
 | RPMDB-13/15 | `cargo test -p rhel-rpmdb` | UBI 9 and 10 returned all 188 and 176 rows respectively with identical six-column values and zero damaged headers. UBI 8 supplied a 185-row oracle and Hash v9 database. |
 
 All ordinary Rust tests read fixtures locally. Only the development oracle and fixture regeneration require containers.
+
+## Integration measurement, 2026-12-01
+
+`python3 bench/compare-rpmver.py <base-commit>` compiles the base and candidate RPM comparators with the same Rust compiler and times both against the candidate harness on the same host. It alternates their order in seven runs and fails when the median paired ratio exceeds 1.10, or when the candidate exceeds 1 ms on 64 KiB inputs. On the integration host the 64 KiB median was 32.6 µs against 1,012.9 µs on base `30db45b`. This workload has a long common prefix. Release-wide measurements on the reference host are tracked separately above.

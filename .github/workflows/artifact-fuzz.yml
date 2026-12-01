@@ -1,0 +1,25 @@
+name: Fuzz Rust artifact metadata
+on:
+  schedule:
+    - cron: "27 2 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rust-metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: 4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo install --locked cargo-fuzz
+      - working-directory: crates/rhel-artifact
+        run: cargo +nightly fuzz run rust_metadata fuzz/seeds -- -max_total_time=600
+
+      - working-directory: crates/rhel-rpmdb
+        run: |
+          mkdir -p fuzz/corpus/records
+          cp tests/data/tiny-main tests/data/partial-wal tests/data/ubi9-history fuzz/corpus/records/
+          cargo +nightly fuzz run records -- -max_total_time=120 -max_len=524288

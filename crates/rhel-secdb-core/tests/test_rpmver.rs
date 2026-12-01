@@ -78,3 +78,15 @@ fn test_parse_nevra_and_evr_match() {
     assert!(check_evr_match("0:2.34-100.el9", Some("GE"), "0:2.34"));
     assert!(check_evr_match("", None, ""));
 }
+
+#[test]
+fn empty_release_precedes_a_numbered_release() {
+    assert_eq!(
+        label_compare(("", "01.0", ""), ("0", "1.0", "")),
+        Ordering::Equal
+    );
+    assert_eq!(
+        label_compare(("0", "1.0", ""), ("0", "1.0", "1")),
+        Ordering::Less
+    );
+}

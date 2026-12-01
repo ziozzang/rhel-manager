@@ -1,0 +1,20 @@
+[package]
+rust-version.workspace = true
+name = "rhel-artifact"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+auditable-serde = "0.9"
+miniz_oxide = "0.9"
+object = { version = "0.37", default-features = false, features = ["read_core", "elf", "unaligned", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror = "2"
+
+[dev-dependencies]
+object = { version = "0.37", default-features = false, features = ["write", "elf"] }

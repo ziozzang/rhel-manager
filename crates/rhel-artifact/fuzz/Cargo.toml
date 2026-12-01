@@ -1,0 +1,21 @@
+[package]
+name = "rhel-artifact-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rhel-artifact = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "rust_metadata"
+path = "fuzz_targets/rust_metadata.rs"
+test = false
+doc = false
+bench = false

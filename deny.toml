@@ -1,7 +1,18 @@
 # Q-10: run advisories, licenses and sources for the workspace. The bans check
 # uses --manifest-path crates/rhel-scanner/Cargo.toml, the agent dependency root.
+[advisories]
+# netlink-packet-core 0.8 uses this compile-time identifier macro. The maintained
+# upstream replacement is in its 1.0 prerelease. Audit all other advisories normally.
+ignore = [{ id = "RUSTSEC-2024-0436", reason = "build-time paste macro in the stable netlink packet parser; remove with its next stable release" }]
+
 [licenses]
 allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CDLA-Permissive-2.0", "BSL-1.0", "Unlicense"]
+# The secure procfs resolver for pre-openat2 kernels offers an MPL alternative.
+# Distribute its notice and unmodified corresponding source under this license.
+[[licenses.exceptions]]
+crate = "pathrs@=0.2.7"
+allow = ["MPL-2.0"]
+
 [bans]
 multiple-versions = "allow"
 deny = [

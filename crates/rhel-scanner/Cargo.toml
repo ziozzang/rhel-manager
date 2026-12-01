@@ -1,4 +1,5 @@
 [package]
+rust-version.workspace = true
 name = "rhel-scanner"
 version.workspace = true
 edition.workspace = true
@@ -9,9 +10,28 @@ name = "rhel-sec-scanner"
 path = "src/main.rs"
 
 [dependencies]
+rhel-nodelink = { path = "../rhel-nodelink" }
+rhel-trust-store = { path = "../rhel-trust-store" }
+rustls = { version = "0.23", default-features = false, features = ["std","ring"] }
+tempfile.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+jiff.workspace = true
+uuid = { version = "1", features = ["v4"] }
+rhel-container = { path = "../rhel-container" }
+rhel-inventory-container = { path = "../rhel-inventory-container" }
+rhel-inventory-host = { path = "../rhel-inventory-host" }
+rhel-proc = { path = "../rhel-proc" }
+rhel-sbom = { path = "../rhel-sbom" }
 rhel-agent-exec = { path = "../rhel-agent-exec" }
 rhel-core = { path = "../rhel-core" }
 rhel-rpmdb = { path = "../rhel-rpmdb" }
+rhel-artifact = { path = "../rhel-artifact" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [lints]
 workspace = true

@@ -1,3 +1,7 @@
+mod artifact;
+mod inventory;
+mod node;
+
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -18,6 +22,32 @@ const SCANNER_VERSION: &str = "0.4.0-agent-patch-exec";
 const DEFAULT_RPMDB_SQLITE: &str = "/var/lib/rpm/rpmdb.sqlite";
 
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("node")) {
+        if let Err(e) = node::run() {
+            eprintln!("[node] {e:#}");
+            process::exit(1);
+        }
+        return;
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("inventory")) {
+        if let Err(e) = inventory::run() {
+            eprintln!("[inventory] {e:#}");
+            process::exit(1);
+        }
+        return;
+    }
+    let mut os_args = env::args_os().skip(1);
+    if os_args.next().as_deref() == Some(std::ffi::OsStr::new("--rust-artifact")) {
+        let Some(path) = os_args.next().filter(|_| os_args.next().is_none()) else {
+            eprintln!("Usage: rhel-sec-scanner --rust-artifact <ELF>");
+            process::exit(2);
+        };
+        if let Err(error) = artifact::report(Path::new(&path), std::io::stdout().lock()) {
+            eprintln!("[scanner] {path:?}: {error}");
+            process::exit(1);
+        }
+        return;
+    }
     let args: Vec<String> = env::args().collect();
     let mut server_url = String::new();
     let mut out_path = String::new();
@@ -590,9 +620,12 @@ fn collect_current_host_scan(
 }
 
 fn print_usage() {
+    println!("rhel-sec-scanner node --help  (enrollment, inventory and signed plan delivery)");
+    println!("rhel-sec-scanner inventory --help  (host, running container and image package inventories)");
     println!(
         "rhel-sec-scanner {}\nUsage:\n  \
-        rhel-sec-scanner --server http://host:8080 --enroll <enrollment_token> [--assigned-admin ziozzang] [--simulate-root]\n  \
+        rhel-sec-scanner --rust-artifact <ELF>\n  \
+        rhel-sec-scanner --server http://host:8080 --enroll <enrollment_token> [--assigned-admin <account>] [--simulate-root]\n  \
         rhel-sec-scanner --server http://host:8080 --agent-id <agent_id> [--token <agent_token>] --run-once [--mock-file host.json] [--simulate-root]\n  \
         rhel-sec-scanner --server http://host:8080 --agent-id <agent_id> [--token <agent_token>] --daemon 10\n  \
         rhel-sec-scanner --server http://host:8080 --rpmdb /var/lib/rpm/rpmdb.sqlite --upload-raw-rpmdb [--token <agent_token>]\n  \

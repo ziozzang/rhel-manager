@@ -1,0 +1,8 @@
+{
+ "Id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "State":{"Status":"exited","Pid":0},
+ "Image":"sha256:imageconfig",
+ "Config":{"Image":"registry:5000/team/app:v1","Env":["TOKEN=SENTINEL_DO_NOT_REPORT"],"Labels":{"io.kubernetes.pod.name":"app","io.kubernetes.pod.namespace":"test","private":"SENTINEL_DO_NOT_REPORT"}},
+ "HostConfig":{"Privileged":false,"NetworkMode":"bridge","PidMode":""},
+ "NetworkSettings":{"Ports":{"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"49155"},{"HostIp":"::1","HostPort":"49156"}],"53/udp":null}}
+}

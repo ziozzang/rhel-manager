@@ -1,14 +1,26 @@
 [package]
+rust-version.workspace = true
 name = "rhel-bundler"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-rhel-core = { path = "../rhel-core", features = ["quick-xml"] }
+rhel-crypto = { path="../rhel-crypto" }
+rhel-trust-store = { path="../rhel-trust-store" }
+rhel-core = { path = "../rhel-core" }
+rhel-repodata = { path = "../rhel-repodata" }
 flate2 = { workspace = true }
 quick-xml = { workspace = true }
 zstd = { workspace = true }
+rhel-cas = { path = "../rhel-cas" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
+thiserror = "2"
+sha2 = "0.10"
+
 
 [lints]
 workspace = true

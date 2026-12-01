@@ -1,0 +1,12 @@
+[package]
+rust-version.workspace = true
+name = "rhel-rpmdb-files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[lints]
+workspace = true

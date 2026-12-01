@@ -109,6 +109,35 @@ fn next_segment<'a>(input: &mut &'a [u8]) -> Segment<'a> {
 /// Compare two version or release segments without allocating.
 pub fn rpmvercmp(a: &str, b: &str) -> Ordering {
     let (mut left, mut right) = (a.as_bytes(), b.as_bytes());
+    if left.len().min(right.len()) >= 64 {
+        // Matching complete tokens cannot affect the ordering. Keep the last shared
+        // token in case the differing byte extends it (numeric length precedes value).
+        let shared = left
+            .iter()
+            .zip(right)
+            .position(|(l, r)| l != r)
+            .unwrap_or(left.len().min(right.len()));
+        if shared == left.len() && shared == right.len() {
+            return Ordering::Equal;
+        }
+        let prefix = left.split_at(shared).0;
+        let tail = match prefix.last() {
+            Some(b) if b.is_ascii_digit() => prefix
+                .iter()
+                .rev()
+                .take_while(|b| b.is_ascii_digit())
+                .count(),
+            Some(b) if b.is_ascii_alphabetic() => prefix
+                .iter()
+                .rev()
+                .take_while(|b| b.is_ascii_alphabetic())
+                .count(),
+            _ => 0,
+        };
+        let skip = shared - tail;
+        left = left.split_at(skip).1;
+        right = right.split_at(skip).1;
+    }
     loop {
         let a = next_segment(&mut left);
         let b = next_segment(&mut right);

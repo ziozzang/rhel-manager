@@ -7,12 +7,17 @@ permissions:
   contents: read
 env:
   CARGO_BUILD_JOBS: 6
+  LIBSOLV_PREFIX: /tmp/rhel-static-solv
 jobs:
   workspace:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+      - run: sudo apt-get update && sudo apt-get install -y cmake libexpat1-dev zlib1g-dev python3-solv rpm sqlite3
+      - run: scripts/dev/build-server-solv.sh "$LIBSOLV_PREFIX"
       - run: rustup toolchain install 1.89.0 --profile minimal
       - run: cargo +1.89.0 check --locked --workspace --all-targets
       - name: Check package licenses against the repository license
@@ -21,10 +26,19 @@ jobs:
           import json, sys
           packages = json.load(sys.stdin)["packages"]
           assert open("LICENSE").readline().strip() == "MIT License"
-          assert all(p["license"] == "MIT" for p in packages)'
+          apache = {"rhel-crypto", "rhel-cas", "rhel-container", "rhel-inventory-container", "rhel-inventory-host", "rhel-mirror-policy", "rhel-nodelink", "rhel-solv"}
+          assert all(p["rust_version"] == "1.89" for p in packages)
+          assert all(p["license"] == ("Apache-2.0" if p["name"] in apache else "MIT") for p in packages)'
+      - name: Compare RPM version timings with the pull request base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REVISION: ${{ github.event.pull_request.base.sha }}
+        run: python3 bench/compare-rpmver.py "$BASE_REVISION"
+      - run: node --test scripts/dev/test-console.mjs
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
+      - run: cargo test --locked -p rhel-nodelink --features server --test tls
+      - run: scripts/dev/test-workspace-el.sh
       - run: python3 -m unittest discover -s tests/tdd -v
       - run: python3 -m unittest discover -s tests/oracle -v
   rpm-oracle:
@@ -32,6 +46,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup update stable && rustup default stable && rustup target add x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build the standalone static collector
+        run: |
+          cargo build --locked --target x86_64-unknown-linux-musl -p rhel-scanner
+          cargo tree --locked --target x86_64-unknown-linux-musl -p rhel-scanner -e normal > agent-dependencies.txt
+          if grep -w rusqlite agent-dependencies.txt; then exit 1; fi
+      - run: scripts/dev/test-dnf-transactions.sh
+      - run: bash crates/rhel-rpmdb/tests/live.sh
       - run: scripts/dev/check-versions.sh
       - run: for major in 8 9 10; do scripts/dev/check-repo-order.sh "$major"; done
   dependencies:

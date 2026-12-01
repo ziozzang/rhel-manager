@@ -1,0 +1,29 @@
+[package]
+rust-version.workspace = true
+name = "rhel-nodelink"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Pinned node enrollment and authenticated outbound list/watch protocol"
+
+[features]
+default = []
+server = ["dep:rusqlite", "dep:tokio"]
+
+[dependencies]
+hex = "0.4"
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "x509-parser"] }
+ring = "0.17"
+rusqlite = { version = "0.43", optional = true, features = ["bundled"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+time = "0.3"
+tokio = { version = "1", optional = true, features = ["sync", "time", "rt"] }
+x509-parser = "0.18"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros"] }
