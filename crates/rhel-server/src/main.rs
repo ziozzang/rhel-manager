@@ -1,3 +1,4 @@
+mod secdb_import;
 mod lifecycle;
 mod maintenance;
 use maintenance::{Credentials, SecDbVerifier};
@@ -43,11 +44,13 @@ use updater::{
 };
 
 const MAX_SECDB_BYTES: u64 = 128 * 1024 * 1024;
-const INDEX_HTML: &str = include_str!("../../../web/index.html");
+const INDEX_HTML: &str = include_str!("../web/index.html");
 
 struct AppState {
     scans: RwLock<BTreeMap<String, HostScan>>,
     matcher: RwLock<Matcher>,
+    secdb_source: PathBuf,
+    secdb_import_dir: PathBuf,
     secdb_path: RwLock<String>,
     secdb_sha256: RwLock<String>,
     repo_dir: RwLock<String>,
@@ -89,122 +92,6 @@ impl AppState {
             return format!("admin:{}", uname.trim());
         }
         "admin:ziozzang".to_string()
-    }
-
-    fn reload_secdb(
-        &self,
-        new_path: Option<&str>,
-        expected_sha256: Option<&str>,
-        manifest: &str,
-    ) -> Result<(String, String, usize, String), String> {
-        self.require_secdb_verifier(manifest)?;
-        let current = PathBuf::from(self.secdb_path.read().unwrap().clone());
-        let dir = current
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(&self.scan_dir);
-        let requested = new_path
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .map(Path::new);
-        let private;
-        let source = if let Some(path) = requested.filter(|p| *p != current) {
-            let name = path.file_name().ok_or("invalid Sec-DB source")?;
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                if parent != dir && fs::canonicalize(dir).ok().as_deref() != Some(parent) {
-                    return Err("invalid Sec-DB source".into());
-                }
-            }
-            // Pin the entry without following links before checking its file type.
-            private = tempfile::tempdir_in(dir).map_err(|_| "Sec-DB staging unavailable")?;
-            let pinned = private.path().join("source");
-            fs::hard_link(dir.join(name), &pinned).map_err(|_| "invalid Sec-DB source")?;
-            pinned
-        } else {
-            // The deployment owns this path, including an initial bare filename.
-            current
-        };
-        let meta = fs::symlink_metadata(&source).map_err(|_| "invalid Sec-DB source")?;
-        if !meta.is_file() || meta.len() > MAX_SECDB_BYTES {
-            return Err("invalid Sec-DB source".into());
-        }
-        let mut bytes = Vec::new();
-        fs::File::open(source)
-            .and_then(|file| file.take(MAX_SECDB_BYTES + 1).read_to_end(&mut bytes))
-            .map_err(|_| "invalid Sec-DB source")?;
-        if bytes.len() as u64 > MAX_SECDB_BYTES {
-            return Err("Sec-DB size limit exceeded".into());
-        }
-        let (version, kind, count, digest, _) =
-            self.upload_and_reload_secdb(&bytes, expected_sha256, manifest)?;
-        Ok((version, kind, count, digest))
-    }
-
-    fn require_secdb_verifier(&self, manifest: &str) -> Result<&dyn SecDbVerifier, String> {
-        let verifier = self
-            .secdb_verifier
-            .as_ref()
-            .ok_or("Sec-DB verifier unavailable")?;
-        if manifest.trim().is_empty() {
-            return Err("signed manifest required".into());
-        }
-        Ok(verifier.as_ref())
-    }
-
-    fn upload_and_reload_secdb(
-        &self,
-        bytes: &[u8],
-        expected_sha256: Option<&str>,
-        manifest: &str,
-    ) -> Result<(String, String, usize, String, String), String> {
-        self.require_secdb_verifier(manifest)?
-            .verify(bytes, manifest)
-            .map_err(|_| "Sec-DB signature verification rejected")?;
-        let digest = sha256_hex(bytes);
-        if expected_sha256
-            .map(str::trim)
-            .filter(|h| !h.is_empty())
-            .is_some_and(|hash| !digest.eq_ignore_ascii_case(hash))
-        {
-            return Err("Sec-DB SHA-256 mismatch".into());
-        }
-
-        // The matcher opens by path. Stage the verified buffer in a private file
-        // with its real format suffix, and only publish after parsing succeeds.
-        let suffix = if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-            ".sqlite.zst"
-        } else if bytes.starts_with(b"SQLite format 3") {
-            ".sqlite"
-        } else {
-            ".json"
-        };
-        let current = PathBuf::from(self.secdb_path.read().unwrap().clone());
-        let dir = current
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(&self.scan_dir);
-        fs::create_dir_all(dir).map_err(|_| "Sec-DB staging unavailable")?;
-        let dest = dir.join(format!("secdb-{digest}{suffix}"));
-        let mut staged = tempfile::Builder::new()
-            .suffix(suffix)
-            .tempfile_in(dir)
-            .map_err(|e| e.to_string())?;
-        staged.write_all(bytes).map_err(|e| e.to_string())?;
-        let next = Matcher::load_from_file(staged.path()).map_err(|_| "invalid Sec-DB format")?;
-        let path = dest.to_string_lossy().into_owned();
-        let result = (
-            next.version.clone(),
-            next.backend_kind.clone(),
-            next.advisory_count,
-            digest.clone(),
-            path.clone(),
-        );
-        let mut matcher = self.matcher.write().unwrap();
-        staged.persist(&dest).map_err(|e| e.to_string())?;
-        *self.secdb_path.write().unwrap() = path;
-        *self.secdb_sha256.write().unwrap() = digest;
-        *matcher = next;
-        Ok(result)
     }
 
     /// Incrementally synchronizes configured & local repository metadata directly into
@@ -1399,6 +1286,9 @@ fn main() {
     let state = Arc::new(AppState {
         scans: RwLock::new(scans),
         matcher: RwLock::new(matcher),
+        secdb_import_dir: env::var_os("RHEL_SECDB_IMPORT_DIR").map(PathBuf::from)
+            .unwrap_or_else(|| secdb_import::parent_dir(Path::new(&secdb_path)).to_owned()),
+        secdb_source: PathBuf::from(&secdb_path),
         secdb_path: RwLock::new(secdb_path),
         secdb_sha256: RwLock::new(secdb_sha),
         repo_dir: RwLock::new(repo_dir),
@@ -1601,7 +1491,22 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let key_lower = k.trim().to_ascii_lowercase();
             let val_trim = v.trim().to_string();
             if key_lower == "content-length" {
-                content_len = val_trim.parse().unwrap_or(0);
+                let length = val_trim.parse::<usize>().ok().filter(|_| {
+                    !req_headers.contains_key(&key_lower)
+                        && val_trim.bytes().all(|byte| byte.is_ascii_digit())
+                });
+                let Some(length) = length else {
+                    send_json(&mut stream, 400, &obj(vec![(
+                        "error", JsonValue::String("invalid Content-Length".into()),
+                    )]));
+                    return;
+                };
+                content_len = length;
+            } else if key_lower == "transfer-encoding" {
+                send_json(&mut stream, 400, &obj(vec![(
+                    "error", JsonValue::String("unsupported request framing".into()),
+                )]));
+                return;
             } else if key_lower == "authorization" {
                 if let Some(tok) = val_trim.strip_prefix("Bearer ") {
                     bearer_token = tok.trim().to_string();
@@ -1615,6 +1520,18 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         }
     }
 
+    if !method.bytes().all(|byte| byte.is_ascii_uppercase())
+        || path.contains("//")
+        || (path.ends_with('/') && path != "/")
+        || path.split('/').any(|part| matches!(part, "." | ".."))
+    {
+        send_json(&mut stream, 404, &obj(vec![("error", JsonValue::String("unknown endpoint".into()))]));
+        return;
+    }
+    if method == "OPTIONS" {
+        send_response(&mut stream, 204, "text/plain", &[], None);
+        return;
+    }
     let admin_actor = if let Some((required, action)) = maintenance::policy(method, path) {
         let token = if duplicate_authorization {
             ""
@@ -1669,7 +1586,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 Some((400, "duplicate signed manifest"))
             }
             "secdb.upload" | "secdb.reload" if state.secdb_verifier.is_none() => {
-                Some((503, "Sec-DB verifier unavailable"))
+                secdb_import::ImportError::Unavailable.respond(&mut stream, &state, &actor, action);
+                return;
             }
             "secdb.upload" | "secdb.reload"
                 if req_headers
@@ -1687,9 +1605,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             _ => None,
         };
         if let Some((status, message)) = denied {
-            state
-                .audit
-                .record(&actor, action, "server", "denied", message);
+            state.audit.record(&actor, action, "server", "denied", message);
             send_json(
                 &mut stream,
                 status,
@@ -1707,11 +1623,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         return;
     }
     let body_str = String::from_utf8_lossy(&body);
-
-    if method == "OPTIONS" {
-        send_response(&mut stream, 204, "text/plain", &[], None);
-        return;
-    }
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -1735,11 +1646,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 missing_deps: 0,
                 db_size_bytes: 0,
             });
-            let secdb_path = state.secdb_path.read().unwrap().clone();
-            let secdb_sha = state.secdb_sha256.read().unwrap().clone();
-            let repo_dir = state.repo_dir.read().unwrap().clone();
-            let upd_mode = state.updater_config.read().unwrap().mode.clone();
-            let live_priv = current_privilege_status(state.privilege.dropped_from_root);
             let agents = state.auth.list_agents();
             let reboot_pending = agents.iter().filter(|a| !a.revoked && a.reboot_required).count();
             let res = obj(vec![
@@ -1748,28 +1654,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     "server_version",
                     JsonValue::String(CURRENT_SERVER_VERSION.to_string()),
                 ),
-                ("pid", JsonValue::Number(std::process::id() as f64)),
-                ("euid", JsonValue::Number(live_priv.euid as f64)),
-                ("is_non_root", JsonValue::Bool(live_priv.is_non_root)),
-                (
-                    "session_detached",
-                    JsonValue::Bool(live_priv.session_detached),
-                ),
-                (
-                    "pid_file",
-                    JsonValue::String(state.pid_file.to_string_lossy().to_string()),
-                ),
-                ("update_mode", JsonValue::String(upd_mode)),
                 ("secdb_version", JsonValue::String(matcher.version.clone())),
                 ("secdb_backend", JsonValue::String(matcher.backend_kind.clone())),
-                ("secdb_path", JsonValue::String(secdb_path)),
-                ("secdb_sha256", JsonValue::String(secdb_sha)),
+                ("secdb_sha256", JsonValue::String(state.secdb_sha256.read().unwrap().clone())),
                 ("advisory_count", JsonValue::Number(matcher.advisory_count as f64)),
-                ("repo_dir", JsonValue::String(repo_dir)),
-                (
-                    "repo_config_path",
-                    JsonValue::String(state.repo_config_path.to_string_lossy().to_string()),
-                ),
                 ("repo_engine", JsonValue::String("sqlite-v2".to_string())),
                 ("repos", str_array(&rstats.enabled_repos)),
                 ("repo_packages", JsonValue::Number(rstats.total_packages as f64)),
@@ -1819,18 +1707,20 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 let prev_tok = cfg.github_token.clone();
                 let mut next = UpdaterConfig::from_json(payload);
                 if next.github_token == "********"
-                    || (next.github_token.is_empty() && payload.get("github_token").is_none())
+                    || next.github_token.is_empty()
                 {
                     next.github_token = prev_tok;
                 }
                 if payload.get_bool("clear_github_token") {
                     next.github_token.clear();
                 }
-                if next.proxy_url == "********" || payload.get("proxy_url").is_none() {
+                if payload.get_bool("clear_proxy_url") {
+                    next.proxy_url.clear();
+                } else if next.proxy_url == "********" || next.proxy_url == cfg.display_proxy_url()
+                    || matches!(payload.get("proxy_url"), None | Some(JsonValue::Null)) {
                     next.proxy_url.clone_from(&cfg.proxy_url);
                 }
-                *cfg = next;
-                cfg.save(&state.updater_config_path)
+                next.save(&state.updater_config_path).map(|()| *cfg = next)
             };
             match save_res {
                 Ok(()) => {
@@ -1931,16 +1821,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         ]),
                     );
                 }
-                Err(e) => {
-                    state
-                        .audit
-                        .record(&admin_actor, "secdb.reload", "secdb", "denied", &e);
-                    send_json(
-                        &mut stream,
-                        400,
-                        &obj(vec![("error", JsonValue::String(e))]),
-                    );
-                }
+                Err(e) => e.respond(&mut stream, &state, &admin_actor, "secdb.reload"),
             }
         }
         ("POST", "/api/v1/secdb/upload") => {
@@ -1983,16 +1864,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         ]),
                     );
                 }
-                Err(e) => {
-                    state
-                        .audit
-                        .record(&admin_actor, "secdb.upload", "secdb", "denied", &e);
-                    send_json(
-                        &mut stream,
-                        400,
-                        &obj(vec![("error", JsonValue::String(e))]),
-                    );
-                }
+                Err(e) => e.respond(&mut stream, &state, &admin_actor, "secdb.upload"),
             }
         }
         ("GET", "/api/v1/secdb/blast-radius") => {
@@ -2951,7 +2823,7 @@ fn handle_repocache_source_action(
         .trim_start_matches("/api/v1/repocache/sources/")
         .trim_matches('/');
     let parts: Vec<&str> = trimmed.split('/').collect();
-    if parts.is_empty() || parts[0].is_empty() {
+    if parts.len() > 2 || parts[0].is_empty() {
         send_json(
             stream,
             404,
@@ -3636,11 +3508,16 @@ mod tests {
     struct FixtureVerifier(String);
 
     impl SecDbVerifier for FixtureVerifier {
-        fn verify(&self, artifact: &[u8], manifest: &str) -> Result<(), String> {
+        fn verify(&self, artifact: &[u8], manifest: &str) -> Result<(), maintenance::SignatureError> {
             if manifest == "fixture" && self.0 == sha256_hex(artifact) {
                 Ok(())
             } else {
-                Err("fixture signature rejected".into())
+                Err(match manifest {
+                    "expired" => maintenance::SignatureError::Expired,
+                    "unknown" => maintenance::SignatureError::UnknownKey,
+                    "malformed" => maintenance::SignatureError::Malformed,
+                    _ => maintenance::SignatureError::Invalid,
+                })
             }
         }
     }
@@ -3675,6 +3552,8 @@ mod tests {
         AppState {
             scans: RwLock::new(scans),
             matcher: RwLock::new(matcher),
+            secdb_source: secdb_file.clone(),
+            secdb_import_dir: tmp.to_owned(),
             secdb_path: RwLock::new(secdb_file.to_string_lossy().to_string()),
             secdb_sha256: RwLock::new(String::new()),
             repo_dir: RwLock::new(repo_dir.to_string_lossy().to_string()),

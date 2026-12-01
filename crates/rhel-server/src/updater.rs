@@ -112,6 +112,23 @@ impl UpdaterConfig {
         }
     }
 
+    pub(super) fn display_proxy_url(&self) -> String {
+        if self.proxy_url.is_empty() { return String::new(); }
+        let Ok(url) = reqwest::Url::parse(&self.proxy_url) else { return "********".into(); };
+        if url.host().is_none() { return "********".into(); }
+        if url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none() {
+            return self.proxy_url.clone();
+        }
+        let mut display = url;
+        if display.set_password(None).is_err() || display.set_username("********").is_err() {
+            return "********".into();
+        }
+        display.set_path("");
+        display.set_query(None);
+        display.set_fragment(None);
+        display.to_string()
+    }
+
     pub fn to_json(&self, mask_secrets: bool) -> JsonValue {
         let tok_out = if mask_secrets && !self.github_token.is_empty() {
             "********".to_string()
@@ -137,8 +154,8 @@ impl UpdaterConfig {
             ("verify_tls", JsonValue::Bool(self.verify_tls)),
             (
                 "proxy_url",
-                JsonValue::String(if mask_secrets && !self.proxy_url.is_empty() {
-                    "********".into()
+                JsonValue::String(if mask_secrets {
+                    self.display_proxy_url()
                 } else {
                     self.proxy_url.clone()
                 }),
