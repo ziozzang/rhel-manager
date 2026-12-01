@@ -262,3 +262,32 @@ fn file_dependency_from_supplemental_metadata_reaches_solver() {
         .unwrap()
         .is_complete());
 }
+
+#[test]
+fn decoded_gzip_budget_applies_before_native_parsing() {
+    let module = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/solver.py");
+    let check = r#"import gzip, runpy, sys, tempfile
+decode = runpy.run_path(sys.argv[1])["decoded_file"]
+with tempfile.NamedTemporaryFile(suffix=".gz") as f:
+    f.write(gzip.compress(b"x" * 1025))
+    f.flush()
+    try:
+        with decode(f.name, 1024):
+            raise AssertionError("over-budget data reached reader")
+    except ValueError as e:
+        assert "decompression limit" in str(e)
+    with decode(f.name, 1025) as path:
+        assert len(open(path, "rb").read()) == 1025
+"#;
+    let py = if std::path::Path::new("/usr/libexec/platform-python").exists() {
+        "/usr/libexec/platform-python"
+    } else {
+        "/usr/bin/python3"
+    };
+    assert!(std::process::Command::new(py)
+        .args(["-I", "-c", check])
+        .arg(module)
+        .status()
+        .unwrap()
+        .success());
+}

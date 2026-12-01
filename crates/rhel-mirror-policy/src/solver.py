@@ -53,7 +53,7 @@ def solve_root(pool, solv, root, weak):
 
 
 @contextmanager
-def decoded_file(path):
+def decoded_file(path, limit=256 << 20):
     opener = gzip.open if path.endswith(".gz") else open
     with opener(path, "rb") as source, tempfile.NamedTemporaryFile() as decoded:
         total = 0
@@ -62,7 +62,7 @@ def decoded_file(path):
             if not chunk:
                 break
             total += len(chunk)
-            if total > 256 << 20:
+            if total > limit:
                 raise ValueError("repository XML exceeds decompression limit")
             decoded.write(chunk)
         decoded.flush()
@@ -132,8 +132,9 @@ def main():
         emit(value=solve_root(pool, solv, root, jobs["weak"]))
 
 
-try:
-    main()
-except Exception as exc:
-    emit(error=str(exc))
-    sys.exit(1)
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as exc:
+        emit(error=str(exc))
+        sys.exit(1)

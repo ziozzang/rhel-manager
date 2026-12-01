@@ -453,6 +453,21 @@ fn authenticated_batch_keeps_valid_evidence_and_persists_policy_generation() -> 
     }
     .sign(&key, original.clone())?;
     let wire = crypto::encode(&bundle)?;
+    let invalid_manifest = dir.join("invalid-manifest");
+    fs::write(&invalid_manifest, b"invalid")?;
+    let output_db = dir.join("unauthenticated.sqlite");
+    let denial = Command::new(env!("CARGO_BIN_EXE_rhel-secdb"))
+        .arg("import-revisions")
+        .arg("--db")
+        .arg(&output_db)
+        .arg("--manifest")
+        .arg(&invalid_manifest)
+        .arg("--revisions")
+        .arg(&data)
+        .arg("--trust-dir")
+        .arg(dir)
+        .output()?;
+    ensure!(!denial.status.success() && !output_db.exists());
     let mut db = db::open_in_memory()?;
     let trust = LocalPolicy::open(dir)?;
     ensure!(rhel_secdb_builder::import::revisions(&mut db, &data, &wire, &trust)? == 1);
