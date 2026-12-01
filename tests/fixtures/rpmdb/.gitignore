@@ -1,0 +1,3 @@
+# Keep uncompressed SQLite inputs available to offline unit tests (RPMDB-13).
+!**/rpmdb.sqlite
+!**/rpmdb.sqlite-wal

@@ -1,0 +1,2 @@
+udp UNCONN 0      0      127.0.0.1:13002 0.0.0.0:* users:(("python3",pid=1,fd=4))
+tcp LISTEN 0      1      127.0.0.1:13001 0.0.0.0:* users:(("python3",pid=1,fd=3))
