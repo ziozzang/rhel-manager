@@ -1,0 +1,594 @@
+use proptest::prelude::*;
+use rhel_secdb_core::{
+    db::{init_schema, open_in_memory, SCHEMA_SQL},
+    evidence::{current, detail, record, Facts, Metric, RecordOutcome, Revision, Source},
+    query::{check_package_cve, Verdict},
+    unmanaged::{self, ArtifactRange, Constraint, Ecosystem, Endpoint, Match},
+    vendor::{self, Product, Status},
+};
+use rusqlite::Connection;
+
+fn revision(source: Source, time: i64, withdrawn: bool) -> Revision<'static> {
+    Revision {
+        source,
+        advisory: "notice",
+        vulnerability: "CVE",
+        modified_us: time,
+        collected_us: 100,
+        withdrawn,
+        raw: b"original bytes",
+    }
+}
+fn metric(value: &str) -> Metric {
+    Metric {
+        kind: "CVSS".into(),
+        value: Some(value.into()),
+        version: Some("4.0".into()),
+        vector: Some("CVSS:4.0/AV:N/AC:H/AT:P/PR:L/UI:N/VC:L/VI:L/VA:N/SC:N/SI:N/SA:N".into()),
+        issuer: Some("issuer".into()),
+    }
+}
+fn score(value: &str) -> Facts {
+    Facts {
+        metrics: vec![metric(value)],
+        ..Default::default()
+    }
+}
+fn product(status: Status) -> Product {
+    Product {
+        package: "pkg".into(),
+        cpe: "cpe:/a:vendor:product".into(),
+        module_stream: "app:18".into(),
+        arch: Some("x86_64".into()),
+        status,
+        action: None,
+        fixed_nevra: (status == Status::Fixed).then(|| "pkg-1:2.0-1.x86_64".into()),
+        erratum: None,
+    }
+}
+fn vendor_fact(p: Product) -> Facts {
+    Facts {
+        products: vec![p],
+        ..Default::default()
+    }
+}
+fn range(eco: Ecosystem, pkg: &str, c: Constraint) -> ArtifactRange {
+    ArtifactRange {
+        ecosystem: eco,
+        package: pkg.into(),
+        constraint: c,
+    }
+}
+fn bound(v: &str, inclusive: bool) -> Option<Endpoint> {
+    Some(Endpoint {
+        version: v.into(),
+        inclusive,
+    })
+}
+fn interval(lower: Option<Endpoint>, upper: Option<Endpoint>) -> Constraint {
+    Constraint::Interval { lower, upper }
+}
+
+#[test]
+fn product_evr_name_scope_and_arch_are_required() {
+    let mut db = open_in_memory().unwrap();
+    let p = product(Status::Fixed);
+    record(
+        &mut db,
+        revision(Source::Csaf, 1, false),
+        vendor_fact(p.clone()),
+    )
+    .unwrap();
+    for (installed, cpe, stream, verdict) in [
+        (
+            "pkg-0:99-20.x86_64",
+            p.cpe.as_str(),
+            "app:18",
+            Verdict::Vulnerable,
+        ),
+        (
+            "pkg-1:2.0-1.x86_64",
+            p.cpe.as_str(),
+            "app:18",
+            Verdict::Fixed,
+        ),
+        (
+            "pkg-1:2.0-1.i686",
+            p.cpe.as_str(),
+            "app:18",
+            Verdict::Unknown,
+        ),
+        (
+            "pkg-0:1-1.noarch",
+            p.cpe.as_str(),
+            "app:18",
+            Verdict::Unknown,
+        ),
+        ("pkg-0:1-1.x86_64", "other", "app:18", Verdict::Unknown),
+        (
+            "pkg-0:1-1.x86_64",
+            p.cpe.as_str(),
+            "app:20",
+            Verdict::Unknown,
+        ),
+        (
+            "pkg-tools-0:1-1.x86_64",
+            p.cpe.as_str(),
+            "app:18",
+            Verdict::Unknown,
+        ),
+    ] {
+        let result = vendor::assess(&db, installed, "CVE", cpe, stream).unwrap();
+        assert_eq!(
+            result.available_fix.is_some(),
+            verdict == Verdict::Vulnerable
+        );
+        assert_eq!(result.verdict, verdict);
+    }
+    for malformed in [
+        "pkg-:1-1.x86_64",
+        "pkg-bad:1-1.x86_64",
+        "pkg-99:1:2-1.x86_64",
+        "pkg-4294967296:1-1.x86_64",
+        "pkg-1-1.el9",
+        "pkg-1-1.src",
+        "pkg-1-1.weird",
+        "pkg-1:-1.x86_64",
+        "pkg-1:-.x86_64",
+    ] {
+        assert!(
+            vendor::assess(&db, malformed, "CVE", &p.cpe, "app:18").is_err(),
+            "{malformed}"
+        );
+    }
+    for invalid in ["different-0:2-1.x86_64", "pkg-0:2-1.i686", "pkg-0:2-1"] {
+        let mut bad = p.clone();
+        bad.fixed_nevra = Some(invalid.into());
+        assert!(record(&mut db, revision(Source::Csaf, 2, false), vendor_fact(bad)).is_err());
+    }
+    assert!(record(&mut db, revision(Source::Nvd, 2, false), vendor_fact(p)).is_err());
+}
+
+#[test]
+fn product_status_and_remediation_are_independent() {
+    let mut db = open_in_memory().unwrap();
+    let cases = [
+        (Status::KnownAffected, Some("wont_fix"), Verdict::Vulnerable),
+        (
+            Status::KnownAffected,
+            Some("none_available"),
+            Verdict::Vulnerable,
+        ),
+        (Status::NotAffected, None, Verdict::NotAffected),
+        (
+            Status::UnderInvestigation,
+            Some("none_available"),
+            Verdict::UnderInvestigation,
+        ),
+    ];
+    for (i, (status, action, verdict)) in cases.into_iter().enumerate() {
+        let mut p = product(status);
+        p.action = action.map(str::to_owned);
+        p.arch = None;
+        record(
+            &mut db,
+            revision(Source::Csaf, i as i64, false),
+            vendor_fact(p.clone()),
+        )
+        .unwrap();
+        let result = vendor::assess(&db, "pkg-1-1.i686", "CVE", &p.cpe, "app:18").unwrap();
+        assert_eq!(result.evidence.len(), 1);
+        assert_eq!(result.evidence[0].product, p);
+        assert_eq!(result.verdict, verdict);
+        assert!(result.available_fix.is_none());
+    }
+}
+
+#[test]
+fn old_archive_uses_matching_binary_only_and_tombstone_suppresses_it() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(SCHEMA_SQL).unwrap();
+    conn.execute_batch(
+        "INSERT INTO cves(cve_id) VALUES ('CVE');
+    INSERT INTO vuln_status(cve_id,cpe,pkg_name,status,fixed_nevra)
+    VALUES ('CVE','cpe','pkg','fixed','pkg-2-1.i686'), ('CVE','cpe','pkg','fixed','invalid'),
+    ('CVE','cpe','pkg','fixed','wrong-2-1.x86_64');",
+    )
+    .unwrap();
+    let r = check_package_cve(&conn, "pkg-1-1.x86_64", Some("CVE"), Some("cpe"), Some("")).unwrap();
+    assert_eq!(r[0].verdict, Verdict::Unknown);
+    assert!(unmanaged::assess(&conn, Ecosystem::Npm, "a", "1.0.0")
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        vendor::assess(&conn, "pkg-1-1.i686", "CVE", "cpe", "")
+            .unwrap()
+            .verdict,
+        Verdict::Vulnerable
+    );
+    init_schema(&conn).unwrap();
+    init_schema(&conn).unwrap();
+    record(&mut conn, revision(Source::Csaf, 3, true), Facts::default()).unwrap();
+    assert_eq!(
+        vendor::assess(&conn, "pkg-1-1.i686", "CVE", "cpe", "")
+            .unwrap()
+            .verdict,
+        Verdict::Unknown
+    );
+}
+
+#[test]
+fn source_scores_receipts_and_conflicting_revisions_remain_auditable() {
+    let mut db = open_in_memory().unwrap();
+    for source in [
+        Source::Kev,
+        Source::Epss,
+        Source::Nvd,
+        Source::Ghsa,
+        Source::Osv,
+    ] {
+        assert_eq!(
+            record(&mut db, revision(source, 1, false), score("9.00")).unwrap(),
+            RecordOutcome::Recorded
+        );
+        let corrected = revision(source, 2, false);
+        record(&mut db, corrected, score("2.10")).unwrap();
+        let mut duplicate = revision(source, 2, false);
+        duplicate.collected_us += 9;
+        assert_eq!(
+            record(&mut db, duplicate, score("2.10")).unwrap(),
+            RecordOutcome::Repeated
+        );
+    }
+    let citations = current(&db, "CVE").unwrap();
+    assert_eq!(citations.len(), 5);
+    for c in citations {
+        let d = detail(&db, c.id).unwrap();
+        assert!(!c.conflicting && !c.withdrawn);
+        assert_eq!(d.raw, b"original bytes");
+        assert_eq!(d.collected_us, [100, 109]);
+        assert_eq!(d.metrics, [metric("2.10")]);
+    }
+    let mut clash = revision(Source::Nvd, 2, false);
+    clash.raw = b"changed at same time";
+    assert_eq!(
+        record(&mut db, clash, score("3.70")).unwrap(),
+        RecordOutcome::ConflictingRevision
+    );
+    assert_eq!(
+        current(&db, "CVE")
+            .unwrap()
+            .iter()
+            .filter(|c| c.conflicting)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn unmanaged_ecosystems_respect_native_order_boundaries_and_identity() {
+    let mut db = open_in_memory().unwrap();
+    let samples = [
+        (Ecosystem::Npm, "lodash", "4.17.21", "4.17.20", "4.17.21"),
+        (
+            Ecosystem::Pypi,
+            "Cool_Pkg",
+            "1!2.0",
+            "1!2.0rc1",
+            "1!2.0.post1",
+        ),
+        (Ecosystem::Maven, "g:a", "2.0", "2.0-rc1", "2.0-sp1"),
+        (
+            Ecosystem::Go,
+            "host/Case/mod",
+            "v1.3",
+            "v1.3.0-0.20220101010101-abcdefabcdef",
+            "v1.3.0+incompatible",
+        ),
+        (
+            Ecosystem::Cargo,
+            "crate",
+            "2.0.0",
+            "2.0.0-alpha.2",
+            "2.0.0+linux",
+        ),
+    ];
+    let mut ranges = Vec::new();
+    for (eco, pkg, high, _, _) in samples {
+        ranges.push(range(eco, pkg, interval(None, bound(high, false))));
+    }
+    for v in ["1.0.0", "3.0.0"] {
+        ranges.push(range(
+            Ecosystem::Npm,
+            "explicit",
+            Constraint::Exact(v.into()),
+        ));
+    }
+    ranges.push(range(
+        Ecosystem::Npm,
+        "open",
+        interval(bound("4.0.0", false), None),
+    ));
+    ranges.push(range(
+        Ecosystem::Npm,
+        "open2",
+        interval(bound("4.0.0", true), bound("5.0.0", true)),
+    ));
+    ranges.push(range(
+        Ecosystem::Go,
+        "example.org/mod",
+        Constraint::Git {
+            repo: "https://example.org/mod".into(),
+            events: "[]".into(),
+        },
+    ));
+    record(
+        &mut db,
+        revision(Source::Osv, 1, false),
+        Facts {
+            ranges,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for (eco, pkg, _, yes, no) in samples {
+        let q = if eco == Ecosystem::Pypi {
+            "cool.pkg"
+        } else {
+            pkg
+        };
+        assert_eq!(
+            unmanaged::assess(&db, eco, q, yes)
+                .unwrap()
+                .into_values()
+                .collect::<Vec<_>>(),
+            [Match::Affected]
+        );
+        assert!(unmanaged::assess(&db, eco, q, no).unwrap().is_empty());
+    }
+    for (pkg, v, expected) in [
+        ("explicit", "1.0.0", true),
+        ("explicit", "2.0.0", false),
+        ("explicit", "3.0.0", true),
+        ("open", "4.0.0", false),
+        ("open", "9.0.0", true),
+        ("open2", "4.0.0", true),
+        ("open2", "5.0.0", true),
+    ] {
+        assert_eq!(
+            !unmanaged::assess(&db, Ecosystem::Npm, pkg, v)
+                .unwrap()
+                .is_empty(),
+            expected
+        );
+    }
+    assert!(
+        unmanaged::assess(&db, Ecosystem::Cargo, "lodash", "4.17.20")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        unmanaged::assess(&db, Ecosystem::Go, "example.org/mod", "v1.0.0")
+            .unwrap()
+            .into_values()
+            .next(),
+        Some(Match::NeedsCommitGraph)
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+    #[test]
+    fn correction_and_withdrawal_are_independent_of_delivery_order(
+        ordering in any::<[u16;5]>(), lower in 0u16..500, higher in 501u16..1000, remove in any::<bool>()
+    ){
+        let mut db=open_in_memory().unwrap();
+        let mut permutation=[0usize,1,2,3,4];permutation.sort_by_key(|i|ordering[*i]);
+        for i in permutation {
+            let stamp=[1,2,1,3,2][i];
+            let value=if stamp==1 {higher}else{lower};
+            let mut f=score(&value.to_string());
+            f.ranges.push(range(Ecosystem::Npm,"pkg",Constraint::Exact("1.0.0".into())));
+            for source in [Source::Osv,Source::Ghsa] {
+                record(&mut db,revision(source,stamp,remove && stamp==3),f.clone()).unwrap();
+            }
+            record(&mut db,revision(Source::Kev,stamp,remove && stamp==3),Facts::default()).unwrap();
+        }
+        let citations=current(&db,"CVE").unwrap();prop_assert_eq!(citations.len(),3);
+        for c in citations{
+            prop_assert_eq!(c.modified_us,3);prop_assert_eq!(c.withdrawn,remove);prop_assert!(!c.conflicting);
+            if c.source!="KEV" {prop_assert_eq!(detail(&db,c.id).unwrap().metrics,vec![metric(&lower.to_string())]);}
+        }
+        prop_assert_eq!(unmanaged::assess(&db,Ecosystem::Npm,"pkg","1.0.0").unwrap().len(),if remove{0}else{2});
+    }
+}
+
+#[test]
+fn legacy_entry_point_cannot_resurrect_a_withdrawn_or_conflicting_fix() {
+    for reverse in [true, false] {
+        let mut db = open_in_memory().unwrap();
+        db.execute_batch(
+            "INSERT INTO cves(cve_id) VALUES ('CVE');
+          INSERT INTO vuln_status(cve_id,cpe,pkg_name,module_stream,status,fixed_nevra)
+          VALUES ('CVE','cpe:/a:vendor:product','pkg','app:18','fixed','pkg-99-1.x86_64')",
+        )
+        .unwrap();
+        let fix = product(Status::Fixed);
+        let order = if reverse {
+            [Status::Fixed, Status::NotAffected]
+        } else {
+            [Status::NotAffected, Status::Fixed]
+        };
+        for (i, status) in order.into_iter().enumerate() {
+            record(
+                &mut db,
+                revision(Source::Csaf, 1, false),
+                vendor_fact(product(status)),
+            )
+            .unwrap();
+            let rows = check_package_cve(
+                &db,
+                "pkg-1-1.x86_64",
+                Some("CVE"),
+                Some(&fix.cpe),
+                Some("app:18"),
+            )
+            .unwrap();
+            if i == 0 {
+                assert_eq!(rows.len(), 1);
+                assert_ne!(rows[0].fixed_nevra, "pkg-99-1.x86_64");
+                assert!(check_package_cve(&db, "pkg-1-1.x86_64", None, None, None).is_err());
+            } else {
+                assert!(rows.is_empty());
+                assert_eq!(
+                    vendor::assess(&db, "pkg-1-1.x86_64", "CVE", &fix.cpe, "app:18")
+                        .unwrap()
+                        .verdict,
+                    Verdict::Unknown
+                );
+            }
+        }
+        record(&mut db, revision(Source::Csaf, 3, true), Facts::default()).unwrap();
+        assert!(check_package_cve(&db, "pkg-1-1.x86_64", None, None, None)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[test]
+fn later_complete_statement_drops_omitted_ranges_and_replaced_products() {
+    let mut db = open_in_memory().unwrap();
+    let mut p = product(Status::Fixed);
+    let cpe = p.cpe.clone();
+    record(
+        &mut db,
+        revision(Source::Csaf, 1, false),
+        vendor_fact(p.clone()),
+    )
+    .unwrap();
+    p.module_stream = "app:20".into();
+    record(&mut db, revision(Source::Csaf, 2, false), vendor_fact(p)).unwrap();
+    assert_eq!(
+        vendor::assess(&db, "pkg-1-1.x86_64", "CVE", &cpe, "app:18")
+            .unwrap()
+            .verdict,
+        Verdict::Unknown
+    );
+    for src in [Source::Ghsa, Source::Osv, Source::RustSec, Source::GoVulnDb] {
+        let facts = Facts {
+            ranges: vec![range(
+                Ecosystem::Go,
+                "one",
+                Constraint::Exact("1.0.0".into()),
+            )],
+            ..Default::default()
+        };
+        record(&mut db, revision(src, 1, false), facts).unwrap();
+        record(&mut db, revision(src, 2, false), Facts::default()).unwrap();
+    }
+    assert!(unmanaged::assess(&db, Ecosystem::Go, "one", "1.0.0")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn only_an_applicable_installed_package_seeds_a_revised_cve() {
+    let mut db = open_in_memory().unwrap();
+    let mut p = product(Status::Fixed);
+    db.execute_batch(
+        "INSERT INTO repo_cpe(repo_id,cpe) VALUES('app','cpe:/a:vendor:product');
+        INSERT INTO packages(nevra,name,version,release,arch,repo_id,module_stream) VALUES
+        ('pkg-1-1.x86_64','pkg','1','1','x86_64','app','app:18'),
+        ('pkg-1:2.0-1.x86_64','pkg','2.0','1','x86_64','app','app:18'),
+        ('pkg-1-1.i686','pkg','1','1','i686','app','app:18');",
+    )
+    .unwrap();
+    record(
+        &mut db,
+        revision(Source::Csaf, 1, false),
+        vendor_fact(p.clone()),
+    )
+    .unwrap();
+    assert_eq!(
+        rhel_secdb_core::query::find_pkg_ids_by_cve(&db, "CVE").unwrap(),
+        [1]
+    );
+    p.fixed_nevra = None;
+    record(
+        &mut db,
+        revision(Source::Csaf, 2, false),
+        vendor_fact(p.clone()),
+    )
+    .unwrap();
+    let result = vendor::assess(&db, "pkg-1-1.x86_64", "CVE", &p.cpe, "app:18").unwrap();
+    assert_eq!(result.verdict, Verdict::Unknown);
+    assert_eq!(result.evidence[0].product.status, Status::Fixed);
+    assert!(rhel_secdb_core::query::find_pkg_ids_by_cve(&db, "CVE")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn partial_write_rolls_back_revision_and_receipt() {
+    let mut db = open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER stop_write BEFORE INSERT ON source_metric
+        BEGIN SELECT RAISE(ABORT,'fixture'); END",
+    )
+    .unwrap();
+    assert!(record(&mut db, revision(Source::Epss, 1, false), score("5.0")).is_err());
+    assert!(current(&db, "CVE").unwrap().is_empty());
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM source_receipt", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER stop_write").unwrap();
+    assert_eq!(
+        record(&mut db, revision(Source::Epss, 1, false), score("5.0")).unwrap(),
+        RecordOutcome::Recorded
+    );
+}
+
+#[test]
+fn explicit_release_identity_keeps_semver_builds_distinct() {
+    let mut db = open_in_memory().unwrap();
+    let facts = Facts {
+        ranges: vec![
+            range(Ecosystem::Go, "g", Constraint::Exact("1.2.3+one".into())),
+            range(Ecosystem::Pypi, "a", Constraint::Exact("1!2.0.0".into())),
+        ],
+        ..Default::default()
+    };
+    record(&mut db, revision(Source::Osv, 1, false), facts).unwrap();
+    assert!(!unmanaged::assess(&db, Ecosystem::Go, "g", "v1.2.3+one")
+        .unwrap()
+        .is_empty());
+    assert!(unmanaged::assess(&db, Ecosystem::Go, "g", "v1.2.3+two")
+        .unwrap()
+        .is_empty());
+    assert!(!unmanaged::assess(&db, Ecosystem::Pypi, "a", "1!2")
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn failed_upgrade_leaves_the_legacy_schema_intact() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(SCHEMA_SQL).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE current_revision(sentinel INTEGER);
+        CREATE TABLE artifact_range(incompatible TEXT)",
+    )
+    .unwrap();
+    assert!(init_schema(&conn).is_err());
+    let created: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='source_revision')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!created);
+}

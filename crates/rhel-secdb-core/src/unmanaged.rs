@@ -1,0 +1,229 @@
+//! Track B works on one unmanaged package coordinate. Its result cannot carry an RPM fix.
+use anyhow::{ensure, Result};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::{cmp::Ordering, collections::BTreeMap, str::FromStr};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub enum Ecosystem {
+    Npm,
+    Cargo,
+    Go,
+    Pypi,
+    Maven,
+}
+
+impl Ecosystem {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Npm => "npm",
+            Self::Cargo => "crates.io",
+            Self::Go => "Go",
+            Self::Pypi => "PyPI",
+            Self::Maven => "Maven",
+        }
+    }
+
+    pub(crate) fn package_key(self, name: &str) -> Result<String> {
+        ensure!(
+            !name.is_empty() && name.len() <= 512 && !name.chars().any(char::is_whitespace),
+            "invalid package name"
+        );
+        if self == Self::Pypi {
+            let bytes = name.as_bytes();
+            ensure!(
+                bytes[0].is_ascii_alphanumeric()
+                    && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+                    && bytes
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(b)),
+                "invalid PyPI package name"
+            );
+        }
+        Ok(match self {
+            Self::Pypi => name
+                .split(['-', '_', '.'])
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>()
+                .join("-"),
+            Self::Cargo => name.to_ascii_lowercase(),
+            _ => name.to_owned(),
+        })
+    }
+
+    fn compare(self, a: &str, b: &str) -> Result<Ordering> {
+        validate_version(a)?;
+        validate_version(b)?;
+        Ok(match self {
+            Self::Pypi => pep440_rs::Version::from_str(a)?.cmp(&pep440_rs::Version::from_str(b)?),
+            Self::Maven => {
+                mvn_version::ComparableVersion::new(a).cmp(&mvn_version::ComparableVersion::new(b))
+            }
+            Self::Cargo | Self::Go | Self::Npm => self.semver(a)?.cmp_precedence(&self.semver(b)?),
+        })
+    }
+
+    /// Explicit release lists can contain opaque tags. Keep those literal.
+    /// For SemVer identities, ignore a Go/npm v prefix but retain build metadata.
+    fn same_release(self, a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        match self {
+            Self::Npm | Self::Go | Self::Cargo => {
+                matches!((self.semver(a),self.semver(b)),(Ok(x),Ok(y)) if x==y)
+            }
+            Self::Pypi | Self::Maven => matches!(self.compare(a, b), Ok(Ordering::Equal)),
+        }
+    }
+
+    fn semver(self, raw: &str) -> Result<semver::Version> {
+        let v = if matches!(self, Self::Go | Self::Npm) {
+            raw.strip_prefix('v').unwrap_or(raw)
+        } else {
+            raw
+        };
+        // golang.org/x/mod/semver allows v1 and v1.2 as shorthand release tags.
+        if self == Self::Go && v.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            match v.bytes().filter(|b| *b == b'.').count() {
+                0 => return Ok(semver::Version::parse(&format!("{v}.0.0"))?),
+                1 => return Ok(semver::Version::parse(&format!("{v}.0"))?),
+                _ => (),
+            }
+        }
+        Ok(semver::Version::parse(v)?)
+    }
+}
+
+fn validate_version(v: &str) -> Result<()> {
+    ensure!(
+        !v.is_empty() && v.len() <= 512 && v.bytes().all(|b| b.is_ascii_graphic()),
+        "invalid or oversized package version"
+    );
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Endpoint {
+    pub version: String,
+    pub inclusive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Constraint {
+    Exact(String),
+    /// Absent endpoints are open toward infinity. Supply an explicit interval
+    /// for a publisher all-version range; an empty list makes no assertion.
+    Interval {
+        lower: Option<Endpoint>,
+        upper: Option<Endpoint>,
+    },
+    /// Original repository and event data. Version strings cannot establish git ancestry.
+    Git {
+        repo: String,
+        events: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct ArtifactRange {
+    pub ecosystem: Ecosystem,
+    pub package: String,
+    pub constraint: Constraint,
+}
+
+impl ArtifactRange {
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.ecosystem.package_key(&self.package)?;
+        match &self.constraint {
+            Constraint::Exact(s) => validate_version(s)?,
+            Constraint::Interval { lower, upper } => {
+                for bound in [lower, upper].into_iter().flatten() {
+                    self.ecosystem.compare(&bound.version, &bound.version)?;
+                }
+                if let (Some(l), Some(u)) = (lower, upper) {
+                    let ord = self.ecosystem.compare(&l.version, &u.version)?;
+                    ensure!(
+                        ord == Ordering::Less
+                            || (ord == Ordering::Equal && l.inclusive && u.inclusive),
+                        "empty or reversed version interval"
+                    );
+                }
+            }
+            Constraint::Git { repo, events } => ensure!(
+                !repo.is_empty() && !events.is_empty(),
+                "missing git range evidence"
+            ),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Match {
+    NeedsCommitGraph,
+    Affected,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Advisory {
+    pub source: String,
+    pub advisory: String,
+    pub vulnerability: String,
+}
+
+/// Each matching advisory appears once even if several intervals apply. A GIT
+/// range can be resolved only by a caller with a verified commit graph.
+pub fn assess(
+    conn: &Connection,
+    ecosystem: Ecosystem,
+    package: &str,
+    version: &str,
+) -> Result<BTreeMap<Advisory, Match>> {
+    validate_version(version)?;
+    if !crate::db::has_source_schema(conn)? {
+        return Ok(BTreeMap::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT r.source,r.advisory,r.vulnerability,a.constraint_json FROM current_revision r
+        JOIN artifact_range a ON a.revision=r.id WHERE r.source IN ('OSV','GHSA','GoVulnDB','RustSec') AND r.withdrawn=0
+        AND a.ecosystem=?1 AND a.package=?2",
+    )?;
+    let mut rows = stmt.query(params![ecosystem.as_str(), ecosystem.package_key(package)?])?;
+    let mut result = BTreeMap::new();
+    while let Some(r) = rows.next()? {
+        let constraint: Constraint = serde_json::from_str(&r.get::<_, String>(3)?)?;
+        let matched = match constraint {
+            Constraint::Git { .. } => Match::NeedsCommitGraph,
+            Constraint::Exact(s) if !ecosystem.same_release(&s, version) => continue,
+            Constraint::Interval { lower, upper } => {
+                if lower.is_none() && upper.is_none() {
+                    ecosystem.compare(version, version)?;
+                }
+                let mut inside = true;
+                for (bound, outside) in [(lower, Ordering::Less), (upper, Ordering::Greater)] {
+                    if let Some(b) = bound {
+                        let cmp = ecosystem.compare(version, &b.version)?;
+                        inside &= cmp != outside && (b.inclusive || cmp != Ordering::Equal);
+                    }
+                }
+                if !inside {
+                    continue;
+                }
+                Match::Affected
+            }
+            Constraint::Exact(_) => Match::Affected,
+        };
+        let key = Advisory {
+            source: r.get(0)?,
+            advisory: r.get(1)?,
+            vulnerability: r.get(2)?,
+        };
+        result
+            .entry(key)
+            .and_modify(|m: &mut Match| *m = (*m).max(matched))
+            .or_insert(matched);
+    }
+    Ok(result)
+}
