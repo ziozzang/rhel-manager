@@ -326,20 +326,12 @@
         <button data-click="setFilter" data-args="[&quot;kev&quot;]">KEV 악용만</button>
         <button data-click="setFilter" data-args="[&quot;critical&quot;]">Critical</button>
         <button data-click="setFilter" data-args="[&quot;important&quot;]">Important</button>
-        <input type="text" id="searchInput" placeholder="패키지명 / CVE / RHSA 검색..." oninput="renderFindings()" />
+        <input type="text" id="searchInput" placeholder="패키지명 / CVE / RHSA 검색..." data-input="renderFindings" />
       </div>
       <div class="toolbar-group">
         <button data-click="selectByCriteria" data-args="[&quot;kev&quot;]">KEV 선택</button>
         <button data-click="selectByCriteria" data-args="[&quot;high&quot;]">Critical+Important 선택</button>
         <button data-click="clearSelection">선택 해제</button>
-        <select id="singleRestartPolicy" title="패치 후 시스템/서비스 핸들링 정책">
-          <option value="affected-services">영향 서비스 자동 재시작 (권장)</option>
-          <option value="reboot-if-needed">커널/glibc 시 자동 재부팅 예약</option>
-          <option value="none">서비스 재시작 보류 (수동 제어)</option>
-        </select>
-        <button data-click="dispatchSinglePatch" data-args="[true]">단건 Dry-Run 검증</button>
-        <button class="success" data-click="dispatchSinglePatch" data-args="[false]">현재 호스트 단건 패치 실행 →</button>
-        <button class="primary" data-click="prefillRolloutAndGo">벌크 Wave 배포 구성 →</button>
       </div>
     </div>
     <div class="card">
@@ -484,7 +476,7 @@
         <span>외부 / 통합 리포지토리 패키지 실시간 검색 & 의존성 플랜 조회 (`repocache.sqlite`)</span>
       </div>
       <div class="form-row">
-        <input type="text" id="repoPkgQuery" placeholder="패키지명 / SRPM / NEVRA 검색 (예: openssl, curl, bash, zlib)" style="flex:1;" onkeydown="if(event.key==='Enter')searchRepoPackages()" />
+        <input type="text" id="repoPkgQuery" placeholder="패키지명 / SRPM / NEVRA 검색 (예: openssl, curl, bash, zlib)" style="flex:1;" data-enter="searchRepoPackages" />
         <select id="repoPkgRepoFilter"><option value="">전체 활성 리포</option></select>
         <select id="repoPkgArchFilter">
           <option value="">전체 아키텍처</option>
@@ -625,28 +617,7 @@
 
   <!-- TAB 5: Patch Execution, 5-Step Verification & Canary -> Bulk Wave Rollout -->
   <section id="tab-rollout" class="tab-panel">
-    <div class="card card-pad">
-      <div class="card-title">Canary (1대 선검증) → Bulk Wave 점진적 패치 배포 생성</div>
-      <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
-        선택된 호스트 중 <strong>첫 번째 호스트(Wave 0 Canary)</strong>에 먼저 패치를 적용하고 사후검증(`SHA256` · `rpm --test` · 서비스 Active · `rpmdb` EVR · 취약점 감소)이 통과된 뒤에만 나머지 호스트들을 Bulk Wave로 배포합니다. 실패 발생 시 캠페인이 즉시 <code>paused_on_failure</code>로 자동 정지됩니다.
-      </div>
-      <div class="form-row">
-        <input type="text" id="campName" placeholder="캠페인 이름 (예: 11월 정기 KEV 긴급 패치)" style="width:260px;" />
-        <input type="text" id="campPackages" placeholder="패치 패키지명 (쉼표 구분: openssl-libs, openssh-server)" style="flex:1;" />
-        <select id="campPolicy">
-          <option value="affected-services">영향 서비스 자동 재시작</option>
-          <option value="reboot-if-needed">필요 시 자동 재부팅 예약</option>
-          <option value="none">서비스 재시작 안 함</option>
-        </select>
-        <label>Bulk Wave 크기: <input type="number" id="campWaveSize" value="2" min="1" max="50" style="width:62px;" /></label>
-        <label><input type="checkbox" id="campDryRun" /> Dry-Run</label>
-        <label><input type="checkbox" id="campAutoAdvance" /> Canary 통과 시 자동 Bulk 진행</label>
-        <button class="success" data-click="createCampaign">Canary → Bulk 롤아웃 시작</button>
-      </div>
-      <div style="font-size:12px;color:var(--muted);margin-top:6px;">배포 대상 호스트 선택 (미선택 시 해당 패키지 취약 호스트 전체 자동 포함):</div>
-      <div id="campHostCheckboxes" class="chip-list" style="margin-top:6px;"></div>
-    </div>
-
+    <p>이 화면에서 이전 캠페인과 작업 기록을 조회할 수 있습니다. 새 패치는 승인된 서명 계획을 통해 노드에 전달됩니다.</p>
     <div class="card card-pad">
       <div class="card-title">진행 중인 Canary / Bulk Wave 롤아웃 캠페인</div>
       <div id="campaignsBox">캠페인 로딩 중...</div>
@@ -684,7 +655,7 @@
     <div class="toolbar">
       <div class="toolbar-group">
         <span id="auditSummaryBanner" class="status-banner">해시체인 검증 중...</span>
-        <input type="text" id="auditFilterInput" placeholder="행위자(actor) / 액션 / 호스트 필터..." oninput="renderAudit()" style="width:280px;" />
+        <input type="text" id="auditFilterInput" placeholder="행위자(actor) / 액션 / 호스트 필터..." data-input="renderAudit" style="width:280px;" />
       </div>
       <div class="toolbar-group">
         <button data-click="loadAudit">감사 로그 새로고침</button>

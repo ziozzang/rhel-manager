@@ -52,7 +52,7 @@ function switchTab(name) {
   if (name === 'graph' && state.graph) renderGraph();
   if (name === 'secdb') { planBundle(); }
   if (name === 'hosts') { loadHostsAndAdmins(); }
-  if (name === 'rollout') { renderRolloutHostChecks(); loadJobsAndCampaigns(); }
+  if (name === 'rollout') { loadJobsAndCampaigns(); }
   if (name === 'audit') { loadAudit(); }
 }
 
@@ -164,7 +164,6 @@ async function refreshAll(preferredScanId) {
 
   renderAdminsTable();
   renderAgentsTable();
-  renderRolloutHostChecks();
   renderCampaigns();
   renderJobsTable();
 }
@@ -279,45 +278,7 @@ function renderFindings() {
   }).join('');
 }
 
-async function dispatchSinglePatch(dryRun) {
-  if (!state.summary) return;
-  const pkgs = Array.from(state.selectedPkgs);
-  if (pkgs.length === 0) {
-    alert('먼저 패치할 패키지를 하나 이상 체크하세요.');
-    return;
-  }
-  const policy = document.getElementById('singleRestartPolicy').value;
-  const res = await apiFetch('/api/v1/jobs', {
-    method: 'POST',
-    headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
-      scan_id: state.currentScanId,
-      hostname: state.summary.hostname,
-      action: 'upgrade',
-      packages: pkgs,
-      restart_policy: policy,
-      dry_run: dryRun
-    })
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    alert('단건 패치 잡 생성 실패: ' + (data.error || JSON.stringify(data)));
-    return;
-  }
-  state.selectedJobId = data.job_id;
-  notify(`단건 패치 작업(${data.job_id})이 큐에 등록되었습니다. [시뮬레이션 실행] 또는 호스트 에이전트 폴링으로 수행하세요.`);
-  await refreshAll(state.currentScanId);
-  switchTab('rollout');
-}
 
-function prefillRolloutAndGo() {
-  const pkgs = Array.from(state.selectedPkgs);
-  if (pkgs.length > 0) {
-    document.getElementById('campPackages').value = pkgs.join(', ');
-    document.getElementById('campName').value = `보안 패치 롤아웃 (${pkgs.join(', ')})`;
-  }
-  switchTab('rollout');
-}
 
 async function inspectSingleInGraph(pkgName) {
   state.selectedPkgs.add(pkgName);
@@ -977,56 +938,13 @@ async function removeCurrentScanOnly() {
   await refreshAll();
 }
 
-async function enqueueSystemJob(agentId, hostname, action, pkgs) {
-  const res = await apiFetch('/api/v1/jobs', {
-    method: 'POST',
-    headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ agent_id: agentId, hostname, action, packages: pkgs, dry_run: false })
-  });
-  const data = await res.json();
-  if (!res.ok) { alert('시스템 제어 잡 생성 실패: ' + (data.error || '')); return; }
-  state.selectedJobId = data.job_id;
-  notify(`시스템 제어 잡(${action}) 생성 완료`);
-  await refreshAll(state.currentScanId);
-  switchTab('rollout');
-}
 
 // --- TAB 5: Canary -> Bulk Wave Rollout & 5-Stage Verification Inspector ---
-function renderRolloutHostChecks() {
-  const wrap = document.getElementById('campHostCheckboxes');
-  if (!wrap) return;
-  wrap.innerHTML = state.scans.map((s, idx) => `
-    <label class="chip" style="cursor:pointer;">
-      <input type="checkbox" class="camp-host-chk" value="${escapeHtml(s.scan_id)}" ${escapeHtml(idx < 3 ? 'checked' : '')} />
-      ${escapeHtml(s.hostname)} (취약 ${escapeHtml(s.vulnerable_packages)}건 · 담당:${escapeHtml((s.meta&&s.meta.assigned_admin)||'-')})
-    </label>
-  `).join('');
-}
 
 async function loadJobsAndCampaigns() {
   await refreshAll(state.currentScanId);
 }
 
-async function createCampaign() {
-  const name = document.getElementById('campName').value.trim();
-  const pkgs = document.getElementById('campPackages').value.split(',').map(s => s.trim()).filter(Boolean);
-  if (pkgs.length === 0) { alert('패치할 패키지명을 입력하세요.'); return; }
-  const scanIds = Array.from(document.querySelectorAll('.camp-host-chk:checked')).map(el => el.value);
-  const restart_policy = document.getElementById('campPolicy').value;
-  const bulk_wave_size = Number(document.getElementById('campWaveSize').value) || 2;
-  const dry_run = document.getElementById('campDryRun').checked;
-  const auto_advance = document.getElementById('campAutoAdvance').checked;
-
-  const res = await apiFetch('/api/v1/campaigns', {
-    method: 'POST',
-    headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ name, scan_ids: scanIds, packages: pkgs, restart_policy, bulk_wave_size, dry_run, auto_advance })
-  });
-  const data = await res.json();
-  if (!res.ok) { alert('캠페인 생성 실패: ' + (data.error || '')); return; }
-  notify(`Canary(Wave 0) 패치 배포가 시작되었습니다! 첫 호스트 검증 통과 후 Bulk Wave를 진행할 수 있습니다.`);
-  await refreshAll(state.currentScanId);
-}
 
 function renderCampaigns() {
   const box = document.getElementById('campaignsBox');
@@ -1061,9 +979,6 @@ function renderCampaigns() {
           <span class="pill ${escapeHtml(cls)}" style="margin-left:6px;">${escapeHtml(label)}</span>
         </div>
         <div class="toolbar-group">
-          ${c.status === 'canary_verified' || c.status === 'wave_running' ? `<button class="sm success" data-click="advanceCampaign" data-args="${escapeHtml(JSON.stringify([c.campaign_id]))}">다음 Bulk Wave 배포 승인 →</button>` : ''}
-          ${c.status !== 'completed' && !c.status.startsWith('paused') ? `<button class="sm warn" data-click="pauseCampaign" data-args="${escapeHtml(JSON.stringify([c.campaign_id, true]))}">일시정지</button>` : ''}
-          ${c.status.startsWith('paused') ? `<button class="sm" data-click="pauseCampaign" data-args="${escapeHtml(JSON.stringify([c.campaign_id, false]))}">재개</button>` : ''}
         </div>
       </div>
       <div style="font-size:11.5px;color:var(--muted);margin:6px 0;">
@@ -1074,26 +989,7 @@ function renderCampaigns() {
   }).join('');
 }
 
-async function advanceCampaign(cid) {
-  const res = await apiFetch(`/api/v1/campaigns/${cid}/advance`, {
-    method: 'POST',
-    headers: adminHeaders()
-  });
-  const data = await res.json();
-  if (!res.ok) { alert('다음 Wave 진행 불가: ' + (data.error || '')); return; }
-  notify(`다음 Bulk Wave 배포가 시작되었습니다 (${(data.dispatched_jobs||[]).length}대 디스패치).`);
-  await refreshAll(state.currentScanId);
-}
 
-async function pauseCampaign(cid, pause) {
-  const action = pause ? 'pause' : 'resume';
-  const res = await apiFetch(`/api/v1/campaigns/${cid}/${action}`, {
-    method: 'POST',
-    headers: adminHeaders()
-  });
-  if (!res.ok) { alert('상태 변경 실패'); return; }
-  await refreshAll(state.currentScanId);
-}
 
 function renderJobsTable() {
   const tbody = document.getElementById('jobsBody');
@@ -1130,18 +1026,6 @@ function renderJobsTable() {
   }
 }
 
-async function simulateAgentJob(jobId) {
-  const res = await apiFetch(`/api/v1/jobs/${jobId}/simulate-agent`, {
-    method: 'POST',
-    headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ simulate_root: true })
-  });
-  const data = await res.json();
-  if (!res.ok) { alert('에이전트 실행 실패: ' + (data.error || '')); return; }
-  state.selectedJobId = jobId;
-  notify(`호스트 패치 및 5단계 사후검증 완료 (${data.job.hostname} → ${data.job.status})`);
-  await refreshAll(state.currentScanId);
-}
 
 function inspectJob(jobId) {
   state.selectedJobId = jobId;
@@ -1314,13 +1198,10 @@ async function runUpdateCheck(skipFlag) {
 refreshAll();
 
 const consoleActions = new Map(Object.entries({
-  advanceCampaign,
   assignHostAdmin,
   clearSelection,
   createAdminUser,
-  createCampaign,
   deactivateAdmin,
-  dispatchSinglePatch,
   downloadBundle,
   fillRepoPreset,
   inspectJob,
@@ -1332,13 +1213,13 @@ const consoleActions = new Map(Object.entries({
   loadRepoSources,
   loadSystemStatus,
   onGraphNodeClick,
-  pauseCampaign,
   planBundle,
-  prefillRolloutAndGo,
   probeExternalRepo,
   probeSingleRepo,
   queryRepoBlastRadius,
   refreshAll,
+  renderAudit,
+  renderFindings,
   registerHostDirect,
   reloadLocalRepos,
   removeAgent,
@@ -1361,11 +1242,13 @@ const consoleActions = new Map(Object.entries({
   toggleRepoSource
 }));
 document.getElementById('operatorToken').addEventListener('change', () => refreshAll());
-for (const event of ['click', 'change']) {
+for (const event of ['click', 'change', 'input', 'keydown']) {
   document.addEventListener(event, e => {
-    const el = e.target.closest('[data-' + event + ']');
+    if (event === 'keydown' && e.key !== 'Enter') return;
+    const trigger = event === 'keydown' ? 'enter' : event;
+    const el = e.target.closest('[data-' + trigger + ']');
     if (!el) return;
-    const name = el.dataset[event];
+    const name = el.dataset[trigger];
     const action = consoleActions.get(name);
     if (!action) return;
     const args = JSON.parse(el.dataset.args || '[]');
