@@ -272,17 +272,17 @@ separate measurements under the specified workloads.
    - 버전 = `version-release` (epoch은 버전에 넣지 않고 한정자로).
    - 한정자: `arch`(값이 있을 때), `epoch`(**태그가 있을 때만**, 0이어도 있으면 넣음), `upstream`(= SOURCERPM 문자열 전체), 그리고 `distro` = `<ID>-<VERSION_ID>`.
    - 패키지의 표시 버전은 epoch 태그가 있으면 `N:version-release`, 없으면 `version-release` [U: `toELVersion`].
-3. **한정자 순서**: syft는 `arch, epoch, upstream`을 키순으로 넣고 `distro`를 뒤에 덧붙인다 [U]. 최종 문자열에서 라이브러리가 다시 정렬하는지는 확인하지 못했다 [V]. 그래서 SBOM-03을 둘로 나눈다: "purl을 파싱해 정규화한 값이 같다"는 M, "문자열이 그대로 같다"는 골든 결과를 본 뒤 M 여부 결정.
+3. **Qualifier order [C]**: `python3 tests/oracle/measure_sbom.py` measured 1,003 RPM purls in the six pinned Syft 1.38.0 goldens. Every query is sorted by key: `arch, distro, epoch, upstream`, omitting absent fields. Check both normalized and serialized Syft purls for this pinned version.
 4. **syft가 싣는 RPM 메타** [U]: 이름, 버전, epoch, 아키텍처, 릴리스, SourceRpm, 서명, 벤더, 크기, 모듈 라벨, 파일 목록, Provides, Requires, 라이선스. SBOM-02("누락 0")의 범위는 패키지 집합이고, 이 필드들의 일치는 SBOM-03에 포함한다. 현재 헤더 파서는 이 중 다수를 읽지 않는다(2.2-7).
 5. **syft 대비 차별점의 근거** [U]: syft는 rpmdb를 임시 파일로 복사하고, 디렉터리 스캔 시 glob으로 파일시스템을 순회한다. 우리는 알려진 세 경로만 직접 열고 임시 파일을 쓰지 않는다.
 6. **SPDX 2.3에서 스키마가 강제하는 것** [S]: `spdxVersion = "SPDX-2.3"`, `dataLicense = "CC0-1.0"`, `SPDXID`는 `SPDXRef-` + 영숫자·`.`·`-`만, `documentNamespace`는 문서마다 고유한 URI, `creationInfo.created`는 UTC 초 단위, 패키지에 `downloadLocation` 필수(모르면 `NOASSERTION`). 패키지 이름을 그대로 SPDXID에 넣을 수 없으므로(`libstdc++`, `gcc-c++`, `_`) 치환 규칙이 필요하다.
-7. **purl 인코딩** [S]: 이름·버전의 `+` 등은 퍼센트 인코딩 대상이다. RHEL에는 `libstdc++`, `gcc-c++`, 버전에 `~`·`^`·`+`가 들어간 패키지가 실제로 있다. 인코딩 결과가 syft와 같은지는 골든으로 고정 [V].
+7. **Purl encoding [C]**: The same probe scanned a private copy of the UBI 9 libstdc++ header with version `1~2^3+`. Syft 1.38.0 emitted `libstdc%2B%2B@1~2%5E3%2B-17.el9_9`: tilde is literal, caret and plus use uppercase escapes. No host RPM database is accessed.
 
 ### 6.3 테스트 케이스 도출
 
 | TC | 기준 | 입력·상황 | 기대 | 근거 |
 |---|---|---|---|---|
-| SBOM-T01 | SBOM-03 | RHEL 9의 `openssl-libs`(epoch 1), `bash`(epoch 태그 없음), epoch 0이 명시된 패키지 | `…?arch=…&epoch=1&upstream=openssl-…src.rpm&distro=rhel-9.x` / `epoch` 없음 / `epoch=0` | [U] 6.2-2 |
+| SBOM-T01 | SBOM-03 | RHEL 9의 `openssl-libs`(epoch 1), `bash`(epoch 태그 없음), epoch 0이 명시된 패키지 | `…?arch=…&distro=rhel-9.x&epoch=1&upstream=openssl-…src.rpm` / `epoch` 없음 / `epoch=0` | [U] 6.2-2 |
 | SBOM-T02 | SBOM-03 | 같은 패키지를 RHEL, Rocky, Alma에서 | namespace `redhat` / `rocky` / `almalinux`(각 os-release의 ID) | [U] 6.2-1 |
 | SBOM-T03 | SBOM-06 | `libstdc++`, `gcc-c++`, 버전에 `~`, `^`, `+` 포함 패키지 | purl 왕복 동일, syft 정규화 값과 동일 | [S] 6.2-7 |
 | SBOM-T04 | SBOM-01 | 위 이름들 + 255자 이름 | SPDXID가 스키마 패턴 통과, 문서 내 유일 | [S] 6.2-6 |
