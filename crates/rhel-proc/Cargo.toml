@@ -1,0 +1,13 @@
+[package]
+name = "rhel-proc"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.83"
+license.workspace = true
+description = "Read-only Linux procfs process and socket collection"
+
+[dependencies]
+rustix = { version = "1", features = ["fs", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true

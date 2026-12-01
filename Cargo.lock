@@ -1114,6 +1114,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhel-proc"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "tempfile",
+]
+
+[[package]]
 name = "rhel-repocache"
 version = "0.1.0"
 dependencies = [
