@@ -13,7 +13,9 @@ mod history;
 #[cfg(feature = "file-api")]
 mod live;
 #[cfg(feature = "file-api")]
-pub use live::{parse_rpmdb_sqlite_file, read_live_sqlite, read_live_with};
+pub use live::{
+    open_regular, parse_rpmdb_sqlite_file, read_live_sqlite, read_live_with, read_origins_file,
+};
 pub mod header;
 mod signature;
 pub mod sqlite;

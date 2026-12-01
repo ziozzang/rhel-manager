@@ -44,7 +44,7 @@ An importing service must also validate vendor RPM GPG signatures, check depende
 
 ## Reproduction
 
-Run from this directory inside UBI 9, Rocky Linux 9 or UBI 8. The parent workspace currently uses explicit members. This crate and its fuzz harness form a standalone workspace with a committed lockfile and Rust 1.88 minimum. The crate-local check exercises that workspace, both root configurations, wire fixtures, formatting and lints. When integrating into the parent workspace, move dependency locking and these checks together.
+Run from this directory inside UBI 9, Rocky Linux 9 or UBI 8. The parent workspace currently uses explicit members. This crate uses the parent workspace lockfile. The fuzz harness uses a separate manifest. The crate-local check exercises that workspace, both root configurations, wire fixtures, formatting and lints.
 
 ```sh
 sh tests/check-container.sh

@@ -9,12 +9,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
 use quick_xml::events::{BytesStart, Event};
-use quick_xml::Reader;
 use rhel_core::json::{obj, str_array, JsonValue};
 use rhel_core::model::{BundlePackageItem, BundlePlan, HostScan, InstalledPackage, RepoPackage};
 use rhel_core::rpmver::compare_evr;
 use rhel_core::sha256::sha256_hex;
 use rhel_repodata::element;
+use rhel_repodata::Reader;
 
 pub struct RepoIndex {
     pub root_dir: String,
@@ -343,7 +343,7 @@ impl RepoIndex {
 /// Builds a self-contained offline `.tar.gz` patch bundle (`rpms/*.rpm`, `manifest.json`,
 /// `SHA256SUMS`, `install.sh`) directly from any `BundlePlan` (including SQLite-planned bundles).
 pub fn build_tar_gz_from_plan(plan: &BundlePlan) -> Result<Vec<u8>, String> {
-    let mut tar_buf = Vec::new();
+    let mut archive = tar::Builder::new(Vec::new());
     let prefix = "rhel-patch-bundle";
     let mtime = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -353,11 +353,11 @@ pub fn build_tar_gz_from_plan(plan: &BundlePlan) -> Result<Vec<u8>, String> {
     let mut sha_lines = Vec::new();
     for item in &plan.resolved_items {
         if !item.filename.ends_with(".rpm")
-            || item.filename.len() + prefix.len() + "/rpms/".len() > 100
+            || item.filename.len() > 255
             || !item
                 .filename
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._+-~^".contains(&b))
+                .all(|b| b.is_ascii_alphanumeric() || b"._+-~^:".contains(&b))
         {
             return Err("invalid RPM filename for legacy tar archive".into());
         }
@@ -366,42 +366,43 @@ pub fn build_tar_gz_from_plan(plan: &BundlePlan) -> Result<Vec<u8>, String> {
         let digest = sha256_hex(&data);
         sha_lines.push(format!("{}  rpms/{}", digest, item.filename));
         append_tar_entry(
-            &mut tar_buf,
+            &mut archive,
             &format!("{}/rpms/{}", prefix, item.filename),
             &data,
             0o644,
             mtime,
-        );
+        )?;
     }
 
     let manifest = plan.to_json().to_json_pretty();
     append_tar_entry(
-        &mut tar_buf,
+        &mut archive,
         &format!("{}/manifest.json", prefix),
         manifest.as_bytes(),
         0o644,
         mtime,
-    );
+    )?;
 
     let sha_content = format!("{}\n", sha_lines.join("\n"));
     append_tar_entry(
-        &mut tar_buf,
+        &mut archive,
         &format!("{}/SHA256SUMS", prefix),
         sha_content.as_bytes(),
         0o644,
         mtime,
-    );
+    )?;
 
     append_tar_entry(
-        &mut tar_buf,
+        &mut archive,
         &format!("{}/install.sh", prefix),
         LEGACY_INSTALL_NOTICE.as_bytes(),
         0o755,
         mtime,
-    );
+    )?;
 
-    tar_buf.extend_from_slice(&[0u8; 1024]);
-    Ok(gzip_wrap_stored(&tar_buf))
+    Ok(gzip_wrap_stored(
+        &archive.into_inner().map_err(|e| e.to_string())?,
+    ))
 }
 
 /// Loads `repodata/repomd.xml` (verifying `<checksum type="sha256">` when present)
@@ -715,42 +716,20 @@ fn format_xml_entry(e: &BytesStart<'_>) -> Option<String> {
 const LEGACY_INSTALL_NOTICE: &str =
     "#!/bin/sh\necho 'Installation requires a verified host-specific PatchPlan.' >&2\nexit 1\n";
 
-fn append_tar_entry(buf: &mut Vec<u8>, name: &str, data: &[u8], mode: u32, mtime: u64) {
-    let mut header = [0u8; 512];
-    let name_bytes = name.as_bytes();
-    let copy_len = name_bytes.len().min(100);
-    header[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-
-    write_octal(&mut header[100..108], mode as u64);
-    write_octal(&mut header[108..116], 0);
-    write_octal(&mut header[116..124], 0);
-    write_octal(&mut header[124..136], data.len() as u64);
-    write_octal(&mut header[136..148], mtime);
-
-    header[148..156].fill(b' ');
-    header[156] = b'0';
-    header[257..263].copy_from_slice(b"ustar\0");
-    header[263..265].copy_from_slice(b"00");
-
-    let checksum: u32 = header.iter().map(|&b| b as u32).sum();
-    let chk = format!("{:06o}\0 ", checksum);
-    header[148..156].copy_from_slice(&chk.as_bytes()[..8]);
-
-    buf.extend_from_slice(&header);
-    buf.extend_from_slice(data);
-    let rem = data.len() % 512;
-    if rem != 0 {
-        buf.resize(buf.len() + 512 - rem, 0);
-    }
-}
-
-fn write_octal(slot: &mut [u8], val: u64) {
-    let width = slot.len() - 1;
-    let s = format!("{:0width$o}", val, width = width);
-    let bytes = s.as_bytes();
-    let start = bytes.len().saturating_sub(width);
-    slot[..width].copy_from_slice(&bytes[start..]);
-    slot[width] = 0;
+fn append_tar_entry(
+    builder: &mut tar::Builder<Vec<u8>>,
+    name: &str,
+    data: &[u8],
+    mode: u32,
+    mtime: u64,
+) -> Result<(), String> {
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(mode);
+    header.set_mtime(mtime);
+    header.set_size(data.len() as u64);
+    builder
+        .append_data(&mut header, name, data)
+        .map_err(|e| e.to_string())
 }
 
 fn gzip_wrap_stored(data: &[u8]) -> Vec<u8> {

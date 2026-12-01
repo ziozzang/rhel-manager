@@ -28,6 +28,7 @@ pub(crate) struct Member {
     pub kind: EntryType,
     pub link: PathBuf,
     pub size: u64,
+    pub mtime: u64,
     pub offset: u64,
 }
 #[derive(Default)]
@@ -204,6 +205,7 @@ pub(crate) fn walk<R: Read>(
                 Member {
                     path,
                     kind: ty,
+                    mtime: h.mtime().unwrap_or(0),
                     link: PathBuf::from(OsStr::from_bytes(&link)),
                     size,
                     offset,

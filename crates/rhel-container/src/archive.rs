@@ -246,8 +246,14 @@ fn member(
     m: Member,
     body: &mut impl Read,
     limits: &Limits,
+    release: bool,
+    budget: &mut u64,
 ) -> Result<()> {
     let path = &m.path;
+    let os_paths = [Path::new("etc/os-release"), Path::new("usr/lib/os-release")];
+    let relevant =
+        |p: &Path| layer::relevant(p) || (release && os_paths.iter().any(|f| f.starts_with(p)));
+    let is_release = release && os_paths.contains(&path.as_path());
     let parent = path.parent().unwrap_or(Path::new(""));
     let name = path.file_name().map(|v| v.as_bytes()).unwrap_or_default();
     if let Some(target) = name.strip_prefix(b".wh.") {
@@ -259,10 +265,10 @@ fn member(
         } else {
             parent.join(std::ffi::OsStr::from_bytes(target))
         };
-        if layer::relevant(&hidden) {
+        if relevant(&hidden) {
             layer.hides.insert(hidden);
         }
-    } else if layer::relevant(path) {
+    } else if relevant(path) {
         if m.kind.is_dir() {
             if layer::database(path) {
                 return Err(Error::Invalid("directory at database path"));
@@ -273,10 +279,30 @@ fn member(
                 return Err(Error::Invalid("duplicate RPM lookup path"));
             }
             if m.kind.is_symlink() {
-                layer::check_alias(path, &m.link)?;
+                if is_release
+                    && path == os_paths[0]
+                    && (m.link == Path::new("../usr/lib/os-release")
+                        || m.link == Path::new("/usr/lib/os-release"))
+                {
+                    // The standard alias resolves to a separately captured image path.
+                } else {
+                    layer::check_alias(path, &m.link)?;
+                }
             } else if m.kind.is_file() {
-                if layer::database(path) && !view.hides(path) {
+                if (layer::database(path) || is_release) && !view.hides(path) {
+                    if is_release && m.size > 64 * 1024 {
+                        return Err(Error::Limit("os-release"));
+                    }
+                    *budget = budget
+                        .checked_sub(m.size)
+                        .ok_or(Error::Limit("total database bytes"))?;
                     layer.capture(path, body, m.size, limits)?;
+                    let stamp = std::time::UNIX_EPOCH
+                        .checked_add(std::time::Duration::from_secs(m.mtime))
+                        .ok_or(Error::Invalid("invalid tar mtime"))?;
+                    if let Some(file) = layer.files.get(path) {
+                        file.set_modified(stamp)?;
+                    }
                 }
             } else {
                 return Err(Error::Unsupported("special file on RPM lookup path"));
@@ -309,6 +335,25 @@ pub fn scan_archive_ids<R: Read + Seek>(
     format: ArchiveFormat,
     limits: Limits,
 ) -> Result<(String, String, Databases)> {
+    scan_files(input, format, limits, false)
+}
+
+/// Include os-release in addition to the databases used by the legacy archive API.
+pub fn scan_image_inventory<R: Read + Seek>(
+    input: &mut R,
+    format: ArchiveFormat,
+    limits: Limits,
+) -> Result<(String, String, Databases)> {
+    scan_files(input, format, limits, true)
+}
+
+fn scan_files<R: Read + Seek>(
+    input: &mut R,
+    format: ArchiveFormat,
+    limits: Limits,
+    release: bool,
+) -> Result<(String, String, Databases)> {
+    let mut budget = limits.database_total_bytes;
     if input.seek(SeekFrom::End(0))? > limits.archive_bytes {
         return Err(Error::Limit("outer archive"));
     }
@@ -412,7 +457,7 @@ pub fn scan_archive_ids<R: Read + Seek>(
                 }
                 Ok(())
             },
-            |m, r| member(&view, &mut layer, m, r, &limits),
+            |m, r| member(&view, &mut layer, m, r, &limits, release, &mut budget),
         )?;
         remaining -= used;
         if hex::encode(decoded.hash.finalize_reset()) != expected {

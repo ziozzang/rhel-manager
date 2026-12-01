@@ -31,10 +31,12 @@ pub fn collect_podman_sockets(out: &mut Inventory, run: &Path) {
                             .and_then(|s| s.parse::<u32>().ok())
                             .is_some() =>
                     {
-                        collect_engine(
+                        let uid = entry.file_name().to_str().and_then(|s| s.parse().ok());
+                        collect_engine_for(
                             out,
                             EngineKind::Podman,
                             &entry.path().join("podman/podman.sock"),
+                            uid,
                         )
                     }
                     Ok(_) => (),
@@ -60,10 +62,11 @@ pub fn collect_podman_sockets(out: &mut Inventory, run: &Path) {
 type DigestMap = HashMap<String, (Vec<String>, Evidence)>;
 struct Engine<'a> {
     socket: &'a Path,
+    peer_uid: Option<u32>,
 }
 impl Engine<'_> {
     fn get(&self, route: &str) -> Result<(Evidence, Value)> {
-        let value = transport::get(self.socket, route)?;
+        let value = transport::get(self.socket, route, self.peer_uid)?;
         Ok((self.source(route), value))
     }
     fn source(&self, route: &str) -> Evidence {
@@ -111,8 +114,11 @@ impl Engine<'_> {
 }
 
 pub fn collect_engine(out: &mut Inventory, kind: EngineKind, socket: &Path) {
+    collect_engine_for(out, kind, socket, None);
+}
+fn collect_engine_for(out: &mut Inventory, kind: EngineKind, socket: &Path, peer_uid: Option<u32>) {
     let runtime = kind.name();
-    let engine = Engine { socket };
+    let engine = Engine { socket, peer_uid };
     let (network_route, id_key, name_key, driver_key) = match kind {
         EngineKind::Docker => ("/networks", "Id", "Name", "Driver"),
         // The compatibility API renames Podman's default network to "bridge".
@@ -167,8 +173,8 @@ pub fn collect_engine(out: &mut Inventory, kind: EngineKind, socket: &Path) {
     let mut digests = DigestMap::new();
     engine.list(out, "images", image_route, |o, src, v| {
         let id = required(v, "Id")?;
-        let tags = strings(v, "RepoTags")?;
-        let repo_digests = strings(v, "RepoDigests")?;
+        let tags = image_references(v, "RepoTags")?;
+        let repo_digests = image_references(v, "RepoDigests")?;
         digests.insert(
             normalize_id(&id).into(),
             (repo_digests.clone(), src.clone()),
@@ -198,8 +204,8 @@ pub fn collect_engine(out: &mut Inventory, kind: EngineKind, socket: &Path) {
                 .first()
                 .map(|n| n.trim_start_matches('/').into()),
             state: string(v, "State"),
-            image_ref: string(v, "Image"),
-            image_id: string(v, "ImageID"),
+            image_ref: kube::reference(v, "Image")?,
+            image_id: kube::reference(v, "ImageID")?,
             ..Default::default()
         };
         let mut evidence = vec![src.clone()];
@@ -313,8 +319,8 @@ fn inspect(v: &Value, row: &mut Container, out: &mut Inventory, src: &Evidence) 
             },
         );
     }
-    row.image_ref = string(&v["Config"], "Image").or(row.image_ref.take());
-    row.image_id = string(v, "Image").or(row.image_id.take());
+    row.image_ref = kube::reference(&v["Config"], "Image")?.or(row.image_ref.take());
+    row.image_id = kube::reference(v, "Image")?.or(row.image_id.take());
     let labels = v.pointer("/Config/Labels").unwrap_or(&Value::Null);
     row.pod = string(labels, "io.kubernetes.pod.name");
     row.namespace = string(labels, "io.kubernetes.pod.namespace");
@@ -343,9 +349,13 @@ fn port_mappings(v: &Value) -> Result<Vec<PortMapping>> {
             result.push(PortMapping {
                 protocol: proto.into(),
                 destination_port,
-                host_ip: required(bind, "HostIp")?
-                    .parse()
-                    .map_err(|_| invalid("invalid bind IP"))?,
+                host_ip: match bind["HostIp"].as_str() {
+                    Some("") => "0.0.0.0",
+                    Some(ip) => ip,
+                    None => return Err(invalid("missing bind IP")),
+                }
+                .parse()
+                .map_err(|_| invalid("invalid bind IP"))?,
                 published_port: required(bind, "HostPort")?
                     .parse()
                     .map_err(|_| invalid("invalid published port"))?,

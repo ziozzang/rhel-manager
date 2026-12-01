@@ -122,6 +122,17 @@ pub struct BundleHistory {
     created_at: u64,
 }
 
+impl BundleHistory {
+    /// Restore the sequence and creation time from an atomically committed CAS journal.
+    pub fn from_checkpoint(sequence_number: u64, created_at: u64) -> Self {
+        Self {
+            schema_version: SchemaV1,
+            sequence_number,
+            created_at,
+        }
+    }
+}
+
 #[must_use = "verify every blob before committing the import"]
 pub struct VerifiedManifest<'a> {
     signed: &'a Signed<BundleManifest>,

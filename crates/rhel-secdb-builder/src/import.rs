@@ -53,6 +53,31 @@ fn now() -> Result<u64> {
         .as_secs())
 }
 
+pub fn authenticate_manifest(wire: &[u8], trust: &LocalPolicy) -> Result<()> {
+    let clock = now()?;
+    let signed = decode_bundle(wire)?;
+    let verified =
+        signed.verify_bundle(&trust.current(clock)?, clock, &BundleHistory::default())?;
+    let m = verified.manifest();
+    ensure!(
+        m.blobs.len() == 1
+            && [
+                Source::Csaf,
+                Source::Kev,
+                Source::Epss,
+                Source::Osv,
+                Source::Ghsa,
+                Source::GoVulnDb,
+                Source::RustSec,
+                Source::Nvd
+            ]
+            .into_iter()
+            .any(|s| m.snapshot_id == format!("source-revisions-{}", s.as_str())),
+        "wrong manifest purpose or publisher"
+    );
+    Ok(())
+}
+
 pub fn revisions(
     conn: &mut Connection,
     input: &Path,
@@ -162,6 +187,16 @@ pub fn revisions(
                 }
                 groups.entry(id.into_owned()).or_default().push(group);
             }
+        }
+        if r.withdrawn {
+            let mut stmt = tx.prepare("SELECT DISTINCT vulnerability FROM observed_revision WHERE source=? AND advisory=? AND modified_us<=? LIMIT 65537")?;
+            for alias in stmt.query_map(
+                params![source.as_str(), r.advisory.trim(), r.modified_us],
+                |row| row.get::<_, String>(0),
+            )? {
+                groups.entry(alias?).or_default();
+            }
+            ensure!(groups.len() <= 65536, "oversized withdrawal");
         }
         ensure!(
             groups.len().saturating_mul(r.raw.len()) <= 512 << 20,

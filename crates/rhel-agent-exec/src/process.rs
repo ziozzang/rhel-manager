@@ -123,7 +123,7 @@ pub(crate) fn run(cmd: &mut Command, phase: &str, deadline: Instant) -> io::Resu
                     truncated,
                 });
             }
-            if Instant::now() >= deadline && !timed_out {
+            if phase != "apply" && Instant::now() >= deadline && !timed_out {
                 timed_out = true;
                 let _ = kill_process_group(pid, Signal::KILL);
             }
@@ -131,7 +131,9 @@ pub(crate) fn run(cmd: &mut Command, phase: &str, deadline: Instant) -> io::Resu
         }
     })();
     if result.is_err() {
-        let _ = kill_process_group(pid, Signal::KILL);
+        if phase != "apply" {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
         let _ = child.wait();
     }
     result
@@ -152,6 +154,17 @@ mod tests {
         assert!(result.timed_out);
         assert!(!matches!(result.exit_code, Some(0)));
         assert!(start.elapsed() < Duration::from_secs(10));
+    }
+    #[test]
+    fn apply_finishes_after_deadline() {
+        let r = run(
+            Command::new("/usr/bin/sleep").arg("0.3"),
+            "apply",
+            Instant::now() + Duration::from_millis(100),
+        )
+        .unwrap();
+        assert_eq!(r.exit_code, Some(0));
+        assert!(!r.timed_out);
     }
     #[test]
     fn bounds_noisy_children_across_report() {

@@ -50,13 +50,35 @@ impl Snapshot {
         history: impl Read + Seek,
         wal: Option<&mut dyn ReadSeek>,
     ) -> Result<usize, Error> {
+        let origins = self.origins(history, wal)?;
+        Ok(self.assign_origins(origins))
+    }
+    pub(super) fn assign_origins(&mut self, origins: Vec<Option<String>>) -> usize {
+        let matched = origins.iter().flatten().count();
+        for (p, origin) in self.packages.iter_mut().zip(origins) {
+            p.repo_id = origin;
+        }
+        matched
+    }
+    pub(super) fn origins(
+        &self,
+        history: impl Read + Seek,
+        wal: Option<&mut dyn ReadSeek>,
+    ) -> Result<Vec<Option<String>>, Error> {
         let mut db = Database::with_wal(history, wal)?;
         let [Some(rpm), Some(repo), Some(items)] = db.roots(&[b"rpm", b"repo", b"trans_item"])?
         else {
             return Err(invalid("unrecognized libdnf history schema"));
         };
+        let mut retained = 0usize;
+        let mut reserve = |bytes: usize| {
+            retained = retained.saturating_add(bytes);
+            crate::retained_limit(retained)
+        };
         let mut positions = HashMap::new();
+        let mut groups = Vec::new();
         for (i, p) in self.packages.iter().enumerate() {
+            reserve(128)?;
             let key = (
                 p.name.as_str(),
                 u64::from(p.epoch.unwrap_or(0)),
@@ -64,7 +86,14 @@ impl Snapshot {
                 p.release.as_str(),
                 p.arch.as_deref().unwrap_or(""),
             );
-            positions.entry(key).or_insert_with(Vec::new).push(i);
+            let group = *positions.entry(key).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups
+                .get_mut(group)
+                .ok_or_else(|| invalid("history group"))?
+                .push(i);
         }
         let mut installed = HashMap::new();
         db.table(rpm, |_, record| {
@@ -77,14 +106,17 @@ impl Snapshot {
                 arch.text()?,
             );
             if let Some(i) = positions.get(&key) {
-                installed.insert(item.number()?, i.clone());
+                reserve(48)?;
+                installed.insert(item.number()?, *i);
             }
             Ok(())
         })?;
         let mut repos = HashMap::new();
         db.table(repo, |id, record| {
             let [_, name] = fields(record)?;
-            repos.insert(id, name.text()?.to_owned());
+            let name = name.text()?;
+            reserve(64 + name.len())?;
+            repos.insert(id, name.to_owned());
             Ok(())
         })?;
         let mut latest = vec![None; self.packages.len()];
@@ -96,7 +128,10 @@ impl Snapshot {
             if let (Some(indices), Some(name)) =
                 (installed.get(&item.number()?), repos.get(&repo.number()?))
             {
-                for &i in indices {
+                for &i in groups
+                    .get(*indices)
+                    .ok_or_else(|| invalid("history group"))?
+                {
                     let entry = latest
                         .get_mut(i)
                         .ok_or_else(|| invalid("history package index"))?;
@@ -107,14 +142,18 @@ impl Snapshot {
             }
             Ok(())
         })?;
-        let mut matched = 0;
-        for (p, entry) in self.packages.iter_mut().zip(latest) {
-            p.repo_id = entry
-                .map(|(_, s)| s)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            matched += usize::from(p.repo_id.is_some());
+        db.check_boundary()?;
+        for (_, name) in latest.iter().flatten() {
+            reserve(name.len())?;
         }
-        Ok(matched)
+        Ok(latest
+            .into_iter()
+            .map(|entry| {
+                entry
+                    .map(|(_, s)| s)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect())
     }
 }

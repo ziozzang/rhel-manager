@@ -381,6 +381,8 @@ pub(crate) fn encode(
             if let Some(os) = &os_id {
                 dependencies.push(json!({"ref":os,"dependsOn":deps.keys().collect::<Vec<_>>()}));
                 dependencies.push(json!({"ref":root,"dependsOn":[os]}));
+            } else {
+                dependencies.push(json!({"ref":root,"dependsOn":deps.keys().collect::<Vec<_>>()}));
             }
             let components: Vec<_> = contents.packages.into_values().chain(artifacts).collect();
             json!({"bomFormat":"CycloneDX","specVersion":"1.6","version":1,"metadata":metadata,

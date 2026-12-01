@@ -113,6 +113,7 @@ fn literal_suffix_and_unlinked_executables_in_same_unit() -> io::Result<()> {
         (3, "/missing".into()),
     ] {
         let dir = pid(tmp.path(), p, 12, 1)?;
+        symlink("/", dir.join("root"))?;
         fs::remove_file(dir.join("exe"))?;
         symlink(target, dir.join("exe"))?;
         if p == 3 {
@@ -177,7 +178,11 @@ fn mixed_permissions_count_denials_and_keep_redacted_records() -> io::Result<()>
     use std::os::unix::process::CommandExt;
     let effective = Credentials::parse(&fs::read_to_string("/proc/self/status")?)?.effective_uid;
     if effective == 0 {
-        let status = std::process::Command::new(std::env::current_exe()?)
+        let dir = tempfile::tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755))?;
+        let binary = dir.path().join("test-tree");
+        fs::copy(std::env::current_exe()?, &binary)?;
+        let status = std::process::Command::new(binary)
             .args([
                 "--exact",
                 "mixed_permissions_count_denials_and_keep_redacted_records",
@@ -215,10 +220,7 @@ fn mixed_permissions_count_denials_and_keep_redacted_records() -> io::Result<()>
         assert_eq!(area.state(), CoverageLevel::Partial);
         assert_eq!(area.failures.get("EACCES"), Some(&2));
     }
-    assert!(report
-        .processes
-        .iter()
-        .all(|p| p.argv == ["app", "[REDACTED]"]));
+    assert!(report.processes.iter().all(|p| p.argv.is_empty()));
     Ok(())
 }
 
@@ -260,6 +262,27 @@ fn port_publication_uses_runtime_namespace_and_package_owner_uses_process_contex
         .host_published
         .as_ref()
         .is_some_and(|ports| ports.contains(&public)));
+    let second = snapshot
+        .listeners
+        .iter_mut()
+        .find(|s| s.netns_inode == 200)
+        .unwrap();
+    second.socket.endpoint = rhel_proc::Endpoint::Inet("127.0.0.1:443".parse()?);
+    snapshot.apply_port_bindings(
+        200,
+        &[PortBinding {
+            netns_inode: 200,
+            protocol: Protocol::Tcp,
+            destination_ip: None,
+            destination_port: 443,
+            published: public,
+        }],
+    );
+    assert!(snapshot
+        .listeners
+        .iter()
+        .filter(|s| s.netns_inode == 200)
+        .all(|s| s.host_published.as_ref().is_some_and(|p| p.is_empty())));
     snapshot.apply_port_bindings(200, &[]);
     assert!(snapshot
         .listeners

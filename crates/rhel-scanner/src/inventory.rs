@@ -1,7 +1,7 @@
 //! Deep inventory runs only on explicit request. The legacy fast scan stays lean.
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use rhel_container::{scan_archive_ids, ArchiveFormat, Limits};
+use rhel_container::{scan_image_inventory, ArchiveFormat, Limits};
 use rhel_inventory_container::{Asset, EngineKind, Inventory as Containers};
 use rhel_inventory_host::Ownership;
 use rhel_rpmdb::{ReadSeek, Snapshot};
@@ -29,6 +29,8 @@ enum Mode {
         rpmdb: PathBuf,
         #[arg(long, value_enum)]
         sbom: Option<Format>,
+        #[command(flatten)]
+        options: Options,
     },
     /// Collect container assets and installed packages through each running container's held root.
     Containers {
@@ -43,6 +45,8 @@ enum Mode {
         /// Include a standards-format software bill of materials for each distinct image.
         #[arg(long, value_enum)]
         sbom: Option<Format>,
+        #[command(flatten)]
+        options: Options,
         #[arg(required = true)]
         archives: Vec<PathBuf>,
     },
@@ -56,29 +60,69 @@ fn packages(snapshot: Snapshot) -> Value {
     }).collect();
     json!({"packages":rows,"bad_headers":snapshot.bad_blobs})
 }
-fn running(root: &rhel_inventory_container::Rootfs) -> Result<Value> {
+fn select_db(
+    mut modified: impl FnMut(&Path) -> io::Result<Option<std::time::SystemTime>>,
+) -> io::Result<Option<(PathBuf, bool)>> {
+    let newest = |found: &mut Option<(std::time::SystemTime, PathBuf)>, time, path| {
+        if found.as_ref().is_none_or(|(old, _)| time > *old) {
+            *found = Some((time, path));
+        }
+    };
+    let (mut sqlite, mut bdb) = (None, None);
     for dir in DIRS {
-        for name in ["rpmdb.sqlite", "Packages", "Packages.db"] {
+        for (name, found) in [("rpmdb.sqlite", &mut sqlite), ("Packages", &mut bdb)] {
             let path = Path::new(dir).join(name);
-            match rhel_rpmdb::read_live_with(&path, |p| {
-                root.open_regular(p, Limits::default().database_bytes)
-            }) {
-                Ok(s) => return Ok(packages(s)),
-                Err(rhel_rpmdb::Error::Io {
-                    path: missing,
-                    source,
-                }) if path == missing && source.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
+            if let Some(time) = modified(&path)? {
+                newest(found, time, path);
             }
         }
     }
-    anyhow::bail!("RPM database unavailable")
+    Ok(
+        rhel_rpmdb::select_backend(sqlite.as_ref().map(|v| v.0), bdb.as_ref().map(|v| v.0))
+            .and_then(|sel| {
+                match sel.backend {
+                    rhel_rpmdb::Backend::Sqlite => sqlite,
+                    rhel_rpmdb::Backend::BerkeleyDb => bdb,
+                }
+                .map(|(_, path)| (path, sel.both_present))
+            }),
+    )
 }
-fn images(paths: Vec<PathBuf>, socket: Option<&Path>, format: Option<Format>) -> Result<Value> {
-    let live = socket.map(containers).transpose()?;
+fn live(db: &Path, open: impl Fn(&Path) -> io::Result<File>) -> Result<Snapshot> {
+    for _ in 0..2 {
+        match rhel_rpmdb::read_live_with(db, &open) {
+            Err(rhel_rpmdb::Error::SnapshotChanged) => std::thread::yield_now(),
+            result => return Ok(result?),
+        }
+    }
+    Ok(rhel_rpmdb::read_live_with(db, open)?)
+}
+fn running(root: &rhel_inventory_container::Rootfs) -> Result<Value> {
+    let open = |p: &Path| root.open_regular(p, Limits::default().database_bytes);
+    let (db, both) = select_db(|p| match open(p) {
+        Ok(f) => Ok(Some(f.metadata()?.modified()?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    })?
+    .context("no supported RPM database")?;
+    let mut rows = packages(live(&db, open)?);
+    rows["both_backends_present"] = json!(both);
+    Ok(rows)
+}
+fn images(
+    paths: Vec<PathBuf>,
+    socket: Option<&Path>,
+    format: Option<Format>,
+    options: Options,
+) -> Result<Value> {
+    let live = if options.no_runtime {
+        None
+    } else {
+        socket.map(containers).transpose()?
+    };
     let mut images = BTreeMap::new();
     for path in paths {
-        let (digest, config_id, mut files) = scan_archive_ids(
+        let (digest, config_id, mut files) = scan_image_inventory(
             &mut File::open(&path)?,
             ArchiveFormat::Auto,
             Limits::default(),
@@ -90,58 +134,61 @@ fn images(paths: Vec<PathBuf>, socket: Option<&Path>, format: Option<Format>) ->
         if !entry.1.is_null() {
             continue;
         }
-        for dir in DIRS {
-            for name in ["rpmdb.sqlite", "Packages", "Packages.db"] {
-                let path = Path::new(dir).join(name);
-                if let Some(db) = files.remove(&path) {
-                    let mut wal = files.remove(&path.with_file_name(format!("{name}-wal")));
-                    let snapshot = rhel_rpmdb::read_snapshot(
-                        db,
-                        wal.as_mut().map(|f| f as &mut dyn ReadSeek),
-                    )?;
-                    if let Some(format) = format {
-                        let mut gaps = BTreeMap::from([
-                            ("runtime".into(), "immutable image".into()),
-                            ("os-release".into(), "not collected from image".into()),
-                        ]);
-                        if snapshot.bad_blobs != 0 {
-                            gaps.insert(
-                                "rpmdb".into(),
-                                format!("{} damaged headers", snapshot.bad_blobs),
-                            );
-                        }
-                        let at = jiff::Timestamp::now();
-                        let inv = Inventory {
-                            target: Target::ImageDigest(digest.clone()),
-                            distro: String::new(),
-                            distro_version: String::new(),
-                            rpmdb_path: path.display().to_string(),
-                            packages: snapshot
-                                .packages
-                                .into_iter()
-                                .map(|p| bill_rpm(p, None))
-                                .collect(),
-                            artifacts: vec![],
-                            coverage_gaps: gaps,
-                            captured_at: at,
-                        };
-                        entry.1 =
-                            json!({"packages":inv.packages.len(),"bad_headers":snapshot.bad_blobs});
-                        entry.3 = serde_json::from_slice(&rhel_sbom::encode(
-                            &inv,
-                            format,
-                            Options::default(),
-                            at,
-                            uuid::Uuid::new_v4(),
-                        )?)?;
-                    } else {
-                        entry.1 = packages(snapshot);
+        let selected = select_db(|p| files.get(p).map(|f| f.metadata()?.modified()).transpose())?;
+        if let Some((path, both)) = selected {
+            let name = path
+                .file_name()
+                .context("missing database filename")?
+                .to_string_lossy();
+            if let Some(db) = files.remove(&path) {
+                let mut wal = files.remove(&path.with_file_name(format!("{name}-wal")));
+                let snapshot =
+                    rhel_rpmdb::read_snapshot(db, wal.as_mut().map(|f| f as &mut dyn ReadSeek))?;
+                if let Some(format) = format {
+                    let mut gaps = BTreeMap::from([("runtime".into(), "immutable image".into())]);
+                    if snapshot.bad_blobs != 0 {
+                        gaps.insert(
+                            "rpmdb".into(),
+                            format!("{} damaged headers", snapshot.bad_blobs),
+                        );
                     }
-                    break;
+                    let at = jiff::Timestamp::now();
+                    let mut release = String::new();
+                    if let Some(file) = files.get_mut(Path::new("etc/os-release")) {
+                        std::io::Read::read_to_string(file, &mut release)?;
+                    } else if let Some(file) = files.get_mut(Path::new("usr/lib/os-release")) {
+                        std::io::Read::read_to_string(file, &mut release)?;
+                    }
+                    if release.is_empty() {
+                        gaps.insert("os-release".into(), "absent from image".into());
+                    }
+                    let inv = Inventory {
+                        target: Target::ImageDigest(digest.clone()),
+                        distro: release_tag(&release, "ID="),
+                        distro_version: release_tag(&release, "VERSION_ID="),
+                        rpmdb_path: path.display().to_string(),
+                        packages: snapshot
+                            .packages
+                            .into_iter()
+                            .map(|p| bill_rpm(p, None))
+                            .collect(),
+                        artifacts: vec![],
+                        coverage_gaps: gaps,
+                        captured_at: at,
+                    };
+                    entry.1 =
+                        json!({"packages":inv.packages.len(),"bad_headers":snapshot.bad_blobs});
+                    entry.3 = serde_json::from_slice(&rhel_sbom::encode(
+                        &inv,
+                        format,
+                        options,
+                        at,
+                        uuid::Uuid::new_v4(),
+                    )?)?;
+                } else {
+                    entry.1 = packages(snapshot);
                 }
-            }
-            if !entry.1.is_null() {
-                break;
+                entry.1["both_backends_present"] = json!(both);
             }
         }
         if entry.1.is_null() {
@@ -226,22 +273,38 @@ fn bill_rpm(mut p: rhel_rpmdb::Package, observed: Option<Runtime>) -> Rpm {
     rpm.vendor = vendor;
     rpm
 }
-fn host(db: &Path, format: Option<Format>) -> Result<Vec<u8>> {
-    let snapshot = rhel_rpmdb::read_live_with(db, |path| {
-        use rustix::fs::{open, Mode, OFlags};
-        Ok(File::from(open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?))
-    })?;
+fn release_tag(release: &str, key: &str) -> String {
+    release
+        .lines()
+        .find_map(|line| line.strip_prefix(key))
+        .unwrap_or("")
+        .trim_matches('"')
+        .to_owned()
+}
+fn host(db: &Path, format: Option<Format>, options: Options) -> Result<Vec<u8>> {
+    let mut snapshot = live(db, rhel_rpmdb::open_regular)?;
+    let mut gaps = BTreeMap::new();
+    if format.is_some() {
+        if let Err(e) =
+            rhel_rpmdb::read_origins_file(&mut snapshot, Path::new("/var/lib/dnf/history.sqlite"))
+        {
+            gaps.insert("package-origins".into(), e.to_string());
+        }
+    }
+    let ids: Vec<_> = (0..snapshot.packages.len())
+        .map(|i| i.to_string())
+        .collect();
     let mut owners = BTreeMap::new();
-    for p in &snapshot.packages {
+    for (p, id) in snapshot.packages.iter().zip(&ids) {
         for file in p.files.iter().filter(|f| f.is_installed()) {
-            owners.insert(
-                PathBuf::from(std::ffi::OsString::from_vec(file.path())),
-                p.name.as_str(),
-            );
+            owners
+                .entry(PathBuf::from(std::ffi::OsString::from_vec(file.path())))
+                .and_modify(|v| {
+                    if *v != Some(id.as_str()) {
+                        *v = None;
+                    }
+                })
+                .or_insert(Some(id.as_str()));
         }
     }
     let Some(format) = format else {
@@ -258,58 +321,59 @@ fn host(db: &Path, format: Option<Format>) -> Result<Vec<u8>> {
             &json!({"host":host,"rpm":packages(snapshot)}),
         )?);
     };
-    let mut gaps = BTreeMap::new();
     let mut runtime = BTreeMap::<String, Runtime>::new();
-    match rhel_proc::collect(Path::new("/proc"), &Default::default()) {
-        Ok(mut proc) => {
-            let namespace = proc.init_mount_namespace;
-            proc.attribute_packages(|p, path| {
-                if p.mount_namespace != namespace
-                    || namespace.is_none()
-                    || p.cgroup.container_id.is_some()
-                {
-                    None
-                } else {
-                    owners.get(path).copied()
+    if !options.no_runtime {
+        match rhel_proc::collect(Path::new("/proc"), &Default::default()) {
+            Ok(mut proc) => {
+                let namespace = proc.init_mount_namespace;
+                proc.attribute_packages(|p, path| {
+                    if p.mount_namespace != namespace
+                        || namespace.is_none()
+                        || p.cgroup.container_id.is_some()
+                    {
+                        None
+                    } else {
+                        owners.get(path).copied().flatten()
+                    }
+                });
+                if proc.coverage.partial() {
+                    gaps.insert("processes".into(), "partial process visibility".into());
                 }
-            });
-            if proc.coverage.partial() {
-                gaps.insert("processes".into(), "partial process visibility".into());
-            }
-            let mut by_pid = BTreeMap::new();
-            for p in &proc.processes {
-                if let Some(owner) = &p.owner_pkg {
-                    by_pid.insert(p.id, owner);
-                    let entry = runtime.entry(owner.clone()).or_default();
-                    entry.pids.insert(p.id.pid);
-                    entry.running = Some(true);
-                }
-                for path in &p.mappings.deleted_libraries {
-                    if let Some(owner) = p.library_owners.get(path) {
-                        runtime
-                            .entry(owner.clone())
-                            .or_default()
-                            .deleted_libraries
-                            .insert(path.to_string_lossy().into_owned());
+                let mut by_pid = BTreeMap::new();
+                for p in &proc.processes {
+                    if let Some(owner) = &p.owner_pkg {
+                        by_pid.insert(p.id, owner);
+                        let entry = runtime.entry(owner.clone()).or_default();
+                        entry.pids.insert(p.id.pid);
+                        entry.running = Some(true);
+                    }
+                    for path in &p.mappings.deleted_libraries {
+                        if let Some(owner) = p.library_owners.get(path) {
+                            runtime
+                                .entry(owner.clone())
+                                .or_default()
+                                .deleted_libraries
+                                .insert(path.to_string_lossy().into_owned());
+                        }
                     }
                 }
-            }
-            for s in &proc.listeners {
-                if let rhel_proc::Endpoint::Inet(address) = s.socket.endpoint {
-                    for pid in &s.owners {
-                        if let Some(owner) = by_pid.get(pid) {
-                            runtime
-                                .entry((*owner).clone())
-                                .or_default()
-                                .listeners
-                                .insert(format!("{}/{}", address, s.socket.protocol.name()));
+                for s in &proc.listeners {
+                    if let rhel_proc::Endpoint::Inet(address) = s.socket.endpoint {
+                        for pid in &s.owners {
+                            if let Some(owner) = by_pid.get(pid) {
+                                runtime
+                                    .entry((*owner).clone())
+                                    .or_default()
+                                    .listeners
+                                    .insert(format!("{}/{}", address, s.socket.protocol.name()));
+                            }
                         }
                     }
                 }
             }
-        }
-        Err(e) => {
-            gaps.insert("processes".into(), e.to_string());
+            Err(e) => {
+                gaps.insert("processes".into(), e.to_string());
+            }
         }
     }
     if snapshot.bad_blobs != 0 {
@@ -321,25 +385,18 @@ fn host(db: &Path, format: Option<Format>) -> Result<Vec<u8>> {
     let packages = snapshot
         .packages
         .into_iter()
-        .map(|p| {
-            let observed = runtime.get(&p.name).cloned();
+        .zip(ids)
+        .map(|(p, id)| {
+            let observed = runtime.remove(&id);
             bill_rpm(p, observed)
         })
         .collect();
     let release = std::fs::read_to_string("/etc/os-release")?;
-    let tag = |key: &str| {
-        release
-            .lines()
-            .find_map(|line| line.strip_prefix(key))
-            .unwrap_or("")
-            .trim_matches('"')
-            .to_owned()
-    };
     let at = jiff::Timestamp::now();
     let inventory = Inventory {
         target: Target::Host(super::resolve_hostname("")),
-        distro: tag("ID="),
-        distro_version: tag("VERSION_ID="),
+        distro: release_tag(&release, "ID="),
+        distro_version: release_tag(&release, "VERSION_ID="),
         rpmdb_path: db.display().to_string(),
         packages,
         artifacts: vec![],
@@ -349,7 +406,7 @@ fn host(db: &Path, format: Option<Format>) -> Result<Vec<u8>> {
     Ok(rhel_sbom::encode(
         &inventory,
         format,
-        Options::default(),
+        options,
         at,
         uuid::Uuid::new_v4(),
     )?)
@@ -357,16 +414,43 @@ fn host(db: &Path, format: Option<Format>) -> Result<Vec<u8>> {
 pub fn run() -> Result<()> {
     let args = Cli::parse_from(std::env::args_os().skip(1));
     let bytes = match args.target {
-        Mode::Host { rpmdb, sbom } => host(&rpmdb, sbom).context("host inventory")?,
+        Mode::Host {
+            rpmdb,
+            sbom,
+            options,
+        } => host(&rpmdb, sbom, options).context("host inventory")?,
         Mode::Containers { docker_socket } => serde_json::to_vec(&containers(&docker_socket)?)?,
         Mode::Images {
             archives,
             docker_socket,
             sbom,
-        } => serde_json::to_vec(&images(archives, docker_socket.as_deref(), sbom)?)?,
+            options,
+        } => serde_json::to_vec(&images(archives, docker_socket.as_deref(), sbom, options)?)?,
     };
     let mut out = io::stdout().lock();
     out.write_all(&bytes)?;
     writeln!(&mut out)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn shared_sbom_flags_reach_both_inventory_modes() {
+        for args in [vec!["host", "--rpmdb", "db"], vec!["images", "image.tar"]] {
+            let args = ["inventory"].into_iter().chain(args).chain([
+                "--no-runtime",
+                "--purl-style",
+                "redhat",
+            ]);
+            match Cli::try_parse_from(args).unwrap().target {
+                Mode::Images { options, .. } | Mode::Host { options, .. } => {
+                    assert!(options.no_runtime);
+                    assert!(matches!(options.purl_style, rhel_sbom::PurlStyle::Redhat));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
 }

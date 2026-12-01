@@ -159,7 +159,7 @@ fn listeners_join_on_process_lifetime_and_keep_all_owners() -> Result<(), Box<dy
         pid: 10,
         start_time_ticks: 2,
     };
-    let socket = |owners| -> Result<_, std::net::AddrParseError> {
+    let socket = |owners, host_published| -> Result<_, std::net::AddrParseError> {
         Ok(InternetListener {
             local: "[::]:443".parse()?,
             proto: Protocol::Tcp6,
@@ -167,7 +167,7 @@ fn listeners_join_on_process_lifetime_and_keep_all_owners() -> Result<(), Box<dy
             netns_inode: 123,
             inode: 456,
             owners,
-            host_published: vec![],
+            host_published,
         })
     };
     attach(
@@ -182,11 +182,17 @@ fn listeners_join_on_process_lifetime_and_keep_all_owners() -> Result<(), Box<dy
                 systemd_unit: Some("app.service".into()),
                 container_id: None,
             }],
-            listeners: vec![socket(vec![old, same])?, socket(vec![])?],
+            listeners: vec![
+                socket(vec![old, same], None)?,
+                socket(vec![], Some(vec![]))?,
+            ],
         },
     );
     let s = r.section("listeners");
     assert_eq!(s.records.len(), 3);
+    assert!(s.records[0].value["published_endpoints"].is_null());
+    assert!(s.records[0].value["publication_gap"].is_string());
+    assert_eq!(s.records[2].value["published_endpoints"], json!([]));
     assert_eq!(s.coverage, Coverage::Partial);
     assert_eq!(
         s.records

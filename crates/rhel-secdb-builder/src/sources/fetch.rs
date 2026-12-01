@@ -826,8 +826,8 @@ fn csaf_changes(
         } else {
             let body = download(get, &base.join(&path)?, DOCUMENT)?.body;
             match parse_csaf(&body) {
-                Ok(mut d) if d.advisory.eq_ignore_ascii_case(&id) => {
-                    d.modified_us = modified.as_microsecond();
+                Ok(d) if d.advisory.eq_ignore_ascii_case(&id) => {
+                    // The index selects downloads; only the publisher document dates revisions.
                     stage.push(d)?
                 }
                 Ok(_) => stage.rejected.push((path, "CSAF identity mismatch".into())),

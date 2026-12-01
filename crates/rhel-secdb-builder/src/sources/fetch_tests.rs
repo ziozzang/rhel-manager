@@ -469,7 +469,10 @@ fn csaf_skips_nonsecurity_and_quarantines_one_bad_document_in_a_small_batch() {
         1
     );
     assert_eq!(read(&dest)[0]["rejected"][0][0], "2024/cve-2024-3095.json");
-    assert_eq!(read(&dest)[1]["modified_us"], ts().as_microsecond());
+    assert_eq!(
+        read(&dest)[1]["modified_us"],
+        parse_csaf(good).unwrap().modified_us
+    );
     let pages = Replay::new(vec![
         b"2024/rhba-2024_1234.json,2026-12-01T00:00:00Z\n".to_vec(),
         b"2024/rhsa-2024_1234.json,2026-12-01T00:00:00Z\n".to_vec(),

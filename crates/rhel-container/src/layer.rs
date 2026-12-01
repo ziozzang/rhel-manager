@@ -67,7 +67,10 @@ impl Layer {
         if size > limits.database_bytes {
             return Err(Error::Limit("database file"));
         }
-        let mut f = tempfile::tempfile()?;
+        let mut f = match limits.temporary_directory {
+            Some(dir) => tempfile::tempfile_in(dir)?,
+            None => tempfile::tempfile()?,
+        };
         if io::copy(&mut input.take(size), &mut f)? != size {
             return Err(Error::Invalid("truncated database"));
         }

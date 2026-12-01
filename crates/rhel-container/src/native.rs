@@ -233,7 +233,7 @@ pub fn scan_diff_dirs(
     if top_first.len() > limits.layers {
         return Err(Error::Limit("layer count"));
     }
-    let mut remaining = limits.decoded_bytes;
+    let mut remaining = limits.decoded_bytes.min(limits.database_total_bytes);
     let mut view = View::default();
     for dir in top_first {
         let mut layer = Layer::default();

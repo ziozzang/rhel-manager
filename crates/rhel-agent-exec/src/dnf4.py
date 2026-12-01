@@ -50,7 +50,9 @@ class GuardedBase(dnf.cli.cli.BaseCli):
             raise dnf.exceptions.Error("unexpected repository or trust configuration")
         rows = []
         for item in self.transaction:
-            kind = actions[item.action]
+            kind = actions.get(item.action)
+            if kind is None:
+                raise dnf.exceptions.Error("unsupported DNF transaction action: %s" % item.action)
             if item.action in tx.FORWARD_ACTIONS and item.pkg.reponame != repos[0].id:
                 raise dnf.exceptions.Error("unexpected package source")
             rows.append(dict(kind=kind, package=package(item)))

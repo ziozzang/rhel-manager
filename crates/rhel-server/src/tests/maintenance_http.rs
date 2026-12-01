@@ -313,7 +313,7 @@ fn rpmdb_upload_retains_partial_inventory() {
         &state,
         "POST",
         "/api/v1/scans/rpmdb",
-        "X-Hostname: partial-host\r\n",
+        &format!("{ADMIN}X-Hostname: partial-host\r\n"),
         database,
     );
     assert_eq!(status, 201);
@@ -853,7 +853,7 @@ fn bare_deployment_uses_working_directory_for_input_only() {
             .output()
             .unwrap();
         assert!(
-            result.status.success(),
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
             "{}",
             String::from_utf8_lossy(&result.stdout)
         );
@@ -944,4 +944,39 @@ fn signed_database_survives_restart_and_rejects_replay_or_changed_bytes() {
     ));
     fs::write(published, b"changed after publication").unwrap();
     assert!(secdb_import::restore(&scans, &source).is_err());
+}
+
+#[test]
+fn identity_headers_cannot_read_inventory_or_issue_credentials() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(configured(tmp.path()));
+    for (method, path) in [
+        ("GET", "audit"),
+        ("GET", "scans"),
+        ("POST", "scans/rpmdb"),
+        ("POST", "tokens/enrollment"),
+        ("POST", "hosts/register"),
+        ("POST", "campaigns"),
+        ("DELETE", "agents/id"),
+    ] {
+        assert_eq!(
+            request(&state, method, path, "X-Admin-User: ziozzang\r\n", b"{}"),
+            401
+        );
+    }
+    assert_eq!(request(&state, "GET", "audit", ADMIN, b""), 200);
+}
+
+#[test]
+fn console_serves_only_external_scripts_and_uses_inert_action_arguments() {
+    let html = INDEX_HTML;
+    assert!(html.contains("<script src=\"/console.js\"></script>"));
+    let js = include_str!("../../web/console.js");
+    for page in [html, js] {
+        for handler in ["onclick=", "onchange=", "eval(", "new Function("] {
+            assert!(!page.contains(handler));
+        }
+    }
+    assert!(js.contains("escapeHtml(job.result_log"));
+    assert!(js.contains("escapeHtml(e.detail"));
 }

@@ -7,7 +7,9 @@ mod layer;
 mod native;
 mod records;
 mod zstd;
-pub use archive::{scan_archive, scan_archive_ids, scan_identified_archive, ArchiveFormat};
+pub use archive::{
+    scan_archive, scan_archive_ids, scan_identified_archive, scan_image_inventory, ArchiveFormat,
+};
 pub use native::{scan_containers_storage, scan_diff_dirs, scan_overlay2, OverlayNamespace};
 use std::{collections::BTreeMap, fs::File, io, path::PathBuf};
 
@@ -37,20 +39,26 @@ impl From<rustix::io::Errno> for Error {
 }
 /// Bounds apply per scan. Metadata documents are additionally capped at 4 MiB.
 #[derive(Debug, Clone, Copy)]
-pub struct Limits {
+pub struct Limits<'a> {
+    /// Optional filesystem for anonymous seekable database snapshots.
+    pub temporary_directory: Option<&'a std::path::Path>,
     pub archive_bytes: u64,
     /// Total decoded layer bytes, including padding and irrelevant file data.
     pub decoded_bytes: u64,
     pub database_bytes: u64,
+    /// Total size of all captured database files across layers.
+    pub database_total_bytes: u64,
     pub layers: usize,
     pub entries: usize,
 }
-impl Default for Limits {
+impl Default for Limits<'_> {
     fn default() -> Self {
         Self {
+            temporary_directory: None,
             archive_bytes: 16 << 30,
             decoded_bytes: 16 << 30,
             database_bytes: 512 << 20,
+            database_total_bytes: 1 << 30,
             layers: 128,
             entries: 1_000_000,
         }

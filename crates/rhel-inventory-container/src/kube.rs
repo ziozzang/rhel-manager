@@ -87,7 +87,7 @@ pub fn collect_static_pods(out: &mut Inventory, path: &Path) {
 
 // API objects and local manifests can contain malformed image references.
 // Reject URL userinfo, query strings and control characters before serialization.
-fn safe_reference(value: &str) -> bool {
+pub(crate) fn safe_reference(value: &str) -> bool {
     let plain = value
         .split_once("://")
         .map_or(Some(value), |(scheme, rest)| {
@@ -109,12 +109,13 @@ fn safe_reference(value: &str) -> bool {
         )
     });
     digest_ok
+        && !(plain.contains('@') && !name.contains('/') && name.contains(':'))
         && !name.is_empty()
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-/:[]".contains(&b))
 }
-fn reference(v: &Value, k: &str) -> Result<Option<String>> {
+pub(crate) fn reference(v: &Value, k: &str) -> Result<Option<String>> {
     let value = string(v, k);
     if value.as_deref().is_some_and(|s| !safe_reference(s)) {
         return Err(invalid("invalid image or container reference"));
@@ -200,7 +201,7 @@ fn material(v: &Value, field: &str, dir: &Path) -> Result<Option<Vec<u8>>> {
             .map_err(|_| invalid("invalid base64 in kubeconfig"));
     }
     string(v, field)
-        .map(|p| read_file(&dir.join(p)))
+        .map(|p| bounded(trusted_path(&dir.join(p))?, LIMIT))
         .transpose()
 }
 fn certs(pem: &[u8]) -> Result<Vec<Certificate<'static>>> {
@@ -282,7 +283,7 @@ impl Api {
         }
         let token = if let Some(path) = string(user, "tokenFile") {
             Some(
-                String::from_utf8(read_file(&dir.join(path))?)
+                String::from_utf8(bounded(trusted_path(&dir.join(path))?, LIMIT)?)
                     .map_err(|_| invalid("invalid token file"))?
                     .trim()
                     .to_owned(),
@@ -391,7 +392,10 @@ pub fn collect_kubeconfigs(out: &mut Inventory, files: &[&Path]) {
     let mut configs = vec![];
     for file in files {
         let src = Evidence::new(file.display().to_string());
-        match object_file(file) {
+        match trusted_path(file)
+            .and_then(|f| bounded(f, LIMIT))
+            .and_then(|b| yaml(&b))
+        {
             Ok(v) => {
                 configs.push((*file, v));
                 out.check("kubeconfig_file", &src, Coverage::Full);
@@ -485,6 +489,7 @@ mod tests {
             "repo?token=private",
             "user:password@example/image",
             "docker://repo?secret",
+            "user:pass@sha256:abc",
         ] {
             assert!(!safe_reference(s));
         }

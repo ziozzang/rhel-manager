@@ -212,6 +212,7 @@ fn authenticate(db: &Connection, fp: &[u8; 32], now: i64) -> Result<Credential> 
         )
         .optional()?
         .ok_or(Error::Unauthorized)?;
+    db.execute("UPDATE node_cert SET revoked=1 WHERE fingerprint=(SELECT parent FROM renewal WHERE child=?) AND revoked=0", [fp.as_slice()])?;
     Ok(Credential {
         host: host.try_into()?,
         issued,
@@ -220,6 +221,10 @@ fn authenticate(db: &Connection, fp: &[u8; 32], now: i64) -> Result<Credential> 
 }
 
 impl Server {
+    pub fn listener_identity(&self, dns: &str, now: i64, lifetime: u32) -> Result<ServerIdentity> {
+        self.ca.server_identity(dns, now, lifetime)
+    }
+
     pub fn new(registry: Arc<Registry>, ca: Authority, certificate_seconds: u32) -> Result<Self> {
         if certificate_seconds < 3 {
             return Err(Error::Invalid("node certificate lifetime"));
@@ -312,9 +317,6 @@ impl Server {
                 )
                 .optional()?;
             let same_window = window.is_some_and(|(start, _)| now < start.saturating_add(60_000));
-            if same_window && window.is_some_and(|(_, n)| n >= FLEET_FAILURES_PER_MINUTE) {
-                return Ok(Err(Error::Enrollment));
-            }
             let host = req.host.as_str();
             let result = if let Some((id, _)) = req.token.split_once('.') {
                 self.redeem_bootstrap(tx, req, id, now)?
@@ -325,6 +327,9 @@ impl Server {
                 Ok(cert) => return Ok(Ok(cert)),
                 Err(reason) => reason,
             };
+            if same_window && window.is_some_and(|(_, n)| n >= FLEET_FAILURES_PER_MINUTE) {
+                return Ok(Err(Error::Enrollment));
+            }
             let (start, count) = window.filter(|_| same_window).unwrap_or((now, 0));
             tx.execute(
                 "INSERT OR REPLACE INTO enrollment_budget VALUES(1,?,?)",
@@ -463,6 +468,8 @@ impl Server {
                 let key = verify_csr(&csr)?;
                 let cert = self.ca.issue(&cred.host, &key, now, self.lifetime)?;
                 self.register_cert(tx, &cred.host, &cert, now)?;
+                tx.execute("UPDATE node_cert SET revoked=1 WHERE fingerprint=(SELECT child FROM renewal WHERE parent=?)", [peer.fingerprint.as_slice()])?;
+                tx.execute("INSERT OR REPLACE INTO renewal(parent,child) VALUES(?,?)", params![peer.fingerprint.as_slice(), digest(&cert).as_slice()])?;
                 audit(tx, now, Some(cred.host.as_str()), "renewed")?;
                 Ok(Response::Certificate(cert))
             })

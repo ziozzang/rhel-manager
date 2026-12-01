@@ -376,3 +376,18 @@ fn shared_dependencies_are_visited_once() -> Result<(), Box<dyn Error>> {
     assert_eq!(data.packages.len(), 3);
     Ok(())
 }
+
+#[test]
+fn rejects_newer_audit_schemas() -> Result<(), Box<dyn Error>> {
+    let mut doc: serde_json::Value = serde_json::from_slice(JSON)?;
+    doc["format"] = 1.into();
+    let elf = with_payload(&compress_to_vec_zlib(&serde_json::to_vec(&doc)?, 1))?;
+    assert!(matches!(
+        rust_metadata(Cursor::new(elf)),
+        Err(ArtifactError::Metadata {
+            reason: "unsupported audit format",
+            ..
+        })
+    ));
+    Ok(())
+}

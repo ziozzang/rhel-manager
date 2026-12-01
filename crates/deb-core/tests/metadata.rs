@@ -222,7 +222,7 @@ fn damaged_metadata_never_panics() {
 
 #[test]
 fn tracker_source_and_suite_keep_fix_evidence_distinct() {
-    use deb_core::security::{AdvisoryMapping, Tracker};
+    use deb_core::security::Tracker;
     let tracker: Tracker = serde_json::from_str(r#"{
         "glibc": {
             "CVE-1999-0199": {"releases":{"bookworm":{"status":"resolved","fixed_version":"2.2-1","repositories":{}}}},
@@ -238,17 +238,4 @@ fn tracker_source_and_suite_keep_fix_evidence_distinct() {
     assert_eq!(fixed("CVE-1999-0199"), Some("2.2-1"));
     assert_eq!(fixed("CVE-2005-0403"), Some("0"));
     assert_eq!(fixed("CVE-2010-4756"), None);
-
-    let mapping = AdvisoryMapping {
-        dsa: "DSA-example-1".into(),
-        source_package: "glibc".into(),
-        codename: "bookworm".into(),
-        cves: vec!["CVE-1999-0199".into(), "CVE-2005-0403".into()],
-        fixed_source_version: None,
-    };
-    for cve in mapping.cves {
-        assert!(tracker[&mapping.source_package][&cve]
-            .releases
-            .contains_key(&mapping.codename));
-    }
 }

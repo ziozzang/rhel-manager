@@ -308,7 +308,7 @@ fn installonly_reports_retention_even_with_old_version_required() {
 #[test]
 fn resource_limits_leave_the_next_preview_usable() {
     let mut f = Fixture::new();
-    f.primary = vec![b' '; (32 << 20) + 1];
+    f.primary = vec![b' '; (128 << 20) + 1];
     assert!(matches!(f.query(Upgrade::Security), Err(Error::Limit)));
     f = Fixture::new();
     f.installonly = (0..100_001).map(|i| i.to_string()).collect();

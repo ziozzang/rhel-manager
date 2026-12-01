@@ -23,7 +23,14 @@ impl Cri<'_> {
         let (verb, options) = args
             .split_first()
             .ok_or_else(|| invalid("missing CRI operation"))?;
-        let mut child = Command::new(self.program)
+        let program = trusted_path(self.program)?;
+        // Pin the checked inode across exec. Keep descriptor available to script interpreters.
+        use std::os::fd::AsRawFd;
+        let checked = Path::new("/proc")
+            .join(std::process::id().to_string())
+            .join("fd")
+            .join(program.as_raw_fd().to_string());
+        let mut child = Command::new(checked)
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .args([
@@ -141,14 +148,14 @@ pub fn collect_cri(out: &mut Inventory, runtime: &str, socket: &Path, crictl: &P
     let mut images = HashMap::new();
     cri.list(out, "ListImages", &["images"], "images", |o, src, v| {
         let id = required(v, "id")?;
-        let repo_digests = strings(v, "repoDigests")?;
+        let repo_digests = image_references(v, "repoDigests")?;
         images.insert(id.clone(), (repo_digests.clone(), src.clone()));
         o.add(
             src,
             Asset::Image {
                 runtime: runtime.into(),
                 id,
-                tags: strings(v, "repoTags")?,
+                tags: image_references(v, "repoTags")?,
                 repo_digests,
                 size_bytes: v
                     .get("size")
@@ -177,10 +184,10 @@ pub fn collect_cri(out: &mut Inventory, runtime: &str, socket: &Path, crictl: &P
                 pod: sandbox.map(|p| p.0.clone()),
                 namespace: sandbox.and_then(|p| p.1.clone()),
                 sandbox_id,
-                image_ref: string(&v["image"], "image"),
-                image_id: string(v, "imageId"),
-                image_digest: v["imageRef"]
-                    .as_str()
+                image_ref: kube::reference(&v["image"], "image")?,
+                image_id: kube::reference(v, "imageId")?,
+                image_digest: kube::reference(v, "imageRef")?
+                    .as_deref()
                     .and_then(|s| s.split_once('@'))
                     .map(|(_, d)| d.into()),
                 ..Default::default()
@@ -304,7 +311,8 @@ pub fn collect_containerd_tasks(out: &mut Inventory, root: &Path) {
                     row.namespace = string(a, "io.kubernetes.cri.sandbox-namespace");
                     row.sandbox_id = string(a, "io.kubernetes.cri.sandbox-id");
                     row.name = string(a, "io.kubernetes.cri.container-name");
-                    row.image_ref = string(a, "io.kubernetes.cri.image-name");
+                    row.image_ref = string(a, "io.kubernetes.cri.image-name")
+                        .filter(|s| kube::safe_reference(s));
                     out.check("oci_metadata", &src, Coverage::Full);
                     evidence.push(src);
                 }

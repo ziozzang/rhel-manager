@@ -18,6 +18,12 @@ pub(super) struct Database<'a, R> {
 }
 
 impl<'a, R: Read + Seek> Database<'a, R> {
+    pub(super) fn check_boundary(&mut self) -> Result<(), Error> {
+        if let Some(log) = &mut self.wal {
+            log.check_boundary()?;
+        }
+        Ok(())
+    }
     fn open(reader: R) -> Result<Self, Error> {
         Self::with_wal(reader, None)
     }

@@ -75,24 +75,6 @@ struct AppState {
 }
 
 impl AppState {
-    fn resolve_admin_actor(
-        &self,
-        bearer_token: &str,
-        headers: &BTreeMap<String, String>,
-    ) -> String {
-        if !bearer_token.is_empty() {
-            if let Some(adm) = self.admins.verify_api_key(bearer_token) {
-                return format!("admin:{}", adm.username);
-            }
-        }
-        if let Some(uname) = headers.get("x-admin-user").filter(|s| !s.trim().is_empty()) {
-            if let Some(adm) = self.admins.find_active_admin(uname) {
-                return format!("admin:{}", adm.username);
-            }
-        }
-        "anonymous".to_string()
-    }
-
     /// Incrementally synchronizes configured & local repository metadata directly into
     /// the normalized SQLite catalog (`repocache.sqlite`) without holding raw XML in RAM.
     fn reload_repos(
@@ -1589,7 +1571,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         send_response(&mut stream, 204, "text/plain", &[], None);
         return;
     }
-    let admin_actor = if let Some((required, action)) = maintenance::policy(method, path) {
+    let scan_upload = method == "POST" && matches!(path, "/api/v1/scans" | "/api/v1/scans/rpmdb");
+    let scan_agent = (scan_upload && !duplicate_authorization)
+        .then(|| state.auth.verify_bearer(&bearer_token))
+        .flatten();
+    let admin_actor = if let Some(agent) = scan_agent {
+        format!("agent:{}", agent.agent_id)
+    } else if let Some((required, action)) = maintenance::policy(method, path) {
         let token = if duplicate_authorization {
             ""
         } else {
@@ -1674,7 +1662,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         }
         actor
     } else {
-        state.resolve_admin_actor(&bearer_token, &req_headers)
+        "anonymous".to_owned()
     };
 
     let mut body = vec![0u8; content_len];
@@ -1684,6 +1672,15 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
     let body_str = String::from_utf8_lossy(&body);
 
     match (method, path) {
+        ("GET", "/console.js") => {
+            send_response(
+                &mut stream,
+                200,
+                "text/javascript; charset=utf-8",
+                include_bytes!("../web/console.js"),
+                None,
+            );
+        }
         ("GET", "/") | ("GET", "/index.html") => {
             send_response(
                 &mut stream,
@@ -2416,32 +2413,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             send_json(&mut stream, 200, &JsonValue::Array(list));
         }
         ("POST", "/api/v1/scans") => {
-            let actor = if !bearer_token.is_empty() {
-                if let Some(agt) = state.auth.verify_bearer(&bearer_token) {
-                    format!("agent:{}", agt.agent_id)
-                } else if let Some(adm) = state.admins.verify_api_key(&bearer_token) {
-                    format!("admin:{}", adm.username)
-                } else {
-                    state.audit.record(
-                        "anonymous",
-                        "scan.upload",
-                        "unknown",
-                        "denied",
-                        "invalid or revoked bearer token",
-                    );
-                    send_json(
-                        &mut stream,
-                        401,
-                        &obj(vec![(
-                            "error",
-                            JsonValue::String("invalid or revoked token".to_string()),
-                        )]),
-                    );
-                    return;
-                }
-            } else {
-                "ui/cli".to_string()
-            };
+            let actor = admin_actor.clone();
 
             match json::parse(&body_str).and_then(|v| HostScan::from_json(&v)) {
                 Ok(mut scan) => {
@@ -2497,31 +2469,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             }
         }
         ("POST", "/api/v1/scans/rpmdb") => {
-            let actor = if !bearer_token.is_empty() {
-                match state.auth.verify_bearer(&bearer_token) {
-                    Some(agt) => format!("agent:{}", agt.agent_id),
-                    None => {
-                        state.audit.record(
-                            "anonymous",
-                            "rpmdb.upload",
-                            "unknown",
-                            "denied",
-                            "invalid or revoked bearer token",
-                        );
-                        send_json(
-                            &mut stream,
-                            401,
-                            &obj(vec![(
-                                "error",
-                                JsonValue::String("invalid or revoked agent token".to_string()),
-                            )]),
-                        );
-                        return;
-                    }
-                }
-            } else {
-                "ui/cli".to_string()
-            };
+            let actor = admin_actor.clone();
 
             match parse_rpmdb_report(&body) {
                 Ok(report) => {
@@ -3909,6 +3857,7 @@ fn send_response(
         content_type,
         body.len()
     );
+    header.push_str("X-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n");
     if let Some(cd) = content_disposition {
         header.push_str(&format!("Content-Disposition: {}\r\n", cd));
     }

@@ -70,7 +70,7 @@ impl Snapshot {
                 .filter(|b| b.netns_inode == netns && b.destination_port == addr.port())
             {
                 if b.protocol == listener.socket.protocol
-                    && b.destination_ip.is_none_or(|ip| {
+                    && b.destination_ip.map_or(!addr.ip().is_loopback(), |ip| {
                         ip == addr.ip()
                             || (addr.ip().is_unspecified() && addr.is_ipv4() == ip.is_ipv4())
                     })

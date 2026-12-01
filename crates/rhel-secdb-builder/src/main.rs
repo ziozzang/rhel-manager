@@ -260,6 +260,11 @@ fn main() -> Result<()> {
         } => {
             let trust = rhel_trust_store::LocalPolicy::open(&trust_dir)?;
             let wire = rhel_trust_store::bounded_file(&manifest, rhel_crypto::MAX_WIRE_BYTES)?;
+            anyhow::ensure!(
+                !is_zst_path(&db),
+                "decompress .sqlite.zst before importing revisions"
+            );
+            rhel_secdb_builder::import::authenticate_manifest(&wire, &trust)?;
             let mut conn = rhel_secdb_core::db::open_connection(&db, false)?;
             rhel_secdb_core::db::init_schema(&conn)?;
             let count =

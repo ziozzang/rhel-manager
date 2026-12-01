@@ -39,10 +39,12 @@ fn digest(bytes: &[u8]) -> String {
 fn save(layers: Vec<Vec<u8>>, diff_override: Option<&str>, gz: bool) -> Vec<u8> {
     let ids: Vec<_> = layers
         .iter()
-        .map(|l| {
+        .enumerate()
+        .map(|(index, l)| {
             format!(
                 "sha256:{}",
                 diff_override
+                    .filter(|_| index == 0)
                     .map(str::to_owned)
                     .unwrap_or_else(|| digest(l))
             )
@@ -185,7 +187,11 @@ fn rejects_escape_at_both_tar_boundaries() {
 #[test]
 fn rejects_bad_diff_id_even_in_hidden_lower_layer() {
     let l = tar(&[(DB, b"data", F)]);
-    let out = save(vec![l], Some(&"f".repeat(64)), false);
+    let out = save(
+        vec![l, tar(&[(DB, b"replacement", F)])],
+        Some(&"f".repeat(64)),
+        false,
+    );
     assert!(matches!(scan(out), Err(Error::Digest)));
 }
 #[test]
@@ -238,13 +244,17 @@ fn native_user_opaque_and_same_layer_replacement() {
     write(base.path(), WAL, b"stale");
     write(top.path(), DB, b"new");
     let d = File::open(top.path().join("var/lib/rpm")).unwrap();
-    rustix::fs::fsetxattr(
+    let set = rustix::fs::fsetxattr(
         d,
         "user.overlay.opaque",
         b"y",
         rustix::fs::XattrFlags::empty(),
-    )
-    .unwrap();
+    );
+    if set == Err(rustix::io::Errno::OPNOTSUPP) {
+        eprintln!("filesystem lacks user xattrs");
+        return;
+    }
+    set.unwrap();
     let files = [
         File::open(top.path()).unwrap(),
         File::open(base.path()).unwrap(),
@@ -257,12 +267,14 @@ fn native_user_opaque_and_same_layer_replacement() {
 fn native_symlink_escape_fails_closed() {
     let t = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink("/etc", t.path().join("var")).unwrap();
-    assert!(scan_diff_dirs(
-        &[File::open(t.path()).unwrap()],
-        OverlayNamespace::User,
-        Limits::default()
-    )
-    .is_err());
+    assert!(matches!(
+        scan_diff_dirs(
+            &[File::open(t.path()).unwrap()],
+            OverlayNamespace::User,
+            Limits::default()
+        ),
+        Err(Error::Unsupported("link on an RPM lookup path"))
+    ));
 }
 #[test]
 fn containers_storage_follows_named_parents_and_rejects_cycles() {
@@ -368,20 +380,27 @@ fn native_file_whiteout_and_opaque_x_preserve_siblings() {
     write(base.path(), WAL, b"log");
     write(base.path(), DB, b"old");
     write(top.path(), DB, b"");
-    rustix::fs::fsetxattr(
+    let set = rustix::fs::fsetxattr(
         File::open(top.path().join(DB)).unwrap(),
         "user.overlay.whiteout",
         b"y",
         rustix::fs::XattrFlags::empty(),
-    )
-    .unwrap();
-    rustix::fs::fsetxattr(
+    );
+    if set == Err(rustix::io::Errno::OPNOTSUPP) {
+        return;
+    }
+    set.unwrap();
+    let set = rustix::fs::fsetxattr(
         File::open(top.path().join("var/lib/rpm")).unwrap(),
         "user.overlay.opaque",
         b"x",
         rustix::fs::XattrFlags::empty(),
-    )
-    .unwrap();
+    );
+    if set == Err(rustix::io::Errno::OPNOTSUPP) {
+        eprintln!("filesystem lacks user xattrs");
+        return;
+    }
+    set.unwrap();
     let files = [
         File::open(top.path()).unwrap(),
         File::open(base.path()).unwrap(),

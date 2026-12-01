@@ -4,11 +4,11 @@ use crate::{Error, Nevra};
 use quick_xml::{events::Event, Reader};
 use std::collections::BTreeSet;
 
-pub(crate) const XML_BYTES: usize = 32 << 20;
-const ELEMENTS: usize = 500_000;
-const PACKAGES: usize = 40_000;
+pub(crate) const XML_BYTES: usize = 128 << 20;
+const ELEMENTS: usize = 4_000_000;
+const PACKAGES: usize = 100_000;
 const DEPTH: usize = 48;
-const DEP_TOKENS: usize = 64;
+const DEP_TOKENS: usize = 256;
 
 pub(crate) fn inspect(
     bytes: &[u8],

@@ -101,7 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 inode: s.socket.inode,
                 uid: s.socket.uid,
                 owners: s.owners.iter().map(id).collect(),
-                host_published: s.host_published.into_iter().flatten().collect(),
+                host_published: s.host_published.map(|set| set.into_iter().collect()),
             })
         })
         .collect();

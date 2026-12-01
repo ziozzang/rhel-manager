@@ -61,12 +61,26 @@ pub(super) fn state(db: &Connection, c: &str) -> Result<State> {
 /// original plan ID to a separate envelope. The executor looks up the local transaction. Late results of work
 /// already in flight at a trip must also enter this queue.
 pub(super) fn request_undo(tx: &Transaction<'_>, c: &str) -> Result<()> {
-    tx.execute(
-        "UPDATE targets SET undo='requested' WHERE campaign=?
-                AND compensate=1 AND undo='none' AND json_extract(result,'$.dnf_history_id')
-                IS NOT NULL",
-        [c],
-    )?;
+    let mut candidates = tx.prepare("SELECT host,status,undo_changes FROM targets WHERE campaign=? AND compensate=1 AND undo='none' AND json_extract(result,'$.dnf_history_id') IS NOT NULL")?;
+    for row in candidates.query_map([c], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })? {
+        let (host, status, changes) = row?;
+        let changes = serde_json::from_str(&changes)?;
+        let undo = if status == "ok" && super::types::undo_allowed(&changes) {
+            "requested"
+        } else {
+            "unknown"
+        };
+        tx.execute(
+            "UPDATE targets SET undo=? WHERE campaign=? AND host=?",
+            params![undo, c, host],
+        )?;
+    }
     Ok(())
 }
 pub(super) fn transition(

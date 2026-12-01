@@ -51,14 +51,28 @@ impl Signer for Keys {
     }
 }
 impl Verifier for Keys {
-    fn authenticate(&self, wire: &[u8], now: u64) -> airgap::Result<Manifest> {
+    fn authenticate(
+        &self,
+        wire: &[u8],
+        now: u64,
+        previous: rhel_cas::Checkpoint,
+    ) -> airgap::Result<Manifest> {
         let fail = |e: crypto::Error| match e {
             crypto::Error::Expired(_) => Error::Expired,
+            crypto::Error::Sequence => Error::Store(rhel_cas::Error::Sequence),
+            crypto::Error::TimeRollback => Error::Store(rhel_cas::Error::TimeRollback),
             other => Error::Signature(other.to_string()),
         };
         let signed = crypto::decode_bundle(wire).map_err(fail)?;
         let verified = signed
-            .verify_bundle(&self.policy, now, &crypto::BundleHistory::default())
+            .verify_bundle(
+                &self.policy,
+                now,
+                &crypto::BundleHistory::from_checkpoint(
+                    previous.sequence_number,
+                    previous.created_at,
+                ),
+            )
             .map_err(fail)?;
         Ok(serde_json::from_value(serde_json::to_value(verified.manifest()).unwrap()).unwrap())
     }
@@ -105,7 +119,20 @@ impl Fixture {
         assert_eq!(rpms.len(), 2);
         let module = tmp.path().join("input.yaml");
         fs::write(&module, include_bytes!("stream.yaml")).unwrap();
-        let repo = Repository::generate(tmp.path(), &rpms, Some(&module), CREATED).unwrap();
+        let updates = tmp.path().join("updateinfo.xml");
+        fs::write(
+            &updates,
+            b"<updates><update type='security'><id>RHM-TEST-1</id></update></updates>",
+        )
+        .unwrap();
+        let repo = Repository::generate_with_updateinfo(
+            tmp.path(),
+            &rpms,
+            Some(&module),
+            Some(&updates),
+            CREATED,
+        )
+        .unwrap();
         let db = tmp.path().join("vendordb");
         fs::create_dir(&db).unwrap();
         command(

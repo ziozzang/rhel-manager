@@ -26,26 +26,11 @@ fn key(eco: &str, s: &str) -> Result<Key> {
             } else {
                 s
             };
-            let mut s = s.to_owned();
-            if eco == "Go" {
-                let toolchain = s.strip_prefix("go").unwrap_or(&s);
-                if let Some((base, tag, number)) = ["beta", "rc"].iter().find_map(|tag| {
-                    let (base, n) = toolchain.split_once(tag)?;
-                    (base.matches('.').count() == 1
-                        && base.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-                        && !n.is_empty()
-                        && n.bytes().all(|b| b.is_ascii_digit()))
-                    .then_some((base, tag, n))
-                }) {
-                    s = format!("{base}.0-{tag}.{number}");
-                } else if toolchain.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-                    s = toolchain.to_string();
-                    for _ in s.matches('.').count()..2 {
-                        s.push_str(".0");
-                    }
-                }
-            }
-            let mut parsed = semver::Version::parse(&s)?;
+            let mut parsed = if eco == "Go" {
+                rhel_secdb_core::unmanaged::go_version(s)?
+            } else {
+                semver::Version::parse(s)?
+            };
             parsed.build = semver::BuildMetadata::EMPTY;
             Key::Sem(parsed)
         }

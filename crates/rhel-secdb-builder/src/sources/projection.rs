@@ -43,6 +43,9 @@ pub(crate) fn project(
         }
         for (cve, v) in f.as_object_mut().context("missing CSAF groups")?.iter_mut() {
             let mut metrics = Vec::new();
+            if let Some(level) = v["severity"].as_str() {
+                metrics.push(json!({"kind":"severity", "value":level, "version":null, "vector":null, "issuer":"Red Hat"}));
+            }
             for s in list(v, "scores")? {
                 for k in ["cvss_v2", "cvss_v3", "cvss_v4"] {
                     if let Some(c) = s.get(k) {

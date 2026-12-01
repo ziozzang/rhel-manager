@@ -210,7 +210,9 @@ fn two_thousand_agents_trip_and_require_fresh_approval_after_compensation() {
     assert_eq!(s.campaign_status(VIEW, C).unwrap(), ("tripped".into(), 1));
     assert!(s.poll(keys[4].expose(), now).unwrap().is_none());
     assert!(s.operate(OP, C, OperatorEvent::Resume, now).is_err());
-    for (i, key) in keys.iter().enumerate().take(4) {
+    assert_eq!(s.host_state(VIEW, C, &host(3)).unwrap().undo, "unknown");
+    assert!(s.sign_undo(OP, C, &host(3), &TestSigner, now).is_err());
+    for (i, key) in keys.iter().enumerate().take(3) {
         assert_eq!(s.host_state(VIEW, C, &host(i)).unwrap().undo, "requested");
         s.sign_undo(OP, C, &host(i), &TestSigner, now).unwrap();
         let job = run(&mut s, key, true, now);
@@ -588,7 +590,8 @@ fn manual_bake_health_and_pause_preserve_failures() {
         s.replay_status(ROOT, C).unwrap(),
         s.campaign_status(ROOT, C).unwrap()
     );
-    assert_eq!(s.pending_undos(OP, C, 10).unwrap(), vec![host(0), host(1)]);
+    assert_eq!(s.pending_undos(OP, C, 10).unwrap(), vec![host(0)]);
+    assert_eq!(s.host_state(VIEW, C, &host(1)).unwrap().undo, "unknown");
 }
 
 #[test]
@@ -779,7 +782,7 @@ fn malformed_wrong_key_wrong_plan_and_modified_signature_never_publish() {
             Err(Error::Signing)
         }
     }
-    let (mut s, keys, t) = setup(Connection::open_in_memory().unwrap(), 1);
+    let (mut s, keys, t) = setup(Connection::open_in_memory().unwrap(), 2);
     s.create_plan(OP, draft(t, policy()), START).unwrap();
     s.approve(APPROVER, C, START).unwrap();
     for mode in 0..4 {
@@ -793,7 +796,7 @@ fn malformed_wrong_key_wrong_plan_and_modified_signature_never_publish() {
     ));
     s = s.with_plan_trust(Trust);
     s.sign(OP, C, &TestSigner, START).unwrap();
-    run(&mut s, &keys[0], false, START);
+    trip_after_success(&mut s, &keys, START);
     for mode in 0..4 {
         assert_bad(mode, s.sign_undo(OP, C, &host(0), &Bad(mode), EXP));
         assert!(s.poll(keys[0].expose(), EXP).unwrap().is_none());
@@ -815,8 +818,15 @@ fn every_reconciliation_path_releases_the_reservation() {
     }
 }
 
+fn trip_after_success(s: &mut SqliteStore, keys: &[Secret], now: i64) {
+    run(s, &keys[0], true, now);
+    s.tick(OP, C, now).unwrap();
+    s.tick(OP, C, now + 5).unwrap();
+    run(s, &keys[1], false, now + 5);
+}
+
 fn exercise_recovery(delay: i64, path: u8) {
-    let (mut s, keys, t) = setup(Connection::open_in_memory().unwrap(), 1);
+    let (mut s, keys, t) = setup(Connection::open_in_memory().unwrap(), 2);
     let h = host(0);
     let key = keys[0].expose();
     let fresh = Target {
@@ -825,15 +835,14 @@ fn exercise_recovery(delay: i64, path: u8) {
         undo_changes: t[0].undo_changes.clone(),
     };
     activate(&mut s, t, policy());
-    let apply = s.poll(key, EXP - 1).unwrap().unwrap();
     let mut now = EXP + delay;
     if path == 0 {
+        s.poll(key, EXP - 1).unwrap().unwrap();
         now += policy().timeout_ms;
         s.tick(OP, C, now).unwrap();
         assert_eq!(s.host_state(OP, C, &h).unwrap().status, "unknown");
     } else {
-        s.report(key, &apply.plan_id, Kind::Apply, &outcome(false), now)
-            .unwrap();
+        trip_after_success(&mut s, &keys, EXP - 10);
         assert_eq!(s.pending_undos(OP, C, 1).unwrap(), std::slice::from_ref(&h));
         if path >= 2 {
             s.sign_undo(OP, C, &h, &TestSigner, now).unwrap();
@@ -1119,13 +1128,13 @@ fn dispatch_rechecks_expired_policy_for_apply_and_undo() {
             Trust.authorize(p, k, now)
         }
     }
-    let (s, keys, t) = setup(Connection::open_in_memory().unwrap(), 1);
+    let (s, keys, t) = setup(Connection::open_in_memory().unwrap(), 2);
     let mut s = s.with_plan_trust(Deadline(2));
     let key = keys[0].expose();
     activate(&mut s, t, policy());
     assert!(matches!(s.poll(key, 2000), Err(Error::Forbidden)));
     s = s.with_plan_trust(Deadline(4));
-    run(&mut s, &keys[0], false, 2001);
+    trip_after_success(&mut s, &keys, 2001);
     s.sign_undo(OP, C, &host(0), &TestSigner, 3000).unwrap();
     assert!(matches!(s.poll(key, 4000), Err(Error::Forbidden)));
     assert_eq!(s.host_state(ROOT, C, &host(0)).unwrap().undo, "ready");

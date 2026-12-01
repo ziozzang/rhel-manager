@@ -3,9 +3,15 @@ use std::{env, path::PathBuf};
 fn main() {
     println!("cargo:rerun-if-changed=native/preview.c");
     println!("cargo:rerun-if-env-changed=LIBSOLV_PREFIX");
-    let prefix = PathBuf::from(env::var_os("LIBSOLV_PREFIX").expect(
-        "set LIBSOLV_PREFIX to the server's static RPM-MD libsolv installation (see README)",
-    ));
+    let Some(prefix) = env::var_os("LIBSOLV_PREFIX").map(PathBuf::from) else {
+        cc::Build::new()
+            .file("native/preview.c")
+            .flag_if_supported("-std=c11")
+            .compile("rhel_solv_preview");
+        println!("cargo:rustc-link-lib=solvext");
+        println!("cargo:rustc-link-lib=solv");
+        return;
+    };
     let lib = prefix.join("lib");
     let include = prefix.join("include");
     for input in [

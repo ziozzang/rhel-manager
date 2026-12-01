@@ -85,19 +85,42 @@ impl Ecosystem {
         } else {
             raw
         };
-        // golang.org/x/mod/semver allows v1 and v1.2 as shorthand release tags.
-        let (core, suffix) = v
-            .strip_suffix("+incompatible")
-            .map_or((v, ""), |core| (core, "+incompatible"));
-        if self == Self::Go && core.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-            match core.bytes().filter(|b| *b == b'.').count() {
-                0 => return Ok(semver::Version::parse(&format!("{core}.0.0{suffix}"))?),
-                1 => return Ok(semver::Version::parse(&format!("{core}.0{suffix}"))?),
-                _ => (),
-            }
+        if self == Self::Go {
+            return go_version(v);
         }
         Ok(semver::Version::parse(v)?)
     }
+}
+
+/// Go module shorthand and the Go toolchain's beta/rc version spellings.
+pub fn go_version(raw: &str) -> Result<semver::Version> {
+    validate_version(raw)?;
+    let v = raw
+        .strip_prefix('v')
+        .or_else(|| raw.strip_prefix("go"))
+        .unwrap_or(raw);
+    let (core, suffix) = v
+        .strip_suffix("+incompatible")
+        .map_or((v, ""), |s| (s, "+incompatible"));
+    for tag in ["beta", "rc"] {
+        if let Some((base, n)) = core.split_once(tag) {
+            if base.matches('.').count() == 1
+                && !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Ok(semver::Version::parse(&format!(
+                    "{base}.0-{tag}.{n}{suffix}"
+                ))?);
+            }
+        }
+    }
+    let mut full = core.to_owned();
+    if core.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        for _ in core.matches('.').count()..2 {
+            full.push_str(".0");
+        }
+    }
+    Ok(semver::Version::parse(&format!("{full}{suffix}"))?)
 }
 
 fn validate_version(v: &str) -> Result<()> {

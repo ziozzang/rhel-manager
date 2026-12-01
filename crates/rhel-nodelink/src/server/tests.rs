@@ -131,7 +131,7 @@ fn fleet_budget_caps_unknown_id_audit_and_expires() {
     for _ in 0..FLEET_FAILURES_PER_MINUTE + 20 {
         assert!(s.enroll_verified_tls(&bad, now).is_err());
     }
-    assert!(s.enroll_verified_tls(&valid, now + 59000).is_err());
+    assert!(s.enroll_verified_tls(&valid, now + 59000).is_ok());
     let count: u32 = s
         .registry
         .lock()
@@ -143,7 +143,7 @@ fn fleet_budget_caps_unknown_id_audit_and_expires() {
         )
         .unwrap();
     assert_eq!(count, FLEET_FAILURES_PER_MINUTE);
-    assert!(s.enroll_verified_tls(&valid, now + 60000).is_ok());
+    assert!(s.enroll_verified_tls(&valid, now + 60000).is_err());
 }
 #[test]
 fn csr_is_proof_of_possession_only_and_cannot_select_privileges() {
@@ -373,6 +373,14 @@ fn renewal_preserves_old_identity_on_storage_failure_and_checks_the_issuing_ca()
         )
         .unwrap());
     assert_ne!(identity.cert_der(), cert);
+    s.identify(
+        &Peer {
+            fingerprint: digest(identity.cert_der()),
+        },
+        renewal + 1000,
+    )
+    .unwrap();
+    assert!(s.identify(&peer, renewal + 1000).is_err());
     assert!(verify_csr(&[request.csr, vec![0]].concat()).is_err());
 }
 

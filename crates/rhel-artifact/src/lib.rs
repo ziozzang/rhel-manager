@@ -194,6 +194,9 @@ fn decode(bytes: &[u8], offset: u64) -> Result<RustMetadata, ArtifactError> {
 // edges takes linear time and stack space independent of dependency depth.
 fn validate(metadata: &RustMetadata, offset: u64) -> Result<(), ArtifactError> {
     let invalid = |reason| ArtifactError::Metadata { offset, reason };
+    if metadata.format != 0 {
+        return Err(invalid("unsupported audit format"));
+    }
     let packages = &metadata.packages;
     if packages.is_empty() || packages.iter().filter(|p| p.root).count() > 1 {
         return Err(invalid("empty inventory or multiple roots"));

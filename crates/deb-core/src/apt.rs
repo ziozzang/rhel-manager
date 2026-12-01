@@ -142,3 +142,23 @@ pub trait InReleaseVerifier {
     type Error;
     fn verify(&self, signed_inrelease: &[u8]) -> Result<Vec<u8>, Self::Error>;
 }
+
+impl Release {
+    /// Verify the exact compressed or plain index named by authenticated Release metadata.
+    pub fn verify_index(&self, path: &str, bytes: &[u8]) -> Result<(), Error> {
+        use sha2::{Digest, Sha256};
+        let expected = self.indexes.get(path).ok_or(Error {
+            offset: 0,
+            reason: "index absent from Release",
+        })?;
+        if bytes.len() as u64 != expected.size
+            || format!("{:x}", Sha256::digest(bytes)) != expected.sha256
+        {
+            return Err(Error {
+                offset: 0,
+                reason: "Release index digest or size mismatch",
+            });
+        }
+        Ok(())
+    }
+}

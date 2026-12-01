@@ -50,7 +50,9 @@ impl Authority {
         &self.pin
     }
     pub fn server_identity(&self, dns: &str, now: i64, lifetime: u32) -> Result<ServerIdentity> {
-        let p = self.leaf(dns, ExtendedKeyUsagePurpose::ServerAuth, now, lifetime)?;
+        let mut p = self.leaf(dns, ExtendedKeyUsagePurpose::ServerAuth, now, lifetime)?;
+        let issuer_start = x509(&self.der)?.validity().not_before.to_datetime();
+        p.not_before = (p.not_before - time::Duration::seconds(60)).max(issuer_start);
         let key = KeyPair::generate()?;
         Ok(ServerIdentity {
             cert: p.signed_by(&key, &self.issuer)?.der().clone(),

@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const REQUEST_BYTES: u64 = 64 << 20;
+const REQUEST_BYTES: u64 = 272 << 20;
 const RESPONSE_BYTES: u64 = 16 << 20;
 const ITEMS: usize = 100_000;
 const WALL_TIME: Duration = Duration::from_secs(15);
@@ -221,7 +221,9 @@ pub(super) fn run(
             Ok(())
         });
     }
-    let mut child = cmd.spawn().map_err(|_| Error::Worker)?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Error::WorkerStart(e.raw_os_error().unwrap_or(0)))?;
     drop(cmd); // Close the parent's copies of the worker socket.
     let result = exchange(&mut channel, &input, deadline);
     if result.is_err() {

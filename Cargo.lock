@@ -552,6 +552,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -2086,7 +2087,9 @@ dependencies = [
  "quick-xml",
  "rhel-cas",
  "rhel-core",
+ "rhel-crypto",
  "rhel-repodata",
+ "rhel-trust-store",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2440,6 +2443,8 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "rhel-crypto",
+ "rustix",
+ "tempfile",
 ]
 
 [[package]]

@@ -94,6 +94,26 @@ fn rpm(purl: &str, component: &str) -> Result<Option<Rpm>> {
     }))
 }
 
+fn relationship_leaf<'a>(
+    mut id: &'a str,
+    field_name: &str,
+    relationships: &Nodes<'a>,
+) -> Result<Option<&'a str>> {
+    for _ in 0..64 {
+        let Some(rel) = relationships.get(id) else {
+            return Ok(Some(id));
+        };
+        if !matches!(
+            field(rel, "category")?,
+            "default_component_of" | "optional_component_of"
+        ) {
+            return Ok(None);
+        }
+        id = field(rel, field_name)?;
+    }
+    anyhow::bail!("cyclic or overly deep CSAF relationship")
+}
+
 pub fn parse_csaf(bytes: &[u8]) -> Result<Document> {
     let d = decode(bytes)?;
     let tracking = d
@@ -153,19 +173,15 @@ pub fn parse_csaf(bytes: &[u8]) -> Result<Document> {
             ] {
                 for pid in list(statuses, status)? {
                     let pid = pid.as_str().context("invalid status product")?;
-                    let (component, parent) = if let Some(rel) = relationships.get(pid) {
-                        if !matches!(
-                            field(rel, "category")?,
-                            "default_component_of" | "optional_component_of"
-                        ) {
-                            continue;
-                        }
-                        (
-                            field(rel, "product_reference")?,
-                            field(rel, "relates_to_product_reference")?,
-                        )
-                    } else {
-                        (pid, pid)
+                    let Some(component) =
+                        relationship_leaf(pid, "product_reference", &relationships)?
+                    else {
+                        continue;
+                    };
+                    let Some(parent) =
+                        relationship_leaf(pid, "relates_to_product_reference", &relationships)?
+                    else {
+                        continue;
                     };
                     let prod = products.get(component).context("missing CSAF component")?;
                     ensure!(products.contains_key(parent), "missing CSAF parent");
@@ -209,9 +225,20 @@ pub fn parse_csaf(bytes: &[u8]) -> Result<Document> {
                 }
             }
         }
+        let severity = list(vuln, "threats")?
+            .iter()
+            .find(|t| t["category"] == "impact" && t.get("product_ids").is_none())
+            .and_then(|t| t["details"].as_str())
+            .or_else(|| {
+                d.pointer("/document/aggregate_severity/text")
+                    .and_then(Value::as_str)
+            });
         ensure!(
             facts
-                .insert(cve, json!({"products":rows,"scores":list(vuln,"scores")?}))
+                .insert(
+                    cve,
+                    json!({"severity":severity,"products":rows,"scores":list(vuln,"scores")?})
+                )
                 .is_none(),
             "duplicate vulnerability"
         );

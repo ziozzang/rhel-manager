@@ -29,6 +29,8 @@ struct Config {
     ca_key: PathBuf,
     pepper: PathBuf,
     certificate_seconds: u32,
+    #[serde(default)]
+    server_certificate_seconds: Option<u32>,
 }
 fn now() -> Result<i64> {
     Ok(i64::try_from(
@@ -188,15 +190,54 @@ impl Service {
     }
 }
 
+// A read timeout alone resets on every byte. Recompute the remaining time for
+// every transport operation, including the unauthenticated TLS handshake.
+struct TimedSocket(TcpStream, std::time::Instant);
+impl TimedSocket {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        self.1
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "session deadline"))
+    }
+}
+impl std::io::Read for TimedSocket {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.set_read_timeout(Some(self.remaining()?))?;
+        self.0.read(buf)
+    }
+}
+impl std::io::Write for TimedSocket {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.set_write_timeout(Some(self.remaining()?))?;
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+struct Listeners {
+    refresh_at: i64,
+    bootstrap: Arc<ServerConfig>,
+    mutual: Arc<ServerConfig>,
+}
+impl Listeners {
+    fn issue(nodes: &Server, dns: &str, at: i64, lifetime: u32) -> Result<Self> {
+        let leaf = nodes.listener_identity(dns, at, lifetime)?;
+        Ok(Self {
+            refresh_at: at + i64::from(lifetime) * 1000 / 2,
+            bootstrap: Arc::new(nodes.bootstrap_listener(&leaf)?),
+            mutual: Arc::new(nodes.node_listener(&leaf)?),
+        })
+    }
+}
 fn session(
     sock: TcpStream,
     tls: Arc<ServerConfig>,
     service: &Service,
     bootstrap: bool,
 ) -> Result<()> {
-    let timeout = Some(Duration::from_secs(15));
-    sock.set_read_timeout(timeout)?;
-    sock.set_write_timeout(timeout)?;
+    let sock = TimedSocket(sock, std::time::Instant::now() + Duration::from_secs(15));
     let mut wire = StreamOwned::new(ServerConnection::new(tls)?, sock);
     while wire.conn.is_handshaking() {
         wire.conn.complete_io(&mut wire.sock)?;
@@ -209,7 +250,10 @@ fn session(
         let peer = Peer::from_tls(&wire.conn)?;
         let request = read_frame(&mut wire)?;
         write_frame(
-            &service.call(&peer, request).unwrap_or(NodeReply::Denied),
+            &service.call(&peer, request).unwrap_or_else(|_| {
+                eprintln!("authenticated node request denied");
+                NodeReply::Denied
+            }),
             &mut wire,
         )?;
     }
@@ -279,16 +323,16 @@ fn main() -> Result<()> {
         ensure!(args.next().is_none(), "unexpected arguments");
         return sign_approved(&cfg, &campaign, Path::new(&key), now()?);
     }
-    let pepper: [u8; 32] = bounded_file(&cfg.pepper, 32)?
+    let pepper: [u8; 32] = rhel_trust_store::protected_file(&cfg.pepper, 32, true)?
         .try_into()
         .map_err(|_| anyhow!("expected 32-byte pepper"))?;
     let registry = Registry::new(rusqlite::Connection::open(cfg.registry)?, &pepper)?;
     let ca = Authority::restore(
         bounded_file(&cfg.ca_der, 8192)?,
-        &bounded_file(&cfg.ca_key, 8192)?,
+        &rhel_trust_store::protected_file(&cfg.ca_key, 8192, true)?,
     )?;
     let at = now()?;
-    let identity = ca.server_identity(&cfg.dns, at, cfg.certificate_seconds)?;
+
     // CA activation/rotation is an explicit provisioning step. Restart never restores a retired signer.
     if let Some(cmd) = command {
         if cmd == "activate-ca" && args.next().is_none() {
@@ -314,8 +358,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let nodes = Server::new(registry.clone(), ca, cfg.certificate_seconds)?;
-    let boot = Arc::new(nodes.bootstrap_listener(&identity)?);
-    let mutual = Arc::new(nodes.node_listener(&identity)?);
+    let lifetime = cfg
+        .server_certificate_seconds
+        .unwrap_or(cfg.certificate_seconds);
+    let listeners = Mutex::new(Listeners::issue(&nodes, &cfg.dns, at, lifetime)?);
     let control = SqliteStore::open(cfg.control_db, &cfg.administrator, at)?
         .with_plan_trust(LocalPolicy::open(&cfg.trust_dir)?);
     let service = Arc::new(Service {
@@ -324,17 +370,57 @@ fn main() -> Result<()> {
         control: Mutex::new(control),
     });
     let sockets = [
-        (TcpListener::bind(cfg.bootstrap_address)?, boot, true),
-        (TcpListener::bind(cfg.node_address)?, mutual, false),
+        (TcpListener::bind(cfg.bootstrap_address)?, true),
+        (TcpListener::bind(cfg.node_address)?, false),
     ];
     // Fixed independent pools bound open connections and isolate registration from the work endpoint.
     thread::scope(|scope| {
-        for (listener, tls, bootstrap) in &sockets {
+        for (listener, bootstrap) in &sockets {
+            let active = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
             for _ in 0..8 {
                 let service = service.clone();
+                let listeners = &listeners;
+                let dns = &cfg.dns;
+                let active = active.clone();
                 scope.spawn(move || {
                     for sock in listener.incoming().flatten() {
-                        let _ = session(sock, tls.clone(), &service, *bootstrap);
+                        let Ok(peer) = sock.peer_addr() else { continue };
+                        let ip = peer.ip();
+                        {
+                            let mut peers = active.lock().unwrap();
+                            let count = peers.entry(ip).or_insert(0usize);
+                            if *count >= 3 {
+                                continue;
+                            }
+                            *count += 1;
+                        }
+                        let result = (|| -> Result<()> {
+                            let tls = {
+                                let at = now()?;
+                                let mut configs = listeners
+                                    .lock()
+                                    .map_err(|_| anyhow!("TLS configuration unavailable"))?;
+                                if at >= configs.refresh_at {
+                                    *configs = Listeners::issue(&service.nodes, dns, at, lifetime)?;
+                                }
+                                if *bootstrap {
+                                    configs.bootstrap.clone()
+                                } else {
+                                    configs.mutual.clone()
+                                }
+                            };
+                            session(sock, tls, &service, *bootstrap)
+                        })();
+                        if result.is_err() {
+                            eprintln!("node TLS session from {ip} failed");
+                        }
+                        let mut peers = active.lock().unwrap();
+                        if let Some(count) = peers.get_mut(&ip) {
+                            *count -= 1;
+                            if *count == 0 {
+                                peers.remove(&ip);
+                            }
+                        }
                     }
                 });
             }

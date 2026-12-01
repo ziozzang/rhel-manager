@@ -24,7 +24,7 @@ pub struct InternetListener {
     pub inode: u64,
     pub uid: Option<u32>,
     pub owners: Vec<ProcessId>,
-    pub host_published: Vec<SocketAddr>,
+    pub host_published: Option<Vec<SocketAddr>>,
 }
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -77,17 +77,18 @@ pub fn attach(report: &mut Inventory, input: ProcObservation) {
             if process.is_none() {
                 unknown += 1;
             }
-            let published = socket
-                .host_published
+            let endpoints = socket.host_published.as_deref().unwrap_or_default();
+            let published = endpoints
                 .first()
                 .map(|a| a.port())
-                .filter(|port| socket.host_published.iter().all(|a| a.port() == *port));
+                .filter(|port| endpoints.iter().all(|a| a.port() == *port));
             let value = json!({
                 "proto":socket.proto, "local_addr":addr, "local_port":socket.local.port(),
                 "is_wildcard":wildcard, "netns_inode":socket.netns_inode, "inode":socket.inode, "uid":socket.uid,
                 "pid":id.map(|i|i.pid), "start_time_ticks":id.map(|i|i.start_time_ticks),
                 "comm":process.map(|p|&p.comm), "systemd_unit":process.and_then(|p|p.systemd_unit.as_ref()),
                 "container_id":process.and_then(|p|p.container_id.as_ref()),
+                "publication_gap":socket.host_published.is_none().then_some("port bindings unavailable"),
                 "host_published":published, "published_endpoints":socket.host_published
             });
             section.record_at(source, value, stamp);

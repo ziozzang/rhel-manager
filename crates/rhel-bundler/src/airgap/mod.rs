@@ -105,7 +105,23 @@ pub trait Signer {
 /// Decode the canonical envelope, verify current root delegation, key role,
 /// revocation, and signature. Return only the successfully authenticated payload.
 pub trait Verifier {
-    fn authenticate(&self, envelope: &[u8], now: u64) -> Result<Manifest>;
+    fn authenticate(&self, envelope: &[u8], now: u64, previous: Checkpoint) -> Result<Manifest>;
+}
+
+impl Verifier for rhel_trust_store::LocalPolicy {
+    fn authenticate(&self, envelope: &[u8], now: u64, previous: Checkpoint) -> Result<Manifest> {
+        let trust = self.current(now)?;
+        let history = rhel_crypto::BundleHistory::from_checkpoint(
+            previous.sequence_number,
+            previous.created_at,
+        );
+        let fail = |e: rhel_crypto::Error| Error::Signature(e.to_string());
+        let signed = rhel_crypto::decode_bundle(envelope).map_err(fail)?;
+        let verified = signed.verify_bundle(&trust, now, &history).map_err(fail)?;
+        serde_json::to_value(verified.manifest())
+            .and_then(serde_json::from_value)
+            .map_err(|e| Error::Signature(e.to_string()))
+    }
 }
 
 pub trait Clock {
@@ -269,8 +285,9 @@ pub fn import(
     let mut envelope = Vec::new();
     first.read_to_end(&mut envelope)?;
     let now = clock.now()?;
-    let manifest = trust.authenticate(&envelope, now)?;
-    manifest.check(store.checkpoint()?, now)?;
+    let previous = store.checkpoint()?;
+    let manifest = trust.authenticate(&envelope, now, previous)?;
+    manifest.check(previous, now)?;
     let mut repo = Repository::empty(&store.staging())?;
     let signed_sizes: BTreeSet<_> = manifest.blobs.values().copied().collect();
     let mut total = 0u64;
@@ -329,7 +346,7 @@ pub fn import(
     let snapshot_id = store.publish(&repo, manifest.cursor(), Channel::Stage, |history| {
         let recheck = || -> Result<()> {
             let now = clock.now()?;
-            if trust.authenticate(&envelope, now)? != manifest {
+            if trust.authenticate(&envelope, now, history)? != manifest {
                 return Err(Error::Signature("verified payload changed".to_string()));
             }
             manifest.check(history, now)

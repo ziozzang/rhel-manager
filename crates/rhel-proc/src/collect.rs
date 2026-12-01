@@ -303,7 +303,12 @@ fn executable(dir: &Path) -> io::Result<Executable> {
         true
     } else if raw.ends_with(b" (deleted)") {
         // The kernel suffix can also be part of a live file name.
-        match fs::metadata(&path) {
+        match fs::metadata(
+            dir.join("root").join(
+                path.strip_prefix("/")
+                    .map_err(|_| invalid("expected absolute executable"))?,
+            ),
+        ) {
             Ok(live) => (live.dev(), live.ino()) != (pinned.dev(), pinned.ino()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => true,
             Err(e) => return Err(e),

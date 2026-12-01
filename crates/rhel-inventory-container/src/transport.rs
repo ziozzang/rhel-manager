@@ -22,8 +22,16 @@ pub(crate) fn connect(path: &Path) -> Result<UnixStream> {
     fcntl_setfl(&fd, fcntl_getfl(&fd)? - OFlags::NONBLOCK)?;
     Ok(UnixStream::from(fd))
 }
-pub(crate) fn get(socket: &Path, path: &str) -> Result<Value> {
+pub(crate) fn get(socket: &Path, path: &str, expected_uid: Option<u32>) -> Result<Value> {
     let mut stream = connect(socket)?;
+    if let Some(uid) = expected_uid {
+        if rustix::net::sockopt::socket_peercred(&stream)?.uid.as_raw() != uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Podman socket peer UID mismatch",
+            ));
+        }
+    }
     let deadline = Instant::now() + Duration::from_secs(5);
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     write!(stream,"GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n\r\n")?;

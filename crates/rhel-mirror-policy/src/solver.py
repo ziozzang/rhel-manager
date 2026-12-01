@@ -1,4 +1,7 @@
 """Private line-oriented adapter to the distribution's libsolv RPM backend."""
+import signal
+import tempfile
+import resource
 import gzip
 import json
 import xml.etree.ElementTree as ET
@@ -48,6 +51,9 @@ def solve_root(pool, solv, root, weak):
 
 
 def main():
+    signal.alarm(120)
+    resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
+    resource.setrlimit(resource.RLIMIT_CPU, (90, 100))
     import solv
 
     sources = json.loads(sys.stdin.readline())
@@ -57,16 +63,30 @@ def main():
     catalog = {}
     for src in sorted(sources["repositories"], key=lambda r: r["id"]):
         repo = pool.add_repo(src["id"])
-        count = primary_count(src["primary"])
-        fp = solv.xfopen(src["primary"])
-        if not fp or not repo.add_rpmmd(fp, None):
-            raise ValueError(f"cannot load {repo.name}: {pool.errstr}")
+        # Parse exactly the bytes counted here; the native reader never opens
+        # the compressed input or a path that might be replaced after checking.
+        opener = gzip.open if src["primary"].endswith(".gz") else open
+        with opener(src["primary"], "rb") as source, tempfile.NamedTemporaryFile() as decoded:
+            total = 0
+            while True:
+                chunk = source.read(1 << 20)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 256 << 20:
+                    raise ValueError("primary XML exceeds decompression limit")
+                decoded.write(chunk)
+            decoded.flush()
+            count = primary_count(decoded.name)
+            fp = solv.xfopen(decoded.name)
+            if not fp or not repo.add_rpmmd(fp, None):
+                raise ValueError(f"cannot load {repo.name}: {pool.errstr}")
         if repo.nsolvables != count:
             raise ValueError(f"incomplete primary metadata for {repo.name}")
         for pkg in repo.solvables_iter():
             location = pkg.lookup_location()
             checksum = pkg.lookup_checksum(solv.SOLVABLE_CHECKSUM)
-            if not all((pkg.name, pkg.evr, pkg.arch, location, checksum)):
+            if not all((pkg.name, pkg.evr, pkg.arch, location and location[0], checksum)):
                 raise ValueError(f"incomplete package identity in {repo.name}: {pkg}")
             catalog[pkg.id] = dict(repository=repo.name, name=pkg.name, arch=pkg.arch,
                                    evr=pkg.evr, location=location[0], checksum=str(checksum))

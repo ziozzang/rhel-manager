@@ -43,6 +43,45 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
     }
     bounded(f, LIMIT)
 }
+/// Accept only paths controlled by the collector or root. A sticky directory
+/// such as /tmp cannot be used to replace another owner's existing child.
+fn trusted_path(path: &Path) -> Result<fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    let path = std::path::absolute(path)?;
+    if path
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+    {
+        return Err(invalid("parent traversal in protected path"));
+    }
+    let trusted_owner =
+        |m: &fs::Metadata| m.uid() == 0 || m.uid() == rustix::process::geteuid().as_raw();
+    for parent in path.ancestors().skip(1) {
+        let m = fs::symlink_metadata(parent)?;
+        if !m.is_dir() || !trusted_owner(&m) || (m.mode() & 0o022 != 0 && m.mode() & 0o1000 == 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "untrusted credential directory",
+            ));
+        }
+    }
+    let f = fs::File::from(rustix::fs::open(
+        &path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?);
+    let m = f.metadata()?;
+    if !m.is_file() || !trusted_owner(&m) || m.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "untrusted credential file",
+        ));
+    }
+    Ok(f)
+}
 fn json(bytes: &[u8]) -> Result<Value> {
     serde_json::from_slice(bytes).map_err(|_| invalid("invalid JSON"))
 }
@@ -75,6 +114,13 @@ fn strings(v: &Value, k: &str) -> Result<Vec<String>> {
             })
             .collect(),
     }
+}
+fn image_references(v: &Value, key: &str) -> Result<Vec<String>> {
+    let refs = strings(v, key)?;
+    if !refs.iter().all(|s| kube::safe_reference(s)) {
+        return Err(invalid("invalid image reference"));
+    }
+    Ok(refs)
 }
 fn array(v: &Value) -> Result<&Vec<Value>> {
     v.as_array().ok_or_else(|| invalid("expected list"))
@@ -120,26 +166,8 @@ pub fn collect() -> Inventory {
             &files.iter().map(|p| p.as_path()).collect::<Vec<_>>(),
         );
     } else {
-        let mut files = Vec::new();
-        if let Some(home) = std::env::var_os("HOME") {
-            files.push(std::path::PathBuf::from(home).join(".kube/config"));
-        }
-        files.extend(
-            [
-                "/etc/kubernetes/kubelet.conf",
-                "/etc/rancher/k3s/k3s.yaml",
-                "/etc/kubernetes/admin.conf",
-            ]
-            .map(Into::into),
-        );
-        for file in files {
-            let missing =
-                matches!(fs::metadata(&file), Err(e) if e.kind()==io::ErrorKind::NotFound);
-            collect_kube_api(&mut out, &file);
-            if !missing {
-                break;
-            }
-        }
+        // A deployment may provision a dedicated read-only kubeconfig here.
+        collect_kube_api(&mut out, Path::new("/etc/rhel-manager/kube-reader.conf"));
     }
     out
 }

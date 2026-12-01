@@ -1,4 +1,4 @@
-//! Opt-in bridge for oracle.sh. Output names are restricted to fixed RPM filenames.
+//! Opt-in bridge for compare-rpm.sh. Output names are restricted to fixed RPM filenames.
 use rhel_container::{
     scan_archive, scan_containers_storage, scan_overlay2, ArchiveFormat, Limits, OverlayNamespace,
 };

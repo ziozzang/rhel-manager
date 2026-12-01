@@ -620,6 +620,7 @@ fn collect_current_host_scan(
 }
 
 fn print_usage() {
+    println!("rhel-sec-scanner node --help  (enrollment, inventory and signed plan delivery)");
     println!("rhel-sec-scanner inventory --help  (host, running container and image package inventories)");
     println!(
         "rhel-sec-scanner {}\nUsage:\n  \

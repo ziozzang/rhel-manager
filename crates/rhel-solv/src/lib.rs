@@ -119,6 +119,8 @@ pub struct Rule {
 pub enum Error {
     #[error("isolated solver unavailable or terminated")]
     Worker,
+    #[error("could not start isolated solver (OS error {0})")]
+    WorkerStart(i32),
     #[error("preview resource limit exceeded")]
     Limit,
     #[error("invalid or incomplete snapshot: {0}")]

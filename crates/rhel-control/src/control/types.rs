@@ -185,6 +185,9 @@ impl PatchPlan {
         };
         self.plan_id.push_str("-undo");
         self.action.changes = serde_json::from_str(changes)?;
+        if !undo_allowed(&self.action.changes) {
+            return Err(Error::Invalid("protected rollback"));
+        }
         self.action.dnf_preflight_hash = preflight_hash(&self.action.changes);
         self.validity = validity;
         Ok(self)
@@ -225,6 +228,25 @@ pub(super) fn valid_changes(changes: &BTreeSet<PkgTransition>) -> bool {
                 && token(&p.arch, b"_")
         })
 }
+fn allowed_transition(c: &PkgTransition, undo: bool) -> bool {
+    let n = c.package.name.as_str();
+    if n == "kernel" || n.starts_with("kernel-") {
+        return !undo && c.kind.present();
+    }
+    if matches!(n, "rpm" | "dnf" | "libdnf" | "systemd" | "glibc")
+        || n.starts_with("rhel-agent")
+        || n.starts_with("rhel-manager")
+    {
+        return matches!(
+            c.kind,
+            ChangeKind::Install | ChangeKind::Upgrade | ChangeKind::Upgraded
+        );
+    }
+    true
+}
+pub(super) fn undo_allowed(changes: &BTreeSet<PkgTransition>) -> bool {
+    changes.iter().all(|c| allowed_transition(c, true))
+}
 impl HostPatchAction {
     pub(super) fn valid(&self) -> bool {
         let targets = match &self.operation {
@@ -232,6 +254,7 @@ impl HostPatchAction {
             RpmOperation::Undo { .. } => return false,
         };
         id(&self.host_id)
+            && self.changes.iter().all(|c| allowed_transition(c, false))
             && valid_changes(&self.changes)
             && preflight_hash(&self.changes) == self.dnf_preflight_hash
             && (1..=2048).contains(&targets.len())

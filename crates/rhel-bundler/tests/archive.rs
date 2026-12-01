@@ -10,7 +10,7 @@ impl Clock for Fixed {
     }
 }
 impl Verifier for Fixed {
-    fn authenticate(&self, buf: &[u8], _: u64) -> Result<Manifest, Error> {
+    fn authenticate(&self, buf: &[u8], _: u64, _: rhel_cas::Checkpoint) -> Result<Manifest, Error> {
         if buf != b"fixture" {
             return Err(Error::Signature("test envelope".into()));
         }

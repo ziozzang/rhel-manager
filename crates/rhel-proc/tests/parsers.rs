@@ -133,26 +133,11 @@ fn endpoints_retain_address_family_and_udp_peers_are_filtered(
 #[test] // PROC-12, PROC-T17
 fn sensitive_values_are_removed_before_storage() -> io::Result<()> {
     let argv=Redactor::with_keys(["private-key"]).argv(b"mysql\0--password=one\0-pTwo\0mysql://u:three@host/\0TOKEN=four\0--secret\0five\0--private-key=six\0--debug\0")?;
-    assert_eq!(
-        argv,
-        [
-            "mysql",
-            "[REDACTED]",
-            "-p[REDACTED]",
-            "mysql://[REDACTED]@host/",
-            "[REDACTED]",
-            "[REDACTED]",
-            "[REDACTED]",
-            "[REDACTED]",
-            "--debug"
-        ]
-    );
-    let nested =
-        Redactor::default().argv(b"--query=https://db/?a=1&token=unsafe\0-pSecret\0benign\0")?;
-    assert_eq!(nested, ["[REDACTED]", "-p[REDACTED]", "benign"]);
-    let shell = Redactor::with_keys(["api-key"])
-        .argv(b"sh\0-c\0mysql -pHiddenValue\0url?x=1&api-key=hidden\0")?;
-    assert_eq!(shell, ["sh", "-c", "[REDACTED]", "[REDACTED]"]);
+    assert_eq!(argv, ["--debug"]);
+    assert!(Redactor::default()
+        .argv(b"redis-cli\0-a\0opaque\0--cookie\0opaque")?
+        .is_empty());
+    assert!(Redactor::default().argv(b"opaque-argv-zero")?.is_empty());
     assert!(Redactor::default().argv(&vec![0; 9000]).is_err());
     Ok(())
 }

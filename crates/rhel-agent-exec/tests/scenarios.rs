@@ -337,7 +337,10 @@ fn interrupted_transaction() {
         "{r:#?}"
     );
     assert_eq!(r.status, Status::NeedsReview, "{r:#?}");
-    assert!(r.commands.iter().any(|c| c.phase == "apply" && c.timed_out));
+    assert!(r
+        .commands
+        .iter()
+        .any(|c| c.phase == "apply" && !c.timed_out && c.exit_code == Some(0)));
     assert!(r.transaction_id.is_none());
     assert_eq!(
         e.status("down").unwrap().unwrap().status,

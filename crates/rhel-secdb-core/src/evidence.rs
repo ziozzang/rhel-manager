@@ -270,9 +270,7 @@ pub fn record_in(
     if inserted != 0 {
         for m in facts.metrics {
             if let Err(error) = m.validate() {
-                if r.source != Source::Csaf {
-                    return Err(error);
-                }
+                // Preserve the raw evidence and isolate the invalid publisher metric.
                 tx.execute(
                     "INSERT INTO rejected_metric(revision,kind,reason) VALUES (?1,?2,?3)",
                     params![id, m.kind, error.to_string()],

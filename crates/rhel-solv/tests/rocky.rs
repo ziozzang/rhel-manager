@@ -24,6 +24,7 @@ fn nevra(s: &str) -> Nevra {
 }
 
 #[test]
+#[ignore = "requires the Rocky DNF oracle fixture or Docker"]
 fn differential() {
     let scratch = tempfile::tempdir().unwrap();
     let root = std::env::var_os("RHM_DNF_ORACLE")

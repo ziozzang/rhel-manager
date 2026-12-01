@@ -105,7 +105,11 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
         )
         | ("POST", "/api/v1/repos/resolve-deps" | "/api/v1/repocache/plan") => return None,
         ("GET", "/api/v1/repocache/config") => "repocache.config.read",
+        ("POST", "/api/v1/agents/enroll") => return None, // one-time enrollment credential in body
         (_, p) => match p.strip_prefix("/api/v1/")?.split('/').next()? {
+            "scans" | "audit" | "hosts" | "tokens" | "agents" | "jobs" | "campaigns" => {
+                return Some((Role::SuperAdmin, "host.manage"))
+            }
             "admins" | "system" => return Some((Role::SuperAdmin, "system.manage")),
             "secdb" | "repos" | "repocache" => "repository.manage",
             _ => return None,
@@ -127,7 +131,6 @@ pub(super) trait SecDbVerifier: Send + Sync {
 
 /// Only these operator-facing reasons may reach the audit log.
 #[derive(Debug)]
-#[allow(dead_code)] // Constructed by verifier adapters.
 pub(super) enum SignatureError {
     Expired,
     UnknownKey,

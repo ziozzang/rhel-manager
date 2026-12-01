@@ -94,11 +94,15 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
     fs::write(d.join("ca.key"), key)?;
     fs::write(d.join("pepper"), fresh()?.to_bytes())?;
     fs::write(d.join("control-token"), invitation.expose())?;
+    use std::os::unix::fs::PermissionsExt;
+    for key in ["ca.key", "pepper"] {
+        fs::set_permissions(d.join(key), fs::Permissions::from_mode(0o600))?;
+    }
     let server_cfg = d.join("server.json");
     fs::write(
         &server_cfg,
         serde_json::to_vec(
-            &json!({"bootstrap_address":boot,"node_address":mutual,"dns":"localhost","trust_dir":d,"registry":d.join("registry.db"),"control_db":d.join("control.db"),"administrator":admin,"ca_der":d.join("ca.der"),"ca_key":d.join("ca.key"),"pepper":d.join("pepper"),"certificate_seconds":3600}),
+            &json!({"bootstrap_address":boot,"node_address":mutual,"dns":"localhost","trust_dir":d,"registry":d.join("registry.db"),"control_db":d.join("control.db"),"administrator":admin,"ca_der":d.join("ca.der"),"ca_key":d.join("ca.key"),"pepper":d.join("pepper"),"certificate_seconds":3600,"server_certificate_seconds":4}),
         )?,
     )?;
     let node_cfg = d.join("node.json");
@@ -181,6 +185,8 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
         p["arch"].as_str().unwrap()
     );
     fs::write(d.join("inventory.json"), &snapshot.stdout)?;
+    // Use the same running server after its original TLS leaf has expired.
+    std::thread::sleep(Duration::from_secs(5));
     let published = node("inventory")?.arg(d.join("inventory.json")).output()?;
     ensure!(
         published.status.success(),
@@ -370,6 +376,9 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
             .to_string()
             == "UNKNOWN"
     );
+    ensure!(rhel_secdb_core::evidence::current(&db, issue)?
+        .iter()
+        .any(|citation| citation.withdrawn));
     eprintln!("enrolled {host}, scanned {} packages, {issue} {}, signed DNF preview {expected}, fixture v1 retained", inv["rpm"]["packages"].as_array().unwrap().len(), finding.verdict);
     Ok(())
 }

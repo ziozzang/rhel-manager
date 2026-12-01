@@ -14,7 +14,7 @@ impl Clock for Fixture {
     }
 }
 impl Verifier for Fixture {
-    fn authenticate(&self, bytes: &[u8], _: u64) -> Result<Manifest, Error> {
+    fn authenticate(&self, bytes: &[u8], _: u64, _:rhel_cas::Checkpoint) -> Result<Manifest, Error> {
         if bytes != b"seed" {
             return Err(Error::Signature("fixture".into()));
         }

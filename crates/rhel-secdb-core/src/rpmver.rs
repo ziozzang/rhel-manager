@@ -142,7 +142,8 @@ pub fn check_evr_match(prov_evr: &str, req_flag: Option<&str>, req_evr: &str) ->
 }
 
 const KNOWN_ARCHES: &[&str] = &[
-    "x86_64", "aarch64", "ppc64le", "s390x", "noarch", "i686", "i386", "src", "nosrc",
+    "x86_64", "aarch64", "ppc64le", "s390x", "noarch", "i686", "i386", "i486", "i586", "ppc",
+    "ppc64", "s390", "armv7hl", "ia64", "src", "nosrc",
 ];
 
 /// Parse an RPM NEVRA (or NEVR) string into structured fields.

@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rhel-crypto = { path="../rhel-crypto" }
+rhel-trust-store = { path="../rhel-trust-store" }
 rhel-core = { path = "../rhel-core" }
 rhel-repodata = { path = "../rhel-repodata" }
 flate2 = { workspace = true }

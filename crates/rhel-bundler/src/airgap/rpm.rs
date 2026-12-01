@@ -19,6 +19,9 @@ impl RpmTrust {
     }
     pub(super) fn check(&self, path: &Path) -> Result<()> {
         let out = Command::new("rpmkeys")
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("LC_ALL", "C")
             .arg("--dbpath")
             .arg(&self.database)
             .args(["--checksig", "--verbose", "--"])
@@ -61,11 +64,18 @@ pub struct MissingRequirement {
 }
 
 pub(super) fn closure(root: &Path) -> Result<Vec<MissingRequirement>> {
-    let out = Command::new("/usr/libexec/platform-python")
-        .args(["-I", "-c", include_str!("closure.py")])
-        .arg(root)
-        .env("LC_ALL", "C")
-        .output()?;
+    let out = Command::new(if Path::new("/usr/libexec/platform-python").is_file() {
+        "/usr/libexec/platform-python"
+    } else {
+        "/usr/bin/python3"
+    })
+    .env_clear()
+    .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+    .env("LC_ALL", "C")
+    .args(["-I", "-c", include_str!("closure.py")])
+    .arg(root)
+    .env("LC_ALL", "C")
+    .output()?;
     if !out.status.success() {
         return Err(Error::Closure(
             String::from_utf8_lossy(&out.stderr).into_owned(),

@@ -35,3 +35,9 @@ CREATE TABLE IF NOT EXISTS bootstrap_member (
 );
 CREATE INDEX IF NOT EXISTS members_by_token ON bootstrap_member(token_id,host);
 CREATE INDEX IF NOT EXISTS revoked_host_audit ON node_audit(host) WHERE outcome='host_revoked';
+
+-- At most one pending successor. The first authenticated use revokes its parent.
+CREATE TABLE IF NOT EXISTS renewal (
+ parent BLOB PRIMARY KEY REFERENCES node_cert(fingerprint) ON DELETE CASCADE,
+ child BLOB NOT NULL UNIQUE REFERENCES node_cert(fingerprint) ON DELETE CASCADE
+);

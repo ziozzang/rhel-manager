@@ -131,7 +131,13 @@ fn send<T: Serialize>(pipe: &mut ChildStdin, request: &T) -> Result<(), Error> {
 
 fn receive<T: DeserializeOwned>(pipe: &mut BufReader<ChildStdout>) -> Result<T, Error> {
     let mut line = String::new();
-    if pipe.read_line(&mut line)? == 0 {
+    use std::io::Read;
+    const MAX_REPLY: u64 = 64 << 20;
+    let n = pipe.take(MAX_REPLY + 1).read_line(&mut line)?;
+    if n as u64 > MAX_REPLY {
+        return Err(Error::Solver("backend reply exceeds limit".into()));
+    }
+    if n == 0 {
         return Err(Error::Solver(
             "backend exited without a reply (requires python3-solv)".into(),
         ));
@@ -236,11 +242,20 @@ pub fn resolve(policy: &Policy, repositories: &[Repository]) -> Result<Plan, Err
             return Err(Error::Solver(format!("missing primary file for {}", r.id)));
         }
     }
-    let mut child = Command::new("/usr/bin/python3")
-        .args(["-I", "-c", include_str!("solver.py")])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
+    let mut child = Command::new(
+        if std::path::Path::new("/usr/libexec/platform-python").is_file() {
+            "/usr/libexec/platform-python"
+        } else {
+            "/usr/bin/python3"
+        },
+    )
+    .env_clear()
+    .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+    .env("LC_ALL", "C")
+    .args(["-I", "-c", include_str!("solver.py")])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()?;
     let result = run(&mut child, policy, repositories);
     if result.is_err() {
         let _ = child.kill();

@@ -169,7 +169,7 @@ pub(crate) fn legacy_rows(
          WHERE v.pkg_name = ?1",
     );
     if crate::db::has_source_schema(conn)? {
-        sql.push_str(" AND NOT EXISTS(SELECT 1 FROM latest_revision r WHERE r.source='CSAF' AND r.vulnerability=v.cve_id)");
+        sql.push_str(" AND NOT EXISTS(SELECT 1 FROM observed_revision r WHERE r.source='CSAF' AND r.vulnerability=v.cve_id)");
     }
     let mut param_values: Vec<String> = vec![installed.name.clone()];
 

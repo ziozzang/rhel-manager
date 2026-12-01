@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 rhel-crypto = { path = "../rhel-crypto" }
 hex.workspace = true
+rustix = { version="1", features=["process","fs"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

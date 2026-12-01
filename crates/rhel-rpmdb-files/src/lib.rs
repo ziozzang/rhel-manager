@@ -65,7 +65,13 @@ fn generation<const N: usize>(path: &Path, file: &mut File) -> Result<(Stamp, [u
     let take = meta.len.min(N as u64) as usize;
     file.rewind()
         .and_then(|()| file.read_exact(&mut buf[..take]))
-        .map_err(|e| io_err(path, e))?;
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                Error::SnapshotChanged
+            } else {
+                io_err(path, e)
+            }
+        })?;
     Ok((meta, buf))
 }
 

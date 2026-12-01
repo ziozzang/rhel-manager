@@ -65,6 +65,8 @@ pub fn valid_path(path: &str) -> bool {
     matches!(
         path,
         "modules.yaml"
+            | "updateinfo.xml"
+            | "repodata/updateinfo.xml.gz"
             | "repodata/repomd.xml"
             | "repodata/primary.xml.gz"
             | "repodata/filelists.xml.gz"
@@ -150,6 +152,15 @@ impl Repository {
         modules: Option<&Path>,
         revision: u64,
     ) -> Result<Self> {
+        Self::generate_with_updateinfo(parent, rpms, modules, None, revision)
+    }
+    pub fn generate_with_updateinfo(
+        parent: &Path,
+        rpms: &[PathBuf],
+        modules: Option<&Path>,
+        updateinfo: Option<&Path>,
+        revision: u64,
+    ) -> Result<Self> {
         let mut repo = Self::empty(parent)?;
         if rpms.is_empty() {
             return Err(Error::Invalid("empty RPM set"));
@@ -166,6 +177,9 @@ impl Repository {
         if let Some(path) = modules {
             repo.receive("modules.yaml", File::open(path)?)?;
         }
+        if let Some(path) = updateinfo {
+            repo.receive("updateinfo.xml", File::open(path)?)?;
+        }
         repo.generate_metadata(revision)?;
         Ok(repo)
     }
@@ -174,6 +188,9 @@ impl Repository {
         fs::remove_dir(self.root().join("repodata"))?;
         let parsed = NamedTempFile::new_in(self.root())?;
         let output = Command::new("createrepo_c")
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .env("LC_ALL", "C")
             .args([
                 "--no-database",
                 "--simple-md-filenames",
@@ -214,8 +231,13 @@ impl Repository {
         {
             return Err(Error::Invalid("generator did not index every RPM"));
         }
-        if self.files.contains_key("modules.yaml") {
-            self.module_record(revision)?;
+        for (kind, name) in [
+            ("modules", "modules.yaml"),
+            ("updateinfo", "updateinfo.xml"),
+        ] {
+            if self.files.contains_key(name) {
+                self.optional_record(kind, name, revision)?;
+            }
         }
         for entry in fs::read_dir(self.root().join("repodata"))? {
             let entry = entry?;
@@ -245,9 +267,9 @@ impl Repository {
 
     // Some EL9 builds of createrepo_c omit libmodulemd. Add the standard optional
     // record to its locally generated repomd using deterministic gzip and timestamps.
-    fn module_record(&self, revision: u64) -> Result<()> {
-        let input = self.root().join("modules.yaml");
-        let out = self.root().join("repodata/modules.yaml.gz");
+    fn optional_record(&self, kind: &str, name: &str, revision: u64) -> Result<()> {
+        let input = self.root().join(name);
+        let out = self.root().join(format!("repodata/{name}.gz"));
         let mut gz =
             flate2::write::GzEncoder::new(File::create(&out)?, flate2::Compression::default());
         let size = io::copy(&mut File::open(&input)?, &mut gz)?;
@@ -261,10 +283,10 @@ impl Repository {
             .strip_suffix("</repomd>")
             .ok_or(Error::Invalid("invalid generated repomd"))?;
         let record = format!(
-            r#"  <data type="modules">
+            r#"  <data type="{kind}">
     <checksum type="sha256">{checksum}</checksum>
     <open-checksum type="sha256">{open_checksum}</open-checksum>
-    <location href="repodata/modules.yaml.gz"/>
+    <location href="repodata/{name}.gz"/>
     <timestamp>{revision}</timestamp>
     <size>{compressed}</size>
     <open-size>{size}</open-size>

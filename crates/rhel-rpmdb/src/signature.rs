@@ -55,7 +55,7 @@ pub(crate) fn issuer(packet: &[u8]) -> Result<Option<u64>, Error> {
                         .split_first()
                         .ok_or_else(|| invalid("empty signature subpacket"))?;
                     match (kind & 127, value) {
-                        (16, id) if id.len() == 8 => {
+                        (16, id) if id.len() == 8 && key.is_none() => {
                             key = Some(u64::from_be_bytes(word(id, 0, "issuer")?))
                         }
                         (33, [4, fp @ ..]) if fp.len() == 20 && key.is_none() => {
@@ -72,5 +72,21 @@ pub(crate) fn issuer(packet: &[u8]) -> Result<Option<u64>, Error> {
         }
         Some(_) => Ok(None),
         None => Err(invalid("empty signature")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn fingerprint_precedes_unhashed_key_id() {
+        let mut packet = vec![0xc2, 40, 4, 0, 1, 8, 0, 23, 22, 33, 4];
+        packet.extend([1; 20]);
+        packet.extend([0, 10, 9, 16]);
+        packet.extend([2; 8]);
+        packet[1] = (packet.len() - 2) as u8;
+        assert_eq!(
+            super::issuer(&packet).unwrap(),
+            Some(u64::from_be_bytes([1; 8]))
+        );
     }
 }
