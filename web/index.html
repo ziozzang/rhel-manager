@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>RHEL Manager — 통합 보안 패치 · 외부 Sec-DB/리포 · 호스트/관리자 · 감사 콘솔</title>
+<title>RHEL Manager — 통합 보안 패치 · 외부 Sec-DB/리포 · 호스트/관리자 · 데몬/자동업그레이드 콘솔</title>
 <style>
   :root {
     --bg: #0b1120;
@@ -59,7 +59,7 @@
     gap: 8px;
     flex-wrap: wrap;
   }
-  select, button, input[type="text"], input[type="number"] {
+  select, button, input[type="text"], input[type="password"], input[type="number"] {
     background: var(--panel);
     color: var(--text);
     border: 1px solid var(--border);
@@ -258,9 +258,10 @@
 <header>
   <div class="brand">
     <span class="brand-badge">RHEL MANAGER</span>
-    <span>외부 Sec-DB · 리포지토리 · 호스트 에이전트 패치/검증 · 관리자 · Audit 통합 콘솔</span>
+    <span>외부 Sec-DB · 리포 · 호스트 패치/검증 · 관리자 · Audit · 자동 업그레이드 콘솔</span>
   </div>
   <div class="controls">
+    <span id="daemonBadge" class="pill pill-dep" onclick="switchTab('system')" style="cursor:pointer;" title="데몬 및 자동 업그레이드 상태 보기">서버 확인중</span>
     <span id="repoStatus" class="status-banner">상태 로딩 중...</span>
     <span id="auditBadge" class="pill pill-safe">Audit 체인 확인중</span>
     <label style="font-size:12px;color:var(--muted);">작업 관리자:</label>
@@ -315,6 +316,7 @@
     <div class="tab" data-tab="hosts">4. 호스트 등록·제거 & 관리자 할당</div>
     <div class="tab" data-tab="rollout">5. 패치 실행 · 사후검증 · 벌크 배포</div>
     <div class="tab" data-tab="audit">6. Audit 해시체인 감사 로그</div>
+    <div class="tab" data-tab="system">7. 데몬 상태 · 자동 업그레이드</div>
   </div>
 
   <!-- TAB 1: Vulnerabilities & Single-Host Patch Trigger -->
@@ -714,6 +716,71 @@ curl -X POST --data-binary @rhel9-secdb.sqlite.zst -H "X-Filename: rhel9-secdb.s
       </table>
     </div>
   </section>
+
+  <!-- TAB 7: Native Non-Root Daemon Lifecycle & GitHub / Intranet Auto-Upgrade -->
+  <section id="tab-system" class="tab-panel">
+    <div class="grid-2">
+      <div class="card card-pad">
+        <div class="card-title">
+          <span>서버 프로세스 · Non-Root 권한 · 세션 독립 데몬 상태</span>
+          <button class="sm" onclick="loadSystemStatus()">상태 새로고침</button>
+        </div>
+        <div id="sysStatusSteps">로딩 중...</div>
+        <div style="font-size:11.5px;color:var(--muted);margin:10px 0 4px;">서버 교체 기동 · 데모나이즈 · 종료 CLI 명령:</div>
+        <div class="code-box" id="sysLifecycleCli">make restart   # 기존 서버 감지(SIGTERM) 후 setsid non-root 데몬 기동
+make status    # 실행 중 PID / UID / TTY 분리 상태 확인
+make stop      # 실행 중 서버 안전 종료</div>
+      </div>
+
+      <div class="card card-pad">
+        <div class="card-title">
+          <span>자동 업그레이드 설정 (`data/config/updater.json`)</span>
+          <span class="mono" id="updCfgPathBadge" style="color:var(--muted);">data/config/updater.json</span>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+          외부 인터넷 환경에서는 <strong>GitHub Releases</strong>를, 폐쇄망/내부망에서는 <strong>사내 릴리스 매니페스트(URL 또는 로컬/NFS 경로)</strong>를 검사하여 SHA-256 및 ELF/Mach-O 검증 후 바이너리를 원자적으로 교체합니다.
+        </div>
+        <div class="form-row">
+          <label style="width:95px;">검사 모드:</label>
+          <select id="updMode" style="flex:1;">
+            <option value="github">github — GitHub Releases API 최신 릴리스 검사</option>
+            <option value="internal">internal — 사내 내부망 미러 URL / 로컬 매니페스트 검사</option>
+            <option value="disabled">disabled — 버전 검사 완전 건너뛰기 (Skip)</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label style="width:95px;">GitHub 리포:</label>
+          <input type="text" id="updGithubRepo" placeholder="owner/repo (예: ziozzang/rhel-manager)" style="flex:1;" />
+          <input type="password" id="updGithubToken" placeholder="GitHub Token (선택, 비공개 리포용)" style="width:210px;" />
+        </div>
+        <div class="form-row">
+          <label style="width:95px;">내부망 경로:</label>
+          <input type="text" id="updInternalUrl" placeholder="내부망 릴리스 JSON URL 또는 /mnt/mirror/latest.json" style="flex:1;" />
+        </div>
+        <div class="form-row">
+          <label>타임아웃(초): <input type="number" id="updTimeout" value="15" min="3" max="300" style="width:62px;" /></label>
+          <input type="text" id="updProxyUrl" placeholder="프록시 주소 (선택)" style="flex:1;" />
+          <label><input type="checkbox" id="updVerifyTls" checked /> TLS 검증</label>
+        </div>
+        <div class="form-row">
+          <label><input type="checkbox" id="updCheckStartup" /> 서버 기동 시 자동 버전 확인</label>
+          <label><input type="checkbox" id="updAutoApplyStartup" /> 기동 시 신규 버전 자동 바이너리 교체</label>
+          <label><input type="checkbox" id="updPrerelease" /> Pre-release 포함</label>
+          <button class="primary" onclick="saveUpdaterConfig()">업그레이드 설정 저장</button>
+        </div>
+        <div style="border-top:1px solid var(--border);margin-top:10px;padding-top:10px;">
+          <div class="form-row">
+            <button onclick="runUpdateCheck(false)">최신 릴리스 버전 검사</button>
+            <button onclick="runUpdateCheck(true)">이번 검사 Skip 테스트</button>
+            <label><input type="checkbox" id="updRestartAfter" checked /> 교체 후 데몬 자동 재기동</label>
+            <button class="success" onclick="applySelfUpdate()">바이너리 자동 교체 적용</button>
+            <button class="warn" id="btnRollbackUpdate" onclick="rollbackSelfUpdate()">이전 버전(.prev) 롤백</button>
+          </div>
+          <div id="updResultBox" class="code-box" style="display:none;margin-top:6px;"></div>
+        </div>
+      </div>
+    </div>
+  </section>
 </main>
 
 <div id="toast" class="toast"></div>
@@ -758,6 +825,7 @@ function switchTab(name) {
   if (name === 'hosts') { loadHostsAndAdmins(); }
   if (name === 'rollout') { renderRolloutHostChecks(); loadJobsAndCampaigns(); }
   if (name === 'audit') { loadAudit(); }
+  if (name === 'system') { loadSystemStatus(); }
 }
 
 document.querySelectorAll('.tab').forEach(tab => {
@@ -817,6 +885,10 @@ async function refreshAll(preferredScanId) {
   state.jobs = jobs || [];
   state.campaigns = campaigns || [];
 
+  const dbBadge = document.getElementById('daemonBadge');
+  dbBadge.textContent = `v${health.server_version || '0.1.0'} · PID ${health.pid || '-'} · ${health.is_non_root ? 'non-root' : 'root!'}`;
+  dbBadge.className = 'pill ' + (health.is_non_root ? 'pill-safe' : 'pill-kev');
+
   document.getElementById('repoStatus').textContent =
     `Sec-DB ${health.secdb_version} [${health.secdb_backend}] (${health.advisory_count}건) · Repos: ${(health.repos||[]).join(', ') || '없음'} (${health.repo_packages} RPMs)`;
   document.getElementById('secdbBackendBadge').textContent = `${health.secdb_backend} · ${(health.secdb_sha256||'').slice(0,12)}`;
@@ -825,7 +897,6 @@ async function refreshAll(preferredScanId) {
   ab.textContent = health.audit_chain_valid ? `Audit 체인 정상 (${health.audit_entries})` : 'Audit 체인 위변조 감지!';
   ab.className = 'pill ' + (health.audit_chain_valid ? 'pill-safe' : 'pill-kev');
 
-  // Populate Admin selectors
   const activeAdmins = state.admins.filter(a => a.active);
   const prevActor = document.getElementById('activeAdminSelect').value;
   ['activeAdminSelect', 'regAdminSelect', 'enrollAdminSelect'].forEach(id => {
@@ -839,7 +910,6 @@ async function refreshAll(preferredScanId) {
     document.getElementById('activeAdminSelect').value = prevActor;
   }
 
-  // Update KPIs for agents & jobs
   const activeAgts = state.agents.filter(a => !a.revoked);
   const rootAgts = activeAgts.filter(a => a.root_capable).length;
   const rebootAgts = activeAgts.filter(a => a.reboot_required).length;
@@ -848,7 +918,6 @@ async function refreshAll(preferredScanId) {
   document.getElementById('kpiJobs').textContent = state.jobs.length;
   document.getElementById('kpiCampaignsSub').textContent = `롤아웃 캠페인 ${state.campaigns.length}건`;
 
-  // Populate Host selector
   const sel = document.getElementById('hostSelect');
   const keepId = preferredScanId || state.currentScanId;
   sel.innerHTML = '';
@@ -1945,6 +2014,124 @@ function renderAudit() {
       <td class="mono" style="color:var(--muted);">${(e.prev_hash||'').slice(0,10)}… → <span style="color:var(--text);">${(e.entry_hash||'').slice(0,12)}…</span></td>
     </tr>`;
   }).join('');
+}
+
+// --- TAB 7: System Daemon Status & Self-Upgrade ---
+async function loadSystemStatus() {
+  const res = await fetch('/api/v1/system/status');
+  const sys = await res.json();
+  const p = sys.privilege || {};
+  const u = sys.updater || {};
+
+  document.getElementById('updCfgPathBadge').textContent = sys.updater_config_path || 'data/config/updater.json';
+  document.getElementById('updMode').value = u.mode || 'github';
+  document.getElementById('updGithubRepo').value = u.github_repo || '';
+  document.getElementById('updGithubToken').value = u.has_github_token ? '********' : '';
+  document.getElementById('updInternalUrl').value = u.internal_manifest_url || '';
+  document.getElementById('updTimeout').value = u.timeout_secs || 15;
+  document.getElementById('updProxyUrl').value = u.proxy_url || '';
+  document.getElementById('updVerifyTls').checked = u.verify_tls !== false;
+  document.getElementById('updCheckStartup').checked = !!u.check_on_startup;
+  document.getElementById('updAutoApplyStartup').checked = !!u.auto_apply_on_startup;
+  document.getElementById('updPrerelease').checked = !!u.allow_prerelease;
+  document.getElementById('btnRollbackUpdate').disabled = !sys.has_rollback_backup;
+
+  document.getElementById('sysStatusSteps').innerHTML = `
+    <div class="check-step"><span>실행 바이너리 버전 / 플랫폼</span><span class="mono"><strong>v${sys.version}</strong> (${sys.os}/${sys.arch})</span></div>
+    <div class="check-step"><span>활성 서버 PID & 바인드 주소</span><span class="mono">PID <strong>${sys.pid}</strong> · ${sys.addr}</span></div>
+    <div class="check-step"><span>Non-Root 최소 권한 검증 (<code>euid != 0</code>)</span><span class="pill ${p.is_non_root ? 'pill-safe' : 'pill-kev'}">${p.is_non_root ? `PASS ✓ (uid=${p.uid}, gid=${p.gid})` : `ROOT (uid=0)`}</span></div>
+    <div class="check-step"><span>콘솔/SSH 종료 후 세션 독립 유지 (<code>setsid</code> / <code>SIGHUP</code> 면역)</span><span class="pill ${p.session_detached ? 'pill-safe' : 'pill-dep'}">${p.session_detached ? 'Detached Daemon (TTY 분리됨)' : 'Foreground Console (SIGHUP 면역 활성)'}</span></div>
+    <div class="check-step"><span>PID 파일 / 데몬 로그 경로</span><span class="mono">${sys.pid_file} · ${sys.log_file}</span></div>
+    <div class="check-step"><span>롤백 백업 바이너리 (<code>.prev</code>) 보유</span><span class="pill ${sys.has_rollback_backup ? 'pill-safe' : 'pill-muted'}">${sys.has_rollback_backup ? '롤백 가능' : '백업 없음'}</span></div>
+  `;
+}
+
+async function saveUpdaterConfig() {
+  const payload = {
+    mode: document.getElementById('updMode').value,
+    github_repo: document.getElementById('updGithubRepo').value.trim(),
+    github_token: document.getElementById('updGithubToken').value,
+    internal_manifest_url: document.getElementById('updInternalUrl').value.trim(),
+    timeout_secs: Number(document.getElementById('updTimeout').value) || 15,
+    proxy_url: document.getElementById('updProxyUrl').value.trim(),
+    verify_tls: document.getElementById('updVerifyTls').checked,
+    check_on_startup: document.getElementById('updCheckStartup').checked,
+    auto_apply_on_startup: document.getElementById('updAutoApplyStartup').checked,
+    allow_prerelease: document.getElementById('updPrerelease').checked
+  };
+  const res = await fetch('/api/v1/system/update/config', {
+    method: 'POST',
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ config: payload })
+  });
+  const data = await res.json();
+  if (!res.ok) { alert('업그레이드 설정 저장 실패: ' + (data.error || '')); return; }
+  notify(`자동 업그레이드 설정 저장 완료 (모드: ${payload.mode})`);
+  await loadSystemStatus();
+  await refreshAll(state.currentScanId);
+}
+
+async function runUpdateCheck(skipFlag) {
+  const box = document.getElementById('updResultBox');
+  box.style.display = 'block';
+  box.textContent = '릴리스 버전 정보 조회 중...';
+  const res = await fetch('/api/v1/system/update/check', {
+    method: 'POST',
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      skip: !!skipFlag,
+      mode: document.getElementById('updMode').value,
+      internal_manifest_url: document.getElementById('updInternalUrl').value.trim()
+    })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    box.textContent = `[릴리스 조회 실패] ${data.error || JSON.stringify(data)}`;
+    return;
+  }
+  if (data.skipped) {
+    box.textContent = `[Skip 완료] 모드=${data.mode} | ${data.release_notes}`;
+    return;
+  }
+  const assetInfo = data.asset
+    ? `\n매칭 바이너리 에셋: ${data.asset.name} (${((data.asset.size_bytes||0)/1024).toFixed(1)} KB, SHA256=${(data.asset.sha256||'미지정').slice(0,20)}…)`
+    : `\n(${data.target_os}/${data.target_arch} 플랫폼 에셋 없음)`;
+  box.textContent =
+    `[버전 비교 결과] 현재: v${data.current_version} → 최신 릴리스: ${data.latest_version} | 업그레이드 필요: ${data.update_available ? 'YES (신규 버전 존재)' : 'NO (최신 버전)'}\n` +
+    `조회 소스(${data.mode}): ${data.endpoint}${assetInfo}`;
+}
+
+async function applySelfUpdate() {
+  const restart = document.getElementById('updRestartAfter').checked;
+  if (!confirm(`최신 릴리스 바이너리를 다운로드·SHA256 검증 후 원자적으로 교체할까요? (교체 후 데몬 재기동: ${restart})`)) return;
+  const box = document.getElementById('updResultBox');
+  box.style.display = 'block';
+  box.textContent = '바이너리 다운로드 · SHA-256 및 ELF/Mach-O 헤더 검증 · 원자적 교체 중...';
+  const res = await fetch('/api/v1/system/update/apply', {
+    method: 'POST',
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ restart_daemon: restart })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    box.textContent = `[업그레이드 실패] ${data.error || JSON.stringify(data)}`;
+    return;
+  }
+  box.textContent = JSON.stringify(data, null, 2);
+  notify('바이너리 업그레이드 완료!');
+  setTimeout(() => { loadSystemStatus(); refreshAll(state.currentScanId); }, 1000);
+}
+
+async function rollbackSelfUpdate() {
+  if (!confirm('백업된 이전 버전(.prev)으로 바이너리를 즉시 롤백할까요?')) return;
+  const res = await fetch('/api/v1/system/update/rollback', {
+    method: 'POST',
+    headers: adminHeaders()
+  });
+  const data = await res.json();
+  if (!res.ok) { alert('롤백 실패: ' + (data.error || '')); return; }
+  notify(`이전 버전 롤백 완료 (${data.restored_from})`);
+  await loadSystemStatus();
 }
 
 refreshAll();

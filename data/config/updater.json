@@ -1,0 +1,13 @@
+{
+  "mode": "github",
+  "github_api_base": "https://api.github.com",
+  "github_repo": "ziozzang/rhel-manager",
+  "github_token": "",
+  "internal_manifest_url": "",
+  "check_on_startup": false,
+  "auto_apply_on_startup": false,
+  "allow_prerelease": false,
+  "verify_tls": true,
+  "proxy_url": "",
+  "timeout_secs": 15
+}

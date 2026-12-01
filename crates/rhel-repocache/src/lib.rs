@@ -1,5 +1,6 @@
 //! `rhel-repocache`: Configurable external/local RPM repository metadata mirror cache (`raw/<repo_id>/repodata/`)
-//! backed by a structured relational SQLite catalog (`repocache.sqlite`).
+//! and on-demand RPM payload cache (`packages/<repo_id>/`) backed by an optimized, capability-normalized
+//! SQLite 3 catalog (`repocache.sqlite`).
 
 pub mod config;
 pub mod query;
@@ -10,9 +11,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rhel_core::json::{obj, JsonValue};
+use rhel_core::model::{BundlePlan, HostScan};
 use rusqlite::{params, Connection};
 
 use crate::config::RepoConnectionSettings;
+use crate::query::RepoCatalogStats;
 use crate::schema::open_repocache_db;
 use crate::sync::{
     probe_repo_source, rebuild_cross_repo_graph, sync_repo_source_with_settings, RepoSourceSpec,
@@ -27,7 +30,9 @@ impl RepoCacheStore {
     pub fn open(cache_dir: impl AsRef<Path>) -> Result<Self, String> {
         let cache_dir = cache_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(cache_dir.join("raw"))
-            .map_err(|e| format!("create repocache dir: {}", e))?;
+            .map_err(|e| format!("create repocache raw dir: {}", e))?;
+        std::fs::create_dir_all(cache_dir.join("packages"))
+            .map_err(|e| format!("create repocache packages dir: {}", e))?;
         let db_path = cache_dir.join("repocache.sqlite");
         let conn = open_repocache_db(&db_path).map_err(|e| format!("open repocache db: {}", e))?;
         Ok(Self {
@@ -42,6 +47,10 @@ impl RepoCacheStore {
 
     pub fn raw_dir(&self) -> PathBuf {
         self.cache_dir.join("raw")
+    }
+
+    pub fn packages_dir(&self) -> PathBuf {
+        self.cache_dir.join("packages")
     }
 
     /// Probes an external or local repository server (`repodata/repomd.xml`) using `settings`.
@@ -91,18 +100,36 @@ impl RepoCacheStore {
                 .map_err(|e| format!("rebuild cross-repo graph: {}", e))?
         } else {
             let r: i64 = guard
-                .query_row("SELECT COUNT(*) FROM repo_resolved_deps", [], |row| row.get(0))
+                .query_row("SELECT COUNT(*) FROM repo_resolved_deps", [], |row| {
+                    row.get(0)
+                })
                 .unwrap_or(0);
             let m: i64 = guard
-                .query_row("SELECT COUNT(*) FROM repo_missing_deps", [], |row| row.get(0))
+                .query_row("SELECT COUNT(*) FROM repo_missing_deps", [], |row| {
+                    row.get(0)
+                })
                 .unwrap_or(0);
             (r as usize, m as usize)
         };
 
+        let cap_cnt: i64 = guard
+            .query_row("SELECT COUNT(*) FROM repo_capabilities", [], |r| r.get(0))
+            .unwrap_or(0);
+
         Ok(obj(vec![
             ("synced_repos", JsonValue::Array(outcomes)),
-            ("resolved_dependency_edges", JsonValue::Number(resolved_edges as f64)),
-            ("missing_dependency_entries", JsonValue::Number(missing_deps as f64)),
+            (
+                "capability_dictionary_size",
+                JsonValue::Number(cap_cnt as f64),
+            ),
+            (
+                "resolved_dependency_edges",
+                JsonValue::Number(resolved_edges as f64),
+            ),
+            (
+                "missing_dependency_entries",
+                JsonValue::Number(missing_deps as f64),
+            ),
         ]))
     }
 
@@ -127,6 +154,10 @@ impl RepoCacheStore {
         if raw_dir.is_dir() {
             let _ = std::fs::remove_dir_all(raw_dir);
         }
+        let pkg_dir = self.cache_dir.join("packages").join(repo_id);
+        if pkg_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(pkg_dir);
+        }
         if affected > 0 {
             let _ = rebuild_cross_repo_graph(&mut guard);
         }
@@ -136,9 +167,9 @@ impl RepoCacheStore {
     /// Returns `(repo_id, raw/<repo_id>)` for all enabled repositories that have cached `repodata` on disk.
     pub fn enabled_cached_repo_dirs(&self) -> Vec<(String, PathBuf)> {
         let guard = self.conn.lock().unwrap();
-        let Ok(mut stmt) = guard.prepare(
-            "SELECT repo_id FROM repo_sources WHERE enabled = 1 ORDER BY priority ASC",
-        ) else {
+        let Ok(mut stmt) =
+            guard.prepare("SELECT repo_id FROM repo_sources WHERE enabled = 1 ORDER BY priority ASC")
+        else {
             return Vec::new();
         };
         let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
@@ -152,6 +183,17 @@ impl RepoCacheStore {
             }
         }
         out
+    }
+
+    pub fn catalog_stats(&self) -> Result<RepoCatalogStats, String> {
+        let guard = self.conn.lock().unwrap();
+        query::query_catalog_stats(&guard, &self.db_path()).map_err(|e| e.to_string())
+    }
+
+    pub fn repos_overview(&self, root_dir: &str, limit: usize) -> Result<JsonValue, String> {
+        let guard = self.conn.lock().unwrap();
+        query::query_repos_overview(&guard, root_dir, &self.db_path(), limit)
+            .map_err(|e| e.to_string())
     }
 
     pub fn list_sources(&self) -> Result<JsonValue, String> {
@@ -174,6 +216,25 @@ impl RepoCacheStore {
         let guard = self.conn.lock().unwrap();
         query::query_dependency_plan(&guard, packages, arch).map_err(|e| e.to_string())
     }
+
+    pub fn plan_host_bundle(
+        &self,
+        scan: &HostScan,
+        target_pkgs: &[String],
+        materialize_rpms: bool,
+        settings: &RepoConnectionSettings,
+    ) -> Result<BundlePlan, String> {
+        let guard = self.conn.lock().unwrap();
+        query::plan_host_bundle(
+            &guard,
+            &self.cache_dir,
+            scan,
+            target_pkgs,
+            materialize_rpms,
+            settings,
+        )
+        .map_err(|e| format!("{:#}", e))
+    }
 }
 
 #[cfg(test)]
@@ -182,6 +243,7 @@ mod tests {
     use crate::config::{RepoEntryConfig, RepoServerConfig};
     use flate2::write::GzEncoder;
     use flate2::Compression;
+    use rhel_core::model::{InstalledPackage, TargetMeta};
     use rhel_core::sha256::sha256_hex;
     use std::fs;
     use std::io::Write;
@@ -210,19 +272,37 @@ mod tests {
     }
 
     #[test]
-    fn test_incremental_sha256_cache_probe_config_and_sqlite_cross_repo_plan() {
+    fn test_normalized_sqlite_catalog_dedup_and_host_bundle_planning() {
         let tmp = tempfile::tempdir().unwrap();
         let baseos = tmp.path().join("BaseOS");
         let appstream = tmp.path().join("AppStream");
         let epel = tmp.path().join("EPEL");
 
+        fs::create_dir_all(baseos.join("Packages")).unwrap();
+        fs::create_dir_all(appstream.join("Packages")).unwrap();
+        let ossl_rpm = b"MOCK-RPM-OPENSSL-LIBS-3.0.7-27";
+        let nginx_rpm = b"MOCK-RPM-NGINX-1.22.1-5";
+        let ossl_sha = sha256_hex(ossl_rpm);
+        let nginx_sha = sha256_hex(nginx_rpm);
+        fs::write(
+            baseos.join("Packages/openssl-libs-3.0.7-27.el9_4.x86_64.rpm"),
+            ossl_rpm,
+        )
+        .unwrap();
+        fs::write(
+            appstream.join("Packages/nginx-1.22.1-5.el9_4.x86_64.rpm"),
+            nginx_rpm,
+        )
+        .unwrap();
+
         write_test_repo(
             &baseos,
-            r#"<package type="rpm">
+            &format!(
+                r#"<package type="rpm">
                 <name>openssl-libs</name><arch>x86_64</arch>
                 <version epoch="1" ver="3.0.7" rel="27.el9_4"/>
-                <checksum type="sha256">aaaa1111</checksum>
-                <size package="2200000"/>
+                <checksum type="sha256">{}</checksum>
+                <size package="{}"/>
                 <location href="Packages/openssl-libs-3.0.7-27.el9_4.x86_64.rpm"/>
                 <format>
                   <rpm:sourcerpm>openssl-3.0.7-27.el9_4.src.rpm</rpm:sourcerpm>
@@ -230,23 +310,30 @@ mod tests {
                   <rpm:requires/>
                 </format>
               </package>"#,
+                ossl_sha,
+                ossl_rpm.len()
+            ),
         );
         write_test_repo(
             &appstream,
-            r#"<package type="rpm">
+            &format!(
+                r#"<package type="rpm">
                 <name>nginx</name><arch>x86_64</arch>
                 <version epoch="1" ver="1.22.1" rel="5.el9_4"/>
-                <checksum type="sha256">bbbb2222</checksum>
-                <size package="980000"/>
+                <checksum type="sha256">{}</checksum>
+                <size package="{}"/>
                 <location href="Packages/nginx-1.22.1-5.el9_4.x86_64.rpm"/>
                 <format>
                   <rpm:sourcerpm>nginx-1.22.1-5.el9_4.src.rpm</rpm:sourcerpm>
                   <rpm:provides><rpm:entry name="nginx"/></rpm:provides>
                   <rpm:requires>
-                    <rpm:entry name="openssl-libs" flags="GE" epoch="1" ver="3.0.7" rel="27.el9_4"/>
+                    <rpm:entry name="libssl.so.3()(64bit)"/>
                   </rpm:requires>
                 </format>
               </package>"#,
+                nginx_sha,
+                nginx_rpm.len()
+            ),
         );
         write_test_repo(
             &epel,
@@ -268,7 +355,6 @@ mod tests {
 
         let store = RepoCacheStore::open(tmp.path().join("repocache")).unwrap();
 
-        // Test live repomd.xml probe + config `{default_base_url}` substitution
         let cfg_path = tmp.path().join("config/repos.json");
         let mut cfg = RepoServerConfig::load_or_init(&cfg_path, None).unwrap();
         cfg.settings.default_base_url = "https://mirror.internal/rhel9".to_string();
@@ -319,17 +405,63 @@ mod tests {
         assert_eq!(res1.get_f64("resolved_dependency_edges") as usize, 2);
         assert_eq!(res1.get_f64("missing_dependency_entries") as usize, 1);
 
+        let stats = store.catalog_stats().unwrap();
+        assert_eq!(stats.total_packages, 3);
+        assert!(stats.capability_count <= 8);
+
         let res2 = store.sync_sources(&specs, false).unwrap();
         let synced2 = res2.get("synced_repos").unwrap().as_array().unwrap();
         assert!(synced2.iter().all(|r| r.get_bool("cache_hit")));
 
-        let found = store.search_packages("openssl", None, Some("x86_64"), 10).unwrap();
-        assert_eq!(found.as_array().unwrap().len(), 1);
+        let mock_scan = HostScan {
+            scan_id: "scan-host1".to_string(),
+            hostname: "host1.internal".to_string(),
+            os_name: "Red Hat Enterprise Linux".to_string(),
+            os_version: "9.4".to_string(),
+            arch: "x86_64".to_string(),
+            kernel: String::new(),
+            scanned_at: "1700000000".to_string(),
+            scanner_version: "test".to_string(),
+            meta: TargetMeta::default(),
+            packages: vec![
+                InstalledPackage {
+                    name: "openssl-libs".to_string(),
+                    epoch: "1".to_string(),
+                    version: "3.0.7".to_string(),
+                    release: "24.el9".to_string(),
+                    arch: "x86_64".to_string(),
+                    install_time: String::new(),
+                    provides: vec!["libssl.so.3()(64bit)".to_string()],
+                    requires: Vec::new(),
+                },
+                InstalledPackage {
+                    name: "nginx".to_string(),
+                    epoch: "1".to_string(),
+                    version: "1.22.1".to_string(),
+                    release: "2.el9".to_string(),
+                    arch: "x86_64".to_string(),
+                    install_time: String::new(),
+                    provides: vec!["nginx".to_string()],
+                    requires: vec!["libssl.so.3()(64bit)".to_string()],
+                },
+            ],
+            services: Vec::new(),
+        };
 
-        let plan = store.plan(&["prom-exporter".to_string()], "x86_64").unwrap();
-        assert_eq!(plan.get("download_manifest").unwrap().as_array().unwrap().len(), 2);
+        let host_plan = store
+            .plan_host_bundle(
+                &mock_scan,
+                &["nginx".to_string()],
+                true,
+                &reloaded_cfg.settings,
+            )
+            .unwrap();
+        assert_eq!(host_plan.resolved_items.len(), 2);
+        assert_eq!(host_plan.resolved_items[0].name, "openssl-libs");
+        assert_eq!(host_plan.resolved_items[0].reason, "dependency");
+        assert_eq!(host_plan.resolved_items[1].name, "nginx");
+        assert_eq!(host_plan.resolved_items[1].reason, "target");
 
-        // Toggle & remove source test
         store.set_source_enabled("EPEL", false).unwrap();
         assert_eq!(store.enabled_cached_repo_dirs().len(), 2);
         assert!(store.remove_source("EPEL").unwrap());

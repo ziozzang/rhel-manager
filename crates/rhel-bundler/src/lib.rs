@@ -317,57 +317,7 @@ impl RepoIndex {
     }
 
     pub fn build_tar_gz(&self, plan: &BundlePlan) -> Result<Vec<u8>, String> {
-        let mut tar_buf = Vec::new();
-        let prefix = "rhel-patch-bundle";
-        let mtime = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        let mut sha_lines = Vec::new();
-        for item in &plan.resolved_items {
-            let data = fs::read(&item.full_path)
-                .map_err(|e| format!("read rpm {}: {}", item.full_path, e))?;
-            let digest = sha256_hex(&data);
-            sha_lines.push(format!("{}  rpms/{}", digest, item.filename));
-            append_tar_entry(
-                &mut tar_buf,
-                &format!("{}/rpms/{}", prefix, item.filename),
-                &data,
-                0o644,
-                mtime,
-            );
-        }
-
-        let manifest = plan.to_json().to_json_pretty();
-        append_tar_entry(
-            &mut tar_buf,
-            &format!("{}/manifest.json", prefix),
-            manifest.as_bytes(),
-            0o644,
-            mtime,
-        );
-
-        let sha_content = format!("{}\n", sha_lines.join("\n"));
-        append_tar_entry(
-            &mut tar_buf,
-            &format!("{}/SHA256SUMS", prefix),
-            sha_content.as_bytes(),
-            0o644,
-            mtime,
-        );
-
-        let install_sh = generate_install_script(plan);
-        append_tar_entry(
-            &mut tar_buf,
-            &format!("{}/install.sh", prefix),
-            install_sh.as_bytes(),
-            0o755,
-            mtime,
-        );
-
-        tar_buf.extend_from_slice(&[0u8; 1024]);
-        Ok(gzip_wrap_stored(&tar_buf))
+        build_tar_gz_from_plan(plan)
     }
 
     fn best_candidate(&self, name: &str, arch: &str) -> Option<&RepoPackage> {
@@ -383,6 +333,62 @@ impl RepoIndex {
             .find(|c| arch.is_empty() || c.arch == arch || c.arch == "noarch")
             .or_else(|| list.first())
     }
+}
+
+/// Builds a self-contained offline `.tar.gz` patch bundle (`rpms/*.rpm`, `manifest.json`,
+/// `SHA256SUMS`, `install.sh`) directly from any `BundlePlan` (including SQLite-planned bundles).
+pub fn build_tar_gz_from_plan(plan: &BundlePlan) -> Result<Vec<u8>, String> {
+    let mut tar_buf = Vec::new();
+    let prefix = "rhel-patch-bundle";
+    let mtime = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut sha_lines = Vec::new();
+    for item in &plan.resolved_items {
+        let data = fs::read(&item.full_path)
+            .map_err(|e| format!("read rpm {}: {}", item.full_path, e))?;
+        let digest = sha256_hex(&data);
+        sha_lines.push(format!("{}  rpms/{}", digest, item.filename));
+        append_tar_entry(
+            &mut tar_buf,
+            &format!("{}/rpms/{}", prefix, item.filename),
+            &data,
+            0o644,
+            mtime,
+        );
+    }
+
+    let manifest = plan.to_json().to_json_pretty();
+    append_tar_entry(
+        &mut tar_buf,
+        &format!("{}/manifest.json", prefix),
+        manifest.as_bytes(),
+        0o644,
+        mtime,
+    );
+
+    let sha_content = format!("{}\n", sha_lines.join("\n"));
+    append_tar_entry(
+        &mut tar_buf,
+        &format!("{}/SHA256SUMS", prefix),
+        sha_content.as_bytes(),
+        0o644,
+        mtime,
+    );
+
+    let install_sh = generate_install_script(plan);
+    append_tar_entry(
+        &mut tar_buf,
+        &format!("{}/install.sh", prefix),
+        install_sh.as_bytes(),
+        0o755,
+        mtime,
+    );
+
+    tar_buf.extend_from_slice(&[0u8; 1024]);
+    Ok(gzip_wrap_stored(&tar_buf))
 }
 
 /// Loads `repodata/repomd.xml` (verifying `<checksum type="sha256">` when present)

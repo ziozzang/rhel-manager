@@ -1,5 +1,6 @@
-//! Incremental repodata (`repomd.xml` + `primary.xml.gz/.zst`) fetcher, live upstream server probe,
-//! local disk cache, streaming XML parser, and cross-repository dependency graph materializer.
+//! Incremental repodata (`repomd.xml` + `primary.xml.gz/.zst` + `.rpm` directory fallback) fetcher,
+//! live upstream server probe, local disk cache, streaming XML parser, normalized capability dictionary
+//! builder, and cross-repository dependency graph materializer.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -19,6 +20,7 @@ use rhel_secdb_core::rpmver::{check_evr_match, normalize_evr, parse_nevra};
 use rusqlite::{params, Connection};
 
 use crate::config::RepoConnectionSettings;
+use crate::schema::optimize_repocache_db;
 
 #[derive(Debug, Clone)]
 pub struct RepoSourceSpec {
@@ -34,6 +36,11 @@ pub struct SyncOutcome {
     pub cache_hit: bool,
     pub primary_sha256: String,
     pub pkg_count: usize,
+}
+
+enum ResolvedRepoInput {
+    PrimaryXml { path: PathBuf, sha256: String },
+    PlainRpmDir { root: PathBuf, sha256: String },
 }
 
 pub fn build_http_client(settings: &RepoConnectionSettings) -> Result<reqwest::blocking::Client> {
@@ -58,6 +65,57 @@ pub fn probe_repo_source(
 ) -> Result<JsonValue> {
     let started = Instant::now();
     let is_http = resolved_url.starts_with("http://") || resolved_url.starts_with("https://");
+    if !is_http {
+        let clean = resolved_url.strip_prefix("file://").unwrap_or(resolved_url);
+        let root = Path::new(clean);
+        let repomd_path = root.join("repodata/repomd.xml");
+        if !repomd_path.is_file() {
+            // Local repo with direct primary.xml or plain RPMs
+            if root.is_dir() {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let mut primary_href = String::new();
+                let mut primary_sha = String::new();
+                let mut primary_size = 0u64;
+                if let Ok(entries) = fs::read_dir(root.join("repodata")) {
+                    for e in entries.flatten() {
+                        let fname = e.file_name().to_string_lossy().to_string();
+                        if fname.ends_with("primary.xml")
+                            || fname.ends_with("primary.xml.gz")
+                            || fname.ends_with("primary.xml.zst")
+                        {
+                            if let Ok(raw) = fs::read(e.path()) {
+                                primary_size = raw.len() as u64;
+                                primary_sha = sha256_hex(&raw);
+                                primary_href = format!("repodata/{}", fname);
+                            }
+                            break;
+                        }
+                    }
+                }
+                return Ok(obj(vec![
+                    ("reachable", JsonValue::Bool(true)),
+                    ("kind", JsonValue::String("local".to_string())),
+                    ("resolved_url", JsonValue::String(resolved_url.to_string())),
+                    (
+                        "repomd_endpoint",
+                        JsonValue::String(root.to_string_lossy().to_string()),
+                    ),
+                    ("latency_ms", JsonValue::Number(latency_ms as f64)),
+                    ("revision", JsonValue::String("local-direct".to_string())),
+                    ("metadata_types", str_array(&["primary".to_string()])),
+                    ("primary_href", JsonValue::String(primary_href)),
+                    ("primary_sha256", JsonValue::String(primary_sha)),
+                    ("primary_size_bytes", JsonValue::Number(primary_size as f64)),
+                    (
+                        "primary_open_size_bytes",
+                        JsonValue::Number(primary_size as f64),
+                    ),
+                    ("primary_timestamp", JsonValue::String(String::new())),
+                ]));
+            }
+        }
+    }
+
     let (repomd_bytes, endpoint) = if is_http {
         let client = build_http_client(settings)?;
         let url = format!("{}/repodata/repomd.xml", resolved_url.trim_end_matches('/'));
@@ -80,7 +138,10 @@ pub fn probe_repo_source(
     let info = parse_repomd_detailed(&repomd_bytes)?;
     Ok(obj(vec![
         ("reachable", JsonValue::Bool(true)),
-        ("kind", JsonValue::String(if is_http { "http" } else { "local" }.to_string())),
+        (
+            "kind",
+            JsonValue::String(if is_http { "http" } else { "local" }.to_string()),
+        ),
         ("resolved_url", JsonValue::String(resolved_url.to_string())),
         ("repomd_endpoint", JsonValue::String(endpoint)),
         ("latency_ms", JsonValue::Number(latency_ms as f64)),
@@ -88,8 +149,14 @@ pub fn probe_repo_source(
         ("metadata_types", str_array(&info.data_types)),
         ("primary_href", JsonValue::String(info.primary_href)),
         ("primary_sha256", JsonValue::String(info.primary_sha256)),
-        ("primary_size_bytes", JsonValue::Number(info.primary_size as f64)),
-        ("primary_open_size_bytes", JsonValue::Number(info.primary_open_size as f64)),
+        (
+            "primary_size_bytes",
+            JsonValue::Number(info.primary_size as f64),
+        ),
+        (
+            "primary_open_size_bytes",
+            JsonValue::Number(info.primary_open_size as f64),
+        ),
         ("primary_timestamp", JsonValue::String(info.primary_timestamp)),
     ]))
 }
@@ -197,7 +264,7 @@ pub fn sync_repo_source(
     )
 }
 
-/// Syncs a single repository source into the raw cache directory and `repocache.sqlite`.
+/// Syncs a single repository source into the raw cache directory and normalized `repocache.sqlite`.
 /// Skips re-downloading & re-parsing if `repomd.xml`'s `primary` SHA-256 matches the cached DB state.
 pub fn sync_repo_source_with_settings(
     conn: &mut Connection,
@@ -220,16 +287,25 @@ pub fn sync_repo_source_with_settings(
     let raw_repo_dir = raw_cache_root.join(&spec.repo_id).join("repodata");
     fs::create_dir_all(&raw_repo_dir)?;
 
-    let (primary_file_path, primary_sha) = if is_http {
-        fetch_http_repodata(
+    let resolved_input = if is_http {
+        let (p, sha) = fetch_http_repodata(
             &spec.source_url,
             &raw_repo_dir,
             existing.as_ref().map(|x| x.0.as_str()),
             settings,
             force,
-        )?
+        )?;
+        ResolvedRepoInput::PrimaryXml {
+            path: p,
+            sha256: sha,
+        }
     } else {
         resolve_local_repodata(&spec.source_url, &raw_repo_dir)?
+    };
+
+    let primary_sha = match &resolved_input {
+        ResolvedRepoInput::PrimaryXml { sha256, .. } => sha256.clone(),
+        ResolvedRepoInput::PlainRpmDir { sha256, .. } => sha256.clone(),
     };
 
     if !force {
@@ -249,27 +325,44 @@ pub fn sync_repo_source_with_settings(
         }
     }
 
-    let file = File::open(&primary_file_path)
-        .with_context(|| format!("failed to open primary metadata {}", primary_file_path.display()))?;
-    let fname = primary_file_path.to_string_lossy();
-    let reader: Box<dyn Read> = if fname.ends_with(".gz") {
-        Box::new(GzDecoder::new(BufReader::with_capacity(128 * 1024, file)))
-    } else if fname.ends_with(".zst") {
-        let dec = zstd::stream::Decoder::new(BufReader::with_capacity(128 * 1024, file))?;
-        Box::new(dec)
+    let now_str = Utc::now().to_rfc3339();
+    let local_root_opt = if is_http {
+        None
     } else {
-        Box::new(BufReader::with_capacity(128 * 1024, file))
+        Some(Path::new(
+            spec.source_url
+                .strip_prefix("file://")
+                .unwrap_or(&spec.source_url),
+        ))
     };
 
-    let now_str = Utc::now().to_rfc3339();
-    let pkg_count = ingest_repo_primary_into_sqlite(
-        conn,
-        spec,
-        kind,
-        &primary_sha,
-        &now_str,
-        reader,
-    )?;
+    let pkg_count = match resolved_input {
+        ResolvedRepoInput::PrimaryXml { path, .. } => {
+            let file = File::open(&path)
+                .with_context(|| format!("failed to open primary metadata {}", path.display()))?;
+            let fname = path.to_string_lossy();
+            let reader: Box<dyn Read> = if fname.ends_with(".gz") {
+                Box::new(GzDecoder::new(BufReader::with_capacity(128 * 1024, file)))
+            } else if fname.ends_with(".zst") {
+                let dec = zstd::stream::Decoder::new(BufReader::with_capacity(128 * 1024, file))?;
+                Box::new(dec)
+            } else {
+                Box::new(BufReader::with_capacity(128 * 1024, file))
+            };
+            ingest_repo_primary_into_sqlite(
+                conn,
+                spec,
+                kind,
+                &primary_sha,
+                &now_str,
+                local_root_opt,
+                reader,
+            )?
+        }
+        ResolvedRepoInput::PlainRpmDir { root, .. } => {
+            ingest_plain_rpm_dir_into_sqlite(conn, spec, &primary_sha, &now_str, &root)?
+        }
+    };
 
     Ok(SyncOutcome {
         repo_id: spec.repo_id.clone(),
@@ -335,16 +428,41 @@ fn fetch_http_repodata(
     Ok((cached_primary_path, actual_sha))
 }
 
-fn resolve_local_repodata(source_url: &str, raw_repo_dir: &Path) -> Result<(PathBuf, String)> {
+fn resolve_local_repodata(source_url: &str, raw_repo_dir: &Path) -> Result<ResolvedRepoInput> {
     let clean = source_url.strip_prefix("file://").unwrap_or(source_url);
     let root = Path::new(clean);
+    if !root.exists() {
+        return Err(anyhow!("local repo directory does not exist: {}", root.display()));
+    }
     let repodata = root.join("repodata");
     if !repodata.is_dir() {
-        return Err(anyhow!("local repo missing repodata directory: {}", repodata.display()));
+        // Fallback: hash `.rpm` listing and ingest directly into SQLite
+        let mut rpm_manifest = String::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&d) else {
+                continue;
+            };
+            let mut sorted: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+            sorted.sort();
+            for p in sorted {
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("rpm") {
+                    let len = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    rpm_manifest.push_str(&format!("{}:{}\n", p.display(), len));
+                }
+            }
+        }
+        let sha = sha256_hex(rpm_manifest.as_bytes());
+        return Ok(ResolvedRepoInput::PlainRpmDir {
+            root: root.to_path_buf(),
+            sha256: sha,
+        });
     }
 
     let repomd_path = repodata.join("repomd.xml");
-    let primary_src = if repomd_path.is_file() {
+    if repomd_path.is_file() {
         let repomd_bytes = fs::read(&repomd_path)?;
         fs::write(raw_repo_dir.join("repomd.xml"), &repomd_bytes)?;
         let (href, declared_sha) = parse_repomd_primary(&repomd_bytes)?;
@@ -369,22 +487,26 @@ fn resolve_local_repodata(source_url: &str, raw_repo_dir: &Path) -> Result<(Path
         if cached_copy != p {
             let _ = fs::write(&cached_copy, &raw);
         }
-        return Ok((p, actual_sha));
-    } else {
-        let mut found = None;
-        for entry in fs::read_dir(&repodata)? {
-            let e = entry?;
-            let fname = e.file_name().to_string_lossy().to_string();
-            if fname.ends_with("primary.xml")
-                || fname.ends_with("primary.xml.gz")
-                || fname.ends_with("primary.xml.zst")
-            {
-                found = Some(e.path());
-                break;
-            }
+        return Ok(ResolvedRepoInput::PrimaryXml {
+            path: p,
+            sha256: actual_sha,
+        });
+    }
+
+    let mut found = None;
+    for entry in fs::read_dir(&repodata)? {
+        let e = entry?;
+        let fname = e.file_name().to_string_lossy().to_string();
+        if fname.ends_with("primary.xml")
+            || fname.ends_with("primary.xml.gz")
+            || fname.ends_with("primary.xml.zst")
+        {
+            found = Some(e.path());
+            break;
         }
-        found.ok_or_else(|| anyhow!("no primary.xml(.gz|.zst) found in {}", repodata.display()))?
-    };
+    }
+    let primary_src =
+        found.ok_or_else(|| anyhow!("no primary.xml(.gz|.zst) found in {}", repodata.display()))?;
 
     let raw = fs::read(&primary_src)?;
     let actual_sha = sha256_hex(&raw);
@@ -397,7 +519,10 @@ fn resolve_local_repodata(source_url: &str, raw_repo_dir: &Path) -> Result<(Path
     if cached_copy != primary_src {
         let _ = fs::write(&cached_copy, &raw);
     }
-    Ok((primary_src, actual_sha))
+    Ok(ResolvedRepoInput::PrimaryXml {
+        path: primary_src,
+        sha256: actual_sha,
+    })
 }
 
 fn parse_repomd_primary(bytes: &[u8]) -> Result<(String, Option<String>)> {
@@ -433,14 +558,51 @@ struct PkgBuilder {
     requires: Vec<CapEntry>,
 }
 
+fn preload_capability_dict(conn: &Connection) -> Result<HashMap<(String, String, String), i64>> {
+    let mut dict = HashMap::new();
+    let mut stmt = conn.prepare("SELECT cap_id, name, flag, evr FROM repo_capabilities")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, n, f, e) = row?;
+        dict.insert((n, f, e), id);
+    }
+    Ok(dict)
+}
+
+fn intern_capability(
+    cap_stmt: &mut rusqlite::CachedStatement<'_>,
+    dict: &mut HashMap<(String, String, String), i64>,
+    name: &str,
+    flag: Option<&str>,
+    evr: &str,
+) -> Result<i64> {
+    let f_str = flag.unwrap_or("");
+    let key = (name.to_string(), f_str.to_string(), evr.to_string());
+    if let Some(&id) = dict.get(&key) {
+        return Ok(id);
+    }
+    let id: i64 = cap_stmt.query_row(params![name, f_str, evr], |r| r.get(0))?;
+    dict.insert(key, id);
+    Ok(id)
+}
+
 fn ingest_repo_primary_into_sqlite<R: Read>(
     conn: &mut Connection,
     spec: &RepoSourceSpec,
     kind: &str,
     primary_sha: &str,
     synced_at: &str,
+    local_root: Option<&Path>,
     reader: R,
 ) -> Result<usize> {
+    let mut cap_dict = preload_capability_dict(conn)?;
     let mut xml = Reader::from_reader(BufReader::with_capacity(128 * 1024, reader));
     xml.config_mut().trim_text(true);
     let mut buf = Vec::with_capacity(8192);
@@ -467,7 +629,10 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
             synced_at
         ],
     )?;
-    tx.execute("DELETE FROM repo_packages WHERE repo_id = ?1", params![spec.repo_id])?;
+    tx.execute(
+        "DELETE FROM repo_packages WHERE repo_id = ?1",
+        params![spec.repo_id],
+    )?;
 
     let mut count = 0usize;
     {
@@ -477,11 +642,17 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              RETURNING pkg_id",
         )?;
+        let mut cap_stmt = tx.prepare_cached(
+            "INSERT INTO repo_capabilities (name, flag, evr)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(name, flag, evr) DO UPDATE SET name = excluded.name
+             RETURNING cap_id",
+        )?;
         let mut prov_stmt = tx.prepare_cached(
-            "INSERT INTO repo_provides (pkg_id, cap_name, flag, evr) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR IGNORE INTO repo_pkg_provides (pkg_id, cap_id) VALUES (?1, ?2)",
         )?;
         let mut req_stmt = tx.prepare_cached(
-            "INSERT INTO repo_requires (pkg_id, cap_name, flag, evr) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR IGNORE INTO repo_pkg_requires (pkg_id, cap_id) VALUES (?1, ?2)",
         )?;
 
         let mut in_pkg = false;
@@ -590,14 +761,39 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
                     b"checksum" => in_checksum = false,
                     b"package" if in_pkg => {
                         in_pkg = false;
-                        // Skip debuginfo / debugsource packages to keep repo queries fast & clean
                         if !cur.name.is_empty()
                             && !cur.version.is_empty()
                             && cur.arch != "src"
                             && !cur.name.ends_with("-debuginfo")
                             && !cur.name.ends_with("-debugsource")
                         {
-                            let ep = if cur.epoch.is_empty() { "0" } else { &cur.epoch };
+                            let ep = if cur.epoch.is_empty() {
+                                "0"
+                            } else {
+                                &cur.epoch
+                            };
+                            if cur.location_href.is_empty() {
+                                cur.location_href = format!(
+                                    "Packages/{}-{}-{}.{}.rpm",
+                                    cur.name, cur.version, cur.release, cur.arch
+                                );
+                            }
+                            if let Some(lroot) = local_root {
+                                let rpm_file = lroot.join(&cur.location_href);
+                                if rpm_file.is_file() {
+                                    if cur.size_bytes <= 0 {
+                                        cur.size_bytes = fs::metadata(&rpm_file)
+                                            .map(|m| m.len() as i64)
+                                            .unwrap_or(0);
+                                    }
+                                    if cur.pkg_sha256.is_empty() {
+                                        if let Ok(b) = fs::read(&rpm_file) {
+                                            cur.pkg_sha256 = sha256_hex(&b);
+                                        }
+                                    }
+                                }
+                            }
+
                             let nevra = format!(
                                 "{}-{}:{}-{}.{}",
                                 cur.name, ep, cur.version, cur.release, cur.arch
@@ -622,22 +818,34 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
                             count += 1;
 
                             let self_evr = normalize_evr(ep, &cur.version, &cur.release);
-                            prov_stmt.execute(params![pkg_id, cur.name, Some("EQ"), self_evr])?;
+                            let self_cap_id = intern_capability(
+                                &mut cap_stmt,
+                                &mut cap_dict,
+                                &cur.name,
+                                Some("EQ"),
+                                &self_evr,
+                            )?;
+                            prov_stmt.execute(params![pkg_id, self_cap_id])?;
+
                             for cap in &cur.provides {
-                                prov_stmt.execute(params![
-                                    pkg_id,
-                                    cap.name,
+                                let cid = intern_capability(
+                                    &mut cap_stmt,
+                                    &mut cap_dict,
+                                    &cap.name,
                                     cap.flag.as_deref(),
-                                    cap.evr
-                                ])?;
+                                    &cap.evr,
+                                )?;
+                                prov_stmt.execute(params![pkg_id, cid])?;
                             }
                             for req in &cur.requires {
-                                req_stmt.execute(params![
-                                    pkg_id,
-                                    req.name,
+                                let cid = intern_capability(
+                                    &mut cap_stmt,
+                                    &mut cap_dict,
+                                    &req.name,
                                     req.flag.as_deref(),
-                                    req.evr
-                                ])?;
+                                    &req.evr,
+                                )?;
+                                req_stmt.execute(params![pkg_id, cid])?;
                             }
                         }
                     }
@@ -659,7 +867,131 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
     Ok(count)
 }
 
-/// Recomputes `repo_resolved_deps` and `repo_missing_deps` across ALL enabled repositories.
+fn ingest_plain_rpm_dir_into_sqlite(
+    conn: &mut Connection,
+    spec: &RepoSourceSpec,
+    primary_sha: &str,
+    synced_at: &str,
+    root: &Path,
+) -> Result<usize> {
+    let mut cap_dict = preload_capability_dict(conn)?;
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO repo_sources (repo_id, source_url, kind, priority, enabled, primary_sha256, pkg_count, synced_at)
+         VALUES (?1, ?2, 'local', ?3, ?4, ?5, 0, ?6)
+         ON CONFLICT(repo_id) DO UPDATE SET
+           source_url = excluded.source_url,
+           kind = 'local',
+           priority = excluded.priority,
+           enabled = excluded.enabled,
+           primary_sha256 = excluded.primary_sha256,
+           synced_at = excluded.synced_at",
+        params![
+            spec.repo_id,
+            spec.source_url,
+            spec.priority,
+            i32::from(spec.enabled),
+            primary_sha,
+            synced_at
+        ],
+    )?;
+    tx.execute(
+        "DELETE FROM repo_packages WHERE repo_id = ?1",
+        params![spec.repo_id],
+    )?;
+
+    let mut count = 0usize;
+    {
+        let mut pkg_stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO repo_packages
+               (repo_id, nevra, name, epoch, version, release, arch, srpm_name, location_href, pkg_sha256, size_bytes, summary)
+             VALUES (?1, ?2, ?3, '0', ?4, ?5, ?6, ?3, ?7, ?8, ?9, '')
+             RETURNING pkg_id",
+        )?;
+        let mut cap_stmt = tx.prepare_cached(
+            "INSERT INTO repo_capabilities (name, flag, evr)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(name, flag, evr) DO UPDATE SET name = excluded.name
+             RETURNING cap_id",
+        )?;
+        let mut prov_stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO repo_pkg_provides (pkg_id, cap_id) VALUES (?1, ?2)",
+        )?;
+
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    if fname.ends_with(".rpm") {
+                        if let Some((name, ver, rel, arch)) = parse_rpm_filename(fname) {
+                            let raw = fs::read(&p).unwrap_or_default();
+                            let sha = sha256_hex(&raw);
+                            let rel_href = p
+                                .strip_prefix(root)
+                                .unwrap_or(&p)
+                                .to_string_lossy()
+                                .to_string();
+                            let nevra = format!("{}-0:{}-{}.{}", name, ver, rel, arch);
+                            let pkg_id: i64 = pkg_stmt.query_row(
+                                params![
+                                    spec.repo_id,
+                                    nevra,
+                                    name,
+                                    ver,
+                                    rel,
+                                    arch,
+                                    rel_href,
+                                    sha,
+                                    raw.len() as i64
+                                ],
+                                |r| r.get(0),
+                            )?;
+                            let self_evr = normalize_evr("0", &ver, &rel);
+                            let cid = intern_capability(
+                                &mut cap_stmt,
+                                &mut cap_dict,
+                                &name,
+                                Some("EQ"),
+                                &self_evr,
+                            )?;
+                            prov_stmt.execute(params![pkg_id, cid])?;
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    tx.execute(
+        "UPDATE repo_sources SET pkg_count = ?1 WHERE repo_id = ?2",
+        params![count as i64, spec.repo_id],
+    )?;
+    tx.commit()?;
+    Ok(count)
+}
+
+fn parse_rpm_filename(filename: &str) -> Option<(String, String, String, String)> {
+    let base = filename.strip_suffix(".rpm")?;
+    let (rest, arch) = base.rsplit_once('.')?;
+    let (rest, rel) = rest.rsplit_once('-')?;
+    let (name, ver) = rest.rsplit_once('-')?;
+    Some((
+        name.to_string(),
+        ver.to_string(),
+        rel.to_string(),
+        arch.to_string(),
+    ))
+}
+
+/// Recomputes `repo_resolved_deps` and `repo_missing_deps` across ALL enabled repositories
+/// using normalized capability IDs, then runs `ANALYZE` & `PRAGMA optimize`.
 pub fn rebuild_cross_repo_graph(conn: &mut Connection) -> Result<(usize, usize)> {
     #[derive(Clone)]
     struct ProvCand {
@@ -690,8 +1022,9 @@ pub fn rebuild_cross_repo_graph(conn: &mut Connection) -> Result<(usize, usize)>
     let mut providers: HashMap<String, Vec<ProvCand>> = HashMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT pp.pkg_id, pp.cap_name, pp.evr, p.arch, s.priority, p.epoch, p.version, p.release
-             FROM repo_provides pp
+            "SELECT pp.pkg_id, c.name, c.evr, p.arch, s.priority, p.epoch, p.version, p.release
+             FROM repo_pkg_provides pp
+             JOIN repo_capabilities c ON c.cap_id = pp.cap_id
              JOIN repo_packages p ON p.pkg_id = pp.pkg_id
              JOIN repo_sources s ON s.repo_id = p.repo_id
              WHERE s.enabled = 1",
@@ -738,9 +1071,10 @@ pub fn rebuild_cross_repo_graph(conn: &mut Connection) -> Result<(usize, usize)>
 
     {
         let mut stmt = conn.prepare(
-            "SELECT rq.pkg_id, rq.cap_name, COALESCE(rq.flag, ''), rq.evr
-             FROM repo_requires rq
-             JOIN repo_packages p ON p.pkg_id = rq.pkg_id
+            "SELECT pr.pkg_id, c.name, c.flag, c.evr
+             FROM repo_pkg_requires pr
+             JOIN repo_capabilities c ON c.cap_id = pr.cap_id
+             JOIN repo_packages p ON p.pkg_id = pr.pkg_id
              JOIN repo_sources s ON s.repo_id = p.repo_id
              WHERE s.enabled = 1",
         )?;
@@ -810,10 +1144,11 @@ pub fn rebuild_cross_repo_graph(conn: &mut Connection) -> Result<(usize, usize)>
         }
     }
     tx.commit()?;
+    let _ = optimize_repocache_db(conn);
     Ok((resolved.len(), missing.len()))
 }
 
-fn arch_ok(a: &str, b: &str) -> bool {
+pub(crate) fn arch_ok(a: &str, b: &str) -> bool {
     a == b || a == "noarch" || b == "noarch" || a.is_empty() || b.is_empty()
 }
 

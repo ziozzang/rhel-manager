@@ -1,8 +1,17 @@
-//! SQLite 3 relational schema for the local Repository Metadata Cache (`repocache.sqlite`).
+//! Optimized SQLite 3 relational schema (v2) for the local Repository Metadata Cache (`repocache.sqlite`).
+//!
+//! Key optimizations over naive XML/unnormalized storage:
+//! - Deduplicated capability dictionary (`repo_capabilities`) eliminating millions of repeated
+//!   `(name, flag, evr)` strings across RHEL `BaseOS` + `AppStream` + `CRB` + `EPEL`.
+//! - Clustered `WITHOUT ROWID` junction & graph tables (`repo_pkg_provides`, `repo_pkg_requires`,
+//!   `repo_resolved_deps`, `repo_missing_deps`) for compact B-Tree locality and zero rowid indirection.
+//! - WAL concurrency, 256 MiB `mmap_size`, 64 MiB page cache, and `ANALYZE` / `PRAGMA optimize` statistics.
 
 use anyhow::{Context, Result};
 use rusqlite::Connection;
 use std::path::Path;
+
+pub const REPOCACHE_SCHEMA_VERSION: i32 = 2;
 
 pub const REPOCACHE_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS repo_sources (
@@ -14,10 +23,10 @@ CREATE TABLE IF NOT EXISTS repo_sources (
     primary_sha256 TEXT NOT NULL DEFAULT '',
     pkg_count      INTEGER NOT NULL DEFAULT 0,
     synced_at      TEXT NOT NULL DEFAULT ''
-);
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS repo_packages (
-    pkg_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    pkg_id        INTEGER PRIMARY KEY,
     repo_id       TEXT NOT NULL,
     nevra         TEXT NOT NULL,
     name          TEXT NOT NULL,
@@ -34,21 +43,29 @@ CREATE TABLE IF NOT EXISTS repo_packages (
     FOREIGN KEY (repo_id) REFERENCES repo_sources (repo_id) ON DELETE CASCADE
 );
 
-CREATE TABLE IF NOT EXISTS repo_provides (
-    pkg_id   INTEGER NOT NULL,
-    cap_name TEXT NOT NULL,
-    flag     TEXT,
-    evr      TEXT NOT NULL DEFAULT '',
-    FOREIGN KEY (pkg_id) REFERENCES repo_packages (pkg_id) ON DELETE CASCADE
+CREATE TABLE IF NOT EXISTS repo_capabilities (
+    cap_id INTEGER PRIMARY KEY,
+    name   TEXT NOT NULL,
+    flag   TEXT NOT NULL DEFAULT '',
+    evr    TEXT NOT NULL DEFAULT '',
+    UNIQUE (name, flag, evr)
 );
 
-CREATE TABLE IF NOT EXISTS repo_requires (
-    pkg_id   INTEGER NOT NULL,
-    cap_name TEXT NOT NULL,
-    flag     TEXT,
-    evr      TEXT NOT NULL DEFAULT '',
-    FOREIGN KEY (pkg_id) REFERENCES repo_packages (pkg_id) ON DELETE CASCADE
-);
+CREATE TABLE IF NOT EXISTS repo_pkg_provides (
+    pkg_id INTEGER NOT NULL,
+    cap_id INTEGER NOT NULL,
+    PRIMARY KEY (pkg_id, cap_id),
+    FOREIGN KEY (pkg_id) REFERENCES repo_packages (pkg_id) ON DELETE CASCADE,
+    FOREIGN KEY (cap_id) REFERENCES repo_capabilities (cap_id) ON DELETE CASCADE
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS repo_pkg_requires (
+    pkg_id INTEGER NOT NULL,
+    cap_id INTEGER NOT NULL,
+    PRIMARY KEY (pkg_id, cap_id),
+    FOREIGN KEY (pkg_id) REFERENCES repo_packages (pkg_id) ON DELETE CASCADE,
+    FOREIGN KEY (cap_id) REFERENCES repo_capabilities (cap_id) ON DELETE CASCADE
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS repo_resolved_deps (
     src_pkg_id INTEGER NOT NULL,
@@ -57,7 +74,7 @@ CREATE TABLE IF NOT EXISTS repo_resolved_deps (
     PRIMARY KEY (src_pkg_id, dst_pkg_id, via_cap),
     FOREIGN KEY (src_pkg_id) REFERENCES repo_packages (pkg_id) ON DELETE CASCADE,
     FOREIGN KEY (dst_pkg_id) REFERENCES repo_packages (pkg_id) ON DELETE CASCADE
-);
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS repo_missing_deps (
     src_pkg_id  INTEGER NOT NULL,
@@ -66,17 +83,31 @@ CREATE TABLE IF NOT EXISTS repo_missing_deps (
     req_evr     TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (src_pkg_id, missing_cap, req_flag, req_evr),
     FOREIGN KEY (src_pkg_id) REFERENCES repo_packages (pkg_id) ON DELETE CASCADE
-);
+) WITHOUT ROWID;
 
-CREATE INDEX IF NOT EXISTS idx_rp_name_arch ON repo_packages (name, arch);
-CREATE INDEX IF NOT EXISTS idx_rp_repo_id   ON repo_packages (repo_id);
-CREATE INDEX IF NOT EXISTS idx_rp_srpm      ON repo_packages (srpm_name);
-CREATE INDEX IF NOT EXISTS idx_rprov_cap    ON repo_provides (cap_name);
-CREATE INDEX IF NOT EXISTS idx_rprov_pkg    ON repo_provides (pkg_id);
-CREATE INDEX IF NOT EXISTS idx_rreq_pkg     ON repo_requires (pkg_id);
-CREATE INDEX IF NOT EXISTS idx_rreq_cap     ON repo_requires (cap_name);
-CREATE INDEX IF NOT EXISTS idx_rdep_src     ON repo_resolved_deps (src_pkg_id);
-CREATE INDEX IF NOT EXISTS idx_rdep_dst     ON repo_resolved_deps (dst_pkg_id);
+CREATE INDEX IF NOT EXISTS idx_rp_name_arch_repo ON repo_packages (name, arch, repo_id);
+CREATE INDEX IF NOT EXISTS idx_rp_repo_id        ON repo_packages (repo_id);
+CREATE INDEX IF NOT EXISTS idx_rp_srpm           ON repo_packages (srpm_name);
+CREATE INDEX IF NOT EXISTS idx_rcap_name         ON repo_capabilities (name);
+CREATE INDEX IF NOT EXISTS idx_rpp_cap_pkg       ON repo_pkg_provides (cap_id, pkg_id);
+CREATE INDEX IF NOT EXISTS idx_rpr_cap_pkg       ON repo_pkg_requires (cap_id, pkg_id);
+CREATE INDEX IF NOT EXISTS idx_rdep_dst_src      ON repo_resolved_deps (dst_pkg_id, src_pkg_id);
+
+CREATE VIEW IF NOT EXISTS repo_provides AS
+SELECT pp.pkg_id,
+       c.name AS cap_name,
+       CASE WHEN c.flag = '' THEN NULL ELSE c.flag END AS flag,
+       c.evr
+FROM repo_pkg_provides pp
+JOIN repo_capabilities c ON c.cap_id = pp.cap_id;
+
+CREATE VIEW IF NOT EXISTS repo_requires AS
+SELECT pr.pkg_id,
+       c.name AS cap_name,
+       CASE WHEN c.flag = '' THEN NULL ELSE c.flag END AS flag,
+       c.evr
+FROM repo_pkg_requires pr
+JOIN repo_capabilities c ON c.cap_id = pr.cap_id;
 "#;
 
 pub fn open_repocache_db(path: &Path) -> Result<Connection> {
@@ -87,14 +118,52 @@ pub fn open_repocache_db(path: &Path) -> Result<Connection> {
     }
     let conn = Connection::open(path)
         .with_context(|| format!("failed to open repocache sqlite at {}", path.display()))?;
+
     conn.execute_batch(
-        "PRAGMA foreign_keys = ON;
+        "PRAGMA page_size = 4096;
+         PRAGMA foreign_keys = ON;
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
-         PRAGMA cache_size = -32000;
+         PRAGMA mmap_size = 268435456;
+         PRAGMA cache_size = -64000;
          PRAGMA temp_store = MEMORY;",
     )?;
+
+    let cur_ver: i32 = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap_or(0);
+
+    if cur_ver < REPOCACHE_SCHEMA_VERSION {
+        // Cleanly upgrade pre-v2 unnormalized cache databases so primary_sha256 triggers fresh normalized indexing
+        conn.execute_batch(
+            "DROP VIEW IF EXISTS repo_provides;
+             DROP VIEW IF EXISTS repo_requires;
+             DROP TABLE IF EXISTS repo_provides;
+             DROP TABLE IF EXISTS repo_requires;
+             DROP TABLE IF EXISTS repo_pkg_provides;
+             DROP TABLE IF EXISTS repo_pkg_requires;
+             DROP TABLE IF EXISTS repo_capabilities;
+             DROP TABLE IF EXISTS repo_resolved_deps;
+             DROP TABLE IF EXISTS repo_missing_deps;
+             DROP TABLE IF EXISTS repo_packages;
+             DROP TABLE IF EXISTS repo_sources;",
+        )?;
+    }
+
     conn.execute_batch(REPOCACHE_DDL)
-        .context("failed to initialize repocache schema")?;
+        .context("failed to initialize optimized repocache v2 schema")?;
+    conn.execute_batch(&format!("PRAGMA user_version = {};", REPOCACHE_SCHEMA_VERSION))?;
     Ok(conn)
+}
+
+/// Refreshes SQLite query planner statistics (`sqlite_stat1`) after bulk repository ingestion.
+pub fn optimize_repocache_db(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "DELETE FROM repo_capabilities
+         WHERE cap_id NOT IN (SELECT cap_id FROM repo_pkg_provides)
+           AND cap_id NOT IN (SELECT cap_id FROM repo_pkg_requires);
+         ANALYZE;
+         PRAGMA optimize;",
+    )?;
+    Ok(())
 }

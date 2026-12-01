@@ -1126,6 +1126,7 @@ name = "rhel-server"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "reqwest",
  "rhel-agent-exec",
  "rhel-bundler",
  "rhel-control",
@@ -1136,6 +1137,7 @@ dependencies = [
  "rhel-secdb",
  "rhel-secdb-core",
  "rusqlite",
+ "tar",
  "tempfile",
 ]
 

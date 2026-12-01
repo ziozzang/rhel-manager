@@ -1,15 +1,24 @@
+mod lifecycle;
+mod updater;
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use lifecycle::{
+    bind_with_retry, current_privilege_status, detect_existing_server,
+    enforce_non_root_in_current_process, spawn_background_daemon, stop_server_process,
+    write_pid_file, PrivilegeStatus, DEFAULT_BIND_RETRY_MS, DEFAULT_LOG_FILE, DEFAULT_PID_FILE,
+    DEFAULT_STOP_TIMEOUT_MS,
+};
 use rhel_agent_exec::{execute_patch_job, ExecutionConfig};
-use rhel_bundler::RepoIndex;
+use rhel_bundler::build_tar_gz_from_plan;
 use rhel_control::admins::AdminStore;
 use rhel_control::audit::AuditLog;
 use rhel_control::auth::AuthStore;
@@ -26,6 +35,10 @@ use rhel_repocache::sync::RepoSourceSpec;
 use rhel_repocache::RepoCacheStore;
 use rhel_rpmdb::parse_rpmdb_sqlite_bytes;
 use rhel_secdb::Matcher;
+use updater::{
+    apply_update_to_binary, check_for_updates, rollback_binary, UpdateCheckResult, UpdaterConfig,
+    CURRENT_SERVER_VERSION, DEFAULT_UPDATER_CONFIG_PATH,
+};
 
 const INDEX_HTML: &str = include_str!("../../../web/index.html");
 
@@ -34,10 +47,12 @@ struct AppState {
     matcher: RwLock<Matcher>,
     secdb_path: RwLock<String>,
     secdb_sha256: RwLock<String>,
-    repo_idx: RwLock<RepoIndex>,
     repo_dir: RwLock<String>,
     repo_config: RwLock<RepoServerConfig>,
     repo_config_path: PathBuf,
+    updater_config: RwLock<UpdaterConfig>,
+    updater_config_path: PathBuf,
+    last_update_check: RwLock<Option<UpdateCheckResult>>,
     repocache: RepoCacheStore,
     reload_token: String,
     admins: AdminStore,
@@ -46,6 +61,11 @@ struct AppState {
     rollouts: RolloutManager,
     audit: AuditLog,
     scan_dir: PathBuf,
+    addr: String,
+    pid_file: PathBuf,
+    log_file: PathBuf,
+    privilege: PrivilegeStatus,
+    raw_startup_args: Vec<String>,
 }
 
 impl AppState {
@@ -102,8 +122,6 @@ impl AppState {
         Ok((version, kind, adv_count, actual_sha))
     }
 
-    /// Receives an externally built Sec-DB artifact (`.sqlite.zst`, `.sqlite`, or `.json`),
-    /// verifies optional SHA-256, writes atomically to disk, and hot-reloads `Matcher`.
     fn upload_and_reload_secdb(
         &self,
         raw_bytes: &[u8],
@@ -156,13 +174,25 @@ impl AppState {
         Ok((ver, kind, cnt, sha, dest_str))
     }
 
+    /// Incrementally synchronizes configured & local repository metadata directly into
+    /// the normalized SQLite catalog (`repocache.sqlite`) without holding raw XML in RAM.
     fn reload_repos(
         &self,
         new_dir: Option<&str>,
         explicit_sources: Option<&[(String, PathBuf)]>,
     ) -> Result<(Vec<String>, usize), String> {
-        let new_idx = if let Some(srcs) = explicit_sources.filter(|s| !s.is_empty()) {
-            RepoIndex::load_sources("merged-sources", srcs)?
+        let settings = self.repo_config.read().unwrap().settings.clone();
+
+        let specs: Vec<RepoSourceSpec> = if let Some(srcs) = explicit_sources.filter(|s| !s.is_empty()) {
+            srcs.iter()
+                .enumerate()
+                .map(|(idx, (rid, path))| RepoSourceSpec {
+                    repo_id: rid.clone(),
+                    source_url: path.to_string_lossy().to_string(),
+                    priority: 10 + idx as i32 * 10,
+                    enabled: true,
+                })
+                .collect()
         } else {
             let target_dir = match new_dir.filter(|s| !s.trim().is_empty()) {
                 Some(d) => {
@@ -173,40 +203,52 @@ impl AppState {
                 None => self.repo_dir.read().unwrap().clone(),
             };
 
-            let mut merged_sources: Vec<(String, PathBuf)> = Vec::new();
-            let mut seen_ids = std::collections::BTreeSet::new();
+            let mut cfg = self.repo_config.write().unwrap();
             if let Ok(entries) = fs::read_dir(&target_dir) {
                 for entry in entries.flatten() {
                     let p = entry.path();
                     let name = entry.file_name().to_string_lossy().to_string();
                     if p.is_dir() && !name.starts_with('.') {
-                        seen_ids.insert(name.clone());
-                        merged_sources.push((name, p));
+                        let exists = cfg.repositories.iter().any(|r| r.repo_id == name);
+                        if !exists {
+                            let prio = if name.eq_ignore_ascii_case("BaseOS") {
+                                10
+                            } else if name.eq_ignore_ascii_case("AppStream") {
+                                20
+                            } else {
+                                30
+                            };
+                            cfg.upsert_repo(RepoEntryConfig {
+                                repo_id: name.clone(),
+                                name: format!("Local {} Repository", name),
+                                source_url: p.to_string_lossy().to_string(),
+                                priority: prio,
+                                enabled: true,
+                            });
+                        }
                     }
                 }
             }
-            // Merge cached external repositories from `repocache/raw/<repo_id>` so external repos
-            // work seamlessly in cross-repo dependency resolution too!
-            for (rid, rpath) in self.repocache.enabled_cached_repo_dirs() {
-                if seen_ids.insert(rid.clone()) {
-                    merged_sources.push((rid, rpath));
-                }
-            }
 
-            if merged_sources.is_empty() {
-                RepoIndex::load(&target_dir)?
-            } else {
-                RepoIndex::load_sources(&target_dir, &merged_sources)?
-            }
+            cfg.to_sync_specs(true, &[])
+                .into_iter()
+                .filter(|s| {
+                    let is_http =
+                        s.source_url.starts_with("http://") || s.source_url.starts_with("https://");
+                    !is_http || cfg.settings.auto_sync_on_startup
+                })
+                .collect()
         };
 
-        let repos = new_idx.repos.clone();
-        let pkg_count = new_idx.packages.len();
-        *self.repo_idx.write().unwrap() = new_idx;
-        Ok((repos, pkg_count))
+        if !specs.is_empty() {
+            self.repocache
+                .sync_sources_with_settings(&specs, &settings, false)?;
+        }
+
+        let stats = self.repocache.catalog_stats()?;
+        Ok((stats.enabled_repos, stats.total_packages))
     }
 
-    /// Returns merged JSON view of `RepoServerConfig` (`repos.json`) + live SQLite `repo_sources` sync metadata.
     fn get_repo_config_view(&self) -> JsonValue {
         let cfg = self.repo_config.read().unwrap().clone();
         let synced_val = self
@@ -260,7 +302,6 @@ impl AppState {
                 ("synced_at", JsonValue::String(synced_at)),
             ]));
         }
-        // Include any ad-hoc synced sources not yet in `cfg.repositories`
         for (id, s) in synced_map {
             if !seen.contains(&id) {
                 merged_repos.push(s);
@@ -277,8 +318,51 @@ impl AppState {
         ])
     }
 
-    /// Assigns an active administrator to a host across `AdminStore`, `AuthStore` (`AgentRecord`),
-    /// and `scans` (`HostScan.meta.assigned_admin`), keeping all three synchronized.
+    fn get_system_status_view(&self) -> JsonValue {
+        let exe_path = env::current_exe().unwrap_or_else(|_| PathBuf::from("rhel-sec-server"));
+        let has_backup = exe_path.with_extension("prev").exists();
+        let live_priv = current_privilege_status(self.privilege.dropped_from_root);
+        let upd_cfg = self.updater_config.read().unwrap().clone();
+        let last_chk = self
+            .last_update_check
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.to_json())
+            .unwrap_or(JsonValue::Null);
+
+        obj(vec![
+            (
+                "version",
+                JsonValue::String(CURRENT_SERVER_VERSION.to_string()),
+            ),
+            ("os", JsonValue::String(env::consts::OS.to_string())),
+            ("arch", JsonValue::String(env::consts::ARCH.to_string())),
+            ("pid", JsonValue::Number(std::process::id() as f64)),
+            ("addr", JsonValue::String(self.addr.clone())),
+            (
+                "pid_file",
+                JsonValue::String(self.pid_file.to_string_lossy().to_string()),
+            ),
+            (
+                "log_file",
+                JsonValue::String(self.log_file.to_string_lossy().to_string()),
+            ),
+            (
+                "exe_path",
+                JsonValue::String(exe_path.to_string_lossy().to_string()),
+            ),
+            ("has_rollback_backup", JsonValue::Bool(has_backup)),
+            ("privilege", live_priv.to_json()),
+            (
+                "updater_config_path",
+                JsonValue::String(self.updater_config_path.to_string_lossy().to_string()),
+            ),
+            ("updater", upd_cfg.to_json(true)),
+            ("last_update_check", last_chk),
+        ])
+    }
+
     fn assign_admin_everywhere(
         &self,
         agent_id: Option<&str>,
@@ -365,10 +449,12 @@ impl AppState {
             .find_scan_for_job(&job)
             .ok_or_else(|| format!("host scan not found for job {} ({})", job.job_id, job.hostname))?;
 
-        let repo_idx = self.repo_idx.read().unwrap();
-        let plan = repo_idx.plan_bundle(&scan, &job.packages);
+        let settings = self.repo_config.read().unwrap().settings.clone();
+        let plan = self
+            .repocache
+            .plan_host_bundle(&scan, &job.packages, true, &settings)?;
         let rpm_count = plan.resolved_items.len();
-        let bytes = repo_idx.build_tar_gz(&plan)?;
+        let bytes = build_tar_gz_from_plan(&plan)?;
         Ok((job, bytes, rpm_count))
     }
 
@@ -590,6 +676,8 @@ fn main() {
     let mut repo_dir = "data/repos".to_string();
     let mut repo_config_path =
         env::var("RHEL_REPO_CONFIG").unwrap_or_else(|_| "data/config/repos.json".to_string());
+    let mut updater_config_path = env::var("RHEL_UPDATER_CONFIG")
+        .unwrap_or_else(|_| DEFAULT_UPDATER_CONFIG_PATH.to_string());
     let mut repocache_dir = "data/repocache".to_string();
     let mut scan_dir = "data/uploads".to_string();
     let mut audit_path = "data/audit/audit.jsonl".to_string();
@@ -597,7 +685,32 @@ fn main() {
     let mut seed_dir = "data/samples".to_string();
     let mut reload_token = env::var("RHEL_RELOAD_TOKEN").unwrap_or_default();
 
-    // Direct CLI external repo query/sync/probe flags (runs using `repos.json` and exits cleanly)
+    // Lifecycle & Native Non-Root Daemon options
+    let mut pid_file = env::var("RHEL_PID_FILE").unwrap_or_else(|_| DEFAULT_PID_FILE.to_string());
+    let mut log_file = env::var("RHEL_LOG_FILE").unwrap_or_else(|_| DEFAULT_LOG_FILE.to_string());
+    let mut run_user = env::var("RHEL_RUN_USER").unwrap_or_default();
+    let mut allow_root = env::var("RHEL_ALLOW_ROOT")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mut stop_timeout_ms = DEFAULT_STOP_TIMEOUT_MS;
+    let mut replace_existing = true;
+    let mut cli_stop = false;
+    let mut cli_status = false;
+    let mut daemon_mode = false;
+
+    // Self-Update options (GitHub Release / Intranet Mirror / Skip)
+    let mut skip_update_check = env::var("RHEL_SKIP_UPDATE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mut cli_check_update = false;
+    let mut cli_self_update = false;
+    let mut cli_auto_update = false;
+    let mut cli_rollback_update = false;
+    let mut cli_update_mode = String::new();
+    let mut cli_update_url = String::new();
+    let mut cli_github_repo = String::new();
+
+    // Direct CLI external repo query/sync/probe flags
     let mut cli_repo_probe = String::new();
     let mut cli_repo_sync = String::new();
     let mut cli_repo_query = String::new();
@@ -606,6 +719,10 @@ fn main() {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--version" | "-V" => {
+                println!("rhel-sec-server {}", CURRENT_SERVER_VERSION);
+                return;
+            }
             "--addr" | "-addr" if i + 1 < args.len() => {
                 addr = normalize_addr(&args[i + 1]);
                 i += 2;
@@ -620,6 +737,10 @@ fn main() {
             }
             "--repo-config" if i + 1 < args.len() => {
                 repo_config_path = args[i + 1].clone();
+                i += 2;
+            }
+            "--update-config" if i + 1 < args.len() => {
+                updater_config_path = args[i + 1].clone();
                 i += 2;
             }
             "--repocache" if i + 1 < args.len() => {
@@ -646,6 +767,79 @@ fn main() {
                 reload_token = args[i + 1].clone();
                 i += 2;
             }
+            "--pid-file" if i + 1 < args.len() => {
+                pid_file = args[i + 1].clone();
+                i += 2;
+            }
+            "--log-file" if i + 1 < args.len() => {
+                log_file = args[i + 1].clone();
+                i += 2;
+            }
+            "--run-user" if i + 1 < args.len() => {
+                run_user = args[i + 1].clone();
+                i += 2;
+            }
+            "--allow-root" => {
+                allow_root = true;
+                i += 1;
+            }
+            "--stop-timeout-ms" if i + 1 < args.len() => {
+                stop_timeout_ms = args[i + 1].parse().unwrap_or(DEFAULT_STOP_TIMEOUT_MS);
+                i += 2;
+            }
+            "--replace" => {
+                replace_existing = true;
+                i += 1;
+            }
+            "--no-replace" | "--strict-bind" => {
+                replace_existing = false;
+                i += 1;
+            }
+            "--stop" => {
+                cli_stop = true;
+                i += 1;
+            }
+            "--status" => {
+                cli_status = true;
+                i += 1;
+            }
+            "--daemon" | "--background" | "--restart" => {
+                daemon_mode = true;
+                replace_existing = true;
+                i += 1;
+            }
+            "--skip-update-check" => {
+                skip_update_check = true;
+                i += 1;
+            }
+            "--check-update" => {
+                cli_check_update = true;
+                i += 1;
+            }
+            "--self-update" => {
+                cli_self_update = true;
+                i += 1;
+            }
+            "--auto-update" => {
+                cli_auto_update = true;
+                i += 1;
+            }
+            "--rollback-update" => {
+                cli_rollback_update = true;
+                i += 1;
+            }
+            "--update-mode" if i + 1 < args.len() => {
+                cli_update_mode = args[i + 1].clone();
+                i += 2;
+            }
+            "--update-url" if i + 1 < args.len() => {
+                cli_update_url = args[i + 1].clone();
+                i += 2;
+            }
+            "--github-repo" if i + 1 < args.len() => {
+                cli_github_repo = args[i + 1].clone();
+                i += 2;
+            }
             "--repo-probe" if i + 1 < args.len() => {
                 cli_repo_probe = args[i + 1].clone();
                 i += 2;
@@ -666,6 +860,221 @@ fn main() {
         }
     }
 
+    let pid_path = PathBuf::from(&pid_file);
+    let log_path = PathBuf::from(&log_file);
+
+    // 1. `--status`: non-mutating inspection of active server PID, UID (non-root), and detached TTY
+    if cli_status {
+        match detect_existing_server(&pid_path, &addr) {
+            Ok(Some(srv)) => {
+                println!("{}", srv.to_json().to_json_pretty());
+                return;
+            }
+            Ok(None) => {
+                let out = obj(vec![
+                    ("running", JsonValue::Bool(false)),
+                    ("addr", JsonValue::String(addr)),
+                    ("pid_file", JsonValue::String(pid_file)),
+                ]);
+                println!("{}", out.to_json_pretty());
+                std::process::exit(1);
+            }
+            Err(conflict) => {
+                let out = obj(vec![
+                    ("running", JsonValue::Bool(false)),
+                    ("port_conflict", JsonValue::String(conflict.message())),
+                ]);
+                println!("{}", out.to_json_pretty());
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // 2. `--stop`: safely detect verified `rhel-sec-server` and send graceful SIGTERM
+    if cli_stop {
+        match detect_existing_server(&pid_path, &addr) {
+            Ok(Some(srv)) => match stop_server_process(srv.pid, Some(&pid_path), stop_timeout_ms) {
+                Ok(outcome) => {
+                    let audit = AuditLog::open(&audit_path);
+                    audit.record(
+                        "cli",
+                        "server.stop",
+                        &srv.addr,
+                        "ok",
+                        &format!(
+                            "pid={}, signal={}, elapsed_ms={}, source={}",
+                            outcome.pid, outcome.signal_used, outcome.elapsed_ms, srv.source
+                        ),
+                    );
+                    println!("{}", outcome.to_json().to_json_pretty());
+                    return;
+                }
+                Err(e) => {
+                    eprintln!("[lifecycle] stop failed: {}", e);
+                    std::process::exit(1);
+                }
+            },
+            Ok(None) => {
+                println!(
+                    "{}",
+                    obj(vec![
+                        ("status", JsonValue::String("already_stopped".to_string())),
+                        ("pid_file", JsonValue::String(pid_file)),
+                    ])
+                    .to_json_pretty()
+                );
+                return;
+            }
+            Err(conflict) => {
+                eprintln!("[lifecycle] {}", conflict.message());
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // Load `updater.json` and apply any CLI overrides
+    let mut updater_cfg =
+        UpdaterConfig::load_or_init(Path::new(&updater_config_path)).unwrap_or_default();
+    if !cli_update_mode.is_empty() {
+        updater_cfg.mode = cli_update_mode.to_ascii_lowercase();
+    }
+    if !cli_update_url.is_empty() {
+        updater_cfg.internal_manifest_url = cli_update_url.clone();
+        if cli_update_mode.is_empty() {
+            updater_cfg.mode = "internal".to_string();
+        }
+    }
+    if !cli_github_repo.is_empty() {
+        updater_cfg.github_repo = cli_github_repo.clone();
+    }
+
+    // 3. One-shot `--rollback-update`
+    if cli_rollback_update {
+        let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("rhel-sec-server"));
+        match rollback_binary(&exe) {
+            Ok(res) => {
+                let audit = AuditLog::open(&audit_path);
+                audit.record(
+                    "cli",
+                    "system.update.rollback",
+                    &exe.to_string_lossy(),
+                    "ok",
+                    "restored from .prev backup",
+                );
+                println!("{}", res.to_json_pretty());
+                return;
+            }
+            Err(e) => {
+                eprintln!("[updater] rollback failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // 4. One-shot `--check-update` or `--self-update`
+    if cli_check_update || cli_self_update {
+        let chk = match check_for_updates(&updater_cfg, CURRENT_SERVER_VERSION, false) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[updater] update check failed: {}", e);
+                std::process::exit(1);
+            }
+        };
+        if cli_check_update && !cli_self_update {
+            println!("{}", chk.to_json().to_json_pretty());
+            return;
+        }
+
+        if !chk.update_available {
+            println!(
+                "{}",
+                obj(vec![
+                    ("status", JsonValue::String("up_to_date".to_string())),
+                    (
+                        "current_version",
+                        JsonValue::String(chk.current_version.clone()),
+                    ),
+                    (
+                        "latest_version",
+                        JsonValue::String(chk.latest_version.clone()),
+                    ),
+                ])
+                .to_json_pretty()
+            );
+            return;
+        }
+
+        let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("rhel-sec-server"));
+        match apply_update_to_binary(&updater_cfg, &chk, &exe) {
+            Ok(applied) => {
+                let audit = AuditLog::open(&audit_path);
+                audit.record(
+                    "cli",
+                    "system.update.apply",
+                    &applied.new_version,
+                    "ok",
+                    &format!(
+                        "from={} to={} sha256={} path={}",
+                        applied.previous_version,
+                        applied.new_version,
+                        &applied.sha256[..16.min(applied.sha256.len())],
+                        applied.binary_path
+                    ),
+                );
+                // If an active server is currently running (or `--restart` was passed), seamlessly
+                // stop the old server and launch the newly upgraded binary as a non-root detached daemon!
+                let was_running = detect_existing_server(&pid_path, &addr)
+                    .ok()
+                    .flatten()
+                    .map(|srv| {
+                        let _ = stop_server_process(srv.pid, Some(&pid_path), stop_timeout_ms);
+                        srv.pid
+                    });
+
+                let mut out_fields = vec![("update", applied.to_json())];
+                if was_running.is_some() || daemon_mode {
+                    let writable = [
+                        Path::new(&repocache_dir),
+                        Path::new(&scan_dir),
+                        Path::new(&audit_path)
+                            .parent()
+                            .unwrap_or_else(|| Path::new(".")),
+                    ];
+                    match spawn_background_daemon(
+                        Some(&exe),
+                        &args,
+                        &pid_path,
+                        &log_path,
+                        &run_user,
+                        allow_root,
+                        &writable,
+                    ) {
+                        Ok((rec, uid, _)) => {
+                            out_fields.push((
+                                "restarted_daemon",
+                                obj(vec![
+                                    ("pid", JsonValue::Number(rec.pid as f64)),
+                                    ("uid", JsonValue::Number(uid as f64)),
+                                    ("replaced_pid", was_running.map(|p| JsonValue::Number(p as f64)).unwrap_or(JsonValue::Null)),
+                                ]),
+                            ));
+                        }
+                        Err(e) => {
+                            eprintln!("[updater] binary updated, but daemon restart failed: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                println!("{}", obj(out_fields).to_json_pretty());
+                return;
+            }
+            Err(e) => {
+                eprintln!("[updater] self-update apply failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
     let repo_cfg = RepoServerConfig::load_or_init(
         Path::new(&repo_config_path),
         Some(Path::new(&repo_dir)),
@@ -675,13 +1084,12 @@ fn main() {
         RepoServerConfig::default_with_local_and_presets(Some(Path::new(&repo_dir)))
     });
 
-    let repocache = RepoCacheStore::open(&repocache_dir).unwrap_or_else(|e| {
-        eprintln!("[server] failed to open repocache {}: {}", repocache_dir, e);
-        std::process::exit(1);
-    });
-
-    // Execute one-shot CLI repo probe / sync / query if requested
+    // 5. Execute one-shot CLI repo probe / sync / query without disturbing any running HTTP server
     if !cli_repo_probe.is_empty() || !cli_repo_sync.is_empty() || !cli_repo_query.is_empty() {
+        let repocache = RepoCacheStore::open(&repocache_dir).unwrap_or_else(|e| {
+            eprintln!("[server] failed to open repocache {}: {}", repocache_dir, e);
+            std::process::exit(1);
+        });
         if !cli_repo_probe.is_empty() {
             let raw_url = repo_cfg
                 .repositories
@@ -698,7 +1106,6 @@ fn main() {
                 }
             }
         }
-
         if !cli_repo_sync.is_empty() {
             let filter_ids: Vec<String> = if cli_repo_sync == "all" {
                 Vec::new()
@@ -718,7 +1125,6 @@ fn main() {
                 }
             }
         }
-
         if !cli_repo_query.is_empty() {
             let rf = if cli_repo_filter.is_empty() {
                 None
@@ -736,39 +1142,191 @@ fn main() {
         return;
     }
 
+    // 6. Optional Startup Auto-Update Check (skipped if `--skip-update-check` / `RHEL_SKIP_UPDATE=1` or `mode == "disabled"`)
+    let mut initial_update_check: Option<UpdateCheckResult> = None;
+    if !skip_update_check && (updater_cfg.check_on_startup || cli_auto_update) {
+        match check_for_updates(&updater_cfg, CURRENT_SERVER_VERSION, false) {
+            Ok(chk) => {
+                if chk.update_available {
+                    println!(
+                        "[updater] new release available: {} -> {} (mode={})",
+                        chk.current_version, chk.latest_version, chk.mode
+                    );
+                    if updater_cfg.auto_apply_on_startup || cli_auto_update {
+                        if let Ok(exe) = env::current_exe() {
+                            match apply_update_to_binary(&updater_cfg, &chk, &exe) {
+                                Ok(applied) => {
+                                    println!(
+                                        "[updater] applied binary upgrade -> {} (sha256={}...)",
+                                        applied.new_version,
+                                        &applied.sha256[..12.min(applied.sha256.len())]
+                                    );
+                                }
+                                Err(e) => {
+                                    eprintln!("[updater] warning: startup auto-apply skipped: {}", e);
+                                }
+                            }
+                        }
+                    }
+                }
+                initial_update_check = Some(chk);
+            }
+            Err(e) => {
+                eprintln!(
+                    "[updater] warning: startup release check unreachable ({}), continuing boot",
+                    e
+                );
+            }
+        }
+    }
+
+    // 7. Detect & gracefully stop any existing `rhel-sec-server` instance BEFORE opening SQLite WAL or binding port!
+    let mut replaced_info: Option<(u32, String, u64, String)> = None;
+    match detect_existing_server(&pid_path, &addr) {
+        Ok(Some(existing)) => {
+            if !replace_existing {
+                eprintln!(
+                    "[lifecycle] existing rhel-sec-server is already running (pid={}, uid={}, addr={}, source={}). Pass --replace (default) or run --stop first.",
+                    existing.pid, existing.uid, existing.addr, existing.source
+                );
+                std::process::exit(1);
+            }
+            println!(
+                "[lifecycle] detected existing rhel-sec-server (pid={}, uid={}, source={}, addr={}) -> stopping gracefully...",
+                existing.pid, existing.uid, existing.source, existing.addr
+            );
+            match stop_server_process(existing.pid, Some(&pid_path), stop_timeout_ms) {
+                Ok(stopped) => {
+                    println!(
+                        "[lifecycle] stopped previous server pid={} via {} in {}ms",
+                        stopped.pid, stopped.signal_used, stopped.elapsed_ms
+                    );
+                    replaced_info = Some((
+                        stopped.pid,
+                        stopped.signal_used,
+                        stopped.elapsed_ms,
+                        existing.source,
+                    ));
+                }
+                Err(e) => {
+                    eprintln!("[lifecycle] failed to stop existing server: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(conflict) => {
+            eprintln!("[lifecycle] {}", conflict.message());
+            std::process::exit(1);
+        }
+    }
+
+    let audit_dir = Path::new(&audit_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let writable_dirs = [
+        Path::new(&repocache_dir),
+        Path::new(&scan_dir),
+        audit_dir,
+        pid_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new(".")),
+    ];
+
+    // 8. If `--daemon` / `--restart` was requested: spawn native `setsid` + `SIGHUP`-immune + **non-root** worker!
+    if daemon_mode {
+        if let Some((old_pid, ref sig, elapsed, ref src)) = replaced_info {
+            let audit = AuditLog::open(&audit_path);
+            audit.record(
+                "cli",
+                "server.replace",
+                &addr,
+                "ok",
+                &format!(
+                    "replaced_pid={}, signal={}, elapsed_ms={}, source={}",
+                    old_pid, sig, elapsed, src
+                ),
+            );
+        }
+        match spawn_background_daemon(
+            None,
+            &args,
+            &pid_path,
+            &log_path,
+            &run_user,
+            allow_root,
+            &writable_dirs,
+        ) {
+            Ok((rec, eff_uid, user_label)) => {
+                println!(
+                    "{}",
+                    obj(vec![
+                        (
+                            "status",
+                            JsonValue::String("started_detached_daemon".to_string()),
+                        ),
+                        (
+                            "version",
+                            JsonValue::String(CURRENT_SERVER_VERSION.to_string()),
+                        ),
+                        ("pid", JsonValue::Number(rec.pid as f64)),
+                        ("uid", JsonValue::Number(eff_uid as f64)),
+                        ("is_non_root", JsonValue::Bool(eff_uid != 0)),
+                        ("run_user", JsonValue::String(user_label)),
+                        ("session_detached", JsonValue::Bool(true)),
+                        ("addr", JsonValue::String(addr)),
+                        ("pid_file", JsonValue::String(pid_file)),
+                        ("log_file", JsonValue::String(log_file)),
+                        (
+                            "replaced_pid",
+                            replaced_info
+                                .map(|(p, _, _, _)| JsonValue::Number(p as f64))
+                                .unwrap_or(JsonValue::Null),
+                        ),
+                    ])
+                    .to_json_pretty()
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("[lifecycle] daemon start failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // 9. Enforce non-root execution & SIGHUP immunity in the active server process!
+    let privilege =
+        enforce_non_root_in_current_process(&run_user, allow_root, &writable_dirs).unwrap_or_else(
+            |e| {
+                eprintln!("[security] {}", e);
+                std::process::exit(1);
+            },
+        );
+
+    let repocache = RepoCacheStore::open(&repocache_dir).unwrap_or_else(|e| {
+        eprintln!("[server] failed to open repocache {}: {}", repocache_dir, e);
+        std::process::exit(1);
+    });
+
     let secdb_sha = fs::read(&secdb_path).map(|b| sha256_hex(&b)).unwrap_or_default();
     let matcher = Matcher::load_from_file(&secdb_path).unwrap_or_else(|e| {
         eprintln!("[server] failed to load sec-db: {}", e);
         std::process::exit(1);
     });
     println!(
-        "[server] loaded Sec-DB {} [{}] ({} entries, sha256={}...)",
+        "[server] v{} (uid={}, non_root={}, detached={}) loaded Sec-DB {} [{}] ({} entries, sha256={}...)",
+        CURRENT_SERVER_VERSION,
+        privilege.euid,
+        privilege.is_non_root,
+        privilege.session_detached,
         matcher.version,
         matcher.backend_kind,
         matcher.advisory_count,
         &secdb_sha[..secdb_sha.len().min(12)]
     );
-
-    // Sync local repos on startup; sync remote HTTP repos on startup only if `auto_sync_on_startup` is true
-    let startup_specs: Vec<RepoSourceSpec> = repo_cfg
-        .to_sync_specs(true, &[])
-        .into_iter()
-        .filter(|s| {
-            let is_http = s.source_url.starts_with("http://") || s.source_url.starts_with("https://");
-            !is_http || repo_cfg.settings.auto_sync_on_startup
-        })
-        .collect();
-    if !startup_specs.is_empty() {
-        let _ = repocache.sync_sources_with_settings(&startup_specs, &repo_cfg.settings, false);
-    }
-
-    let repo_idx = match RepoIndex::load(&repo_dir) {
-        Ok(idx) => idx,
-        Err(e) => {
-            eprintln!("[server] warning: repo index load failed ({}), using empty index", e);
-            RepoIndex::empty(&repo_dir)
-        }
-    };
 
     let _ = fs::create_dir_all(&scan_dir);
     let mut scans = BTreeMap::new();
@@ -801,18 +1359,36 @@ fn main() {
             );
         }
     }
-    println!("[server] active host/container targets: {}", scans.len());
 
     let audit = AuditLog::open(&audit_path);
+    if let Some((old_pid, ref sig, elapsed, ref src)) = replaced_info {
+        audit.record(
+            "system",
+            "server.replace",
+            &addr,
+            "ok",
+            &format!(
+                "replaced_pid={}, signal={}, elapsed_ms={}, source={}, new_pid={}",
+                old_pid,
+                sig,
+                elapsed,
+                src,
+                std::process::id()
+            ),
+        );
+    }
+
     let state = Arc::new(AppState {
         scans: RwLock::new(scans),
         matcher: RwLock::new(matcher),
         secdb_path: RwLock::new(secdb_path),
         secdb_sha256: RwLock::new(secdb_sha),
-        repo_idx: RwLock::new(repo_idx),
         repo_dir: RwLock::new(repo_dir),
         repo_config: RwLock::new(repo_cfg),
         repo_config_path: PathBuf::from(&repo_config_path),
+        updater_config: RwLock::new(updater_cfg),
+        updater_config_path: PathBuf::from(&updater_config_path),
+        last_update_check: RwLock::new(initial_update_check),
         repocache,
         reload_token,
         admins,
@@ -821,17 +1397,42 @@ fn main() {
         rollouts: RolloutManager::new(),
         audit,
         scan_dir: PathBuf::from(scan_dir),
+        addr: addr.clone(),
+        pid_file: pid_path.clone(),
+        log_file: log_path,
+        privilege,
+        raw_startup_args: args,
     });
+
+    let listener = bind_with_retry(&addr, DEFAULT_BIND_RETRY_MS).unwrap_or_else(|e| {
+        eprintln!("[server] {}", e);
+        std::process::exit(1);
+    });
+    let (pid_rec, _pid_guard) =
+        write_pid_file(&pid_path, &addr, CURRENT_SERVER_VERSION).unwrap_or_else(|e| {
+            eprintln!("[server] failed to write pid file {}: {}", pid_path.display(), e);
+            std::process::exit(1);
+        });
 
     let _ = state.reload_repos(None, None);
     {
-        let r_idx = state.repo_idx.read().unwrap();
+        let rstats = state.repocache.catalog_stats().unwrap_or(rhel_repocache::query::RepoCatalogStats {
+            enabled_repos: Vec::new(),
+            total_packages: 0,
+            capability_count: 0,
+            resolved_edges: 0,
+            missing_deps: 0,
+            db_size_bytes: 0,
+        });
         let m = state.matcher.read().unwrap();
         let sc = state.scans.read().map(|s| s.len()).unwrap_or(0);
         println!(
-            "[server] merged repos {:?} ({} packages), config={}",
-            r_idx.repos,
-            r_idx.packages.len(),
+            "[server] SQLite repocache {:?} ({} pkgs, {} caps, {} edges, {} KB), config={}",
+            rstats.enabled_repos,
+            rstats.total_packages,
+            rstats.capability_count,
+            rstats.resolved_edges,
+            rstats.db_size_bytes / 1024,
             repo_config_path
         );
         state.audit.record(
@@ -840,17 +1441,27 @@ fn main() {
             &addr,
             "ok",
             &format!(
-                "secdb={}({}), repos={:?}, targets={}",
-                m.version, m.backend_kind, r_idx.repos, sc
+                "version={}, pid={}, uid={}, non_root={}, secdb={}({}), repos={:?}, sqlite_pkgs={}, targets={}",
+                CURRENT_SERVER_VERSION,
+                pid_rec.pid,
+                pid_rec.uid,
+                state.privilege.is_non_root,
+                m.version,
+                m.backend_kind,
+                rstats.enabled_repos,
+                rstats.total_packages,
+                sc
             ),
         );
     }
 
-    let listener = TcpListener::bind(&addr).unwrap_or_else(|e| {
-        eprintln!("[server] bind {} failed: {}", addr, e);
-        std::process::exit(1);
-    });
-    println!("[server] listening on http://{}", addr);
+    println!(
+        "[server] listening on {} (pid={}, uid={}, pid_file={})",
+        addr,
+        pid_rec.pid,
+        pid_rec.uid,
+        pid_path.display()
+    );
 
     for stream in listener.incoming().flatten() {
         let st = Arc::clone(&state);
@@ -1003,14 +1614,39 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let scan_cnt = state.scans.read().map(|s| s.len()).unwrap_or(0);
             let (chain_valid, audit_cnt) = state.audit.verify_chain();
             let matcher = state.matcher.read().unwrap();
-            let repo_idx = state.repo_idx.read().unwrap();
+            let rstats = state.repocache.catalog_stats().unwrap_or(rhel_repocache::query::RepoCatalogStats {
+                enabled_repos: Vec::new(),
+                total_packages: 0,
+                capability_count: 0,
+                resolved_edges: 0,
+                missing_deps: 0,
+                db_size_bytes: 0,
+            });
             let secdb_path = state.secdb_path.read().unwrap().clone();
             let secdb_sha = state.secdb_sha256.read().unwrap().clone();
             let repo_dir = state.repo_dir.read().unwrap().clone();
+            let upd_mode = state.updater_config.read().unwrap().mode.clone();
+            let live_priv = current_privilege_status(state.privilege.dropped_from_root);
             let agents = state.auth.list_agents();
             let reboot_pending = agents.iter().filter(|a| !a.revoked && a.reboot_required).count();
             let res = obj(vec![
                 ("status", JsonValue::String("ok".to_string())),
+                (
+                    "server_version",
+                    JsonValue::String(CURRENT_SERVER_VERSION.to_string()),
+                ),
+                ("pid", JsonValue::Number(std::process::id() as f64)),
+                ("euid", JsonValue::Number(live_priv.euid as f64)),
+                ("is_non_root", JsonValue::Bool(live_priv.is_non_root)),
+                (
+                    "session_detached",
+                    JsonValue::Bool(live_priv.session_detached),
+                ),
+                (
+                    "pid_file",
+                    JsonValue::String(state.pid_file.to_string_lossy().to_string()),
+                ),
+                ("update_mode", JsonValue::String(upd_mode)),
                 ("secdb_version", JsonValue::String(matcher.version.clone())),
                 ("secdb_backend", JsonValue::String(matcher.backend_kind.clone())),
                 ("secdb_path", JsonValue::String(secdb_path)),
@@ -1021,8 +1657,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     "repo_config_path",
                     JsonValue::String(state.repo_config_path.to_string_lossy().to_string()),
                 ),
-                ("repos", str_array(&repo_idx.repos)),
-                ("repo_packages", JsonValue::Number(repo_idx.packages.len() as f64)),
+                ("repo_engine", JsonValue::String("sqlite-v2".to_string())),
+                ("repos", str_array(&rstats.enabled_repos)),
+                ("repo_packages", JsonValue::Number(rstats.total_packages as f64)),
+                ("repo_capabilities", JsonValue::Number(rstats.capability_count as f64)),
+                ("repo_resolved_edges", JsonValue::Number(rstats.resolved_edges as f64)),
+                ("repocache_sqlite_bytes", JsonValue::Number(rstats.db_size_bytes as f64)),
                 ("loaded_scans", JsonValue::Number(scan_cnt as f64)),
                 ("enrolled_agents", JsonValue::Number(agents.len() as f64)),
                 ("reboot_required_hosts", JsonValue::Number(reboot_pending as f64)),
@@ -1032,6 +1672,206 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 ("audit_chain_valid", JsonValue::Bool(chain_valid)),
             ]);
             send_json(&mut stream, 200, &res);
+        }
+        // --- System Daemon Lifecycle & Self-Upgrade Endpoints ---
+        ("GET", "/api/v1/system/status") => {
+            send_json(&mut stream, 200, &state.get_system_status_view());
+        }
+        ("GET", "/api/v1/system/update/config") => {
+            let cfg = state.updater_config.read().unwrap().clone();
+            send_json(
+                &mut stream,
+                200,
+                &obj(vec![
+                    (
+                        "config_path",
+                        JsonValue::String(state.updater_config_path.to_string_lossy().to_string()),
+                    ),
+                    ("config", cfg.to_json(true)),
+                ]),
+            );
+        }
+        ("POST", "/api/v1/system/update/config") => {
+            let Ok(v) = json::parse(&body_str) else {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
+                );
+                return;
+            };
+            let payload = v.get("config").unwrap_or(&v);
+            let save_res = {
+                let mut cfg = state.updater_config.write().unwrap();
+                let prev_tok = cfg.github_token.clone();
+                let mut next = UpdaterConfig::from_json(payload);
+                if next.github_token == "********"
+                    || (next.github_token.is_empty() && payload.get("github_token").is_none())
+                {
+                    next.github_token = prev_tok;
+                }
+                if payload.get_bool("clear_github_token") {
+                    next.github_token.clear();
+                }
+                *cfg = next;
+                cfg.save(&state.updater_config_path)
+            };
+            match save_res {
+                Ok(()) => {
+                    let snap = state.updater_config.read().unwrap().clone();
+                    state.audit.record(
+                        &admin_actor,
+                        "system.update.config",
+                        &state.updater_config_path.to_string_lossy(),
+                        "ok",
+                        &format!(
+                            "mode={}, github_repo={}, internal_url={}, startup_check={}",
+                            snap.mode,
+                            snap.github_repo,
+                            snap.internal_manifest_url,
+                            snap.check_on_startup
+                        ),
+                    );
+                    send_json(&mut stream, 200, &state.get_system_status_view());
+                }
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        ("POST", "/api/v1/system/update/check") => {
+            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
+            let force_skip = v.get_bool("skip");
+            let mut cfg = state.updater_config.read().unwrap().clone();
+            let override_mode = v.get_str("mode");
+            if !override_mode.is_empty() {
+                cfg.mode = override_mode;
+            }
+            let override_url = v.get_str("internal_manifest_url");
+            if !override_url.is_empty() {
+                cfg.internal_manifest_url = override_url;
+            }
+
+            match check_for_updates(&cfg, CURRENT_SERVER_VERSION, force_skip) {
+                Ok(chk) => {
+                    *state.last_update_check.write().unwrap() = Some(chk.clone());
+                    state.audit.record(
+                        &admin_actor,
+                        "system.update.check",
+                        &chk.mode,
+                        "ok",
+                        &format!(
+                            "current={}, latest={}, update_available={}, skipped={}",
+                            chk.current_version,
+                            chk.latest_version,
+                            chk.update_available,
+                            chk.skipped
+                        ),
+                    );
+                    send_json(&mut stream, 200, &chk.to_json());
+                }
+                Err(e) => {
+                    state
+                        .audit
+                        .record(&admin_actor, "system.update.check", &cfg.mode, "failed", &e);
+                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                }
+            }
+        }
+        ("POST", "/api/v1/system/update/apply") => {
+            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
+            let restart_after = v.get("restart_daemon").and_then(|b| b.as_bool()).unwrap_or(false);
+            let cfg = state.updater_config.read().unwrap().clone();
+            let chk = match check_for_updates(&cfg, CURRENT_SERVER_VERSION, false) {
+                Ok(c) => c,
+                Err(e) => {
+                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                    return;
+                }
+            };
+            if !chk.update_available && !v.get_bool("force") {
+                send_json(
+                    &mut stream,
+                    200,
+                    &obj(vec![
+                        ("status", JsonValue::String("up_to_date".to_string())),
+                        (
+                            "current_version",
+                            JsonValue::String(chk.current_version.clone()),
+                        ),
+                        (
+                            "latest_version",
+                            JsonValue::String(chk.latest_version.clone()),
+                        ),
+                    ]),
+                );
+                return;
+            }
+            let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("rhel-sec-server"));
+            match apply_update_to_binary(&cfg, &chk, &exe) {
+                Ok(applied) => {
+                    state.audit.record(
+                        &admin_actor,
+                        "system.update.apply",
+                        &applied.new_version,
+                        "ok",
+                        &format!(
+                            "from={} to={} sha256={} restart={}",
+                            applied.previous_version,
+                            applied.new_version,
+                            &applied.sha256[..16.min(applied.sha256.len())],
+                            restart_after
+                        ),
+                    );
+                    let mut resp = applied.to_json();
+                    if restart_after {
+                        let exe_clone = exe.clone();
+                        let startup_args = state.raw_startup_args.clone();
+                        let pid_f = state.pid_file.clone();
+                        let log_f = state.log_file.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(250));
+                            let mut cmd_args: Vec<String> = startup_args.into_iter().skip(1).collect();
+                            cmd_args.retain(|a| a != "--no-replace" && a != "--strict-bind");
+                            cmd_args.push("--restart".to_string());
+                            cmd_args.push("--pid-file".to_string());
+                            cmd_args.push(pid_f.to_string_lossy().to_string());
+                            cmd_args.push("--log-file".to_string());
+                            cmd_args.push(log_f.to_string_lossy().to_string());
+                            let _ = std::process::Command::new(exe_clone).args(cmd_args).spawn();
+                        });
+                        resp = obj(vec![
+                            ("update", resp),
+                            ("restart_scheduled", JsonValue::Bool(true)),
+                        ]);
+                    }
+                    send_json(&mut stream, 200, &resp);
+                }
+                Err(e) => {
+                    state.audit.record(
+                        &admin_actor,
+                        "system.update.apply",
+                        &chk.latest_version,
+                        "failed",
+                        &e,
+                    );
+                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                }
+            }
+        }
+        ("POST", "/api/v1/system/update/rollback") => {
+            let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("rhel-sec-server"));
+            match rollback_binary(&exe) {
+                Ok(res) => {
+                    state.audit.record(
+                        &admin_actor,
+                        "system.update.rollback",
+                        &exe.to_string_lossy(),
+                        "ok",
+                        "rolled back to .prev binary",
+                    );
+                    send_json(&mut stream, 200, &res);
+                }
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
         }
         // --- External Sec-DB Reload & Direct Push Upload ---
         ("POST", "/api/v1/secdb/reload") => {
@@ -1333,8 +2173,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
             let pkgs = v.get_string_vec("packages");
             let arch = v.get_str("arch");
-            let res = state.repo_idx.read().unwrap().analyze_multi_repo_deps(&pkgs, &arch);
-            send_json(&mut stream, 200, &res);
+            match state.repocache.plan(&pkgs, &arch) {
+                Ok(res) => send_json(&mut stream, 200, &res),
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
         }
         ("GET", "/api/v1/repocache/sources") => match state.repocache.list_sources() {
             Ok(res) => send_json(&mut stream, 200, &res),
@@ -1390,7 +2232,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 .sync_sources_with_settings(&specs, &settings, force)
             {
                 Ok(res) => {
-                    let _ = state.reload_repos(None, None);
                     state.audit.record(
                         &admin_actor,
                         "repocache.sync",
@@ -1431,16 +2272,15 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             }
         }
         ("GET", "/api/v1/repos") => {
-            let repo_idx = state.repo_idx.read().unwrap();
-            let res = obj(vec![
-                ("root_dir", JsonValue::String(repo_idx.root_dir.clone())),
-                ("repos", str_array(&repo_idx.repos)),
-                (
-                    "packages",
-                    JsonValue::Array(repo_idx.packages.iter().map(|p| p.to_json()).collect()),
-                ),
-            ]);
-            send_json(&mut stream, 200, &res);
+            let repo_dir = state.repo_dir.read().unwrap().clone();
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(2000);
+            match state.repocache.repos_overview(&repo_dir, limit) {
+                Ok(res) => send_json(&mut stream, 200, &res),
+                Err(e) => send_json(&mut stream, 500, &obj(vec![("error", JsonValue::String(e))])),
+            }
         }
         // --- Administrators RBAC ---
         ("GET", "/api/v1/admins") => {
@@ -2128,7 +2968,6 @@ fn handle_repocache_source_action(
             let _ = cfg.save(&state.repo_config_path);
         }
         let _ = state.repocache.remove_source(&repo_id);
-        let _ = state.reload_repos(None, None);
         state.audit.record(
             admin_actor,
             "repocache.source.remove",
@@ -2149,7 +2988,6 @@ fn handle_repocache_source_action(
             let _ = cfg.save(&state.repo_config_path);
         }
         let _ = state.repocache.set_source_enabled(&repo_id, enabled);
-        let _ = state.reload_repos(None, None);
         state.audit.record(
             admin_actor,
             "repocache.source.toggle",
@@ -2673,13 +3511,22 @@ fn handle_scan_action(
         }
         ("POST", "bundle/plan") => {
             let pkgs = parse_packages_array(body_str);
-            let plan = state.repo_idx.read().unwrap().plan_bundle(&scan, &pkgs);
-            send_json(stream, 200, &plan.to_json());
+            let settings = state.repo_config.read().unwrap().settings.clone();
+            match state.repocache.plan_host_bundle(&scan, &pkgs, false, &settings) {
+                Ok(plan) => send_json(stream, 200, &plan.to_json()),
+                Err(e) => send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
         }
         ("POST", "bundle/download") => {
             let pkgs = parse_packages_array(body_str);
-            let repo_idx = state.repo_idx.read().unwrap();
-            let plan = repo_idx.plan_bundle(&scan, &pkgs);
+            let settings = state.repo_config.read().unwrap().settings.clone();
+            let plan = match state.repocache.plan_host_bundle(&scan, &pkgs, true, &settings) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                    return;
+                }
+            };
             if plan.resolved_items.is_empty() {
                 send_json(
                     stream,
@@ -2687,13 +3534,13 @@ fn handle_scan_action(
                     &obj(vec![(
                         "error",
                         JsonValue::String(
-                            "no upgradable packages resolved from local repos".to_string(),
+                            "no upgradable packages resolved from repocache.sqlite".to_string(),
                         ),
                     )]),
                 );
                 return;
             }
-            match repo_idx.build_tar_gz(&plan) {
+            match build_tar_gz_from_plan(&plan) {
                 Ok(bytes) => {
                     state.audit.record(
                         admin_actor,
@@ -2786,12 +3633,23 @@ mod tests {
         let secdb_file = root.join("data/sec-db/rhel9-sec-db.json");
         let repo_dir = root.join("data/repos");
         let matcher = Matcher::load_from_file(&secdb_file).expect("load sec-db");
-        let repo_idx = RepoIndex::load(&repo_dir).expect("load repos");
         let scan_dir = tmp.join("scans");
         fs::create_dir_all(&scan_dir).unwrap();
 
         let cfg_path = tmp.join("config/repos.json");
         let repo_cfg = RepoServerConfig::load_or_init(&cfg_path, Some(&repo_dir)).unwrap();
+        let upd_path = tmp.join("config/updater.json");
+        let upd_cfg = UpdaterConfig::load_or_init(&upd_path).unwrap();
+
+        let repocache = RepoCacheStore::open(tmp.join("repocache")).unwrap();
+        let local_specs: Vec<RepoSourceSpec> = repo_cfg
+            .to_sync_specs(true, &[])
+            .into_iter()
+            .filter(|s| !s.source_url.starts_with("http"))
+            .collect();
+        repocache
+            .sync_sources_with_settings(&local_specs, &repo_cfg.settings, false)
+            .expect("sync sample repos into repocache.sqlite");
 
         let mut scans = BTreeMap::new();
         load_scans_from_dir(&root.join("data/samples").to_string_lossy(), &mut scans);
@@ -2801,11 +3659,13 @@ mod tests {
             matcher: RwLock::new(matcher),
             secdb_path: RwLock::new(secdb_file.to_string_lossy().to_string()),
             secdb_sha256: RwLock::new(String::new()),
-            repo_idx: RwLock::new(repo_idx),
             repo_dir: RwLock::new(repo_dir.to_string_lossy().to_string()),
             repo_config: RwLock::new(repo_cfg),
             repo_config_path: cfg_path,
-            repocache: RepoCacheStore::open(tmp.join("repocache")).unwrap(),
+            updater_config: RwLock::new(upd_cfg),
+            updater_config_path: upd_path,
+            last_update_check: RwLock::new(None),
+            repocache,
             reload_token: String::new(),
             admins: AdminStore::new_with_defaults(),
             auth: AuthStore::new(),
@@ -2813,6 +3673,11 @@ mod tests {
             rollouts: RolloutManager::new(),
             audit: AuditLog::open(tmp.join("audit.jsonl")),
             scan_dir,
+            addr: "127.0.0.1:0".to_string(),
+            pid_file: tmp.join("rhel-sec-server.pid"),
+            log_file: tmp.join("rhel-sec-server.log"),
+            privilege: current_privilege_status(false),
+            raw_startup_args: vec!["rhel-sec-server".to_string()],
         }
     }
 
@@ -2835,6 +3700,12 @@ mod tests {
         let (repos, pkg_cnt) = state.reload_repos(None, None).expect("hot reload repos");
         assert!(repos.contains(&"BaseOS".to_string()));
         assert!(pkg_cnt >= 10);
+
+        let sys_view = state.get_system_status_view();
+        assert!(sys_view
+            .get("privilege")
+            .unwrap()
+            .get_bool("is_non_root"));
     }
 
     #[test]
@@ -2875,7 +3746,8 @@ mod tests {
         let zst_bytes = fs::read(&zst_path).unwrap();
         let zst_sha = sha256_hex(&zst_bytes);
 
-        *state.secdb_path.write().unwrap() = tmp.path().join("active.sqlite.zst").to_string_lossy().to_string();
+        *state.secdb_path.write().unwrap() =
+            tmp.path().join("active.sqlite.zst").to_string_lossy().to_string();
 
         let (_, kind, cnt, _, _) = state
             .upload_and_reload_secdb(&zst_bytes, Some("external-rhel9.sqlite.zst"), Some(&zst_sha))
@@ -2921,12 +3793,15 @@ mod tests {
             "AppStream",
             "<package type=\"rpm\"><name>nginx</name><arch>x86_64</arch><version epoch=\"1\" ver=\"1.22.1\" rel=\"5.el9_4\"/><format><rpm:provides><rpm:entry name=\"nginx\"/></rpm:provides><rpm:requires><rpm:entry name=\"libssl.so.3()(64bit)\"/></rpm:requires></format></package>",
         );
-        let merged_idx = RepoIndex::load_sources(
-            "multi",
-            &[("BaseOS".into(), baseos), ("AppStream".into(), appstream)],
-        )
-        .unwrap();
-        assert_eq!(merged_idx.packages.len(), 2);
+        let (merged_repos, merged_cnt) = state
+            .reload_repos(
+                None,
+                Some(&[("BaseOS".into(), baseos), ("AppStream".into(), appstream)]),
+            )
+            .unwrap();
+        assert!(merged_repos.contains(&"BaseOS".to_string()));
+        assert!(merged_repos.contains(&"AppStream".to_string()));
+        assert!(merged_cnt >= 2);
     }
 
     #[test]

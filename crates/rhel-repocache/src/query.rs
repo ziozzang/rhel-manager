@@ -1,12 +1,75 @@
-//! SQL query helpers over `repocache.sqlite` for fast search, cross-repo dependency planning,
-//! download manifest generation, and broken/unmirrored dependency auditing.
+//! SQL query & patch bundle planning engine over `repocache.sqlite`.
+//!
+//!Serves as the single optimized source of truth for:
+//! - Fast indexed package search (`search_packages`)
+//! - Repository overview & health telemetry (`query_catalog_stats`, `query_repos_overview`)
+//! - Cross-repository transitive dependency & blast-radius resolution (`query_dependency_plan`, `analyze_multi_repo_deps`)
+//! - Host-aware offline patch bundle planning & on-demand RPM payload caching (`plan_host_bundle`)
 
-use std::collections::{BTreeSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{anyhow, Context, Result};
 use rhel_core::json::{obj, str_array, JsonValue};
+use rhel_core::model::{BundlePackageItem, BundlePlan, HostScan, InstalledPackage};
 use rhel_core::rpmver::compare_evr;
+use rhel_core::sha256::sha256_hex;
+use rhel_secdb_core::rpmver::check_evr_match;
 use rusqlite::{params, Connection};
+
+use crate::config::RepoConnectionSettings;
+use crate::sync::{arch_ok, build_http_client};
+
+#[derive(Debug, Clone)]
+pub struct RepoCatalogStats {
+    pub enabled_repos: Vec<String>,
+    pub total_packages: usize,
+    pub capability_count: usize,
+    pub resolved_edges: usize,
+    pub missing_deps: usize,
+    pub db_size_bytes: u64,
+}
+
+pub fn query_catalog_stats(conn: &Connection, db_path: &Path) -> Result<RepoCatalogStats> {
+    let mut enabled_repos = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT repo_id FROM repo_sources WHERE enabled = 1 ORDER BY priority ASC, repo_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for r in rows {
+            enabled_repos.push(r?);
+        }
+    }
+    let total_packages: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM repo_packages p JOIN repo_sources s ON s.repo_id = p.repo_id WHERE s.enabled = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let capability_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM repo_capabilities", [], |r| r.get(0))
+        .unwrap_or(0);
+    let resolved_edges: i64 = conn
+        .query_row("SELECT COUNT(*) FROM repo_resolved_deps", [], |r| r.get(0))
+        .unwrap_or(0);
+    let missing_deps: i64 = conn
+        .query_row("SELECT COUNT(*) FROM repo_missing_deps", [], |r| r.get(0))
+        .unwrap_or(0);
+    let db_size_bytes = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
+
+    Ok(RepoCatalogStats {
+        enabled_repos,
+        total_packages: total_packages.max(0) as usize,
+        capability_count: capability_count.max(0) as usize,
+        resolved_edges: resolved_edges.max(0) as usize,
+        missing_deps: missing_deps.max(0) as usize,
+        db_size_bytes,
+    })
+}
 
 pub fn query_sources(conn: &Connection) -> Result<JsonValue> {
     let mut stmt = conn.prepare(
@@ -31,6 +94,117 @@ pub fn query_sources(conn: &Connection) -> Result<JsonValue> {
         out.push(r?);
     }
     Ok(JsonValue::Array(out))
+}
+
+/// Serves `GET /api/v1/repos` directly from `repocache.sqlite` without re-parsing XML into RAM.
+pub fn query_repos_overview(
+    conn: &Connection,
+    root_dir: &str,
+    db_path: &Path,
+    limit: usize,
+) -> Result<JsonValue> {
+    let stats = query_catalog_stats(conn, db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT p.pkg_id, p.repo_id, p.name, p.epoch, p.version, p.release, p.arch,
+                p.location_href, p.size_bytes, p.pkg_sha256
+         FROM repo_packages p
+         JOIN repo_sources s ON s.repo_id = p.repo_id
+         WHERE s.enabled = 1
+         ORDER BY s.priority ASC, p.name ASC
+         LIMIT ?1",
+    )?;
+    let mut prov_stmt = conn.prepare_cached(
+        "SELECT c.name, c.flag, c.evr
+         FROM repo_pkg_provides pp
+         JOIN repo_capabilities c ON c.cap_id = pp.cap_id
+         WHERE pp.pkg_id = ?1",
+    )?;
+    let mut req_stmt = conn.prepare_cached(
+        "SELECT c.name, c.flag, c.evr
+         FROM repo_pkg_requires pr
+         JOIN repo_capabilities c ON c.cap_id = pr.cap_id
+         WHERE pr.pkg_id = ?1",
+    )?;
+
+    let raw_rows: Vec<(i64, String, String, String, String, String, String, String, i64, String)> =
+        stmt.query_map(params![limit.max(1) as i64], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let mut pkgs = Vec::with_capacity(raw_rows.len());
+    for (pid, repo_id, name, epoch, version, release, arch, href, sz, sha) in raw_rows {
+        let mut provides = Vec::new();
+        for pr in prov_stmt.query_map(params![pid], |r| {
+            Ok(format_cap_display(
+                &r.get::<_, String>(0)?,
+                &r.get::<_, String>(1)?,
+                &r.get::<_, String>(2)?,
+            ))
+        })? {
+            provides.push(pr?);
+        }
+        let mut requires = Vec::new();
+        for rq in req_stmt.query_map(params![pid], |r| {
+            Ok(format_cap_display(
+                &r.get::<_, String>(0)?,
+                &r.get::<_, String>(1)?,
+                &r.get::<_, String>(2)?,
+            ))
+        })? {
+            requires.push(rq?);
+        }
+        pkgs.push(obj(vec![
+            ("repo_name", JsonValue::String(repo_id)),
+            ("name", JsonValue::String(name)),
+            ("epoch", JsonValue::String(epoch)),
+            ("version", JsonValue::String(version)),
+            ("release", JsonValue::String(release)),
+            ("arch", JsonValue::String(arch)),
+            ("relative_path", JsonValue::String(href)),
+            ("size_bytes", JsonValue::Number(sz as f64)),
+            ("sha256", JsonValue::String(sha)),
+            ("provides", str_array(&provides)),
+            ("requires", str_array(&requires)),
+        ]));
+    }
+
+    Ok(obj(vec![
+        ("root_dir", JsonValue::String(root_dir.to_string())),
+        (
+            "sqlite_path",
+            JsonValue::String(db_path.to_string_lossy().to_string()),
+        ),
+        (
+            "sqlite_size_bytes",
+            JsonValue::Number(stats.db_size_bytes as f64),
+        ),
+        (
+            "total_indexed_packages",
+            JsonValue::Number(stats.total_packages as f64),
+        ),
+        (
+            "capability_dictionary_size",
+            JsonValue::Number(stats.capability_count as f64),
+        ),
+        (
+            "resolved_dependency_edges",
+            JsonValue::Number(stats.resolved_edges as f64),
+        ),
+        ("repos", str_array(&stats.enabled_repos)),
+        ("packages", JsonValue::Array(pkgs)),
+    ]))
 }
 
 pub fn search_packages(
@@ -97,7 +271,20 @@ pub fn query_dependency_plan(
     targets: &[String],
     arch: &str,
 ) -> Result<JsonValue> {
-    let arch = if arch.trim().is_empty() { "x86_64" } else { arch.trim() };
+    let arch = if arch.trim().is_empty() {
+        "x86_64"
+    } else {
+        arch.trim()
+    };
+
+    let mut enabled_repos = Vec::new();
+    {
+        let mut s_stmt =
+            conn.prepare("SELECT repo_id FROM repo_sources WHERE enabled = 1 ORDER BY priority ASC")?;
+        for r in s_stmt.query_map([], |row| row.get::<_, String>(0))? {
+            enabled_repos.push(r?);
+        }
+    }
 
     let mut seed_ids: Vec<(i64, String)> = Vec::new();
     let mut not_found: Vec<String> = Vec::new();
@@ -111,7 +298,7 @@ pub fn query_dependency_plan(
     }
 
     let mut visited: BTreeSet<i64> = BTreeSet::new();
-    let mut reason_map = std::collections::HashMap::new();
+    let mut reason_map = HashMap::new();
     let mut queue: VecDeque<i64> = VecDeque::new();
     for (id, reason) in &seed_ids {
         if visited.insert(*id) {
@@ -122,6 +309,19 @@ pub fn query_dependency_plan(
 
     let mut edges: Vec<JsonValue> = Vec::new();
     let mut missing: Vec<JsonValue> = Vec::new();
+    for nf in &not_found {
+        missing.push(obj(vec![
+            ("package", JsonValue::String(nf.clone())),
+            ("repo_id", JsonValue::String(String::new())),
+            ("repo_name", JsonValue::String(String::new())),
+            (
+                "missing_capability",
+                JsonValue::String("(package not found in any enabled repo)".to_string()),
+            ),
+            ("flag", JsonValue::String(String::new())),
+            ("evr", JsonValue::String(String::new())),
+        ]));
+    }
 
     let mut dep_stmt = conn.prepare_cached(
         "SELECT d.dst_pkg_id, d.via_cap,
@@ -158,6 +358,7 @@ pub fn query_dependency_plan(
                 ("from_repo", JsonValue::String(s_repo)),
                 ("to", JsonValue::String(d_name)),
                 ("to_repo", JsonValue::String(d_repo)),
+                ("capability", JsonValue::String(via_cap.clone())),
                 ("via_capability", JsonValue::String(via_cap)),
             ]));
             if visited.insert(dst_id) {
@@ -167,9 +368,11 @@ pub fn query_dependency_plan(
         }
 
         let mis_rows = mis_stmt.query_map(params![curr_id], |r| {
+            let r_id: String = r.get(1)?;
             Ok(obj(vec![
                 ("package", JsonValue::String(r.get(0)?)),
-                ("repo_id", JsonValue::String(r.get(1)?)),
+                ("repo_id", JsonValue::String(r_id.clone())),
+                ("repo_name", JsonValue::String(r_id)),
                 ("missing_capability", JsonValue::String(r.get(2)?)),
                 ("flag", JsonValue::String(r.get(3)?)),
                 ("evr", JsonValue::String(r.get(4)?)),
@@ -180,55 +383,78 @@ pub fn query_dependency_plan(
         }
     }
 
-    // Build download manifest for all visited pkg_ids
     let mut pkg_stmt = conn.prepare_cached(
-        "SELECT p.pkg_id, p.repo_id, p.nevra, p.name, p.srpm_name, p.location_href,
-                p.pkg_sha256, p.size_bytes, s.source_url
+        "SELECT p.pkg_id, p.repo_id, p.nevra, p.name, p.epoch, p.version, p.release, p.arch,
+                p.srpm_name, p.location_href, p.pkg_sha256, p.size_bytes, s.source_url
          FROM repo_packages p
          JOIN repo_sources s ON s.repo_id = p.repo_id
          WHERE p.pkg_id = ?1",
     )?;
 
     let mut manifest = Vec::new();
+    let mut resolved_packages = Vec::new();
     let mut total_bytes: i64 = 0;
     for &pid in &visited {
         let reason = reason_map
             .get(&pid)
             .cloned()
             .unwrap_or_else(|| "dependency".to_string());
-        let item = pkg_stmt.query_row(params![pid], |r| {
-            let href: String = r.get(5)?;
-            let src_url: String = r.get(8)?;
-            let sz: i64 = r.get(7)?;
+        let (item, res_item) = pkg_stmt.query_row(params![pid], |r| {
+            let repo_id: String = r.get(1)?;
+            let nevra: String = r.get(2)?;
+            let name: String = r.get(3)?;
+            let epoch: String = r.get(4)?;
+            let ver: String = r.get(5)?;
+            let rel: String = r.get(6)?;
+            let p_arch: String = r.get(7)?;
+            let srpm: String = r.get(8)?;
+            let href: String = r.get(9)?;
+            let sha: String = r.get(10)?;
+            let sz: i64 = r.get(11)?;
+            let src_url: String = r.get(12)?;
             total_bytes += sz;
-            Ok(obj(vec![
+            let evr_str = format!("{}:{}-{}", epoch, ver, rel);
+
+            let m_obj = obj(vec![
                 ("pkg_id", JsonValue::Number(r.get::<_, i64>(0)? as f64)),
-                ("repo_id", JsonValue::String(r.get(1)?)),
-                ("nevra", JsonValue::String(r.get(2)?)),
-                ("name", JsonValue::String(r.get(3)?)),
-                ("srpm_name", JsonValue::String(r.get(4)?)),
+                ("repo_id", JsonValue::String(repo_id.clone())),
+                ("nevra", JsonValue::String(nevra)),
+                ("name", JsonValue::String(name.clone())),
+                ("srpm_name", JsonValue::String(srpm)),
                 ("reason", JsonValue::String(reason.clone())),
                 ("location_href", JsonValue::String(href.clone())),
-                ("download_url", JsonValue::String(join_download_url(&src_url, &href))),
-                ("pkg_sha256", JsonValue::String(r.get(6)?)),
+                (
+                    "download_url",
+                    JsonValue::String(join_download_url(&src_url, &href)),
+                ),
+                ("pkg_sha256", JsonValue::String(sha)),
                 ("size_bytes", JsonValue::Number(sz as f64)),
-            ]))
+            ]);
+            let r_obj = obj(vec![
+                ("name", JsonValue::String(name)),
+                ("repo_name", JsonValue::String(repo_id)),
+                ("evr", JsonValue::String(evr_str)),
+                ("arch", JsonValue::String(p_arch)),
+                ("reason", JsonValue::String(reason.clone())),
+            ]);
+            Ok((m_obj, r_obj))
         })?;
         manifest.push(item);
+        resolved_packages.push(res_item);
     }
 
-    // Reverse blast radius across all enabled repos for the seed targets
+    // Reverse blast radius across all enabled repos using covering index idx_rdep_dst_src
     let mut rev_blast = Vec::new();
     let mut seen_rev = BTreeSet::new();
     let mut rev_stmt = conn.prepare_cached(
-        "SELECT sp.pkg_id, sp.name, sp.repo_id, sp.nevra, d.via_cap
+        "SELECT sp.pkg_id, sp.name, sp.repo_id, sp.nevra, sp.epoch, sp.version, sp.release, d.via_cap
          FROM repo_resolved_deps d
          JOIN repo_packages sp ON sp.pkg_id = d.src_pkg_id
          WHERE d.dst_pkg_id = ?1",
     )?;
     let seed_set: BTreeSet<i64> = seed_ids.iter().map(|(id, _)| *id).collect();
     let mut rev_queue: VecDeque<(i64, usize)> = seed_set.iter().map(|&id| (id, 0)).collect();
-    let mut rev_visited = seed_set.clone();
+    let mut rev_visited = seed_set;
 
     while let Some((cid, depth)) = rev_queue.pop_front() {
         if depth >= 6 {
@@ -241,17 +467,22 @@ pub fn query_dependency_plan(
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
             ))
         })?;
         for r in rows {
-            let (sid, name, repo_id, nevra, via_cap) = r?;
+            let (sid, name, repo_id, nevra, ep, ver, rel, via_cap) = r?;
             if rev_visited.insert(sid) {
                 rev_queue.push_back((sid, depth + 1));
                 if seen_rev.insert(nevra.clone()) {
                     rev_blast.push(obj(vec![
                         ("name", JsonValue::String(name)),
-                        ("repo_id", JsonValue::String(repo_id)),
+                        ("repo_id", JsonValue::String(repo_id.clone())),
+                        ("repo_name", JsonValue::String(repo_id)),
                         ("nevra", JsonValue::String(nevra)),
+                        ("evr", JsonValue::String(format!("{}:{}-{}", ep, ver, rel))),
                         ("depth", JsonValue::Number((depth + 1) as f64)),
                         ("via_capability", JsonValue::String(via_cap)),
                     ]));
@@ -261,44 +492,452 @@ pub fn query_dependency_plan(
     }
 
     Ok(obj(vec![
+        ("repos", str_array(&enabled_repos)),
         ("requested_packages", str_array(targets)),
         ("not_found_targets", str_array(&not_found)),
         ("total_download_bytes", JsonValue::Number(total_bytes as f64)),
+        ("resolved_packages", JsonValue::Array(resolved_packages)),
         ("download_manifest", JsonValue::Array(manifest)),
         ("cross_repo_edges", JsonValue::Array(edges)),
         ("reverse_blast_radius", JsonValue::Array(rev_blast)),
-        ("missing_dependencies", JsonValue::Array(missing)),
+        ("missing_dependencies", JsonValue::Array(missing.clone())),
+        ("missing_providers", JsonValue::Array(missing)),
     ]))
 }
 
-fn pick_best_pkg_id(conn: &Connection, name_or_nevra: &str, arch: &str) -> Result<Option<i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT p.pkg_id, s.priority, p.epoch, p.version, p.release
+#[derive(Clone)]
+struct SqlitePkgCandidate {
+    pkg_id: i64,
+    repo_id: String,
+    source_url: String,
+    kind: String,
+    priority: i32,
+    name: String,
+    epoch: String,
+    version: String,
+    release: String,
+    arch: String,
+    location_href: String,
+    pkg_sha256: String,
+    size_bytes: u64,
+}
+
+impl SqlitePkgCandidate {
+    fn evr(&self) -> String {
+        let ep = if self.epoch.is_empty() {
+            "0"
+        } else {
+            &self.epoch
+        };
+        format!("{}:{}-{}", ep, self.version, self.release)
+    }
+}
+
+/// Computes a host-specific `BundlePlan` directly from `repocache.sqlite`.
+/// When `materialize_rpms` is `true`, ensures every resolved `.rpm` exists locally
+/// (either in the local repository directory or downloaded & SHA-256 verified into
+/// `<cache_dir>/packages/<repo_id>/<filename>`).
+pub fn plan_host_bundle(
+    conn: &Connection,
+    cache_dir: &Path,
+    scan: &HostScan,
+    target_pkgs: &[String],
+    materialize_rpms: bool,
+    settings: &RepoConnectionSettings,
+) -> Result<BundlePlan> {
+    let host_arch = if scan.arch.trim().is_empty() {
+        "x86_64"
+    } else {
+        scan.arch.trim()
+    };
+    let installed: HashMap<&str, &InstalledPackage> =
+        scan.packages.iter().map(|p| (p.name.as_str(), p)).collect();
+
+    let mut selected: BTreeMap<String, (SqlitePkgCandidate, BundlePackageItem)> = BTreeMap::new();
+    let mut missing_set: BTreeSet<String> = BTreeSet::new();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<(String, String)> = target_pkgs
+        .iter()
+        .map(|t| (t.clone(), "target".to_string()))
+        .collect();
+
+    let mut req_stmt = conn.prepare_cached(
+        "SELECT c.name, c.flag, c.evr
+         FROM repo_pkg_requires pr
+         JOIN repo_capabilities c ON c.cap_id = pr.cap_id
+         WHERE pr.pkg_id = ?1",
+    )?;
+
+    while let Some((pkg_name, reason)) = queue.pop_front() {
+        if !visited.insert(pkg_name.clone()) {
+            continue;
+        }
+        let Some(cand) = best_candidate_from_sqlite(conn, &pkg_name, host_arch)? else {
+            if !installed.contains_key(pkg_name.as_str()) || reason == "target" {
+                missing_set.insert(pkg_name);
+            }
+            continue;
+        };
+
+        let (needs_bundle, action, inst_evr) = match installed.get(cand.name.as_str()) {
+            Some(inst) => {
+                let cmp = compare_evr(
+                    &inst.epoch,
+                    &inst.version,
+                    &inst.release,
+                    &cand.epoch,
+                    &cand.version,
+                    &cand.release,
+                );
+                (cmp == Ordering::Less, "upgrade".to_string(), inst.evr())
+            }
+            None => (true, "install".to_string(), String::new()),
+        };
+
+        if !needs_bundle {
+            continue;
+        }
+
+        let filename = Path::new(&cand.location_href)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                format!(
+                    "{}-{}-{}.{}.rpm",
+                    cand.name, cand.version, cand.release, cand.arch
+                )
+            });
+
+        let tentative_path = if cand.kind == "local" {
+            let clean = cand
+                .source_url
+                .strip_prefix("file://")
+                .unwrap_or(&cand.source_url);
+            Path::new(clean)
+                .join(&cand.location_href)
+                .to_string_lossy()
+                .to_string()
+        } else {
+            cache_dir
+                .join("packages")
+                .join(&cand.repo_id)
+                .join(&filename)
+                .to_string_lossy()
+                .to_string()
+        };
+
+        // Traverse requires via SQLite normalized tables
+        let reqs: Vec<(String, String, String)> = req_stmt
+            .query_map(params![cand.pkg_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        for (cap_name, flag, req_evr) in reqs {
+            if cap_name.is_empty() || cap_name.starts_with("rpmlib(") {
+                continue;
+            }
+            let flag_opt = if flag.is_empty() {
+                None
+            } else {
+                Some(flag.as_str())
+            };
+            if let Some(dep_pkg) =
+                best_provider_from_sqlite(conn, &cap_name, flag_opt, &req_evr, host_arch)?
+            {
+                if dep_pkg.name != cand.name && !visited.contains(&dep_pkg.name) {
+                    queue.push_back((dep_pkg.name, "dependency".to_string()));
+                }
+            } else if !host_satisfies_cap(&scan.packages, &cap_name, flag_opt, &req_evr) {
+                missing_set.insert(cap_name);
+            }
+        }
+
+        let item = BundlePackageItem {
+            name: cand.name.clone(),
+            repo_name: cand.repo_id.clone(),
+            action,
+            installed_evr: inst_evr,
+            target_evr: cand.evr(),
+            reason: reason.clone(),
+            filename,
+            size_bytes: cand.size_bytes,
+            sha256: cand.pkg_sha256.clone(),
+            full_path: tentative_path,
+        };
+        selected.insert(cand.name.clone(), (cand, item));
+    }
+
+    let mut items: Vec<BundlePackageItem> = Vec::with_capacity(selected.len());
+    for (_, (cand, mut item)) in selected {
+        if materialize_rpms {
+            let (local_file, sha, sz) =
+                ensure_cached_rpm_payload(cache_dir, &cand, &item.filename, settings)?;
+            item.full_path = local_file.to_string_lossy().to_string();
+            if !sha.is_empty() {
+                item.sha256 = sha;
+            }
+            if sz > 0 {
+                item.size_bytes = sz;
+            }
+        } else if Path::new(&item.full_path).is_file() && item.sha256.is_empty() {
+            if let Ok(b) = fs::read(&item.full_path) {
+                item.sha256 = sha256_hex(&b);
+                if item.size_bytes == 0 {
+                    item.size_bytes = b.len() as u64;
+                }
+            }
+        }
+        items.push(item);
+    }
+
+    items.sort_by(|a, b| {
+        let ra = if a.reason == "dependency" { 0 } else { 1 };
+        let rb = if b.reason == "dependency" { 0 } else { 1 };
+        ra.cmp(&rb).then_with(|| a.name.cmp(&b.name))
+    });
+
+    let total_size_bytes: u64 = items.iter().map(|i| i.size_bytes).sum();
+
+    Ok(BundlePlan {
+        scan_id: scan.scan_id.clone(),
+        hostname: scan.hostname.clone(),
+        requested_packages: target_pkgs.to_vec(),
+        resolved_items: items,
+        missing_deps: missing_set.into_iter().collect(),
+        total_size_bytes,
+        dry_run_command:
+            "tar -xzf rhel-patch-bundle.tar.gz && cd rhel-patch-bundle && sudo ./install.sh --dry-run"
+                .to_string(),
+        install_command:
+            "tar -xzf rhel-patch-bundle.tar.gz && cd rhel-patch-bundle && sudo ./install.sh"
+                .to_string(),
+    })
+}
+
+fn ensure_cached_rpm_payload(
+    cache_dir: &Path,
+    cand: &SqlitePkgCandidate,
+    filename: &str,
+    settings: &RepoConnectionSettings,
+) -> Result<(PathBuf, String, u64)> {
+    if cand.kind == "local" {
+        let clean = cand
+            .source_url
+            .strip_prefix("file://")
+            .unwrap_or(&cand.source_url);
+        let p = Path::new(clean).join(&cand.location_href);
+        let bytes = fs::read(&p)
+            .with_context(|| format!("local RPM payload missing at {}", p.display()))?;
+        let sha = sha256_hex(&bytes);
+        if !cand.pkg_sha256.is_empty() && !sha.eq_ignore_ascii_case(&cand.pkg_sha256) {
+            return Err(anyhow!(
+                "local RPM sha256 mismatch for {}: expected {}, got {}",
+                p.display(),
+                cand.pkg_sha256,
+                sha
+            ));
+        }
+        return Ok((p, sha, bytes.len() as u64));
+    }
+
+    let pkg_dir = cache_dir.join("packages").join(&cand.repo_id);
+    fs::create_dir_all(&pkg_dir)?;
+    let dest = pkg_dir.join(filename);
+
+    if dest.is_file() {
+        let bytes = fs::read(&dest)?;
+        let sha = sha256_hex(&bytes);
+        if cand.pkg_sha256.is_empty() || sha.eq_ignore_ascii_case(&cand.pkg_sha256) {
+            return Ok((dest, sha, bytes.len() as u64));
+        }
+    }
+
+    let url = join_download_url(&cand.source_url, &cand.location_href);
+    let client = build_http_client(settings)?;
+    let bytes = client
+        .get(&url)
+        .send()
+        .with_context(|| format!("download RPM {url}"))?
+        .error_for_status()
+        .with_context(|| format!("HTTP error fetching RPM {url}"))?
+        .bytes()?;
+
+    let sha = sha256_hex(&bytes);
+    if !cand.pkg_sha256.is_empty() && !sha.eq_ignore_ascii_case(&cand.pkg_sha256) {
+        return Err(anyhow!(
+            "downloaded RPM sha256 mismatch for {}: expected {}, got {}",
+            url,
+            cand.pkg_sha256,
+            sha
+        ));
+    }
+    let tmp = dest.with_extension("rpm.tmp");
+    fs::write(&tmp, &bytes)?;
+    fs::rename(&tmp, &dest)?;
+    Ok((dest, sha, bytes.len() as u64))
+}
+
+fn best_candidate_from_sqlite(
+    conn: &Connection,
+    name_or_nevra: &str,
+    arch: &str,
+) -> Result<Option<SqlitePkgCandidate>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT p.pkg_id, p.repo_id, s.source_url, s.kind, s.priority,
+                p.name, p.epoch, p.version, p.release, p.arch,
+                p.location_href, p.pkg_sha256, p.size_bytes
          FROM repo_packages p
          JOIN repo_sources s ON s.repo_id = p.repo_id
          WHERE s.enabled = 1
            AND (p.name = ?1 OR p.nevra = ?1)
-           AND (p.arch = ?2 OR p.arch = 'noarch')
-         ORDER BY s.priority ASC",
+           AND (p.arch = ?2 OR p.arch = 'noarch' OR ?2 = '')",
     )?;
-    let rows = stmt.query_map(params![name_or_nevra, arch], |r| {
+    let mut cands: Vec<SqlitePkgCandidate> = stmt
+        .query_map(params![name_or_nevra, arch], |r| {
+            Ok(SqlitePkgCandidate {
+                pkg_id: r.get(0)?,
+                repo_id: r.get(1)?,
+                source_url: r.get(2)?,
+                kind: r.get(3)?,
+                priority: r.get(4)?,
+                name: r.get(5)?,
+                epoch: r.get(6)?,
+                version: r.get(7)?,
+                release: r.get(8)?,
+                arch: r.get(9)?,
+                location_href: r.get(10)?,
+                pkg_sha256: r.get(11)?,
+                size_bytes: r.get::<_, i64>(12)?.max(0) as u64,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    cands.sort_by(|a, b| {
+        a.priority.cmp(&b.priority).then_with(|| {
+            compare_evr(
+                &b.epoch, &b.version, &b.release, &a.epoch, &a.version, &a.release,
+            )
+        })
+    });
+    Ok(cands.into_iter().next())
+}
+
+fn best_provider_from_sqlite(
+    conn: &Connection,
+    cap_name: &str,
+    req_flag: Option<&str>,
+    req_evr: &str,
+    arch: &str,
+) -> Result<Option<SqlitePkgCandidate>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT p.pkg_id, p.repo_id, s.source_url, s.kind, s.priority,
+                p.name, p.epoch, p.version, p.release, p.arch,
+                p.location_href, p.pkg_sha256, p.size_bytes, c.evr
+         FROM repo_capabilities c
+         JOIN repo_pkg_provides pp ON pp.cap_id = c.cap_id
+         JOIN repo_packages p ON p.pkg_id = pp.pkg_id
+         JOIN repo_sources s ON s.repo_id = p.repo_id
+         WHERE s.enabled = 1 AND c.name = ?1",
+    )?;
+    let rows = stmt.query_map(params![cap_name], |r| {
         Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, i32>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
+            SqlitePkgCandidate {
+                pkg_id: r.get(0)?,
+                repo_id: r.get(1)?,
+                source_url: r.get(2)?,
+                kind: r.get(3)?,
+                priority: r.get(4)?,
+                name: r.get(5)?,
+                epoch: r.get(6)?,
+                version: r.get(7)?,
+                release: r.get(8)?,
+                arch: r.get(9)?,
+                location_href: r.get(10)?,
+                pkg_sha256: r.get(11)?,
+                size_bytes: r.get::<_, i64>(12)?.max(0) as u64,
+            },
+            r.get::<_, String>(13)?,
         ))
     })?;
-    let mut cands = Vec::new();
+
+    let mut matching = Vec::new();
     for r in rows {
-        cands.push(r?);
+        let (cand, prov_evr) = r?;
+        if !arch_ok(arch, &cand.arch) {
+            continue;
+        }
+        if !check_evr_match(&prov_evr, req_flag, req_evr) {
+            continue;
+        }
+        matching.push(cand);
     }
-    cands.sort_by(|a, b| {
-        a.1.cmp(&b.1)
-            .then_with(|| compare_evr(&b.2, &b.3, &b.4, &a.2, &a.3, &a.4))
+
+    matching.sort_by(|a, b| {
+        a.priority.cmp(&b.priority).then_with(|| {
+            compare_evr(
+                &b.epoch, &b.version, &b.release, &a.epoch, &a.version, &a.release,
+            )
+        })
     });
-    Ok(cands.first().map(|c| c.0))
+    Ok(matching.into_iter().next())
+}
+
+fn host_satisfies_cap(
+    pkgs: &[InstalledPackage],
+    cap_name: &str,
+    req_flag: Option<&str>,
+    req_evr: &str,
+) -> bool {
+    for p in pkgs {
+        if p.name == cap_name && check_evr_match(&p.evr(), req_flag, req_evr) {
+            return true;
+        }
+        for pr in &p.provides {
+            let (pname, pevr) = split_cap_str(pr);
+            if pname == cap_name && check_evr_match(&pevr, req_flag, req_evr) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn split_cap_str(s: &str) -> (String, String) {
+    let s = s.trim();
+    for sep in [" >= ", " <= ", " = ", " > ", " < "] {
+        if let Some((left, right)) = s.split_once(sep) {
+            let raw_evr = right.trim();
+            let norm = if raw_evr.contains(':') {
+                raw_evr.to_string()
+            } else {
+                format!("0:{}", raw_evr)
+            };
+            return (left.trim().to_string(), norm);
+        }
+    }
+    (s.to_string(), String::new())
+}
+
+fn format_cap_display(name: &str, flag: &str, evr: &str) -> String {
+    if flag.is_empty() || evr.is_empty() {
+        return name.to_string();
+    }
+    let op = match flag {
+        "GE" => ">=",
+        "LE" => "<=",
+        "GT" => ">",
+        "LT" => "<",
+        _ => "=",
+    };
+    let clean_evr = evr.strip_prefix("0:").unwrap_or(evr);
+    format!("{} {} {}", name, op, clean_evr)
+}
+
+fn pick_best_pkg_id(conn: &Connection, name_or_nevra: &str, arch: &str) -> Result<Option<i64>> {
+    Ok(best_candidate_from_sqlite(conn, name_or_nevra, arch)?.map(|c| c.pkg_id))
 }
 
 fn join_download_url(source_url: &str, href: &str) -> String {
