@@ -9,6 +9,8 @@ name = "rhel-sec-server"
 path = "src/main.rs"
 
 [dependencies]
+rhel-solv = { path = "../rhel-solv" }
+rhel-mirror-policy = { path = "../rhel-mirror-policy" }
 anyhow.workspace = true
 rhel-nodelink = { path = "../rhel-nodelink", features = ["server"] }
 rustls = { version = "0.23", default-features = false, features = ["std","ring"] }
