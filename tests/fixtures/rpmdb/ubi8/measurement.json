@@ -1,0 +1,13 @@
+{
+  "dbpath": "/var/lib/rpm",
+  "realpath": "/var/lib/rpm",
+  "link_target": null,
+  "database": "Packages",
+  "database_bytes": 11177984,
+  "keyring": "%{_keyring}",
+  "gpg_pubkeys": [
+    "gpg-pubkey|0|d4082792|5b32db75|(none)|(none)|(none)|pubkey|(none)|1796048639|(none)|(none)|(none)",
+    "gpg-pubkey|0|fd431d51|4ae0493b|(none)|(none)|(none)|pubkey|(none)|1796048639|(none)|(none)|(none)"
+  ],
+  "rpm_version": "RPM version 4.14.3"
+}

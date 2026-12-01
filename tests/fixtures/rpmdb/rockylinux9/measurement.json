@@ -1,0 +1,12 @@
+{
+  "dbpath": "/var/lib/rpm",
+  "realpath": "/var/lib/rpm",
+  "link_target": null,
+  "database": "rpmdb.sqlite",
+  "database_bytes": 6115328,
+  "keyring": "%{_keyring}",
+  "gpg_pubkeys": [
+    "gpg-pubkey|0|350d275d|6279464b|(none)|(none)|(none)|pubkey|(none)|1794529794|(none)|(none)|(none)"
+  ],
+  "rpm_version": "RPM version 4.16.1.3"
+}

@@ -1,0 +1,10 @@
+{
+  "dbpath": "/var/lib/rpm",
+  "realpath": "/var/lib/rpm",
+  "link_target": null,
+  "database": "Packages",
+  "database_bytes": 8712192,
+  "keyring": "%{_keyring}",
+  "gpg_pubkeys": [],
+  "rpm_version": "RPM version 4.14.3"
+}
