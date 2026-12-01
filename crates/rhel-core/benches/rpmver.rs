@@ -18,7 +18,7 @@ fn main() {
         samples.sort();
         let median = samples[samples.len() / 2];
         println!("{size} bytes per input: median {median:?}");
-        if size == 65536 {
+        if size == 65536 && !std::env::args().any(|a| a == "--samples-only") {
             assert!(median.as_micros() <= 1000);
         }
     }

@@ -13,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
       - run: sudo apt-get update && sudo apt-get install -y cmake libexpat1-dev zlib1g-dev python3-solv rpm sqlite3
       - run: scripts/dev/build-server-solv.sh "$LIBSOLV_PREFIX"
@@ -26,6 +28,11 @@ jobs:
           assert open("LICENSE").readline().strip() == "MIT License"
           apache = {"rhel-crypto", "rhel-cas", "rhel-container", "rhel-inventory-container", "rhel-inventory-host", "rhel-mirror-policy", "rhel-nodelink", "rhel-solv"}
           assert all(p["license"] == ("Apache-2.0" if p["name"] in apache else "MIT") for p in packages)'
+      - name: Compare RPM version timings with the pull request base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REVISION: ${{ github.event.pull_request.base.sha }}
+        run: python3 bench/compare-rpmver.py "$BASE_REVISION"
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: scripts/dev/test-workspace-el.sh
