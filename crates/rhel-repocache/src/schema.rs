@@ -134,20 +134,28 @@ pub fn open_repocache_db(path: &Path) -> Result<Connection> {
         .unwrap_or(0);
 
     if cur_ver < REPOCACHE_SCHEMA_VERSION {
-        // Cleanly upgrade pre-v2 unnormalized cache databases so primary_sha256 triggers fresh normalized indexing
-        conn.execute_batch(
-            "DROP VIEW IF EXISTS repo_provides;
-             DROP VIEW IF EXISTS repo_requires;
-             DROP TABLE IF EXISTS repo_provides;
-             DROP TABLE IF EXISTS repo_requires;
-             DROP TABLE IF EXISTS repo_pkg_provides;
-             DROP TABLE IF EXISTS repo_pkg_requires;
-             DROP TABLE IF EXISTS repo_capabilities;
-             DROP TABLE IF EXISTS repo_resolved_deps;
-             DROP TABLE IF EXISTS repo_missing_deps;
-             DROP TABLE IF EXISTS repo_packages;
-             DROP TABLE IF EXISTS repo_sources;",
-        )?;
+        // Cleanly upgrade pre-v2 unnormalized cache databases where repo_provides / repo_requires
+        // were TABLEs rather than VIEWs (SQLite errors if DROP VIEW is run against a TABLE or vice versa).
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let existing_objects: Vec<(String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT type, name FROM sqlite_master
+                 WHERE type IN ('view', 'table') AND name NOT LIKE 'sqlite_%'
+                 ORDER BY CASE WHEN type = 'view' THEN 0 ELSE 1 END",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (obj_type, obj_name) in existing_objects {
+            let escaped = obj_name.replace('"', "\"\"");
+            let drop_sql = if obj_type == "view" {
+                format!("DROP VIEW IF EXISTS \"{}\";", escaped)
+            } else {
+                format!("DROP TABLE IF EXISTS \"{}\";", escaped)
+            };
+            conn.execute_batch(&drop_sql)?;
+        }
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     }
 
     conn.execute_batch(REPOCACHE_DDL)

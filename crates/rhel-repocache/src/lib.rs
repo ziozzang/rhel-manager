@@ -466,4 +466,49 @@ mod tests {
         assert_eq!(store.enabled_cached_repo_dirs().len(), 2);
         assert!(store.remove_source("EPEL").unwrap());
     }
+
+    #[test]
+    fn test_v1_table_schema_migrates_cleanly_to_v2_views() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("repocache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let db_path = cache_dir.join("repocache.sqlite");
+
+        // Simulate legacy v1 repocache.sqlite (user_version = 0, repo_provides / repo_requires as TABLEs)
+        {
+            let legacy = Connection::open(&db_path).unwrap();
+            legacy
+                .execute_batch(
+                    "CREATE TABLE repo_sources (repo_id TEXT PRIMARY KEY, source_url TEXT NOT NULL);
+                     CREATE TABLE repo_packages (pkg_id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id TEXT NOT NULL, nevra TEXT NOT NULL);
+                     CREATE TABLE repo_provides (pkg_id INTEGER NOT NULL, cap_name TEXT NOT NULL, flag TEXT, evr TEXT);
+                     CREATE TABLE repo_requires (pkg_id INTEGER NOT NULL, cap_name TEXT NOT NULL, flag TEXT, evr TEXT);
+                     INSERT INTO repo_sources VALUES ('legacy-repo', 'https://old.example/rhel9');
+                     INSERT INTO repo_packages (repo_id, nevra) VALUES ('legacy-repo', 'bash-0:5.1.8-9.el9.x86_64');
+                     INSERT INTO repo_provides VALUES (1, 'bash', 'EQ', '0:5.1.8-9.el9');
+                     INSERT INTO repo_requires VALUES (1, 'glibc', 'GE', '0:2.34');
+                     PRAGMA user_version = 0;",
+                )
+                .unwrap();
+        }
+
+        // Opening via RepoCacheStore must upgrade cleanly without `use DROP TABLE to delete table repo_provides`
+        let store = RepoCacheStore::open(&cache_dir).expect("legacy v1 db must migrate cleanly");
+        let stats = store.catalog_stats().unwrap();
+        assert_eq!(stats.total_packages, 0);
+
+        let check_conn = Connection::open(&db_path).unwrap();
+        let user_ver: i32 = check_conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(user_ver, crate::schema::REPOCACHE_SCHEMA_VERSION);
+        let obj_type: String = check_conn
+            .query_row(
+                "SELECT type FROM sqlite_master WHERE name = 'repo_provides'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(obj_type, "view");
+    }
 }
