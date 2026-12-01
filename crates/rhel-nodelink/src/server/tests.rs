@@ -375,3 +375,280 @@ fn renewal_preserves_old_identity_on_storage_failure_and_checks_the_issuing_ca()
     assert_ne!(identity.cert_der(), cert);
     assert!(verify_csr(&[request.csr, vec![0]].concat()).is_err());
 }
+
+fn bootstrap_request(grant: &IssuedBootstrap, name: &str) -> Enrollment {
+    let invite = grant.invitation_for(host(name));
+    Enrollment {
+        csr: PendingKey::generate(invite.host.clone())
+            .unwrap()
+            .csr()
+            .unwrap(),
+        host: invite.host,
+        token: invite.token,
+    }
+}
+
+#[test]
+fn shared_token_limits_independent_writers_and_assigns_only_successful_nodes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("shared.db");
+    let now = 1_800_000_000_000;
+    let (ca, secret) = Authority::generate("CA", now - 10000, 86400).unwrap();
+    let registry = Registry::new(Connection::open(&path).unwrap(), &[1; 32]).unwrap();
+    registry.activate_ca(&ca, now).unwrap();
+    let der = ca.der().to_vec();
+    let server = Server::new(registry.clone(), ca, 90).unwrap();
+    let assignment = Assignment {
+        group: Some("research".into()),
+        labels: [("site".into(), "seoul".into())].into(),
+    };
+    let grant = server
+        .issue_bootstrap(
+            BootstrapOptions {
+                max_uses: Some(3),
+                assignment: assignment.clone(),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(12));
+    let mut jobs = Vec::new();
+    for n in 0..12 {
+        let service = Server::new(
+            Registry::new(Connection::open(&path).unwrap(), &[1; 32]).unwrap(),
+            Authority::restore(der.clone(), &secret).unwrap(),
+            90,
+        )
+        .unwrap();
+        let req = bootstrap_request(&grant, &format!("host-{n}"));
+        let barrier = barrier.clone();
+        jobs.push(thread::spawn(move || {
+            barrier.wait();
+            match service.enroll_verified_tls(&req, now) {
+                Ok(cert) => {
+                    assert_eq!(
+                        service
+                            .identify(
+                                &Peer {
+                                    fingerprint: digest(&cert)
+                                },
+                                now
+                            )
+                            .unwrap(),
+                        req.host
+                    );
+                    Some(req.host)
+                }
+                Err(Error::Enrollment) => None,
+                Err(e) => panic!("unexpected enrollment error: {e}"),
+            }
+        }));
+    }
+    let mut hosts: Vec<_> = jobs.into_iter().filter_map(|j| j.join().unwrap()).collect();
+    hosts.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    let status = registry.bootstrap_status(&grant.id).unwrap();
+    assert_eq!(hosts.len(), 3);
+    assert_eq!(status.remaining, Some(0));
+    assert_eq!(status.hosts, hosts);
+    for h in hosts {
+        assert_eq!(
+            registry.bootstrap_assignment(&h).unwrap().as_ref(),
+            Some(&assignment)
+        );
+    }
+    let count: i64 = registry
+        .lock()
+        .unwrap()
+        .query_row("SELECT count(*) FROM node_cert", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 3);
+    assert!(matches!(
+        server.enroll_verified_tls(&bootstrap_request(&grant, "late"), now),
+        Err(Error::Enrollment)
+    ));
+}
+
+#[test]
+fn bootstrap_expiry_policy_warnings_and_revocation() {
+    let s = setup(Connection::open_in_memory().unwrap());
+    let now = 1_800_000_000_000;
+    let opts = || BootstrapOptions {
+        expiry: Expiry::Never,
+        max_uses: None,
+        ..Default::default()
+    };
+    assert!(s.issue_bootstrap(opts(), now).is_err());
+    for expiry in [Expiry::AtMillis(now), Expiry::TtlSeconds(0)] {
+        assert!(s
+            .issue_bootstrap(
+                BootstrapOptions {
+                    expiry,
+                    ..Default::default()
+                },
+                now
+            )
+            .is_err());
+    }
+    assert!(s
+        .issue_bootstrap(
+            BootstrapOptions {
+                max_uses: Some(0),
+                ..Default::default()
+            },
+            now
+        )
+        .is_err());
+    let normal = s.issue_bootstrap(Default::default(), now).unwrap();
+    assert_eq!(normal.expires, Some(now + 86400000));
+    assert!(normal.warnings.is_empty());
+    let finite = s
+        .issue_bootstrap(
+            BootstrapOptions {
+                expiry: Expiry::AtMillis(now + 86400001),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    assert_eq!(finite.warnings, [BootstrapWarning::LongLived]);
+    let request = bootstrap_request(&finite, "late");
+    assert!(matches!(
+        s.enroll_verified_tls(&request, now + 86400001),
+        Err(Error::Enrollment)
+    ));
+    assert_eq!(
+        s.registry.bootstrap_status(&finite.id).unwrap().remaining,
+        Some(1)
+    );
+    let s = s.with_nonexpiring_bootstrap(true);
+    let grant = s.issue_bootstrap(opts(), now).unwrap();
+    assert_eq!(
+        grant.warnings,
+        [BootstrapWarning::MultipleUses, BootstrapWarning::LongLived]
+    );
+    let later = now + 86400001;
+    for h in ["one", "two"] {
+        s.enroll_verified_tls(&bootstrap_request(&grant, h), later)
+            .unwrap();
+    }
+    s.registry.revoke_bootstrap(&grant.id, later).unwrap();
+    assert!(matches!(
+        s.enroll_verified_tls(&bootstrap_request(&grant, "three"), later),
+        Err(Error::Enrollment)
+    ));
+    let status = s.registry.bootstrap_status(&grant.id).unwrap();
+    assert_eq!(
+        (status.expires, status.remaining, status.revoked),
+        (None, None, true)
+    );
+    assert_eq!(status.hosts, [host("one"), host("two")]);
+    for event in [
+        "bootstrap_issued",
+        "warning_multiple_uses",
+        "warning_long_lived",
+        "bootstrap_revoked",
+    ] {
+        let count: i64 = s
+            .registry
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM node_audit WHERE outcome=?",
+                [format!("{event} {}", grant.id)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+}
+
+#[test]
+fn shared_token_cannot_claim_reserved_names_and_locks_across_hosts() {
+    let s = setup(Connection::open_in_memory().unwrap());
+    let now = 1_800_000_000_000;
+    let grant = s
+        .issue_bootstrap(
+            BootstrapOptions {
+                max_uses: Some(9),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+    let existing = req(&s, "existing", now);
+    s.enroll_verified_tls(&existing, now).unwrap();
+    let _pending = req(&s, "pending", now);
+    s.registry.revoke_host(&host("blocked"), now).unwrap();
+    for name in ["existing", "pending", "blocked"] {
+        assert!(matches!(
+            s.enroll_verified_tls(&bootstrap_request(&grant, name), now),
+            Err(Error::Enrollment)
+        ));
+    }
+    for n in 0..MAX_FAILURES {
+        let mut request = bootstrap_request(&grant, &format!("wrong-{n}"));
+        request.token.push('0');
+        assert!(matches!(
+            s.enroll_verified_tls(&request, now),
+            Err(Error::Enrollment)
+        ));
+    }
+    assert!(matches!(
+        s.enroll_verified_tls(&bootstrap_request(&grant, "valid"), now),
+        Err(Error::Enrollment)
+    ));
+    let status = s.registry.bootstrap_status(&grant.id).unwrap();
+    assert!(status.locked);
+    assert!(status.hosts.is_empty());
+    assert_eq!(status.remaining, Some(9));
+}
+
+#[test]
+fn failed_enrollment_rolls_back_and_reopened_registry_keeps_revocation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("registry.db");
+    let s = setup(Connection::open(&path).unwrap());
+    let now = 1_800_000_000_000;
+    let grant = s.issue_bootstrap(BootstrapOptions::default(), now).unwrap();
+    let request = bootstrap_request(&grant, "retried");
+    s.registry
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_member BEFORE INSERT ON bootstrap_member
+         BEGIN SELECT RAISE(ABORT,'injected write failure'); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        s.enroll_verified_tls(&request, now),
+        Err(Error::Database(_))
+    ));
+    let status = s.registry.bootstrap_status(&grant.id).unwrap();
+    assert_eq!(status.remaining, Some(1));
+    assert!(status.hosts.is_empty());
+    let db = s.registry.lock().unwrap();
+    let counts: (u32, u32) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM node),(SELECT count(*) FROM node_cert)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (0, 0));
+    db.execute_batch("DROP TRIGGER refuse_member").unwrap();
+    drop(db);
+    s.enroll_verified_tls(&request, now).unwrap();
+    let pending = s.issue_bootstrap(BootstrapOptions::default(), now).unwrap();
+    s.registry.revoke_bootstrap(&pending.id, now).unwrap();
+    drop(s);
+    let s = setup(Connection::open(&path).unwrap());
+    assert_eq!(
+        s.registry.bootstrap_status(&grant.id).unwrap().hosts,
+        [host("retried")]
+    );
+    assert!(matches!(
+        s.enroll_verified_tls(&bootstrap_request(&pending, "another"), now),
+        Err(Error::Enrollment)
+    ));
+}

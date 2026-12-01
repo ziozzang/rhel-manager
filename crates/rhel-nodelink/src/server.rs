@@ -6,6 +6,8 @@ use std::{
     time::Duration,
 };
 use tokio::sync::watch;
+mod bootstrap;
+pub use bootstrap::*;
 mod tls;
 
 pub const TOKEN_TTL: u32 = 86400;
@@ -48,6 +50,7 @@ pub struct Server {
     registry: Arc<Registry>,
     ca: Authority,
     lifetime: u32,
+    allow_nonexpiring: bool,
 }
 
 impl Registry {
@@ -225,6 +228,7 @@ impl Server {
             registry,
             ca,
             lifetime: certificate_seconds,
+            allow_nonexpiring: false,
         })
     }
     fn signer(&self, tx: &Connection) -> Result<()> {
@@ -267,6 +271,14 @@ impl Server {
                 "INSERT OR REPLACE INTO invitation(host,mac,issued,expires) VALUES(?,?,?,?)",
                 params![host.as_str(), mac.as_ref(), now, expires],
             )?;
+            if ttl > TOKEN_TTL {
+                audit(
+                    tx,
+                    now,
+                    Some(host.as_str()),
+                    "warning_long_lived_invitation",
+                )?;
+            }
             audit(tx, now, Some(host.as_str()), "invited")
         })?;
         Ok(Invitation {
@@ -304,36 +316,15 @@ impl Server {
                 return Ok(Err(Error::Enrollment));
             }
             let host = req.host.as_str();
-            let invitation = InvitationRecord::read(tx, host)?;
-            let outcome = match invitation {
-                None => Err("unknown_invitation"),
-                Some(record) => record.verify(&self.registry.pepper, req, now),
+            let result = if let Some((id, _)) = req.token.split_once('.') {
+                self.redeem_bootstrap(tx, req, id, now)?
+            } else {
+                self.redeem_invitation(tx, req, now)?
             };
-            let mut outcome = match outcome {
-                Ok(key) => {
-                    let cert = self.ca.issue(&req.host, &key, now, self.lifetime)?;
-                    initialize_node(tx, &req.host)?;
-                    self.register_cert(tx, &req.host, &cert, now)?;
-                    tx.execute("UPDATE invitation SET used=1 WHERE host=?", [host])?;
-                    audit(tx, now, Some(host), "enrolled")?;
-                    return Ok(Ok(cert));
-                }
+            let outcome = match result {
+                Ok(cert) => return Ok(Ok(cert)),
                 Err(reason) => reason,
             };
-            if matches!(outcome, "incorrect_token" | "invalid_csr") {
-                tx.execute(
-                    "UPDATE invitation SET failures=failures+1 WHERE host=?",
-                    [host],
-                )?;
-                let n: u32 = tx.query_row(
-                    "SELECT failures FROM invitation WHERE host=?",
-                    [host],
-                    |r| r.get(0),
-                )?;
-                if n == MAX_FAILURES {
-                    outcome = "invitation_locked";
-                }
-            }
             let (start, count) = window.filter(|_| same_window).unwrap_or((now, 0));
             tx.execute(
                 "INSERT OR REPLACE INTO enrollment_budget VALUES(1,?,?)",
@@ -345,6 +336,45 @@ impl Server {
             }
             Ok(Err(Error::Enrollment))
         })?
+    }
+    fn redeem_invitation(
+        &self,
+        tx: &Transaction<'_>,
+        req: &Enrollment,
+        now: i64,
+    ) -> Result<std::result::Result<Vec<u8>, &'static str>> {
+        let host = req.host.as_str();
+        let invitation = InvitationRecord::read(tx, host)?;
+        let outcome = match invitation {
+            None => Err("unknown_invitation"),
+            Some(record) => record.verify(&self.registry.pepper, req, now),
+        };
+        let mut outcome = match outcome {
+            Ok(key) => {
+                let cert = self.ca.issue(&req.host, &key, now, self.lifetime)?;
+                initialize_node(tx, &req.host)?;
+                self.register_cert(tx, &req.host, &cert, now)?;
+                tx.execute("UPDATE invitation SET used=1 WHERE host=?", [host])?;
+                audit(tx, now, Some(host), "enrolled")?;
+                return Ok(Ok(cert));
+            }
+            Err(reason) => reason,
+        };
+        if matches!(outcome, "incorrect_token" | "invalid_csr") {
+            tx.execute(
+                "UPDATE invitation SET failures=failures+1 WHERE host=?",
+                [host],
+            )?;
+            let n: u32 = tx.query_row(
+                "SELECT failures FROM invitation WHERE host=?",
+                [host],
+                |r| r.get(0),
+            )?;
+            if n == MAX_FAILURES {
+                outcome = "invitation_locked";
+            }
+        }
+        Ok(Err(outcome))
     }
     fn register_cert(&self, tx: &Connection, host: &HostId, cert: &[u8], now: i64) -> Result<()> {
         let start = now

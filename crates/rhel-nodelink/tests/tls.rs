@@ -335,7 +335,9 @@ fn tls_process_lifecycle() -> TestResult {
     let next_id = next.server_identity("localhost", now() - 10000, 86400)?;
     let der = ca.der().to_vec();
     let server = Server::new(reg.clone(), ca, 1800)?;
-    let invite = server.invite(host(), now() - 1250000, None)?;
+    let invite = server
+        .issue_bootstrap(BootstrapOptions::default(), now() - 1250000)?
+        .invitation_for(host());
     let fixture = Fixture {
         bootstrap: a.local_addr()?.to_string(),
         mutual: b.local_addr()?.to_string(),
