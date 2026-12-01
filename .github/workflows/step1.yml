@@ -17,6 +17,7 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: python3 -m unittest discover -s tests/tdd -v
+      - run: python3 -m unittest discover -s tests/oracle -v
   rpm-oracle:
     runs-on: ubuntu-latest
     steps:
