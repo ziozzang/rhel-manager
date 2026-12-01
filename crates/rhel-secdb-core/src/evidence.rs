@@ -1,4 +1,6 @@
-//! Lossless source revisions for an offline database under construction.
+//! Source revisions for an offline database under construction. The collector must
+//! authenticate the publisher, bind the parsed facts to these exact raw bytes,
+//! and supply its own trusted receipt time before calling `record`.
 use crate::{unmanaged::ArtifactRange, vendor::Product};
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -69,7 +71,7 @@ pub enum RecordOutcome {
 }
 
 const MAX_RAW: usize = 32 * 1024 * 1024;
-const MAX_ROWS: usize = 65_536;
+pub(crate) const MAX_ROWS: usize = 65_536;
 const MAX_FIELD: usize = 16 * 1024;
 // A row-count bound alone still permits gigabytes of projected strings.
 const MAX_TEXT: usize = 32 * 1024 * 1024;
@@ -122,7 +124,20 @@ impl Metric {
     }
 }
 
-/// Insert all projections or none. The same publisher revision may be observed
+/// Canonicalize the case-insensitive CVE prefix without folding other IDs.
+pub(crate) fn vulnerability_key(id: &str) -> std::borrow::Cow<'_, str> {
+    let id = id.trim();
+    if id
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("CVE-") && p != "CVE-")
+    {
+        format!("CVE-{}", &id[4..]).into()
+    } else {
+        id.into()
+    }
+}
+
+/// Insert a revision atomically. The same publisher revision may be observed
 /// repeatedly. Conflicting variants are retained for audit and both excluded from decisions.
 pub fn record(
     conn: &mut Connection,
@@ -139,12 +154,16 @@ pub fn record(
                 <= MAX_ROWS,
         "source revision exceeds limit"
     );
+    ensure!(
+        r.modified_us <= r.collected_us,
+        "revision postdates collection"
+    );
     let mut budget = MAX_TEXT;
     fields(&mut budget, [Some(r.advisory), Some(r.vulnerability)])?;
     r.advisory = r.advisory.trim();
-    r.vulnerability = r.vulnerability.trim();
+    let vulnerability = vulnerability_key(r.vulnerability);
     ensure!(
-        !r.advisory.is_empty() && !r.vulnerability.is_empty(),
+        !r.advisory.is_empty() && !vulnerability.is_empty(),
         "missing advisory identity"
     );
     ensure!(
@@ -169,7 +188,6 @@ pub fn record(
                 m.issuer.as_deref(),
             ],
         )?;
-        m.validate()?;
     }
     for p in &facts.products {
         fields(
@@ -213,14 +231,16 @@ pub fn record(
     let projection_hash = format!("{:x}", hash.finalize());
     let raw_hash = format!("{:x}", Sha256::digest(r.raw));
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // An older archive may have stored the same CVE with a lowercase prefix.
     let inserted = tx.execute(
         "INSERT INTO source_revision(source,advisory,vulnerability,modified_us,withdrawn,raw,projection_hash,raw_hash)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-         ON CONFLICT DO NOTHING",
-        params![r.source.as_str(), r.advisory, r.vulnerability, r.modified_us,r.withdrawn,r.raw,projection_hash,raw_hash])?;
-    let id: i64 = tx.query_row("SELECT id FROM source_revision WHERE source=?1 AND advisory=?2
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?8 WHERE NOT EXISTS
+         (SELECT 1 FROM publisher_revision WHERE source=?1 AND advisory=?2 AND vulnerability=?3
+          AND modified_us=?4 AND withdrawn=?5 AND projection_hash=?7 AND raw_hash=?8)",
+        params![r.source.as_str(), r.advisory, vulnerability.as_ref(), r.modified_us,r.withdrawn,r.raw,projection_hash,raw_hash])?;
+    let id: i64 = tx.query_row("SELECT id FROM publisher_revision WHERE source=?1 AND advisory=?2
         AND vulnerability=?3 AND modified_us=?4 AND withdrawn=?5 AND raw_hash=?6 AND projection_hash=?7",
-        params![r.source.as_str(),r.advisory,r.vulnerability,r.modified_us,r.withdrawn,raw_hash,projection_hash], |row| row.get(0))?;
+        params![r.source.as_str(),r.advisory,vulnerability.as_ref(),r.modified_us,r.withdrawn,raw_hash,projection_hash], |row| row.get(0))?;
     let new_receipt = tx.execute(
         "INSERT INTO source_receipt VALUES (?1,?2) ON CONFLICT DO NOTHING",
         params![id, r.collected_us],
@@ -231,10 +251,27 @@ pub fn record(
             params![id, MAX_ROWS],
             |row| row.get(0),
         )?;
-        ensure!(!too_many, "too many receipts");
+        if too_many {
+            tx.execute(
+                "DELETE FROM source_receipt WHERE revision=?1 AND collected_us IN
+                (SELECT collected_us FROM source_receipt WHERE revision=?1
+                 ORDER BY collected_us DESC LIMIT -1 OFFSET ?2)",
+                params![id, MAX_ROWS],
+            )?;
+        }
     }
     if inserted != 0 {
         for m in facts.metrics {
+            if let Err(error) = m.validate() {
+                if r.source != Source::Csaf {
+                    return Err(error);
+                }
+                tx.execute(
+                    "INSERT INTO rejected_metric(revision,kind,reason) VALUES (?1,?2,?3)",
+                    params![id, m.kind, error.to_string()],
+                )?;
+                continue;
+            }
             tx.execute("INSERT INTO source_metric(revision,kind,value,vector,version,issuer) VALUES (?1,?2,?3,?4,?5,?6)",
                 params![id,m.kind,m.value,m.vector,m.version,m.issuer])?;
         }
@@ -248,12 +285,12 @@ pub fn record(
         }
     }
     let conflict: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM source_revision WHERE
+        "SELECT EXISTS(SELECT 1 FROM observed_revision WHERE
         source=?1 AND advisory=?2 AND vulnerability=?3 AND modified_us=?4 AND id<>?5)",
         params![
             r.source.as_str(),
             r.advisory,
-            r.vulnerability,
+            vulnerability.as_ref(),
             r.modified_us,
             id
         ],
@@ -282,13 +319,14 @@ pub struct Citation {
 }
 
 pub fn current(conn: &Connection, vulnerability: &str) -> Result<Vec<Citation>> {
+    let vulnerability = vulnerability_key(vulnerability);
     if !crate::db::has_source_schema(conn)? {
         return Ok(Vec::new());
     }
     let mut stmt=conn.prepare("SELECT l.id,l.source,l.advisory,l.modified_us,l.withdrawn,c.id IS NULL
         FROM latest_revision l LEFT JOIN current_revision c ON c.id=l.id
         WHERE l.vulnerability=?1 ORDER BY l.source,l.advisory,l.withdrawn,l.raw_hash,l.projection_hash")?;
-    let rows = stmt.query_map([vulnerability], |r| {
+    let rows = stmt.query_map([vulnerability.as_ref()], |r| {
         Ok(Citation {
             id: r.get(0)?,
             source: r.get(1)?,
@@ -298,10 +336,14 @@ pub fn current(conn: &Connection, vulnerability: &str) -> Result<Vec<Citation>> 
             conflicting: r.get(5)?,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let citations = rows
+        .take(MAX_ROWS + 1)
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(citations.len() <= MAX_ROWS, "too many current revisions");
+    Ok(citations)
 }
 
-/// Read the original bytes, publisher metrics, and every recorded collection time.
+/// Read the original bytes, publisher metrics, and the most recent 65,536 distinct collection times.
 /// Also works on historical revisions using their source_revision primary key.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Detail {

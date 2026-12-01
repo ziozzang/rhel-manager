@@ -190,11 +190,16 @@ pub fn assess(
     if !crate::db::has_source_schema(conn)? {
         return Ok(BTreeMap::new());
     }
-    let mut stmt = conn.prepare(
+    let package_column = if ecosystem == Ecosystem::Cargo {
+        "replace(a.package,'_','-')"
+    } else {
+        "a.package"
+    };
+    let mut stmt = conn.prepare(&format!(
         "SELECT r.source,r.advisory,r.vulnerability,a.constraint_json FROM current_revision r
         JOIN artifact_range a ON a.revision=r.id WHERE r.source IN ('OSV','GHSA','GoVulnDB','RustSec') AND r.withdrawn=0
-        AND a.ecosystem=?1 AND (a.package=?2 OR (?1='crates.io' AND replace(a.package,'_','-')=?2))",
-    )?;
+        AND a.ecosystem=?1 AND {package_column}=?2"
+    ))?;
     let mut rows = stmt.query(params![ecosystem.as_str(), ecosystem.package_key(package)?])?;
     let mut result = BTreeMap::new();
     let ordered = ecosystem.compare(version, version).is_ok();
@@ -242,7 +247,7 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
-    fn matches_native_version_tools() {
+    fn matches_recorded_native_version_results() {
         let rows = include_str!("../tests/data/ecosystem.tsv");
         assert_eq!(rows.lines().count(), 18);
         for row in rows.lines() {
@@ -267,6 +272,13 @@ mod tests {
         #[test]
         fn maven_comparison_is_symmetric(a in "[!-~]{1,512}", b in "[!-~]{1,512}") {
             prop_assert_eq!(Ecosystem::Maven.compare(&a,&b).unwrap(), Ecosystem::Maven.compare(&b,&a).unwrap().reverse());
+        }
+    }
+    proptest! {
+        #[test]
+        fn pypi_comparison_handles_printable_input(a in "[!-~]{1,512}", b in "[!-~]{1,512}") {
+            let order = Ecosystem::Pypi.compare(&a, &b).ok();
+            prop_assert_eq!(order, Ecosystem::Pypi.compare(&b, &a).ok().map(Ordering::reverse));
         }
     }
     #[test]

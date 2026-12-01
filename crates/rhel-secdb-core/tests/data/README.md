@@ -38,18 +38,36 @@ two runs for CVE-2023-38545:
       0d8f11adfc30b3ca918d6722a31962d7c503b92fc4429df151a36d526f5212bc  curl-minimal-7.76.1-14.el9_0.5.x86_64.rpm
       b1654e09a30425738ff7e030245119803ae6d1be283ba216ee2ed5543fe2412a  libcurl-minimal-7.76.1-14.el9_0.5.x86_64.rpm
 
-Run the reference test binary with --ignored in either vulnerable image. It
-queries both installed packages through rpm, assesses the real NEVRAs against
-the CSAF product tree and calls Python rpm.labelCompare. In a current RPM
-image run the system_librpm test alone with --ignored.
+Default tests read the committed fixtures offline. In a disposable vulnerable
+image, run the reference test binary with
+`--ignored --exact installed_ubi9_packages_are_vulnerable` to query both
+installed packages with rpm -q. Run `--ignored --exact system_librpm` on
+UBI 9, Rocky Linux 9 and UBI 8 with Python RPM bindings for rpm.labelCompare.
+Only preparing a downgraded test image requires package installation privileges.
+
+The branch-specific case uses the actual curl-minimal binary named by Red Hat
+in RHSA-2023:5763 (9.2 EUS) in the CVE-2023-38545 fixture. The same CPE also
+has a higher 9.3 fix. The test checks the erratum's product relationship and
+the verdict for the exact 9.2 fix. This checks one backport, not all release schemes.
+
+first_scores.tsv contains sampled base vectors from the FIRST 3.0 and 3.1
+JavaScript calculators. Download cvsscalc30.js and cvsscalc31.js from
+https://www.first.org/cvss/calculator/ and run
+`node first_scores.js cvsscalc30.js cvsscalc31.js | diff - first_scores.tsv`.
 
 ecosystem.tsv is produced by ecosystem_oracles.py using Cargo's offline
 dependency resolver, npm's node-semver, the Go toolchain's vendored x/mod,
 Python packaging.version and Apache Maven's ComparableVersion. To check for
-drift, pipe the script's stdout to diff - ecosystem.tsv. Short Go versions
+drift, run `python3 ecosystem_oracles.py --check` on a host with cargo, npm,
+node, go, java, javac and Python packaging. Set MAVEN_ARTIFACT_JAR if the jar
+is not installed at /usr/share/java/maven3-artifact.jar. Short Go versions
 with +incompatible are an explicit input normalization for this API. The
 native Go oracle uses the full three-component form when metadata is present.
 
 The original 12 decisions remain fixed (11) or unaffected (1). Both old
 inventories contribute two vulnerable decisions each. System librpm also
 checks epoch precedence, leading zeroes, prereleases and caret snapshots.
+
+The FIRST scripts used to produce the CVSS table have SHA-256 digests
+`382adaab554ceba55251eaa2550108bc81eea951427ad7cbdb961b8b67508c69` (3.0)
+and `0f9b9d8000cbc0cc2201170bc9fcbab35a2c728746e52082cb88419db6b545eb` (3.1).

@@ -118,7 +118,7 @@ pub(crate) fn fix_priority(installed: &Nevra, a: &Nevra, b: &Nevra) -> Ordering 
 pub(crate) fn has_csaf_revision(conn: &Connection, vulnerability: &str) -> Result<bool> {
     Ok(crate::db::has_source_schema(conn)?
         && conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM source_revision WHERE source='CSAF' AND vulnerability=?1)",
+            "SELECT EXISTS(SELECT 1 FROM latest_revision WHERE source='CSAF' AND vulnerability=?1)",
             [vulnerability],
             |row| row.get::<_, bool>(0),
         )?)
@@ -133,6 +133,8 @@ pub fn assess(
     cpe: &str,
     module_stream: &str,
 ) -> Result<Assessment> {
+    let key = crate::evidence::vulnerability_key(vulnerability);
+    let vulnerability = key.as_ref();
     let rpm = binary_rpm(installed).ok_or_else(|| anyhow!("invalid installed binary NEVRA"))?;
     ensure!(
         !vulnerability.is_empty() && !cpe.is_empty(),
@@ -196,6 +198,28 @@ pub(crate) fn assess_current(
     cpe: &str,
     module_stream: &str,
 ) -> Result<Assessment> {
+    let scope = load_scope(conn, rpm, vulnerability, cpe, module_stream)?;
+    let (verdict, available_fix, compared_fix) = scope.evaluate(rpm)?;
+    Ok(Assessment {
+        verdict,
+        available_fix,
+        compared_fix,
+        evidence: scope.evidence,
+    })
+}
+
+pub(crate) struct Scope {
+    conflicting: bool,
+    evidence: Vec<VendorEvidence>,
+}
+
+pub(crate) fn load_scope(
+    conn: &Connection,
+    rpm: &Nevra,
+    vulnerability: &str,
+    cpe: &str,
+    module_stream: &str,
+) -> Result<Scope> {
     let mut stmt = conn.prepare(
         "SELECT r.advisory,p.arch,p.status,p.action,p.fixed_nevra,p.erratum,c.id IS NULL
         FROM latest_revision r JOIN csaf_product p ON p.revision=r.id
@@ -212,11 +236,7 @@ pub(crate) fn assess_current(
         rpm.arch
     ])?;
     let mut evidence = Vec::new();
-    let mut threshold: Option<(Nevra, usize)> = None;
-    let mut incomplete_fix = false;
     let mut conflicting_revision = false;
-    let (mut unaffected, mut investigating, mut affected, mut no_patch) =
-        (false, false, false, false);
     while let Some(row) = rows.next()? {
         if row.get::<_, bool>(6)? {
             conflicting_revision = true;
@@ -232,61 +252,76 @@ pub(crate) fn assess_current(
             fixed_nevra: row.get(4)?,
             erratum: row.get(5)?,
         };
-        let checked_fix = product.checked_fix()?;
-        no_patch |= matches!(
-            product.action.as_deref(),
-            Some("wont_fix" | "none_available" | "no_fix_planned" | "out_of_support_scope")
-        );
-        match product.status {
-            Status::Fixed => {
-                if let Some(fix) = checked_fix {
-                    if threshold.as_ref().is_none_or(|(prior, _)| {
-                        fix_priority(rpm, &fix, prior) == Ordering::Greater
-                    }) {
-                        threshold = Some((fix, evidence.len()));
-                    }
-                } else {
-                    incomplete_fix = true;
-                }
-            }
-            Status::KnownAffected => affected = true,
-            Status::NotAffected => unaffected = true,
-            Status::UnderInvestigation => investigating = true,
-        }
         evidence.push(VendorEvidence {
             advisory: row.get(0)?,
             product,
         });
     }
-    let mut available_fix = None;
-    let mut compared_fix = None;
-    let verdict = match (
-        unaffected,
-        investigating,
-        affected || threshold.is_some() || incomplete_fix,
-    ) {
-        _ if conflicting_revision => Verdict::Unknown,
-        (true, false, false) => Verdict::NotAffected,
-        (false, true, false) => Verdict::UnderInvestigation,
-        (false, false, true) => match threshold {
-            Some((fix, idx)) if evr(rpm, &fix) != Ordering::Less => {
-                compared_fix = evidence[idx].product.fixed_nevra.clone();
-                Verdict::Fixed
-            }
-            Some((fix, idx)) => {
-                available_fix = (!no_patch).then(|| fix.canonical());
-                compared_fix = evidence[idx].product.fixed_nevra.clone();
-                Verdict::Vulnerable
-            }
-            None if affected => Verdict::Vulnerable,
-            None => Verdict::Unknown,
-        },
-        _ => Verdict::Unknown,
-    };
-    Ok(Assessment {
-        verdict,
-        available_fix,
-        compared_fix,
+    Ok(Scope {
+        conflicting: conflicting_revision,
         evidence,
     })
+}
+
+impl Scope {
+    pub(crate) fn evaluate(
+        &self,
+        rpm: &Nevra,
+    ) -> Result<(Verdict, Option<String>, Option<String>)> {
+        let evidence = &self.evidence;
+        let mut threshold: Option<(Nevra, usize)> = None;
+        let mut incomplete_fix = false;
+        let (mut unaffected, mut investigating, mut affected, mut no_patch) =
+            (false, false, false, false);
+        for (idx, item) in evidence.iter().enumerate() {
+            let product = &item.product;
+            let checked_fix = product.checked_fix()?;
+            no_patch |= matches!(
+                product.action.as_deref(),
+                Some("wont_fix" | "none_available" | "no_fix_planned" | "out_of_support_scope")
+            );
+            match product.status {
+                Status::Fixed => {
+                    if let Some(fix) = checked_fix {
+                        if threshold.as_ref().is_none_or(|(prior, _)| {
+                            fix_priority(rpm, &fix, prior) == Ordering::Greater
+                        }) {
+                            threshold = Some((fix, idx));
+                        }
+                    } else {
+                        incomplete_fix = true;
+                    }
+                }
+                Status::KnownAffected => affected = true,
+                Status::NotAffected => unaffected = true,
+                Status::UnderInvestigation => investigating = true,
+            }
+        }
+        let mut available_fix = None;
+        let mut compared_fix = None;
+        let verdict = match (
+            unaffected,
+            investigating,
+            affected || threshold.is_some() || incomplete_fix,
+        ) {
+            _ if self.conflicting => Verdict::Unknown,
+            (true, false, false) => Verdict::NotAffected,
+            (false, true, false) => Verdict::UnderInvestigation,
+            (false, false, true) => match threshold {
+                Some((fix, idx)) if evr(rpm, &fix) != Ordering::Less => {
+                    compared_fix = evidence[idx].product.fixed_nevra.clone();
+                    Verdict::Fixed
+                }
+                Some((fix, idx)) => {
+                    available_fix = (!no_patch).then(|| fix.canonical());
+                    compared_fix = evidence[idx].product.fixed_nevra.clone();
+                    Verdict::Vulnerable
+                }
+                None if affected => Verdict::Vulnerable,
+                None => Verdict::Unknown,
+            },
+            _ => Verdict::Unknown,
+        };
+        Ok((verdict, available_fix, compared_fix))
+    }
 }
