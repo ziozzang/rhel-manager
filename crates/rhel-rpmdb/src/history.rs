@@ -1,0 +1,120 @@
+//! Join libdnf4 history tables using the NEVRA and action criteria of Swdb::getRPMRepo.
+use crate::{
+    error::invalid,
+    sqlite::{columns, Column, Database},
+    Error, ReadSeek, Snapshot,
+};
+use std::{
+    collections::HashMap,
+    io::{Read, Seek},
+};
+
+impl<'a> Column<'a> {
+    fn number(self) -> Result<u64, Error> {
+        match self.kind {
+            1..=6 if self.data.first().is_some_and(|b| b & 128 == 0) => {
+                Ok(self.data.iter().fold(0, |n, b| (n << 8) | u64::from(*b)))
+            }
+            8 => Ok(0),
+            9 => Ok(1),
+            _ => Err(invalid("libdnf history unsigned integer")),
+        }
+    }
+    fn text(self) -> Result<&'a str, Error> {
+        if self.kind < 13 || self.kind.is_multiple_of(2) {
+            return Err(invalid("libdnf history text"));
+        }
+        std::str::from_utf8(self.data).map_err(|_| invalid("libdnf history UTF-8"))
+    }
+}
+fn fields<const N: usize>(record: &[u8]) -> Result<[Column<'_>; N], Error> {
+    let mut out = [Column { kind: 0, data: &[] }; N];
+    let mut count = 0;
+    columns(record, |i, c| {
+        if let Some(slot) = out.get_mut(i) {
+            *slot = c;
+            count += 1;
+        }
+    })?;
+    if count != N {
+        return Err(invalid("libdnf history columns"));
+    }
+    Ok(out)
+}
+
+impl Snapshot {
+    /// Optional enrichment. On error all previous values are preserved. A successful
+    /// lookup sets unmatched packages to None. Supply history.sqlite's own WAL.
+    pub fn load_origins(
+        &mut self,
+        history: impl Read + Seek,
+        wal: Option<&mut dyn ReadSeek>,
+    ) -> Result<usize, Error> {
+        let mut db = Database::with_wal(history, wal)?;
+        let [Some(rpm), Some(repo), Some(items)] = db.roots(&[b"rpm", b"repo", b"trans_item"])?
+        else {
+            return Err(invalid("unrecognized libdnf history schema"));
+        };
+        let mut positions = HashMap::new();
+        for (i, p) in self.packages.iter().enumerate() {
+            let key = (
+                p.name.as_str(),
+                u64::from(p.epoch.unwrap_or(0)),
+                p.version.as_str(),
+                p.release.as_str(),
+                p.arch.as_deref().unwrap_or(""),
+            );
+            positions.entry(key).or_insert_with(Vec::new).push(i);
+        }
+        let mut installed = HashMap::new();
+        db.table(rpm, |_, record| {
+            let [item, name, epoch, version, release, arch] = fields(record)?;
+            let key = (
+                name.text()?,
+                epoch.number()?,
+                version.text()?,
+                release.text()?,
+                arch.text()?,
+            );
+            if let Some(i) = positions.get(&key) {
+                installed.insert(item.number()?, i.clone());
+            }
+            Ok(())
+        })?;
+        let mut repos = HashMap::new();
+        db.table(repo, |id, record| {
+            let [_, name] = fields(record)?;
+            repos.insert(id, name.text()?.to_owned());
+            Ok(())
+        })?;
+        let mut latest = vec![None; self.packages.len()];
+        db.table(items, |row, record| {
+            let [_, _, item, repo, action] = fields(record)?;
+            if matches!(action.number()?, 3 | 5 | 7 | 10) || repo.kind == 0 {
+                return Ok(());
+            }
+            if let (Some(indices), Some(name)) =
+                (installed.get(&item.number()?), repos.get(&repo.number()?))
+            {
+                for &i in indices {
+                    let entry = latest
+                        .get_mut(i)
+                        .ok_or_else(|| invalid("history package index"))?;
+                    if entry.is_none_or(|(id, _)| row > id) {
+                        *entry = Some((row, name.as_str()));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        let mut matched = 0;
+        for (p, entry) in self.packages.iter_mut().zip(latest) {
+            p.repo_id = entry
+                .map(|(_, s)| s)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            matched += usize::from(p.repo_id.is_some());
+        }
+        Ok(matched)
+    }
+}

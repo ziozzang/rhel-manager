@@ -7,16 +7,25 @@ const MAGIC: &[u8; 16] = b"SQLite format 3\0";
 // RPMDB-08. Maximum RPM header plus SQLite record and index overhead.
 const MAX_PAYLOAD: u64 = 0x0fff_ffff + 16 * 0xffff + 128;
 
-struct Database<R> {
+pub(super) struct Database<'a, R> {
+    wal: Option<crate::wal::Wal<'a>>,
     reader: R,
     length: u64,
     size: usize,
     usable: usize,
     visited: HashSet<u32>,
+    payload_buf: Vec<u8>,
 }
 
-impl<R: Read + Seek> Database<R> {
-    fn open(mut reader: R) -> Result<Self, Error> {
+impl<'a, R: Read + Seek> Database<'a, R> {
+    fn open(reader: R) -> Result<Self, Error> {
+        Self::with_wal(reader, None)
+    }
+
+    pub(super) fn with_wal(
+        mut reader: R,
+        wal: Option<&'a mut dyn crate::ReadSeek>,
+    ) -> Result<Self, Error> {
         let io_error = |source| Error::Read { offset: 0, source };
         let length = reader.seek(SeekFrom::End(0)).map_err(io_error)?;
         reader.rewind().map_err(io_error)?;
@@ -39,6 +48,35 @@ impl<R: Read + Seek> Database<R> {
                 })
             }
         };
+        if !length.is_multiple_of(size as u64) {
+            return Err(Error::Truncated {
+                field: "database page",
+                offset: usize::try_from(length).unwrap_or(usize::MAX),
+            });
+        }
+        crate::page_limit(length / size as u64)?;
+        let mut wal = wal.map(|r| crate::wal::Wal::open(r, size)).transpose()?;
+        let length = if let Some(log) = wal.as_mut() {
+            log.read(1, &mut header)?;
+            if header.get(..16) != Some(MAGIC)
+                || word::<2>(&header, 16, "WAL page size")?
+                    != (if size == 65536 { 1 } else { size as u16 }).to_be_bytes()
+            {
+                return Err(crate::error::invalid("WAL database header"));
+            }
+            log.pages
+                .map(|n| u64::from(n) * size as u64)
+                .unwrap_or(length)
+        } else {
+            length
+        };
+        let data = header.as_slice();
+        let declared = u32::from_be_bytes(word(data, 28, "database page count")?);
+        if word::<4>(data, 24, "change counter")? == word::<4>(data, 92, "version-valid-for")?
+            && u64::from(declared) > length / size as u64
+        {
+            return Err(crate::error::invalid("truncated SQLite database"));
+        }
         let [reserved] = word(data, 20, "reserved space")?;
         let usable = size - usize::from(reserved);
         if usable < 480 {
@@ -47,22 +85,24 @@ impl<R: Read + Seek> Database<R> {
                 offset: 20,
             });
         }
-        if !length.is_multiple_of(size as u64) {
-            return Err(Error::Truncated {
-                field: "database page",
-                offset: usize::try_from(length).unwrap_or(usize::MAX),
-            });
-        }
         Ok(Self {
+            wal,
             reader,
             length,
             size,
             usable,
             visited: HashSet::new(),
+            payload_buf: Vec::new(),
         })
     }
 
     fn page(&mut self, number: u32) -> Result<Vec<u8>, Error> {
+        let mut page = vec![0; self.usable];
+        self.read_page(number, &mut page)?;
+        Ok(page)
+    }
+
+    fn read_page(&mut self, number: u32, page: &mut [u8]) -> Result<(), Error> {
         let index = number.checked_sub(1).ok_or(Error::Page(number))?;
         let offset = u64::from(index) * self.size as u64;
         if offset >= self.length {
@@ -71,18 +111,50 @@ impl<R: Read + Seek> Database<R> {
         if !self.visited.insert(number) {
             return Err(Error::RepeatedPage(number));
         }
-        let mut page = vec![0; self.usable];
+        if let Some(log) = self.wal.as_mut() {
+            if log.read(number, page)? {
+                return Ok(());
+            }
+        }
         self.reader
             .seek(SeekFrom::Start(offset))
-            .and_then(|_| self.reader.read_exact(&mut page))
+            .and_then(|_| self.reader.read_exact(page))
             .map_err(|source| Error::Read { offset, source })?;
-        Ok(page)
+        Ok(())
     }
 
-    fn table(
+    pub(super) fn roots<const N: usize>(
+        &mut self,
+        names: &[&[u8]; N],
+    ) -> Result<[Option<u32>; N], Error> {
+        let mut roots = [None; N];
+        self.table(1, |_, record| {
+            let (mut table, mut name, mut root) = (false, None, None);
+            columns(record, |i, col| match i {
+                0 => table = col.data == b"table",
+                1 => name = names.iter().position(|n| *n == col.data),
+                3 if (1..=6).contains(&col.kind) => {
+                    root =
+                        u32::try_from(col.data.iter().fold(0u64, |v, b| (v << 8) | u64::from(*b)))
+                            .ok()
+                }
+                _ => {}
+            })?;
+            if let Some(slot) = name.and_then(|n| roots.get_mut(n)).filter(|_| table) {
+                if slot.is_some() {
+                    return Err(crate::error::invalid("duplicate SQLite table"));
+                }
+                *slot = root;
+            }
+            Ok(())
+        })?;
+        Ok(roots)
+    }
+
+    pub(super) fn table(
         &mut self,
         root: u32,
-        mut row: impl FnMut(&[u8]) -> Result<(), Error>,
+        mut row: impl FnMut(u64, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut stack = vec![root];
         while let Some(number) = stack.pop() {
@@ -134,12 +206,15 @@ impl<R: Read + Seek> Database<R> {
                             value: len,
                         });
                     }
-                    let (_, m) = varint(cell, n)?;
-                    self.payload(cell, n + m, len as usize, &mut row)?;
+                    let (rowid, m) = varint(cell, n)?;
+                    self.payload(cell, n + m, len as usize, &mut |data| row(rowid, data))?;
                 }
             }
             if interior {
                 stack.push(u32::from_be_bytes(word(page, header + 8, "right child")?));
+                if stack.len() as u64 > self.length / self.size as u64 {
+                    return Err(crate::error::invalid("SQLite child count"));
+                }
                 if let Some(children) = stack.get_mut(children_start..) {
                     children.reverse();
                 }
@@ -162,10 +237,13 @@ impl<R: Read + Seek> Database<R> {
         let min = (self.usable - 12) * 32 / 255 - 23;
         let candidate = min + (len - min) % (self.usable - 4);
         let local = if candidate <= max { candidate } else { min };
-        let mut buf = bytes(page, start, local, "local payload")?.to_vec();
+        let mut buf = std::mem::take(&mut self.payload_buf);
+        buf.clear();
+        buf.extend_from_slice(bytes(page, start, local, "local payload")?);
+        let mut overflow = vec![0; self.usable];
         let mut next = u32::from_be_bytes(word(page, start + local, "overflow pointer")?);
         while buf.len() < len {
-            let overflow = self.page(next)?;
+            self.read_page(next, &mut overflow)?;
             next = u32::from_be_bytes(word(&overflow, 0, "overflow link")?);
             let take = (len - buf.len()).min(self.usable - 4);
             buf.extend_from_slice(bytes(&overflow, 4, take, "overflow data")?);
@@ -176,7 +254,9 @@ impl<R: Read + Seek> Database<R> {
                 offset: 0,
             });
         }
-        row(&buf)
+        let result = row(&buf);
+        self.payload_buf = buf;
+        result
     }
 }
 
@@ -203,12 +283,16 @@ fn varint(input: &[u8], at: usize) -> Result<(u64, usize), Error> {
     })
 }
 
-struct Column<'a> {
-    kind: u64,
-    data: &'a [u8],
+#[derive(Clone, Copy)]
+pub(super) struct Column<'a> {
+    pub(super) kind: u64,
+    pub(super) data: &'a [u8],
 }
 
-fn columns<'a>(payload: &'a [u8], mut visit: impl FnMut(usize, Column<'a>)) -> Result<(), Error> {
+pub(super) fn columns<'a>(
+    payload: &'a [u8],
+    mut visit: impl FnMut(usize, Column<'a>),
+) -> Result<(), Error> {
     let (len, mut at) = varint(payload, 0)?;
     let mut pos = usize::try_from(len).map_err(|_| Error::Limit {
         field: "record header",
@@ -256,42 +340,36 @@ fn columns<'a>(payload: &'a [u8], mut visit: impl FnMut(usize, Column<'a>)) -> R
     Ok(())
 }
 
-fn root_page(data: &[u8]) -> Option<u32> {
-    let first = *data.first()?;
-    if first & 0x80 != 0 {
-        return None;
-    }
-    let n = data.iter().fold(0u64, |v, b| (v << 8) | u64::from(*b));
-    u32::try_from(n).ok().filter(|&page| page != 0)
-}
-
-#[test]
-fn positive_root_page_fits_u32() {
-    assert_eq!(root_page(&[0xff]), None);
-    assert_eq!(root_page(&[0, 0xff]), Some(255));
-    assert_eq!(root_page(&[0]), None);
-    assert_eq!(root_page(&[1, 0, 0, 0, 0, 0]), None);
-}
-
 pub(crate) fn packages(db: impl Read + Seek, mut visit: impl FnMut(&[u8])) -> Result<(), Error> {
-    let mut database = Database::open(db)?;
-    let mut root = None;
-    database.table(1, |rec| {
-        let (mut table, mut packages, mut page) = (false, false, None);
-        columns(rec, |i, col| match i {
-            0 => table = col.data == b"table",
-            1 => packages = col.data == b"Packages",
-            3 if (1..=6).contains(&col.kind) => {
-                page = root_page(col.data);
-            }
-            _ => {}
-        })?;
-        if table && packages {
-            root = page;
-        }
-        Ok(())
-    })?;
-    database.table(root.ok_or(Error::MissingPackages)?, |rec| {
+    packages_with_wal(db, None, &mut visit)
+}
+
+pub(crate) fn packages_with_wal(
+    db: impl Read + Seek,
+    wal: Option<&mut dyn crate::ReadSeek>,
+    mut visit: impl FnMut(&[u8]),
+) -> Result<(), Error> {
+    let mut database = match wal {
+        None => Database::open(db)?,
+        Some(log) => Database::with_wal(db, Some(log))?,
+    };
+    let result = package_rows(&mut database, &mut visit);
+    if let Some(log) = database.wal.as_mut() {
+        log.check_boundary()?;
+    }
+    result
+}
+
+fn package_rows<R: Read + Seek>(
+    database: &mut Database<'_, R>,
+    mut visit: impl FnMut(&[u8]),
+) -> Result<(), Error> {
+    let roots = database.roots(&[b"Packages"])?;
+    let root = *roots
+        .first()
+        .and_then(Option::as_ref)
+        .ok_or(Error::MissingPackages)?;
+    database.table(root, |_, rec| {
         let mut blob = None;
         // Parse the complete record before handing its second column to the caller.
         columns(rec, |i, col| {
@@ -367,7 +445,7 @@ mod tests {
         bytes_mut(&mut data, 100, &[5])?;
         bytes_mut(&mut data, 108, &1u32.to_be_bytes())?;
         assert!(matches!(
-            Database::open(Cursor::new(&data))?.table(1, |_| Ok(())),
+            Database::open(Cursor::new(&data))?.table(1, |_, _| Ok(())),
             Err(Error::RepeatedPage(1))
         ));
         bytes_mut(&mut data, 100, &[13])?;
@@ -375,7 +453,7 @@ mod tests {
         bytes_mut(&mut data, 108, &500u16.to_be_bytes())?;
         bytes_mut(&mut data, 500, &[0xa0, 0x80, 0x80, 0x80, 0x80, 0])?;
         assert!(
-            matches!(Database::open(Cursor::new(&data))?.table(1,|_|Ok(())),Err(Error::Limit{value,..}) if value==1<<40)
+            matches!(Database::open(Cursor::new(&data))?.table(1,|_,_|Ok(())),Err(Error::Limit{value,..}) if value==1<<40)
         );
         Ok(())
     }
