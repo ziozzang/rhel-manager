@@ -52,6 +52,7 @@ jobs:
           cargo build --locked --target x86_64-unknown-linux-musl -p rhel-scanner
           cargo tree --locked --target x86_64-unknown-linux-musl -p rhel-scanner -e normal > agent-dependencies.txt
           if grep -w rusqlite agent-dependencies.txt; then exit 1; fi
+      - run: scripts/dev/test-dnf-transactions.sh
       - run: bash crates/rhel-rpmdb/tests/live.sh
       - run: scripts/dev/check-versions.sh
       - run: for major in 8 9 10; do scripts/dev/check-repo-order.sh "$major"; done
