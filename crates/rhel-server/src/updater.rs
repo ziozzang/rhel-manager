@@ -103,7 +103,8 @@ impl UpdaterConfig {
             github_token: v.get_str("github_token"),
             internal_manifest_url: v.get_str("internal_manifest_url").trim().to_string(),
             check_on_startup: v.get_bool("check_on_startup"),
-            auto_apply_on_startup: v.get_bool("auto_apply_on_startup"),
+            // Configuration writable over HTTP cannot authorize executable replacement.
+            auto_apply_on_startup: false,
             allow_prerelease: v.get_bool("allow_prerelease"),
             verify_tls,
             proxy_url: v.get_str("proxy_url").trim().to_string(),

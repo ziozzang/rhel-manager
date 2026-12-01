@@ -27,7 +27,14 @@
 - **시스템 & 자동 업그레이드 API**:
   - `GET /api/v1/system/status`: 현재 버전, PID, Non-Root `uid`/`euid`, 세션 분리(`session_detached`), 롤백 백업 유무 조회
   - `GET/POST /api/v1/system/update/config`: `data/config/updater.json` 모드(`github`/`internal`/`disabled`) 및 설정 저장
-  - `POST /api/v1/system/update/check`, `POST /api/v1/system/update/apply`, `POST /api/v1/system/update/rollback`
+  - 버전 확인과 설정 저장은 활성 `super_admin` 계정이 필요합니다. 서버 기동 전에 `RHEL_SUPER_ADMIN_USER`로 계정을 지정하고, 이 계정 전용 `RHEL_SUPER_ADMIN_TOKEN`을 설정합니다. 요청에는 `Authorization: Bearer <token>`을 사용합니다. 계정을 비활성화하면 다음 요청부터 거부합니다.
+  - HTTP 바이너리 교체 및 롤백 요청은 감사 로그에 기록합니다. 인증 실패 시 401, 다른 관리 역할이면 403, 권한이 확인되면 서명된 릴리스 공급 절차 확정 전까지 503을 반환합니다. 저장된 자동 적용 설정이나 서버 기동 시의 버전 확인으로도 교체할 수 없습니다. 위의 수동 CLI는 별도 운영 경로입니다.
+
+## 저장소와 보안 데이터 관리
+
+저장소 설정 변경·조회용 연결 검사·동기화와 Sec-DB 반입에는 별도의 `RHEL_RELOAD_TOKEN`을 Bearer 토큰으로 사용합니다. 빈 값이나 공백만 설정하면 해당 역할을 사용할 수 없습니다. 두 역할의 토큰이 같으면 릴리스 관리 역할이 비활성화됩니다.
+
+`secdb/upload`와 `secdb/reload`는 운영 서명 검증기를 연결할 때까지 인증된 요청에도 503을 반환합니다. 검증기는 서명된 매니페스트와 실제 파일 바이트를 받습니다. `X-SHA256`은 추가 무결성 검사에만 사용합니다.
 
 ## 테스트
 ```bash
