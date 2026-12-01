@@ -1,0 +1,26 @@
+[package]
+name = "rhel-crypto"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Authenticated RPM patch plans, bundle inventories and offline key delegations"
+
+[workspace]
+members = ["fuzz"]
+default-members = ["."]
+resolver = "2"
+
+[dependencies]
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[features]
+# Agent distributors enable this so a missing trust anchor fails the build.
+embedded-root = []
