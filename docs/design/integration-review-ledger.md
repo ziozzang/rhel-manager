@@ -26,6 +26,19 @@
 | #23 | 저장된 컨테이너 이미지에서 RPM 패키지 목록을 확인합니다 | `3d3fdee` |
 | #24 | Debian과 Ubuntu의 패키지 버전과 설치 목록을 읽는 시제품을 추가합니다 | `d610c0f` |
 
+## 미리보기에서 발견한 연결 문제
+
+| PR | 제품 경로와 검증 |
+|---|---|
+| #3·#4·#6·#10 | 스캐너가 실행 파일, 프로세스, 소켓, 호스트 장비와 RPM 파일 소유권을 읽는다. 호스트 SBOM은 프로세스·포트의 관측 범위를 보존한다. 수집기를 같은 작업공간에서 빌드한다. |
+| #9·#15·#23 | 스캐너가 실행 중인 루트의 고정 핸들 또는 이미지 계층에서 RPM DB와 같은 위치의 WAL을 연다. DB가 변하면 재시도하고 손상 행은 개수를 남긴다. Docker 실행 관측과 이미지 다이제스트를 연결한다. 이미지 명세서를 두 형식으로 출력해 WAL에만 있는 패키지를 확인했다. |
+| #8·#21 | 서버 명령 rhel-repository-plan이 미러 의존성 또는 예상 변경 목록과 해시를 출력한다. C 솔버와 별도 작업 프로세스는 서버에 배포한다. EL의 python3-solv로 미러를 계산하고 고정 Rocky 9 저장소에서 실제 DNF 변경 목록을 대조했다. |
+| #11·#12·#13 | 서버와 실행기가 같은 서명 형식, 정책, 유효 기간을 사용한다. 공개 루트 키와 현재 정책을 읽어 역할·호스트·스냅샷을 검증한다. 서명 직전과 실행 직전에 신뢰 정책을 확인한다. 서비스에 등록된 실행 파일이 로컬 소켓에서 계획을 받는다. |
+| #13·#17 | 노드 등록 뒤 인증서와 제어 자격을 같은 호스트에 묶는다. 인벤토리 해시, 계획 원문과 세대, 수령 확인, 실행 결과를 전달한다. 재조회와 중복 결과는 원래 계획의 기록에 귀속된다. |
+| #19·#20 | 빌더의 수집 파일을 서명된 출처별 개정으로 검증한 뒤 원문·별칭·철회·제품 근거를 한 SQLite 트랜잭션에 반영한다. #19 정수 변환과 #20 시간 의존성을 수정했다. 최신 개정에서 빠진 별칭은 이전 판정을 노출하지 않는다. |
+| #11·#16·#22 | 서명 역할과 실제 파일 다이제스트를 검증한 Sec-DB만 게시한다. 재시작 뒤 활성 자료와 순번을 복원하고 이전 서명과 변조 파일을 거부한다. 폐쇄망 번들은 서명된 RPM을 포함한 반출·반입 왕복 시험으로 확인했다. |
+| #24 | Debian/Ubuntu의 설치 목록과 버전 비교 시제품을 같은 작업공간에 포함했다. Debian 전체 운영 배포는 게시판 2496의 장기 목표다. |
+
 ## 교차 리뷰별 조치
 
 리뷰 식별자의 r은 같은 PR의 재검토를 뜻한다. 표의 세부 검증 결과는 각 PR 수정자가 실행한 시험을 포함한다.
@@ -65,7 +78,7 @@
 | 3. [중간] "독립 OpenSSL 구현과 대조" 시험이 정말 독립적인지 diff로는 확인할 수 없습니다 (가짜 통과 위험) | 해결 | Python과 OpenSSL로 정책·계획·번들을 각각 만들었습니다. 서명 대상 바이트 3개와 서명 문서 3개를 Rust 결과와 대조하고 RFC 8032의 공개 정답도 확인했습니다. |
 | 4. [중간] 임의 바이트 proptest는 사실상 아무것도 검사하지 않습니다 (가짜 통과) | 해결 | 속성 시험은 유효한 문서를 매번 생성하고 직렬화·복원·재직렬화 결과가 같은지 검사합니다. 별도로 서명 변조, 순번·시각을 시험합니다. |
 | 5. [중간] 검증된 계획과 검증 안 된 계획이 같은 타입이라, "서명된 계획만 실행"을 타입으로 강제하지 못합니다 | 해결 | 서명 봉투의 본문은 비공개입니다. 미리보기 결과를 실행 승인 인자로 넘기거나 서명 확인 전에 본문을 꺼내려는 코드 두 가지가 컴파일 단계에서 거부됩니다. |
-| 6. [중간·확인 필요] 크레이트 안에 따로 `[workspace]`와 `Cargo.lock`을 둬서, 저장소 루트 workspace와 충돌하거나 분리될 수 있습니다 | 해결 | 상위 저장소는 멤버를 명시적으로 열거합니다. 현재 크레이트와 퍼징 도구의 독립 작업공간 및 잠금 파일을 검사했고, 최소 Rust 1.88.0으로도 시험했습니다. |
+| 6. [중간·확인 필요] 크레이트 안에 따로 `[workspace]`와 `Cargo.lock`을 둬서, 저장소 루트 workspace와 충돌하거나 분리될 수 있습니다 | 해결 | 제품과 #11·#22 상호운용 시험은 루트 작업공간과 같은 Cargo.lock을 사용한다. 임의 입력 생성 도구만 별도 작업공간으로 유지한다. |
 | 7. [낮음] 계획 journal(`consumed`)이 끝없이 커집니다 | 해결 | 호스트당 최근 실행 이력은 최대 4,096건입니다. 새 형식의 번호에는 서명한 생성 시각이 들어 있어, 완료된 오래된 기록을 지운 뒤에도 재사용할 수 없습니다. 기존 번호와 미완료 예약만 남아 자리가 없으면 실행을 거부합니다. |
 | 8. [낮음] 정책·문서 유효기간에 최대 길이 제한이 없습니다 | 해결 | 키 위임은 최대 90일, 계획과 번들은 최대 7일입니다. 유효기간이 잘못된 본문에 올바른 서명을 직접 붙여 수신 단계에서 거부하는지 검사했습니다. |
 | 9. [낮음] `operation`·`changes`·Undo 대상 사이의 일관성을 검사하지 않습니다 | 해결 | DNF 변경 목록을 정렬한 뒤 계산하는 해시 함수를 공개했습니다. 목표 패키지와 작업 종류를 대조하고, 완료 기록이 남아 있는 작업만 되돌릴 수 있습니다. 예약 직후와 성공 기록 후를 따로 시험했습니다. |
@@ -206,10 +219,10 @@
 |---|---|---|
 | 1. PR 범위를 벗어난 다른 크레이트·CLI·공용 파일 82개 수정 (크레이트 경계 위반) | 불필요 | 통합 브랜치는 전 크레이트를 함께 검증하므로 단독 PR 범위 제한은 불필요하다. |
 | 2. `rhel-rpmdb` 내부의 직접 파일 열기(`std::fs`)로 인한 SPEC Sans-IO 하드 제약 위반 및 FIFO 무한 대기·심볼릭 링크 경계 문제 | 해결 | 바이트 파서는 Read+Seek만 사용한다. 호환 경로 API는 별도 어댑터에 있고, 루트 핸들은 호출자가 제공한다. 일반 호스트 경로는 NOFOLLOW와 NONBLOCK으로 연다. |
-| 3. 악의적·비정상 RPM 헤더 및 DB 입력에서 과대 메모리 할당(메모리 증폭 및 에이전트 RSS 상한 초과) | 추가 검증 | 빠른 스캔은 행 단위로 축약한다. 상세 수집의 전체 메모리 상한과 파일 목록 증폭은 추가 확인 대상이다. |
+| 3. 악의적·비정상 RPM 헤더 및 DB 입력에서 과대 메모리 할당(메모리 증폭 및 에이전트 RSS 상한 초과) | 해결 | 상세 헤더와 배열·문자열의 바이트 한도 및 반환 목록의 누적 할당 예산을 검사한다. 행 단위 경로로 5,000개 패키지·파일 100만 개를 읽고 프로세스 최고 메모리를 검사한다. |
 | 4. 동시 쓰기·부분 체크포인트 도중 `Database::with_wal`이 실패할 때 WAL 경계 재확인(`check_boundary`)이 건너뛰어짐 | 해결 | SQLite 초기화 실패 때와 파일 세대가 바뀔 때도 경계를 재검사한다. |
-| 5. 구형(리전 없는) 헤더·설치 후 추가 태그의 비겹침 역순 오프셋 및 `I18NSTRING`·비표준 서명 패킷 처리 엄격성 과잉 | 추가 검증 | 리전 없는 헤더·역순 오프셋·번역 문자열·비표준 서명 표본을 보강한다. |
-| 6. 시험의 검증 공백 — 성능·메모리 시험의 단언 부재(가짜 통과), CI 실시간 오라클 미실행, CentOS 7 일부 대조 생략, 퍼저 미구현 | 추가 검증 | 상한을 단언하는 규모 시험, CentOS 7 파일별 기준 비교 및 퍼저의 적용 범위를 확인한다. |
+| 5. 구형(리전 없는) 헤더·설치 후 추가 태그의 비겹침 역순 오프셋 및 `I18NSTRING`·비표준 서명 패킷 처리 엄격성 과잉 | 해결 | 리전 없는 헤더와 설치 후 추가 필드의 오프셋은 실제 겹침을 검사한다. 번역 문자열을 읽고 알 수 없는 서명 패킷은 발급자만 비운다. reordered_legacy_fields_and_unrecognized_issuer_keep_the_package 회귀 시험을 추가했다. |
+| 6. 시험의 검증 공백 — 성능·메모리 시험의 단언 부재(가짜 통과), CI 실시간 오라클 미실행, CentOS 7 일부 대조 생략, 퍼저 미구현 | 해결 | 규모 시험 4개가 결과 수와 메모리 또는 시간 한도를 검사한다. CentOS 7에서 librpm으로 추출한 태그·파일 소유권과 대조한다. 임의 입력 시험 대상 records와 실제 배포판 비교 CI를 추가했다. |
 | 7. diff에 함께 포함된 에이전트·서버·빌드 파일들의 SPEC 하드 제약 및 권한·인증 경계 위반 | 해결 | 구형 작업은 실행기에서 거부하며 새 경로는 서명·대상 호스트·스냅샷과 DNF 해시를 확인한다. |
 | 8. `sqlite_schema.rootpage` 파싱에서 음수 부호 비트 미검사 | 해결 | 루트 페이지 SQL 정수의 부호 비트를 검사한다. |
 
@@ -235,11 +248,11 @@
 | L2. gpg-pubkey가 스캔 JSON에 들어가서 일부 소비처가 영향을 받을 수 있다 | 해결 | RPM 키 레코드를 인벤토리에 보존하고 제품 판정에서는 제외한다. |
 | L3. `split_evr`가 rpm의 `rpmverParse`와 다르다 | 해결 | 릴리스 누락을 구분하는 RPM 대조 자료를 사용한다. |
 | L4. `check_evr_match`가 잘못된 epoch를 조용히 `false`로 처리한다 | 해결 | 검사형 정렬·의존성 비교 경로는 잘못된 epoch를 오류로 반환한다. |
-| L5. SPEC과 어긋나는 구조 | 추가 검증 | 크레이트 경계와 의존성은 루트 워크스페이스에서 함께 검사한다. |
+| L5. SPEC과 어긋나는 구조 | 해결 | rhel-core에서 서버 XML 코드를 rhel-repodata로 이동해 실행 의존성을 없애고 unsafe를 forbid했다. RPM의 경로 열기는 rhel-rpmdb-files가 맡는다. 네이티브 솔버 등 운영체제 연동 예외는 해당 크레이트에 둔다. |
 | L6. `InstalledPackage` 구조체 리터럴을 깨는 필드 추가 | 해결 | 구형 직렬화 자료의 누락 필드는 기본값으로 읽는다. Rust 구조체를 직접 생성하는 호출자는 함께 컴파일한다. |
-| L7. 시각 문자열 형식이 바뀐다 | 추가 검증 | 시각의 단위와 직렬화 형식은 해당 자료 스키마에 기록한다. |
+| L7. 시각 문자열 형식이 바뀐다 | 불필요 | Z와 +00:00은 같은 UTC 시각이며 기존 표시·메타데이터 문자열을 다시 쓸 필요가 없다. 취약점 반입의 순서와 조회 기준은 정수 마이크로초다. |
 | L8. 관리자 UI·인증 변경의 빈틈 | 해결 | 관리자 HTTP 인가는 리뷰 14·16의 거부·감사 시험으로 확인한다. |
-| L9. 기타 | 추가 검증 | 기타 경계값은 개별 회귀 시험과 대조 자료를 확인한다. |
+| L9. 기타 | 해결 | 잘린 HTTP 응답은 전송 실패로 남긴다. CI가 루트 MIT 및 개별 크레이트의 라이선스를 확인한다. 배포판 원본 DB는 오프라인 검증용으로 유지한다. bench/compare-rpmver.py가 같은 컴파일러·입력·장비에서 기준판 대비 10% 및 64 KiB 1 ms 한도를 검사한다. |
 
 ### 리뷰 5d
 
@@ -247,18 +260,18 @@
 |---|---|---|
 | 낮음 1 · 문자열 | 해결 | UTF-8로 확인된 원본 문자열을 직접 인덱싱해 나머지 전체를 되풀이해 검사하지 않는다. |
 | 확인 1 · 실제 RPM 자료 | 해결 | tests/fixtures 아래 실제 rpmdb 자료로 회귀 시험을 실행한다. |
-| 낮음 2 · 부분 결과 형식 | 추가 검증 | 여러 JSON 입력 경로의 손상 건수 범위 검사를 일치시킨다. |
-| 낮음 3 · 명세 문구 | 추가 검증 | SPEC과 구조·검증 환경의 차이를 대조한다. |
-| 낮음 4 · 방어·호환 | 추가 검증 | 회귀 시험과 과거 자료 형식 변경을 대조한다. |
+| 낮음 2 · 부분 결과 형식 | 해결 | 부분 수집의 손상 건수는 공통 TargetMeta 역직렬화에서 범위·자료형을 확인한다. 누락한 과거 자료는 기본값으로 읽으며 잘못된 명시적 값은 거부한다. |
+| 낮음 3 · 명세 문구 | 해결 | rhel-core는 외부 실행 의존성 없이 빌드하고 unsafe 사용을 금지한다. XML 해석과 파일 열기의 소유 크레이트를 구분했다. 성능 표의 원본·환경과 실제 검증 범위는 bench/RESULTS.md에 남긴다. |
+| 낮음 4 · 방어·호환 | 불필요 | 현행 스캐너는 원본 RPM의 source_rpm을 보존한다. 잘못된 epoch는 VER-07 검사 경로가 거부하며 기존 정렬 호출자의 반환형은 유지한다. 서명 계획을 검증하는 실행기가 중복 실행을 차단한다. |
 
 ### 리뷰 7
 
 | 항목 | 판단 | 근거와 조치 |
 |---|---|---|
-| 1. 기본 리포 설정과 판정표 사유·코드 기본값 불일치 | 추가 검증 | 배포 기본값과 판정표의 이유 문구 대조. |
+| 1. 기본 리포 설정과 판정표 사유·코드 기본값 불일치 | 해결 | 배포 설정과 코드의 외부 UBI 9 저장소 3개는 모두 기본 비활성이다. shipped_external_sources_stay_disabled_until_authenticated_change가 양쪽을 읽고 인증 뒤 전환을 확인한다. |
 | 2. 기존 원격 명령·패치 실행 경로 및 조건부 토큰 검사의 잔존 (판정표 범위 밖 기존 코드) | 해결 | 폐기한 작업은 unsigned_plan 또는 unsupported job action을 반환한다. |
 | 3. `Cargo.lock` 미포함 및 diff 밖 파일에 대한 빌드·시험 확인 필요 | 해결 | 공통 Cargo.lock으로 확인한다. |
-| 4. CLI 도움말·UI placeholder에 남은 개인 계정명 및 예시 경로 문자열 | 추가 검증 | 배포 예시와 도움말에 남은 특정 사용자 경로를 대조한다. |
+| 4. CLI 도움말·UI placeholder에 남은 개인 계정명 및 예시 경로 문자열 | 해결 | 스캐너 도움말과 웹 폼의 운영자 계정·개인 미러 경로를 일반 예시로 교체했다. |
 
 17r 재검토 디렉터리에는 조회 당시 REVIEW.md가 없었다. #17의 인증서·재연결 시험은 제품 통합 검증에 포함한다.
 
@@ -266,15 +279,15 @@
 
 | 항목 | 남은 작업과 완료 조건 |
 |---|---|
-| Host topology, artifact relationships and sample scans | TODO · #4 supplies process evidence. Build the view from versioned snapshots with coverage. Preserve legacy v1 input. |
-| Mounted rootfs and layered image scanning | TODO · Future `rhel-container` owns confined file access, ordered layers, whiteouts and budgets. Step1 owns database formats. |
-| Binary and archive inventory | TODO · #3 owns the single-file ELF reader. Port bounded byte parsers individually with JAR/Go corpus comparisons. |
-| External advisories and shared ecosystem comparator | TODO · Step1 owns RPM comparison. Use ecosystem-specific ranges and record advisory provenance in Track B. |
-| Restart and reboot suggestions | TODO · #4 supplies process evidence. Compare against the release-specific dnf oracle before using these decisions. |
-| Sec-DB studio, build, catalog import/export, activation and deletion | TODO · Keep the earlier builder CLI. Separate external acquisition, authenticated offline import and audited activation. |
-| Auto-bundler, parallel RPM materialization and streamed hashes | TODO · Retain the prior bundle API. Revisit streaming with verified content-addressed blobs, signed closure and pinned metadata. |
-| Directory mirror, repository import, presets and extra compression formats | TODO · External exporter may reuse tested configuration parsing. Publish through immutable snapshots after authenticity and closure checks. |
-| Repository graph, selection basket and actions | TODO · Preserve the prior dependency graph and multi-repo TDD contracts. Restore a bounded read-only view first. |
+| 호스트 자산·실행 파일 관계와 스캔 이력 | TODO · 프로세스 근거와 구형 입력 읽기를 유지하면서, 버전별 스냅샷과 관측 범위를 한 화면에 표시한다. |
+| 마운트된 루트와 이미지 계층 | TODO · 고정 루트·WAL·계층 삭제 처리는 통합했다. 외부 변경의 임의 루트 마운트 기능을 도입하려면 권한 경계와 입력 예산을 검증한다. |
+| 바이너리·압축 파일 인벤토리 | TODO · ELF 분석을 포함했다. JAR·Go 자료는 바이트 수를 제한하는 파서와 별도 비교 자료를 갖춰 확장한다. |
+| 외부 공지와 생태계 버전 비교 | TODO · 출처별 수집·별칭·철회와 Maven 비교기를 통합했다. 추가 생태계 범위와 정답 자료를 확보한다. |
+| 재시작·재부팅 제안 | TODO · 프로세스 증거를 배포판별 DNF 정답과 대조한 다음 운영자에게 제안하는 기준을 정한다. |
+| 취약점 DB 제작 화면과 카탈로그 | TODO · 서명 반입과 활성화 기록을 통합했다. 외부 취득, 카탈로그 내보내기, 삭제 권한과 감사 절차를 설계한다. |
+| 자동 번들 생성과 병렬 RPM 저장 | TODO · 서명과 의존성 검사를 유지하면서 병렬 반출·중단 후 재개·스트리밍 해시의 일관성을 시험한다. |
+| 디렉터리 미러·저장소 반입·압축 형식 | TODO · 검증된 기본 설정과 고정 스냅샷을 이용해 추가 압축 형식 및 디렉터리 가져오기를 설계한다. |
+| 저장소 그래프·선택 목록·동작 | TODO · 기존 의존성 그래프를 유지하면서 크기 제한이 있는 읽기 화면과 다중 저장소 선택 계약을 설계한다. |
 
 각 항목의 기존 구현 경로, 명세 조항 및 보류 사유는 [외부 변경 검토](external-changes-review.md)에 기록했다.
 
