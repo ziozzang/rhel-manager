@@ -179,11 +179,21 @@ pub fn configure_connection(conn: &Connection, bulk_mode: bool) -> Result<()> {
 
 /// Create all tables and indexes (idempotent; also upgrades existing DBs with new indexes).
 pub fn init_schema(conn: &Connection) -> Result<()> {
-    conn.execute_batch(SCHEMA_SQL)
-        .context("failed to initialize schema DDL")?;
-    conn.execute_batch(INDEX_SQL)
-        .context("failed to initialize indexes")?;
-    Ok(())
+    conn.execute_batch("SAVEPOINT secdb_init")?;
+    let result = (|| -> Result<()> {
+        conn.execute_batch(SCHEMA_SQL)
+            .context("failed to initialize schema DDL")?;
+        conn.execute_batch(include_str!("evidence.sql"))
+            .context("failed to initialize source evidence schema")?;
+        conn.execute_batch(INDEX_SQL)
+            .context("failed to initialize indexes")?;
+        conn.execute_batch("RELEASE secdb_init")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        conn.execute_batch("ROLLBACK TO secdb_init; RELEASE secdb_init")?;
+    }
+    result
 }
 
 /// Finalize database after a full build: run ANALYZE, switch to DELETE journal mode, and VACUUM.
@@ -226,7 +236,7 @@ pub fn get_sync_timestamps(conn: &Connection) -> Result<BTreeMap<String, String>
 
 /// Return row counts for all core tables.
 pub fn get_table_counts(conn: &Connection) -> Result<BTreeMap<String, i64>> {
-    let tables = [
+    let mut tables = vec![
         "packages",
         "capabilities",
         "pkg_provides",
@@ -237,6 +247,15 @@ pub fn get_table_counts(conn: &Connection) -> Result<BTreeMap<String, i64>> {
         "repo_cpe",
         "sync_meta",
     ];
+    if has_source_schema(conn)? {
+        tables.extend([
+            "source_revision",
+            "source_receipt",
+            "source_metric",
+            "csaf_product",
+            "artifact_range",
+        ]);
+    }
     let mut counts = BTreeMap::new();
     for table in tables {
         let sql = format!("SELECT COUNT(*) FROM {table}");
@@ -244,4 +263,14 @@ pub fn get_table_counts(conn: &Connection) -> Result<BTreeMap<String, i64>> {
         counts.insert(table.to_string(), cnt);
     }
     Ok(counts)
+}
+
+/// Source evidence is an additive schema. Legacy read-only snapshots contain
+/// no unmanaged assertions and remain queryable without an in-place migration.
+pub(crate) fn has_source_schema(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_revision')",
+        [],
+        |r| r.get(0),
+    )?)
 }

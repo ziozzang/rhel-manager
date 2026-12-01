@@ -1,6 +1,6 @@
 //! Vulnerability matching (`check_cve`) and reverse dependency Blast Radius traversal (`blast_radius`).
 
-use crate::rpmver::{label_compare, parse_nevra};
+use crate::rpmver::{binary_rpm, label_compare};
 use anyhow::{anyhow, Result};
 use rusqlite::{params, Connection};
 use serde::Serialize;
@@ -43,6 +43,8 @@ pub struct CveCheckResult {
     pub rhsa_id: String,
 }
 
+/// Legacy VEX lookups support discovery. Current publisher revisions require
+/// exact product context before exposing a verdict through this compatibility API.
 pub fn check_package_cve(
     conn: &Connection,
     installed_nevra_str: &str,
@@ -50,9 +52,104 @@ pub fn check_package_cve(
     cpe_filter: Option<&str>,
     module_stream: Option<&str>,
 ) -> Result<Vec<CveCheckResult>> {
-    let installed = parse_nevra(installed_nevra_str)
+    let installed = binary_rpm(installed_nevra_str)
         .ok_or_else(|| anyhow!("invalid NEVRA string: {installed_nevra_str}"))?;
 
+    let mut result = legacy_rows(conn, &installed, cve_id, cpe_filter, module_stream)?;
+    if !crate::db::has_source_schema(conn)? {
+        return Ok(result);
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT r.vulnerability,p.cpe,p.module_stream
+        FROM latest_revision r JOIN csaf_product p ON p.revision=r.id
+        WHERE r.source='CSAF' AND r.withdrawn=0 AND p.package=?1 AND (p.arch IS NULL OR p.arch=?2)
+        AND (?3 IS NULL OR r.vulnerability=?3) AND (?4 IS NULL OR p.cpe=?4)
+        AND (?5 IS NULL OR p.module_stream=?5)
+        ORDER BY r.vulnerability,p.cpe,p.module_stream",
+    )?;
+    let mut rows = stmt.query(params![
+        installed.name,
+        installed.arch,
+        cve_id,
+        cpe_filter,
+        module_stream
+    ])?;
+    while let Some(row) = rows.next()? {
+        anyhow::ensure!(
+            cpe_filter.is_some() && module_stream.is_some(),
+            "current CSAF records require a CPE and explicit module stream"
+        );
+        let cid: String = row.get(0)?;
+        let cpe: String = row.get(1)?;
+        let stream: String = row.get(2)?;
+        let assessment = crate::vendor::assess_current(conn, &installed, &cid, &cpe, &stream)?;
+        let fixed = assessment.compared_fix.as_deref();
+        let erratum = assessment
+            .evidence
+            .iter()
+            .filter(|e| fixed.is_some() && e.product.fixed_nevra.as_deref() == fixed)
+            .find_map(|e| e.product.erratum.clone().filter(|s| !s.is_empty()))
+            .unwrap_or_default();
+        let (severity, cvss_v3_score) = vendor_metrics(conn, &cid)?;
+        result.push(CveCheckResult {
+            cve_id: cid,
+            pkg_name: installed.name.clone(),
+            installed_nevra: installed.canonical(),
+            cpe,
+            module_stream: stream,
+            verdict: assessment.verdict,
+            fixed_nevra: assessment.compared_fix.unwrap_or_default(),
+            rhsa_id: erratum,
+            severity,
+            cvss_v3_score,
+        });
+    }
+    result.sort_by(|a, b| {
+        (&a.cve_id, &a.cpe, &a.module_stream).cmp(&(&b.cve_id, &b.cpe, &b.module_stream))
+    });
+    Ok(result)
+}
+
+fn vendor_metrics(conn: &Connection, cve: &str) -> Result<(String, Option<f64>)> {
+    let (severity,value,vector,legacy): (String,Option<String>,Option<String>,Option<f64>) =
+        conn.query_row("WITH metrics AS (
+            SELECT m.*,r.modified_us,r.advisory FROM current_revision r
+            JOIN source_metric m ON m.revision=r.id
+            WHERE r.source='CSAF' AND r.withdrawn=0 AND r.vulnerability=?1
+        ), score AS (
+            SELECT value,vector FROM metrics WHERE upper(kind)='CVSS'
+            AND (version IN ('3.0','3.1') OR vector GLOB 'CVSS:3.[01]/*')
+            ORDER BY modified_us DESC,advisory,value,vector LIMIT 1
+        )
+        SELECT COALESCE((SELECT value FROM metrics WHERE lower(kind)='severity' AND value IS NOT NULL
+                         ORDER BY modified_us DESC,advisory,value LIMIT 1),
+                        (SELECT severity FROM cves WHERE cve_id=?1),''),
+               (SELECT value FROM score),(SELECT vector FROM score),
+               (SELECT cvss_v3_score FROM cves WHERE cve_id=?1)",
+        [cve],|row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
+    let score = match (value, vector) {
+        (Some(value), _) => {
+            let score = value.parse::<f64>()?;
+            anyhow::ensure!(
+                (0.0..=10.0).contains(&score),
+                "invalid stored CVSS v3 score"
+            );
+            Some(score)
+        }
+        (None, Some(vector)) => Some(crate::cvss::base_score(&vector)?),
+        (None, None) => legacy,
+    };
+    Ok((severity, score))
+}
+
+pub(crate) fn legacy_rows(
+    conn: &Connection,
+    installed: &crate::rpmver::Nevra,
+    cve_id: Option<&str>,
+    cpe_filter: Option<&str>,
+    module_stream: Option<&str>,
+) -> Result<Vec<CveCheckResult>> {
     let mut sql = String::from(
         "SELECT v.cve_id, c.severity, c.cvss_v3_score, v.cpe, v.pkg_name,
                 v.module_stream, v.status, v.fixed_nevra, v.rhsa_id
@@ -60,6 +157,9 @@ pub fn check_package_cve(
          JOIN cves c ON c.cve_id = v.cve_id
          WHERE v.pkg_name = ?1",
     );
+    if crate::db::has_source_schema(conn)? {
+        sql.push_str(" AND NOT EXISTS(SELECT 1 FROM source_revision r WHERE r.source='CSAF' AND r.vulnerability=v.cve_id)");
+    }
     let mut param_values: Vec<String> = vec![installed.name.clone()];
 
     if let Some(cid) = cve_id {
@@ -72,10 +172,7 @@ pub fn check_package_cve(
     }
     if let Some(ms) = module_stream {
         param_values.push(ms.to_string());
-        sql.push_str(&format!(
-            " AND (v.module_stream = '' OR v.module_stream = ?{})",
-            param_values.len()
-        ));
+        sql.push_str(&format!(" AND v.module_stream = ?{}", param_values.len()));
     }
 
     let mut stmt = conn.prepare(&sql)?;
@@ -127,60 +224,29 @@ pub fn check_package_cve(
         let severity = group[0].severity.clone();
         let cvss = group[0].cvss;
 
-        let fixed_records: Vec<&RawRow> = group
+        let candidates = group
             .iter()
-            .filter(|r| r.status == "fixed" && !r.fixed_nevra.is_empty())
-            .collect();
-
-        let (verdict, best_fixed, best_rhsa) = if !fixed_records.is_empty() {
-            let arch_matched: Vec<&&RawRow> = fixed_records
-                .iter()
-                .filter(|r| {
-                    parse_nevra(&r.fixed_nevra)
-                        .map(|f| {
-                            f.arch.is_empty()
-                                || installed.arch.is_empty()
-                                || f.arch == installed.arch
-                                || f.arch == "noarch"
-                        })
-                        .unwrap_or(true)
-                })
-                .collect();
-
-            let candidates = if arch_matched.is_empty() {
-                fixed_records.iter().collect::<Vec<_>>()
+            .filter(|r| r.status == "fixed")
+            .filter_map(|r| {
+                let fixed = binary_rpm(&r.fixed_nevra)?;
+                (fixed.name == installed.name && fixed.arch == installed.arch).then_some((r, fixed))
+            });
+        let selected_fix = candidates.max_by(|(a, x), (b, y)| {
+            crate::vendor::fix_priority(installed, x, y)
+                .then_with(|| a.fixed_nevra.cmp(&b.fixed_nevra))
+                .then_with(|| a.rhsa_id.cmp(&b.rhsa_id))
+        });
+        let (verdict, best_fixed, best_rhsa) = if let Some((record, fixed)) = selected_fix {
+            let comparison = label_compare(
+                (&installed.epoch, &installed.version, &installed.release),
+                (&fixed.epoch, &fixed.version, &fixed.release),
+            );
+            let verdict = if comparison == Ordering::Less {
+                Verdict::Vulnerable
             } else {
-                arch_matched
+                Verdict::Fixed
             };
-
-            let mut is_fixed = false;
-            let mut chosen_fixed = String::new();
-            let mut chosen_rhsa = String::new();
-
-            for rec in candidates {
-                if let Some(fnevra) = parse_nevra(&rec.fixed_nevra) {
-                    let ord = label_compare(
-                        (&installed.epoch, &installed.version, &installed.release),
-                        (&fnevra.epoch, &fnevra.version, &fnevra.release),
-                    );
-                    if chosen_fixed.is_empty() {
-                        chosen_fixed = rec.fixed_nevra.clone();
-                        chosen_rhsa = rec.rhsa_id.clone();
-                    }
-                    if ord != Ordering::Less {
-                        is_fixed = true;
-                        chosen_fixed = rec.fixed_nevra.clone();
-                        chosen_rhsa = rec.rhsa_id.clone();
-                        break;
-                    }
-                }
-            }
-
-            if is_fixed {
-                (Verdict::Fixed, chosen_fixed, chosen_rhsa)
-            } else {
-                (Verdict::Vulnerable, chosen_fixed, chosen_rhsa)
-            }
+            (verdict, record.fixed_nevra.clone(), record.rhsa_id.clone())
         } else if group.iter().any(|r| r.status == "known_affected") {
             (Verdict::Vulnerable, String::new(), String::new())
         } else if group.iter().any(|r| r.status == "under_investigation") {
@@ -230,7 +296,12 @@ pub fn check_package_cve(
         }
     });
 
-    results.sort_by(|a, b| a.cve_id.cmp(&b.cve_id).then(a.cpe.cmp(&b.cpe)));
+    results.sort_by(|a, b| {
+        a.cve_id
+            .cmp(&b.cve_id)
+            .then(a.cpe.cmp(&b.cpe))
+            .then(a.module_stream.cmp(&b.module_stream))
+    });
     Ok(results)
 }
 
@@ -353,6 +424,34 @@ pub fn find_pkg_ids_by_name_or_nevra(conn: &Connection, query: &str) -> Result<V
 }
 
 pub fn find_pkg_ids_by_cve(conn: &Connection, cve_id: &str) -> Result<Vec<i64>> {
+    if crate::vendor::has_csaf_revision(conn, cve_id)? {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT p.pkg_id,p.nevra,c.cpe,p.module_stream
+            FROM current_revision r JOIN csaf_product v ON v.revision=r.id
+            JOIN packages p ON p.name=v.package AND (v.arch IS NULL OR v.arch=p.arch)
+                AND v.module_stream=p.module_stream
+            JOIN repo_cpe c ON c.repo_id=p.repo_id AND c.cpe=v.cpe
+            WHERE r.source='CSAF' AND r.withdrawn=0 AND r.vulnerability=?1 ORDER BY p.pkg_id",
+        )?;
+        let mut rows = stmt.query([cve_id])?;
+        let mut ids = std::collections::BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            let Some(rpm) = binary_rpm(&row.get::<_, String>(1)?) else {
+                continue;
+            };
+            let a = crate::vendor::assess_current(
+                conn,
+                &rpm,
+                cve_id,
+                &row.get::<_, String>(2)?,
+                &row.get::<_, String>(3)?,
+            )?;
+            if a.verdict == Verdict::Vulnerable {
+                ids.insert(row.get::<_, i64>(0)?);
+            }
+        }
+        return Ok(ids.into_iter().collect());
+    }
     let mut stmt = conn.prepare(
         "SELECT DISTINCT p.pkg_id
          FROM packages p
