@@ -1,0 +1,21 @@
+[package]
+name = "rhel-solv"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+license = "Apache-2.0"
+description = "Read-only server-side preview of pinned RPM snapshot transactions"
+links = "rhel_solv_preview"
+
+[workspace]
+
+[dependencies]
+sha2 = "0.10.9"
+quick-xml = "0.37"
+thiserror = "2"
+
+[build-dependencies]
+cc = "1"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
