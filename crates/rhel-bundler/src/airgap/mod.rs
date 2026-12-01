@@ -14,7 +14,7 @@ pub use rpm::{MissingRequirement, RpmTrust};
 use rhel_cas::{Channel, Checkpoint, Repository, Store};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read, Write},
     time::{SystemTime, UNIX_EPOCH},
@@ -58,7 +58,7 @@ pub struct Manifest {
     pub snapshot_id: String,
     pub sequence_number: u64,
     pub validity: Validity,
-    pub blobs: BTreeSet<String>,
+    pub blobs: BTreeMap<String, u64>,
 }
 
 impl Manifest {
@@ -67,7 +67,13 @@ impl Manifest {
             || self.validity.created_at >= self.validity.expires_at
             || !rhel_cas::valid_digest(&self.snapshot_id)
             || self.blobs.is_empty()
-            || self.blobs.iter().any(|id| !rhel_cas::valid_digest(id))
+            || self.blobs.len() > 32768
+            || self.validity.expires_at - self.validity.created_at > 7 * 86400
+            || self
+                .blobs
+                .iter()
+                .any(|(id, len)| !rhel_cas::valid_digest(id) || *len > 8 << 30)
+            || self.blobs.values().sum::<u64>() > 1 << 40
         {
             return Err(Error::Archive("invalid manifest fields"));
         }
@@ -144,6 +150,13 @@ fn append<W: Write>(tar: &mut Builder<W>, name: &str, size: u64, input: impl Rea
     Ok(())
 }
 
+fn blob_sizes(repo: &Repository) -> Result<BTreeMap<String, u64>> {
+    repo.files()
+        .iter()
+        .map(|(name, digest)| Ok((digest.clone(), repo.root().join(name).metadata()?.len())))
+        .collect()
+}
+
 /// Writes the signed envelope first, followed by the consumable mini repo.
 /// Use a temporary output file and persist it only after success.
 pub fn export<W: Write>(
@@ -157,7 +170,7 @@ pub fn export<W: Write>(
         snapshot_id: repo.id(),
         sequence_number,
         validity,
-        blobs: repo.files().values().cloned().collect(),
+        blobs: blob_sizes(repo)?,
     };
     manifest.validate()?;
     repo.check_metadata(validity.created_at)?;
@@ -176,6 +189,9 @@ pub fn export<W: Write>(
     for (name, id) in repo.files() {
         let file = File::open(repo.root().join(name))?;
         let size = file.metadata()?.len();
+        if manifest.blobs.get(id) != Some(&size) {
+            return Err(Error::Archive("staged length changed during export"));
+        }
         let mut input = HashReader::new(file);
         append(&mut tar, &format!("repo/{name}"), size, &mut input)?;
         if input.digest() != *id {
@@ -256,6 +272,7 @@ pub fn import(
     let manifest = trust.authenticate(&envelope, now)?;
     manifest.check(store.checkpoint()?, now)?;
     let mut repo = Repository::empty(&store.staging())?;
+    let signed_sizes: BTreeSet<_> = manifest.blobs.values().copied().collect();
     let mut total = 0u64;
     for (i, entry) in entries.enumerate() {
         let entry = entry?;
@@ -270,12 +287,19 @@ pub fn import(
         let path = name
             .strip_prefix("repo/")
             .ok_or(Error::Archive("unexpected member"))?;
-        repo.receive(path, entry)?;
-        if !repo
-            .files()
-            .get(path)
-            .is_some_and(|id| manifest.blobs.contains(id))
+        if let Some(id) = path
+            .strip_prefix("Packages/")
+            .and_then(|p| p.strip_suffix(".rpm"))
         {
+            if manifest.blobs.get(id) != Some(&size) {
+                return Err(Error::Archive("unsigned RPM digest or length"));
+            }
+        } else if !signed_sizes.contains(&size) {
+            return Err(Error::Archive("unsigned metadata length"));
+        }
+        repo.receive(path, entry)?;
+        let actual = repo.files().get(path).and_then(|id| manifest.blobs.get(id));
+        if actual != Some(&size) {
             return Err(Error::Archive("unlisted blob"));
         }
     }
@@ -288,9 +312,7 @@ pub fn import(
     if tail.len() != 512 || tail.iter().any(|b| *b != 0) {
         return Err(Error::Archive("invalid end of archive"));
     }
-    if repo.id() != manifest.snapshot_id
-        || repo.files().values().cloned().collect::<BTreeSet<_>>() != manifest.blobs
-    {
+    if repo.id() != manifest.snapshot_id || blob_sizes(&repo)? != manifest.blobs {
         return Err(Error::Archive("repository differs from signed inventory"));
     }
     for path in repo.files().keys().filter(|p| p.starts_with("Packages/")) {

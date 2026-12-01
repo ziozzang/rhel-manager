@@ -25,8 +25,8 @@ impl Keys {
         let signed = crypto::KeyPolicy {
             generation: 1,
             validity: crypto::Validity {
-                created_at: 1,
-                expires_at: 4000000000,
+                created_at: CREATED - 10,
+                expires_at: CREATED + 1000,
             },
             active: BTreeMap::from([(crypto::key_id(&key), crypto::Role::Bundle)]),
             revoked: BTreeSet::new(),
@@ -296,6 +296,23 @@ fn rejects_changed_signature_manifest_blob_and_metadata() {
             },
         );
         assert!(matches!(t.import(&wire), Err(Error::Signature(_))));
+    }
+    for delta in [-1, 1] {
+        let changed = change(
+            &bytes,
+            |p| p.starts_with("repo/Packages/"),
+            |b| {
+                if delta < 0 {
+                    b.pop();
+                } else {
+                    b.push(0);
+                }
+            },
+        );
+        assert!(matches!(
+            t.import(&changed),
+            Err(Error::Archive("unsigned RPM digest or length"))
+        ));
     }
     for prefix in ["repo/Packages/", "repo/repodata/"] {
         let wire = change(&bytes, |p| p.starts_with(prefix), |b| b[0] ^= 1);

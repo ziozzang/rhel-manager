@@ -16,7 +16,7 @@ cargo test -p rhel-bundler
 
 `airgap::export`는 `rhel_cas::Repository::generate`가 만든 미니 저장소와 PR #11의 정규 Ed25519 서명 문서를 `.tar.zst`에 기록합니다. `airgap::import`는 반입만 수행합니다. 호스트별 설치 승인은 별도의 서명된 `PatchPlan`과 실제 DNF 사전 대조 결과가 있어야 합니다. 기존 `.tar.gz`의 `install.sh`는 설명을 출력하고 종료 코드 1을 반환합니다.
 
-- 첫 ustar 일반 파일은 4 MiB 이하의 `manifest.json`입니다. PR #11의 `Signed<BundleManifest>` 형식에 키 ID, 위임, 폐기 목록, 생성·만료 시각, 순번, 스냅샷 ID, 블롭 SHA-256 집합이 들어갑니다.
+- 첫 ustar 일반 파일은 4 MiB 이하의 `manifest.json`입니다. PR #11의 `Signed<BundleManifest>` 형식에 키 ID, 위임, 폐기 목록, 생성·만료 시각, 순번, 스냅샷 ID, 블롭별 SHA-256과 바이트 길이 표이 들어갑니다.
 - 나머지 일반 파일은 `repo/Packages/<sha256>.rpm`, `repo/repodata/`의 지정된 메타데이터 또는 선택 항목 `repo/modules.yaml`입니다. 스냅샷 ID는 ASCII 도메인 `rhel-manager/repo/v1` 뒤에 NUL, 이어서 경로순 각 항목의 `경로 NUL 소문자 64자리 SHA-256 NUL`을 해시한 SHA-256입니다. 경로, 역할, 삭제·추가도 검증됩니다. 아카이브에는 표준 512바이트 영 블록 두 개가 끝에 옵니다.
 - 내보내기는 임시 출력 파일에 수행하고 성공 후 이름을 바꿉니다. `Signer::sign`은 PR #11의 `Document::sign`과 `encode` 결과를 반환합니다. `Verifier::authenticate`는 `decode_bundle` 및 로컬에서 신뢰하는 최신 `TrustedPolicy`로 검증한 본문만 반환합니다. 두 trait을 실제 PR #11로 구현한 시험 어댑터는 `tests/crypto11/tests/roundtrip.rs`에 있습니다.
 - `RpmTrust::new`에는 운영자가 신뢰하는 벤더 공개키만 등록한 전용 RPM DB 경로를 넘깁니다. 반입 매체에서 키를 등록하는 경로는 없습니다. EL의 `rpmkeys`로 서명 및 페이로드를 확인하고 불합격 RPM은 비공개 격리 디렉터리에 둡니다. EL의 플랫폼 Python 및 DNF 바인딩으로 스냅샷 내부의 버전·파일 제공 조건을 조회하여 해소되지 않는 요구 사항을 반환합니다.

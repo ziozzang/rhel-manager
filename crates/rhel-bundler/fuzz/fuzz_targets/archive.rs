@@ -2,7 +2,10 @@
 use libfuzzer_sys::fuzz_target;
 use rhel_bundler::airgap::{import, Clock, Error, Limits, Manifest, RpmTrust, Validity, Verifier};
 use rhel_cas::Store;
-use std::{collections::BTreeSet, sync::OnceLock};
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, OnceLock},
+};
 
 struct Fixture;
 impl Clock for Fixture {
@@ -22,7 +25,7 @@ impl Verifier for Fixture {
                 created_at: 1,
                 expires_at: 3,
             },
-            blobs: BTreeSet::from(["0".repeat(64)]),
+            blobs: BTreeMap::from([("0".repeat(64), 0)]),
         })
     }
 }
@@ -42,7 +45,9 @@ fuzz_target!(|input: &[u8]| {
     let input = if mode & 1 == 0 {
         data
     } else {
-        let Ok(encoded) = zstd::encode_all(data, 1) else {
+        static ZSTD: OnceLock<Mutex<zstd::bulk::Compressor<'static>>> = OnceLock::new();
+        let compressor = ZSTD.get_or_init(|| Mutex::new(zstd::bulk::Compressor::new(1).unwrap()));
+        let Ok(encoded) = compressor.lock().unwrap().compress(data) else {
             return;
         };
         compressed = encoded;

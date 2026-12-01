@@ -1,6 +1,6 @@
 use rhel_bundler::airgap::{import, Clock, Error, Limits, Manifest, RpmTrust, Validity, Verifier};
 use rhel_cas::{hash, Store};
-use std::{collections::BTreeSet, io::Write};
+use std::{collections::BTreeMap, io::Write};
 use tar::{Builder, EntryType, Header};
 
 struct Fixed;
@@ -21,7 +21,7 @@ impl Verifier for Fixed {
                 created_at: 20,
                 expires_at: 30,
             },
-            blobs: BTreeSet::from([hash(&b"module"[..]).unwrap()]),
+            blobs: BTreeMap::from([(hash(&b"module"[..]).unwrap(), 6)]),
         })
     }
 }
@@ -93,7 +93,7 @@ fn accepts_only_regular_ustar_members_and_signed_inventory() {
     ));
     assert!(matches!(
         rejects(
-            &raw(&[FIRST, ("repo/modules.yaml", REG, b"other")]),
+            &raw(&[FIRST, ("repo/modules.yaml", REG, b"other!")]),
             Limits::default()
         ),
         Error::Archive("unlisted blob")
