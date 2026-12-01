@@ -1666,26 +1666,16 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let scan_cnt = state.scans.read().map(|s| s.len()).unwrap_or(0);
             let (chain_valid, audit_cnt) = state.audit.verify_chain();
             let matcher = state.matcher.read().unwrap();
-            let rstats = state.repocache.catalog_stats().unwrap_or(
-                rhel_repocache::query::RepoCatalogStats {
-                    enabled_repos: Vec::new(),
-                    total_packages: 0,
-                    capability_count: 0,
-                    resolved_edges: 0,
-                    missing_deps: 0,
-                    db_size_bytes: 0,
-                },
-            );
-            let secdb_path = state.secdb_path.read().unwrap().clone();
-            let secdb_sha = state.secdb_sha256.read().unwrap().clone();
-            let repo_dir = state.repo_dir.read().unwrap().clone();
-            let upd_mode = state.updater_config.read().unwrap().mode.clone();
-            let live_priv = current_privilege_status(state.privilege.dropped_from_root);
+            let rstats = state.repocache.catalog_stats().unwrap_or(rhel_repocache::query::RepoCatalogStats {
+                enabled_repos: Vec::new(),
+                total_packages: 0,
+                capability_count: 0,
+                resolved_edges: 0,
+                missing_deps: 0,
+                db_size_bytes: 0,
+            });
             let agents = state.auth.list_agents();
-            let reboot_pending = agents
-                .iter()
-                .filter(|a| !a.revoked && a.reboot_required)
-                .count();
+            let reboot_pending = agents.iter().filter(|a| !a.revoked && a.reboot_required).count();
             let res = obj(vec![
                 ("status", JsonValue::String("ok".to_string())),
                 (
@@ -1693,57 +1683,20 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     JsonValue::String(CURRENT_SERVER_VERSION.to_string()),
                 ),
                 ("secdb_version", JsonValue::String(matcher.version.clone())),
-                (
-                    "secdb_backend",
-                    JsonValue::String(matcher.backend_kind.clone()),
-                ),
-                ("secdb_path", JsonValue::String(secdb_path)),
-                ("secdb_sha256", JsonValue::String(secdb_sha)),
-                (
-                    "advisory_count",
-                    JsonValue::Number(matcher.advisory_count as f64),
-                ),
-                ("repo_dir", JsonValue::String(repo_dir)),
-                (
-                    "repo_config_path",
-                    JsonValue::String(state.repo_config_path.to_string_lossy().to_string()),
-                ),
+                ("secdb_backend", JsonValue::String(matcher.backend_kind.clone())),
+                ("secdb_sha256", JsonValue::String(state.secdb_sha256.read().unwrap().clone())),
+                ("advisory_count", JsonValue::Number(matcher.advisory_count as f64)),
                 ("repo_engine", JsonValue::String("sqlite-v2".to_string())),
                 ("repos", str_array(&rstats.enabled_repos)),
-                (
-                    "repo_packages",
-                    JsonValue::Number(rstats.total_packages as f64),
-                ),
-                (
-                    "repo_capabilities",
-                    JsonValue::Number(rstats.capability_count as f64),
-                ),
-                (
-                    "repo_resolved_edges",
-                    JsonValue::Number(rstats.resolved_edges as f64),
-                ),
-                (
-                    "repocache_sqlite_bytes",
-                    JsonValue::Number(rstats.db_size_bytes as f64),
-                ),
+                ("repo_packages", JsonValue::Number(rstats.total_packages as f64)),
+                ("repo_capabilities", JsonValue::Number(rstats.capability_count as f64)),
+                ("repo_resolved_edges", JsonValue::Number(rstats.resolved_edges as f64)),
+                ("repocache_sqlite_bytes", JsonValue::Number(rstats.db_size_bytes as f64)),
                 ("loaded_scans", JsonValue::Number(scan_cnt as f64)),
                 ("enrolled_agents", JsonValue::Number(agents.len() as f64)),
-                (
-                    "reboot_required_hosts",
-                    JsonValue::Number(reboot_pending as f64),
-                ),
-                (
-                    "admins_count",
-                    JsonValue::Number(state.admins.list_admins().len() as f64),
-                ),
-                (
-                    "campaigns_count",
-                    state
-                        .rollouts
-                        .list()
-                        .map(|list| JsonValue::Number(list.len() as f64))
-                        .unwrap_or(JsonValue::Null),
-                ),
+                ("reboot_required_hosts", JsonValue::Number(reboot_pending as f64)),
+                ("admins_count", JsonValue::Number(state.admins.list_admins().len() as f64)),
+                ("campaigns_count", JsonValue::Number(state.rollouts.list().len() as f64)),
                 ("audit_entries", JsonValue::Number(audit_cnt as f64)),
                 ("audit_chain_valid", JsonValue::Bool(chain_valid)),
             ]);
