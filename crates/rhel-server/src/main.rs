@@ -1,4 +1,6 @@
 mod lifecycle;
+mod maintenance;
+use maintenance::{Credentials, SecDbVerifier};
 mod updater;
 
 use std::collections::BTreeMap;
@@ -9,7 +11,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use lifecycle::{
     bind_with_retry, current_privilege_status, detect_existing_server,
@@ -54,7 +56,8 @@ struct AppState {
     updater_config_path: PathBuf,
     last_update_check: RwLock<Option<UpdateCheckResult>>,
     repocache: RepoCacheStore,
-    reload_token: String,
+    maintenance: Credentials,
+    secdb_verifier: Option<Box<dyn SecDbVerifier>>,
     admins: AdminStore,
     auth: AuthStore,
     jobs: JobQueue,
@@ -65,7 +68,6 @@ struct AppState {
     pid_file: PathBuf,
     log_file: PathBuf,
     privilege: PrivilegeStatus,
-    raw_startup_args: Vec<String>,
 }
 
 impl AppState {
@@ -92,86 +94,71 @@ impl AppState {
         &self,
         new_path: Option<&str>,
         expected_sha256: Option<&str>,
+        manifest: &str,
     ) -> Result<(String, String, usize, String), String> {
-        let target_path = match new_path.filter(|s| !s.trim().is_empty()) {
-            Some(p) => p.trim().to_string(),
-            None => self.secdb_path.read().unwrap().clone(),
-        };
-
-        let raw_bytes =
-            fs::read(&target_path).map_err(|e| format!("read sec-db {}: {}", target_path, e))?;
-        let actual_sha = sha256_hex(&raw_bytes);
-        if let Some(exp) = expected_sha256.filter(|s| !s.trim().is_empty()) {
-            if !actual_sha.eq_ignore_ascii_case(exp.trim()) {
-                return Err(format!(
-                    "sec-db sha256 mismatch: expected {}, got {}",
-                    exp.trim(),
-                    actual_sha
-                ));
-            }
-        }
-
-        let new_matcher = Matcher::load_from_file(&target_path)?;
-        let version = new_matcher.version.clone();
-        let kind = new_matcher.backend_kind.clone();
-        let adv_count = new_matcher.advisory_count;
-
-        *self.matcher.write().unwrap() = new_matcher;
-        *self.secdb_path.write().unwrap() = target_path;
-        *self.secdb_sha256.write().unwrap() = actual_sha.clone();
-        Ok((version, kind, adv_count, actual_sha))
+        let path = new_path
+            .map(String::from)
+            .unwrap_or_else(|| self.secdb_path.read().unwrap().clone());
+        let bytes = fs::read(&path).map_err(|e| format!("read Sec-DB: {e}"))?;
+        let (version, kind, count, digest, _) =
+            self.upload_and_reload_secdb(&bytes, expected_sha256, manifest)?;
+        Ok((version, kind, count, digest))
     }
 
     fn upload_and_reload_secdb(
         &self,
-        raw_bytes: &[u8],
-        filename_hint: Option<&str>,
+        bytes: &[u8],
         expected_sha256: Option<&str>,
+        manifest: &str,
     ) -> Result<(String, String, usize, String, String), String> {
-        if raw_bytes.is_empty() {
-            return Err("empty sec-db payload".to_string());
+        let verifier = self
+            .secdb_verifier
+            .as_ref()
+            .ok_or("Sec-DB verifier unavailable")?;
+        if manifest.trim().is_empty() {
+            return Err("signed manifest required".into());
         }
-        let actual_sha = sha256_hex(raw_bytes);
-        if let Some(exp) = expected_sha256.filter(|s| !s.trim().is_empty()) {
-            if !actual_sha.eq_ignore_ascii_case(exp.trim()) {
-                return Err(format!(
-                    "uploaded sec-db sha256 mismatch: expected {}, got {}",
-                    exp.trim(),
-                    actual_sha
-                ));
-            }
+        verifier.verify(bytes, manifest)?;
+        let digest = sha256_hex(bytes);
+        if expected_sha256.is_some_and(|hash| !digest.eq_ignore_ascii_case(hash)) {
+            return Err("Sec-DB SHA-256 mismatch".into());
         }
 
-        let ext = if raw_bytes.len() >= 4 && raw_bytes[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
-            "sqlite.zst"
-        } else if raw_bytes.starts_with(b"SQLite format 3") {
-            "sqlite"
+        // The matcher opens by path. Stage the verified buffer in a private file
+        // with its real format suffix, and only publish after parsing succeeds.
+        let suffix = if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+            ".sqlite.zst"
+        } else if bytes.starts_with(b"SQLite format 3") {
+            ".sqlite"
         } else {
-            "json"
+            ".json"
         };
-
-        let safe_fname = filename_hint
-            .and_then(|f| Path::new(f).file_name())
-            .map(|f| f.to_string_lossy().to_string())
-            .filter(|f| !f.is_empty() && !f.contains(".."))
-            .unwrap_or_else(|| format!("uploaded-secdb-{}.{}", unix_now(), ext));
-
-        let current_path = PathBuf::from(self.secdb_path.read().unwrap().clone());
-        let dest_dir = current_path
+        let current = PathBuf::from(self.secdb_path.read().unwrap().clone());
+        let dir = current
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| self.scan_dir.clone());
-        let _ = fs::create_dir_all(&dest_dir);
-
-        let dest_path = dest_dir.join(&safe_fname);
-        let tmp_path = dest_dir.join(format!(".{}.tmp", safe_fname));
-        fs::write(&tmp_path, raw_bytes).map_err(|e| format!("write temp sec-db: {}", e))?;
-        fs::rename(&tmp_path, &dest_path).map_err(|e| format!("atomic rename sec-db: {}", e))?;
-
-        let dest_str = dest_path.to_string_lossy().to_string();
-        let (ver, kind, cnt, sha) = self.reload_secdb(Some(&dest_str), Some(&actual_sha))?;
-        Ok((ver, kind, cnt, sha, dest_str))
+            .unwrap_or(Path::new("."));
+        let dest = dir.join(format!("secdb-{digest}{suffix}"));
+        let mut staged = tempfile::Builder::new()
+            .suffix(suffix)
+            .tempfile_in(dir)
+            .map_err(|e| e.to_string())?;
+        staged.write_all(bytes).map_err(|e| e.to_string())?;
+        let next = Matcher::load_from_file(staged.path())?;
+        let path = dest.to_string_lossy().into_owned();
+        let result = (
+            next.version.clone(),
+            next.backend_kind.clone(),
+            next.advisory_count,
+            digest.clone(),
+            path.clone(),
+        );
+        let mut matcher = self.matcher.write().unwrap();
+        staged.persist(&dest).map_err(|e| e.to_string())?;
+        *self.secdb_path.write().unwrap() = path;
+        *self.secdb_sha256.write().unwrap() = digest;
+        *matcher = next;
+        Ok(result)
     }
 
     /// Incrementally synchronizes configured & local repository metadata directly into
@@ -1153,22 +1140,6 @@ fn main() {
                         "[updater] new release available: {} -> {} (mode={})",
                         chk.current_version, chk.latest_version, chk.mode
                     );
-                    if updater_cfg.auto_apply_on_startup || cli_auto_update {
-                        if let Ok(exe) = env::current_exe() {
-                            match apply_update_to_binary(&updater_cfg, &chk, &exe) {
-                                Ok(applied) => {
-                                    println!(
-                                        "[updater] applied binary upgrade -> {} (sha256={}...)",
-                                        applied.new_version,
-                                        &applied.sha256[..12.min(applied.sha256.len())]
-                                    );
-                                }
-                                Err(e) => {
-                                    eprintln!("[updater] warning: startup auto-apply skipped: {}", e);
-                                }
-                            }
-                        }
-                    }
                 }
                 initial_update_check = Some(chk);
             }
@@ -1391,7 +1362,12 @@ fn main() {
         updater_config_path: PathBuf::from(&updater_config_path),
         last_update_check: RwLock::new(initial_update_check),
         repocache,
-        reload_token,
+        maintenance: Credentials::new(
+            &reload_token,
+            &env::var("RHEL_SUPER_ADMIN_TOKEN").unwrap_or_default(),
+            &env::var("RHEL_SUPER_ADMIN_USER").unwrap_or_default(),
+        ),
+        secdb_verifier: None,
         admins,
         auth,
         jobs: JobQueue::new(),
@@ -1402,7 +1378,6 @@ fn main() {
         pid_file: pid_path.clone(),
         log_file: log_path,
         privilege,
-        raw_startup_args: args,
     });
 
     let listener = bind_with_retry(&addr, DEFAULT_BIND_RETRY_MS).unwrap_or_else(|e| {
@@ -1553,7 +1528,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
     if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
         return;
     }
-    let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
         return;
     }
@@ -1564,6 +1539,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
 
     let mut content_len: usize = 0;
     let mut bearer_token = String::new();
+    let mut duplicate_credential = false;
     let mut req_headers: BTreeMap<String, String> = BTreeMap::new();
     loop {
         let mut line = String::new();
@@ -1584,9 +1560,92 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     bearer_token = tok.trim().to_string();
                 }
             }
+            if matches!(key_lower.as_str(), "authorization" | "x-secdb-manifest")
+                && req_headers.contains_key(&key_lower)
+            {
+                duplicate_credential = true;
+            }
             req_headers.insert(key_lower, val_trim);
         }
     }
+
+    let admin_actor = if let Some((required, action)) = maintenance::policy(method, path) {
+        let token = if duplicate_credential {
+            ""
+        } else {
+            &bearer_token
+        };
+        let actor = match state.maintenance.authenticate(token, &state.admins) {
+            Some((role, actor)) if role == required => actor,
+            Some((_, actor)) => {
+                state.audit.record(
+                    &actor,
+                    action,
+                    "server",
+                    "denied",
+                    "maintenance role required",
+                );
+                send_json(
+                    &mut stream,
+                    403,
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("maintenance role required".into()),
+                    )]),
+                );
+                return;
+            }
+            None => {
+                state.audit.record(
+                    "unverified",
+                    action,
+                    "server",
+                    "denied",
+                    "maintenance access denied",
+                );
+                send_json(
+                    &mut stream,
+                    401,
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("maintenance access denied".into()),
+                    )]),
+                );
+                return;
+            }
+        };
+        let denied = match action {
+            "system.update.apply" | "system.update.rollback" => Some((
+                503,
+                "server binary changes disabled pending signed releases",
+            )),
+            "secdb.upload" | "secdb.reload" if state.secdb_verifier.is_none() => {
+                Some((503, "Sec-DB verifier unavailable"))
+            }
+            "secdb.upload" | "secdb.reload"
+                if req_headers
+                    .get("x-secdb-manifest")
+                    .is_none_or(String::is_empty) =>
+            {
+                Some((400, "signed manifest required"))
+            }
+            _ => None,
+        };
+        if let Some((status, message)) = denied {
+            state
+                .audit
+                .record(&actor, action, "server", "denied", message);
+            send_json(
+                &mut stream,
+                status,
+                &obj(vec![("error", JsonValue::String(message.into()))]),
+            );
+            return;
+        }
+        actor
+    } else {
+        state.resolve_admin_actor(&bearer_token, &req_headers)
+    };
 
     let mut body = vec![0u8; content_len];
     if content_len > 0 && reader.read_exact(&mut body).is_err() {
@@ -1598,8 +1657,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         send_response(&mut stream, 204, "text/plain", &[], None);
         return;
     }
-
-    let admin_actor = state.resolve_admin_actor(&bearer_token, &req_headers);
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -1777,116 +1834,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 }
             }
         }
-        ("POST", "/api/v1/system/update/apply") => {
-            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
-            let restart_after = v.get("restart_daemon").and_then(|b| b.as_bool()).unwrap_or(false);
-            let cfg = state.updater_config.read().unwrap().clone();
-            let chk = match check_for_updates(&cfg, CURRENT_SERVER_VERSION, false) {
-                Ok(c) => c,
-                Err(e) => {
-                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
-                    return;
-                }
-            };
-            if !chk.update_available && !v.get_bool("force") {
-                send_json(
-                    &mut stream,
-                    200,
-                    &obj(vec![
-                        ("status", JsonValue::String("up_to_date".to_string())),
-                        (
-                            "current_version",
-                            JsonValue::String(chk.current_version.clone()),
-                        ),
-                        (
-                            "latest_version",
-                            JsonValue::String(chk.latest_version.clone()),
-                        ),
-                    ]),
-                );
-                return;
-            }
-            let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("rhel-sec-server"));
-            match apply_update_to_binary(&cfg, &chk, &exe) {
-                Ok(applied) => {
-                    state.audit.record(
-                        &admin_actor,
-                        "system.update.apply",
-                        &applied.new_version,
-                        "ok",
-                        &format!(
-                            "from={} to={} sha256={} restart={}",
-                            applied.previous_version,
-                            applied.new_version,
-                            &applied.sha256[..16.min(applied.sha256.len())],
-                            restart_after
-                        ),
-                    );
-                    let mut resp = applied.to_json();
-                    if restart_after {
-                        let exe_clone = exe.clone();
-                        let startup_args = state.raw_startup_args.clone();
-                        let pid_f = state.pid_file.clone();
-                        let log_f = state.log_file.clone();
-                        thread::spawn(move || {
-                            thread::sleep(Duration::from_millis(250));
-                            let mut cmd_args: Vec<String> = startup_args.into_iter().skip(1).collect();
-                            cmd_args.retain(|a| a != "--no-replace" && a != "--strict-bind");
-                            cmd_args.push("--restart".to_string());
-                            cmd_args.push("--pid-file".to_string());
-                            cmd_args.push(pid_f.to_string_lossy().to_string());
-                            cmd_args.push("--log-file".to_string());
-                            cmd_args.push(log_f.to_string_lossy().to_string());
-                            let _ = std::process::Command::new(exe_clone).args(cmd_args).spawn();
-                        });
-                        resp = obj(vec![
-                            ("update", resp),
-                            ("restart_scheduled", JsonValue::Bool(true)),
-                        ]);
-                    }
-                    send_json(&mut stream, 200, &resp);
-                }
-                Err(e) => {
-                    state.audit.record(
-                        &admin_actor,
-                        "system.update.apply",
-                        &chk.latest_version,
-                        "failed",
-                        &e,
-                    );
-                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
-                }
-            }
-        }
-        ("POST", "/api/v1/system/update/rollback") => {
-            let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("rhel-sec-server"));
-            match rollback_binary(&exe) {
-                Ok(res) => {
-                    state.audit.record(
-                        &admin_actor,
-                        "system.update.rollback",
-                        &exe.to_string_lossy(),
-                        "ok",
-                        "rolled back to .prev binary",
-                    );
-                    send_json(&mut stream, 200, &res);
-                }
-                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
-            }
-        }
         // --- External Sec-DB Reload & Direct Push Upload ---
         ("POST", "/api/v1/secdb/reload") => {
-            if !state.reload_token.is_empty() && bearer_token != state.reload_token {
-                state
-                    .audit
-                    .record("webhook", "secdb.reload", "secdb", "denied", "invalid reload token");
-                send_json(
-                    &mut stream,
-                    401,
-                    &obj(vec![("error", JsonValue::String("unauthorized reload token".to_string()))]),
-                );
-                return;
-            }
             let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
             let db_path = v.get_str("db_path");
             let expected_sha = v.get_str("sha256");
@@ -1897,7 +1846,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 Some(expected_sha.as_str())
             };
 
-            match state.reload_secdb(new_path, exp_sha) {
+            match state.reload_secdb(
+                new_path,
+                exp_sha,
+                req_headers
+                    .get("x-secdb-manifest")
+                    .map_or("", String::as_str),
+            ) {
                 Ok((ver, kind, cnt, sha)) => {
                     state.audit.record(
                         &admin_actor,
@@ -1925,27 +1880,18 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             }
         }
         ("POST", "/api/v1/secdb/upload") => {
-            if !state.reload_token.is_empty() && bearer_token != state.reload_token {
-                state
-                    .audit
-                    .record("webhook", "secdb.upload", "secdb", "denied", "invalid reload token");
-                send_json(
-                    &mut stream,
-                    401,
-                    &obj(vec![("error", JsonValue::String("unauthorized reload token".to_string()))]),
-                );
-                return;
-            }
-            let fname = req_headers
-                .get("x-filename")
-                .or_else(|| query.get("filename"))
-                .map(|s| s.as_str());
             let exp_sha = req_headers
                 .get("x-sha256")
                 .or_else(|| query.get("sha256"))
                 .map(|s| s.as_str());
 
-            match state.upload_and_reload_secdb(&body, fname, exp_sha) {
+            match state.upload_and_reload_secdb(
+                &body,
+                exp_sha,
+                req_headers
+                    .get("x-secdb-manifest")
+                    .map_or("", String::as_str),
+            ) {
                 Ok((ver, kind, cnt, sha, saved_path)) => {
                     state.audit.record(
                         &admin_actor,
@@ -2110,14 +2056,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             }
         }
         ("POST", "/api/v1/repos/reload") => {
-            if !state.reload_token.is_empty() && bearer_token != state.reload_token {
-                send_json(
-                    &mut stream,
-                    401,
-                    &obj(vec![("error", JsonValue::String("unauthorized reload token".to_string()))]),
-                );
-                return;
-            }
             let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
             let rdir = v.get_str("repo_dir");
             let new_dir = if rdir.is_empty() { None } else { Some(rdir.as_str()) };
@@ -2184,14 +2122,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             Err(e) => send_json(&mut stream, 500, &obj(vec![("error", JsonValue::String(e))])),
         },
         ("POST", "/api/v1/repocache/sync") => {
-            if !state.reload_token.is_empty() && bearer_token != state.reload_token {
-                send_json(
-                    &mut stream,
-                    401,
-                    &obj(vec![("error", JsonValue::String("unauthorized reload token".to_string()))]),
-                );
-                return;
-            }
             let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
             let force = v.get_bool("force");
             let persist = v.get("persist").and_then(|b| b.as_bool()).unwrap_or(true);
@@ -3606,11 +3536,13 @@ fn send_response(
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let mut header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Admin-User, X-Filename, X-SHA256\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Admin-User, X-Filename, X-SHA256, X-SecDB-Manifest\r\nConnection: close\r\n",
         status,
         reason,
         content_type,
@@ -3626,12 +3558,26 @@ fn send_response(
 
 #[cfg(test)]
 mod tests {
+    mod maintenance_http;
     use super::*;
     use std::path::Path;
 
+    struct FixtureVerifier(String);
+
+    impl SecDbVerifier for FixtureVerifier {
+        fn verify(&self, artifact: &[u8], manifest: &str) -> Result<(), String> {
+            if manifest == "fixture" && self.0 == sha256_hex(artifact) {
+                Ok(())
+            } else {
+                Err("fixture signature rejected".into())
+            }
+        }
+    }
+
     fn make_test_state(tmp: &Path) -> AppState {
         let root = Path::new("../..");
-        let secdb_file = root.join("data/sec-db/rhel9-sec-db.json");
+        let secdb_file = tmp.join("sample.json");
+        fs::copy(root.join("data/sec-db/rhel9-sec-db.json"), &secdb_file).unwrap();
         let repo_dir = root.join("data/repos");
         let matcher = Matcher::load_from_file(&secdb_file).expect("load sec-db");
         let scan_dir = tmp.join("scans");
@@ -3667,7 +3613,8 @@ mod tests {
             updater_config_path: upd_path,
             last_update_check: RwLock::new(None),
             repocache,
-            reload_token: String::new(),
+            maintenance: Credentials::new("", "", ""),
+            secdb_verifier: None,
             admins: AdminStore::new_with_defaults(),
             auth: AuthStore::new(),
             jobs: JobQueue::new(),
@@ -3678,25 +3625,27 @@ mod tests {
             pid_file: tmp.join("rhel-sec-server.pid"),
             log_file: tmp.join("rhel-sec-server.log"),
             privilege: current_privilege_status(false),
-            raw_startup_args: vec!["rhel-sec-server".to_string()],
         }
     }
 
     #[test]
     fn test_full_rust_pipeline_and_dynamic_reload() {
         let tmp = tempfile::tempdir().unwrap();
-        let state = make_test_state(tmp.path());
+        let mut state = make_test_state(tmp.path());
         let root = Path::new("../..");
         let secdb_file = root.join("data/sec-db/rhel9-sec-db.json");
 
         let actual_sha = sha256_hex(&fs::read(&secdb_file).unwrap());
+        state.secdb_verifier = Some(Box::new(FixtureVerifier(actual_sha.clone())));
         let (ver, kind, cnt, _) = state
-            .reload_secdb(None, Some(&actual_sha))
+            .reload_secdb(None, Some(&actual_sha), "fixture")
             .expect("hot reload secdb");
         assert!(!ver.is_empty());
         assert_eq!(kind, "json");
         assert!(cnt >= 5);
-        assert!(state.reload_secdb(None, Some("badhash")).is_err());
+        assert!(state
+            .reload_secdb(None, Some("badhash"), "fixture")
+            .is_err());
 
         let (repos, pkg_cnt) = state.reload_repos(None, None).expect("hot reload repos");
         assert!(repos.contains(&"BaseOS".to_string()));
@@ -3717,7 +3666,7 @@ mod tests {
         use rhel_secdb_core::db::{finalize_for_archive, init_schema, open_connection};
 
         let tmp = tempfile::tempdir().unwrap();
-        let state = make_test_state(tmp.path());
+        let mut state = make_test_state(tmp.path());
 
         let raw_sqlite = tmp.path().join("secdb.sqlite");
         {
@@ -3750,8 +3699,9 @@ mod tests {
         *state.secdb_path.write().unwrap() =
             tmp.path().join("active.sqlite.zst").to_string_lossy().to_string();
 
+        state.secdb_verifier = Some(Box::new(FixtureVerifier(zst_sha.clone())));
         let (_, kind, cnt, _, _) = state
-            .upload_and_reload_secdb(&zst_bytes, Some("external-rhel9.sqlite.zst"), Some(&zst_sha))
+            .upload_and_reload_secdb(&zst_bytes, Some(&zst_sha), "fixture")
             .expect("upload and hot-reload external .sqlite.zst");
         assert_eq!(kind, "sqlite.zst");
         assert_eq!(cnt, 2);

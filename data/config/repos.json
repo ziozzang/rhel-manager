@@ -27,14 +27,14 @@
       "name": "Red Hat UBI 9 CodeReady Builder (External)",
       "source_url": "{default_base_url}/codeready-builder/os",
       "priority": 35,
-      "enabled": true
+      "enabled": false
     },
     {
       "repo_id": "ubi9-baseos",
       "name": "Red Hat UBI 9 BaseOS (External)",
       "source_url": "{default_base_url}/baseos/os",
       "priority": 40,
-      "enabled": true
+      "enabled": false
     },
     {
       "repo_id": "ubi9-appstream",
