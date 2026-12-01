@@ -1041,7 +1041,7 @@ fn legacy_archless_fixes_are_discoverable_but_do_not_assert_a_scoped_verdict() {
 #[test]
 fn bundled_sqlite_counts_utf8_bytes() {
     let db = open_in_memory().unwrap();
-    let (bytes, characters): (usize, usize) = db
+    let (bytes, characters): (i64, i64) = db
         .query_row("SELECT octet_length('한'),length('한')", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })

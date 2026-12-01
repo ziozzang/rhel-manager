@@ -56,35 +56,47 @@ impl<'a, R: Read + Seek> Database<'a, R> {
         }
         crate::page_limit(length / size as u64)?;
         let mut wal = wal.map(|r| crate::wal::Wal::open(r, size)).transpose()?;
-        let length = if let Some(log) = wal.as_mut() {
-            log.read(1, &mut header)?;
-            if header.get(..16) != Some(MAGIC)
-                || word::<2>(&header, 16, "WAL page size")?
-                    != (if size == 65536 { 1 } else { size as u16 }).to_be_bytes()
+        let dimensions = (|| {
+            let length = if let Some(log) = wal.as_mut() {
+                log.read(1, &mut header)?;
+                if header.get(..16) != Some(MAGIC)
+                    || word::<2>(&header, 16, "WAL page size")?
+                        != (if size == 65536 { 1 } else { size as u16 }).to_be_bytes()
+                {
+                    return Err(crate::error::invalid("WAL database header"));
+                }
+                log.pages
+                    .map(|n| u64::from(n) * size as u64)
+                    .unwrap_or(length)
+            } else {
+                length
+            };
+            let data = header.as_slice();
+            let declared = u32::from_be_bytes(word(data, 28, "database page count")?);
+            if word::<4>(data, 24, "change counter")? == word::<4>(data, 92, "version-valid-for")?
+                && u64::from(declared) > length / size as u64
             {
-                return Err(crate::error::invalid("WAL database header"));
+                return Err(crate::error::invalid("truncated SQLite database"));
             }
-            log.pages
-                .map(|n| u64::from(n) * size as u64)
-                .unwrap_or(length)
-        } else {
-            length
+            let [reserved] = word(data, 20, "reserved space")?;
+            let usable = size - usize::from(reserved);
+            if usable < 480 {
+                return Err(Error::Invalid {
+                    field: "usable page size",
+                    offset: 20,
+                });
+            }
+            Ok((length, usable))
+        })();
+        let (length, usable) = match dimensions {
+            Ok(values) => values,
+            Err(error) => {
+                if let Some(log) = wal.as_mut() {
+                    log.check_boundary()?;
+                }
+                return Err(error);
+            }
         };
-        let data = header.as_slice();
-        let declared = u32::from_be_bytes(word(data, 28, "database page count")?);
-        if word::<4>(data, 24, "change counter")? == word::<4>(data, 92, "version-valid-for")?
-            && u64::from(declared) > length / size as u64
-        {
-            return Err(crate::error::invalid("truncated SQLite database"));
-        }
-        let [reserved] = word(data, 20, "reserved space")?;
-        let usable = size - usize::from(reserved);
-        if usable < 480 {
-            return Err(Error::Invalid {
-                field: "usable page size",
-                offset: 20,
-            });
-        }
         Ok(Self {
             wal,
             reader,
@@ -133,7 +145,9 @@ impl<'a, R: Read + Seek> Database<'a, R> {
             columns(record, |i, col| match i {
                 0 => table = col.data == b"table",
                 1 => name = names.iter().position(|n| *n == col.data),
-                3 if (1..=6).contains(&col.kind) => {
+                3 if (1..=6).contains(&col.kind)
+                    && col.data.first().is_some_and(|b| b & 0x80 == 0) =>
+                {
                     root =
                         u32::try_from(col.data.iter().fold(0u64, |v, b| (v << 8) | u64::from(*b)))
                             .ok()

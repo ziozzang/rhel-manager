@@ -28,7 +28,7 @@ impl<G: Get> Get for Cached<G> {
             .db
             .query_row(
                 "SELECT body,link FROM pages WHERE url=? AND length(body)<=?",
-                params![url.as_str(), limit],
+                params![url.as_str(), i64::try_from(limit)?],
                 |r| {
                     Ok(Page {
                         body: r.get(0)?,

@@ -161,3 +161,31 @@ fn largest_measured_kernel_dependencies_fit() -> Result<(), Error> {
     assert!(!pkg.requires.is_empty());
     Ok(())
 }
+
+#[test]
+fn scanner_reads_committed_wal_and_preserves_partial_rows() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = tempfile::tempdir()?;
+    let db = tmp.path().join("rpmdb.sqlite");
+    std::fs::write(&db, include_bytes!("data/tiny-main"))?;
+    std::fs::write(
+        tmp.path().join("rpmdb.sqlite-wal"),
+        include_bytes!("data/tiny-wal"),
+    )?;
+    let report = rhel_rpmdb::parse_rpmdb_file_report(&db)?;
+    assert_eq!(
+        report
+            .packages
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["added", "base"]
+    );
+    assert_eq!(report.bad_blobs, 0);
+    std::fs::remove_file(tmp.path().join("rpmdb.sqlite-wal"))?;
+    std::fs::write(&db, include_bytes!("fixtures/partial.sqlite"))?;
+    let partial = rhel_rpmdb::parse_rpmdb_file_report(db)?;
+    assert_eq!(partial.bad_blobs, 1);
+    assert!(!partial.packages.is_empty());
+    Ok(())
+}

@@ -9,7 +9,7 @@ mod bdb;
 mod error;
 mod history;
 mod live;
-pub use live::{parse_rpmdb_sqlite_file, read_live_sqlite};
+pub use live::{parse_rpmdb_sqlite_file, read_live_sqlite, read_live_with};
 pub mod header;
 mod signature;
 pub mod sqlite;
@@ -18,19 +18,23 @@ pub use error::Error;
 
 use rhel_core::model::InstalledPackage;
 use std::{
-    fs::File,
     io::{Cursor, Read, Seek},
     path::Path,
 };
 
 /// Read all intact packages and count unreadable RPM headers.
 pub fn parse_rpmdb_file_report(path: impl AsRef<Path>) -> Result<PackageReport, Error> {
-    let path = path.as_ref();
-    let file = File::open(path).map_err(|source| Error::Io {
-        path: path.to_owned(),
-        source,
-    })?;
-    parse_rpmdb_reader(file)
+    let snapshot = read_live_with(path.as_ref(), live::open_regular)?;
+    let mut packages: Vec<_> = snapshot
+        .packages
+        .into_iter()
+        .map(Package::into_installed)
+        .collect();
+    packages.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(PackageReport {
+        packages,
+        bad_blobs: snapshot.bad_blobs,
+    })
 }
 
 #[derive(Debug)]

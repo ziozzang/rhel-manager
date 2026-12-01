@@ -5,7 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rustix = { version = "1", features = ["fs"] }
 rhel-core = { path = "../rhel-core" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

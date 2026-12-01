@@ -1,9 +1,9 @@
 //! File adapter for the pre-existing path-based API. The parsers only receive readers.
-use crate::{error::read_at, header, sqlite, Backend, Error, PackageReport, ReadSeek, Snapshot};
+use crate::{error::read_at, Error, ReadSeek, Snapshot};
 use rhel_core::model::InstalledPackage;
 use std::{
     ffi::OsStr,
-    fs::{self, File, Metadata},
+    fs::{File, Metadata},
     io,
     path::{Path, PathBuf},
     time::SystemTime,
@@ -41,13 +41,16 @@ fn stamp(path: &Path, m: Metadata) -> Result<Stamp, Error> {
         identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
     })
 }
-fn observed(path: &Path) -> Result<Option<Stamp>, Error> {
-    match fs::metadata(path) {
-        Ok(m) => Ok(Some(stamp(path, m)?)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(io_err(path, e)),
-    }
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
+    use rustix::fs::{open, Mode, OFlags};
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?;
+    Ok(File::from(fd))
 }
+
 /// Observe an open file and its generation header. SALTs distinguish a recycled WAL
 /// even when the new file has exactly the same length.
 fn generation<const N: usize>(path: &Path, file: &mut File) -> Result<(Stamp, [u8; N]), Error> {
@@ -63,19 +66,28 @@ fn generation<const N: usize>(path: &Path, file: &mut File) -> Result<(Stamp, [u
     Ok((meta, buf))
 }
 
-fn guarded<T>(
+/// Read through the caller's file opener, which can confine every lookup to a pinned root.
+pub fn read_live_with(
     path: &Path,
-    scan: impl FnOnce(&mut File, Option<&mut dyn ReadSeek>) -> Result<T, Error>,
-) -> Result<T, Error> {
+    open: impl Fn(&Path) -> io::Result<File>,
+) -> Result<Snapshot, Error> {
+    let observed = |path: &Path| match open(path) {
+        Ok(file) => Ok(Some(stamp(
+            path,
+            file.metadata().map_err(|e| io_err(path, e))?,
+        )?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_err(path, e)),
+    };
     let log = sidecar(path, "-wal");
     let journal = sidecar(path, "-journal");
     let hot = || observed(&journal).map(|m| m.is_some_and(|s| s.len != 0));
     if hot()? {
         return Err(Error::SnapshotChanged);
     }
-    let mut db = File::open(path).map_err(|e| io_err(path, e))?;
+    let mut db = open(path).map_err(|e| io_err(path, e))?;
     let before = generation::<100>(path, &mut db)?;
-    let mut wal = match File::open(&log) {
+    let mut wal = match open(&log) {
         Ok(f) => Some(f),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(io_err(&log, e)),
@@ -85,7 +97,7 @@ fn guarded<T>(
         .map(|f| generation::<32>(&log, f))
         .transpose()?;
     // Defer publishing both the rows and parse errors until the generation is checked.
-    let result = scan(&mut db, wal.as_mut().map(|f| f as &mut dyn ReadSeek));
+    let result = crate::read_snapshot(&mut db, wal.as_mut().map(|f| f as &mut dyn ReadSeek));
     if wal
         .as_mut()
         .map(|f| generation::<32>(&log, f))
@@ -104,33 +116,14 @@ fn guarded<T>(
 /// Read the SQLite database and its sibling WAL without opening SQLite or taking locks.
 /// A concurrent change, replacement or active rollback journal returns a retryable error.
 pub fn read_live_sqlite(path: impl AsRef<Path>) -> Result<Snapshot, Error> {
-    guarded(path.as_ref(), |db, wal| {
-        let mut packages = Vec::new();
-        let mut bad_blobs = 0;
-        sqlite::packages_with_wal(db, wal, |b| match header::parse_header(b) {
-            Ok(p) => packages.push(p),
-            Err(_) => bad_blobs += 1,
-        })?;
-        Ok(Snapshot {
-            backend: Backend::Sqlite,
-            packages,
-            bad_blobs,
-        })
-    })
+    let snapshot = read_live_with(path.as_ref(), open_regular)?;
+    if snapshot.backend != crate::Backend::Sqlite {
+        return Err(crate::error::invalid("SQLite magic"));
+    }
+    Ok(snapshot)
 }
 
-/// Compatibility projection for existing scanner and executor callers.
+/// Compatibility projection for callers requiring every header to be intact.
 pub fn parse_rpmdb_sqlite_file(path: impl AsRef<Path>) -> Result<Vec<InstalledPackage>, Error> {
-    guarded(path.as_ref(), |db, wal| {
-        let mut report = PackageReport {
-            packages: vec![],
-            bad_blobs: 0,
-        };
-        sqlite::packages_with_wal(db, wal, |b| match header::parse_rpm_header_blob(b) {
-            Ok(p) => report.packages.push(p),
-            Err(_) => report.bad_blobs += 1,
-        })?;
-        report.packages.sort_by(|a, b| a.name.cmp(&b.name));
-        report.complete()
-    })
+    crate::parse_rpmdb_file_report(path)?.complete()
 }
