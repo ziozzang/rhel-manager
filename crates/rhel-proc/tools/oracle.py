@@ -33,7 +33,38 @@ def ss(rep):
             inode = re.search(r'\bino:(\d+)', " ".join(extra)).group(1)
             key = (proto + ("6" if version == 6 else ""), str(ipaddress.ip_address(address)), port, inode)
             expected[key] = set(re.findall(r'\bpid=(\d+)', " ".join(extra)))
+        raw = output("nsenter", "-t", rep, "-n", "ss", "-H", "-awnpe", f"-{version}")
+        for line in raw.splitlines():
+            addr = line.split()[3]
+            ip, proto = addr.rsplit(":", 1)
+            ip = ip.strip("[]").split("%")[0]
+            if ip == "*":
+                ip = "::" if version == 6 else "0.0.0.0"
+            inode = re.search(r"\bino:(\d+)", line).group(1)
+            expected["raw6" if version == 6 else "raw", ip, proto, inode] = set(re.findall(r"\bpid=(\d+)", line))
+    for line in output("nsenter", "-t", rep, "-n", "ss", "-H", "-axnpe").splitlines():
+        match = re.match(r"(\S+)\s+(\S+)\s+\d+\s+\d+\s+(.+?)\s+(\d+)\s+", line)
+        assert match, ("unexpected ss Unix socket row", line)
+        kind, state, path, inode = match.groups()
+        if state == "LISTEN" or (kind == "u_dgr" and state == "UNCONN" and path != "*"):
+            expected["unix", path, "0", inode] = set(re.findall(r"\bpid=(\d+)", line))
     return expected
+
+
+def dnf_only_reason(maps, pid):
+    stale_code = [row for row in maps.splitlines()
+                  if "x" in row.split()[1] and row.endswith(" (deleted)")]
+    assert not stale_code, ("missed deleted executable mapping", pid, stale_code)
+    zlib_maps = [row for row in maps.splitlines() if "/libz.so." in row]
+    if not zlib_maps:
+        reason = "other package mapping"
+    elif all("x" not in row.split()[1] for row in zlib_maps):
+        reason = "data mapping"
+    elif all(" (deleted)" not in row for row in zlib_maps):
+        reason = "library loaded after replacement"
+    else:
+        raise AssertionError(("unclassified executable mapping", pid))
+    return reason
 
 
 def restart_oracle(pids, packages):
@@ -51,15 +82,7 @@ def restart_oracle(pids, packages):
     for pid in sorted(expected - detected):
         # All other packages predate fixture startup.
         maps = Path(f"/proc/{pid}/maps").read_text()
-        zlib_maps = [row for row in maps.splitlines() if "/libz.so." in row]
-        if not zlib_maps:
-            reason = "other package mapping"
-        elif all("x" not in row.split()[1] for row in zlib_maps):
-            reason = "data mapping"
-        elif all(" (deleted)" not in row for row in zlib_maps):
-            reason = "library loaded after replacement"
-        else:
-            raise AssertionError(("unclassified executable mapping", pid))
+        reason = dnf_only_reason(maps, pid)
         print(f"dnf-only PID {pid}: {reason}")
     print(f"restart subset matched: {len(detected)} detected, {len(expected)} reported by dnf")
 
@@ -127,6 +150,10 @@ def main():
     else:
         raise AssertionError("no stable process population")
     lines = stdout.splitlines()
+    assert [line.split("\t")[1] for line in lines if line.startswith("C\t")] == ["3"]  # private cgroup namespace
+    kernel = int(output("awk", "$1 == \"btime\" {print $2}", "/proc/stat"))
+    pid1 = int(output("stat", "-c", "%Y", "/proc/1"))
+    assert [line for line in lines if line.startswith("B\t")] == [f"B\t{max(kernel, pid1)}"]
     actual = collections.defaultdict(dict)
     units, owners = {}, {}
     for line in lines:
@@ -151,7 +178,11 @@ def main():
     for rep in reps:
         ns = str(os.stat(f"/proc/{rep}/ns/net").st_ino)
         expected = ss(rep)
-        assert actual[ns] == expected, (actual[ns], expected)
+        if rep == reps[0]:
+            for proto in ["unix", "raw", "raw6"]:
+                assert any(k[0] == proto and set(pids) <= holders for k, holders in expected.items()), proto
+        assert actual[ns] == expected, ({k: (actual[ns].get(k), expected.get(k)) for k in actual[ns].keys() | expected.keys()
+             if actual[ns].get(k) != expected.get(k)})
         count += len(expected)
     print(f"ss matched {count} sockets and all owners across {len(reps)} namespaces")
     print(f"systemctl status and rpm -qf matched all {len(pids)} prefork processes")

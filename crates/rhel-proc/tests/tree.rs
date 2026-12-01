@@ -102,6 +102,7 @@ fn literal_suffix_and_unlinked_executables_in_same_unit() -> io::Result<()> {
     File::create(&name)?;
     let deleted = tmp.path().join("other;abcD1234");
     let held = File::create(&deleted)?;
+    fs::hard_link(&deleted, tmp.path().join("retained-link"))?;
     fs::remove_file(&deleted)?;
     for (p, target) in [
         (1, name.clone()),
@@ -153,30 +154,21 @@ fn literal_suffix_and_unlinked_executables_in_same_unit() -> io::Result<()> {
 }
 
 #[test] // PROC-01, PROC-02, PROC-T16
-fn pid_reuse_during_read_never_mixes_two_identities() -> io::Result<()> {
+fn fifo_is_rejected_and_mismatched_pid_is_skipped() -> io::Result<()> {
     let tmp = root()?;
     let dir = pid(tmp.path(), 21, 100, 1)?;
     fs::remove_file(dir.join("cmdline"))?;
-    rustix::fs::mkfifoat(
-        rustix::fs::CWD,
-        dir.join("cmdline"),
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-    )?;
-    std::thread::scope(|scope| -> io::Result<()> {
-        let scan = scope.spawn(|| collect(tmp.path(), &Redactor::default()));
-        let pipe = File::options().write(true).open(dir.join("cmdline"))?;
-        fs::rename(&dir, tmp.path().join("old"))?;
-        let reused = pid(tmp.path(), 21, 101, 1)?;
-        fs::write(reused.join("cmdline"), "new occupant")?;
-        fs::remove_file(tmp.path().join("old/stat"))?;
-        drop(pipe);
-        let report = scan
-            .join()
-            .map_err(|_| io::Error::other("collector failed"))??;
-        assert!(report.processes.is_empty());
-        assert_eq!(report.coverage.skipped_pids, 1);
-        Ok(())
-    })
+    rustix::fs::mkfifoat(rustix::fs::CWD, dir.join("cmdline"), rustix::fs::Mode::RUSR)?;
+    let report = collect(tmp.path(), &Redactor::default())?;
+    assert_eq!(
+        report.coverage.metadata.failures.get("InvalidData"),
+        Some(&1)
+    );
+    fs::write(dir.join("stat"), stat_text(22, 101, 0))?;
+    let report = collect(tmp.path(), &Redactor::default())?;
+    assert!(report.processes.is_empty());
+    assert_eq!(report.coverage.skipped_pids, 1);
+    Ok(())
 }
 
 #[test] // PRIV-01, PRIV-03, PRIV-04, PROC-T14
@@ -316,5 +308,104 @@ fn unreadable_network_table_retries_another_pid_and_records_missing_coverage() -
         Some(&1)
     );
     assert_eq!(report.exit_code(), 3);
+    Ok(())
+}
+
+#[test]
+fn full_inventory_with_zombie_and_ipv4_only_returns_zero() -> io::Result<()> {
+    let tmp = root()?;
+    fs::write(
+        tmp.path().join("self/status"),
+        "Uid: 0 0 0 0\nCapEff: 80004",
+    )?;
+    let live = pid(tmp.path(), 1, 1, 42)?;
+    for name in ["tcp6", "udp6", "raw6"] {
+        fs::remove_file(live.join("net").join(name))?;
+    }
+    let dead = pid(tmp.path(), 2, 2, 42)?;
+    fs::write(
+        dead.join("stat"),
+        stat_text(2, 2, 0).replace(") S ", ") Z "),
+    )?;
+    fs::remove_dir_all(dead.join("ns"))?;
+    let report = collect(tmp.path(), &Redactor::default())?;
+    assert_eq!(report.processes.len(), 2);
+    assert_eq!(report.exit_code(), 0, "{:?}", report.coverage);
+    Ok(())
+}
+
+#[test]
+fn malformed_table_is_charged_once_and_long_mountinfo_is_checked() -> io::Result<()> {
+    let tmp = root()?;
+    fs::write(tmp.path().join("self/status"), "Uid: 0 0 0 0\nCapEff: 0")?;
+    let mut mounts = "10 9 0:1 / /etc rw - tmpfs tmpfs rw\n".repeat(4096);
+    mounts.push_str("11 9 0:2 / /proc rw - proc proc rw,hidepid=2\n");
+    fs::write(tmp.path().join("self/mountinfo"), mounts)?;
+    for n in 1..=4 {
+        let dir = pid(tmp.path(), n, 1, 42)?;
+        fs::write(dir.join("net/tcp"), "malformed")?;
+    }
+    let report = collect(tmp.path(), &Redactor::default())?;
+    assert!(report.coverage.restricted_pid_view);
+    assert_eq!(
+        report.coverage.socket_tables.failures.get("InvalidData"),
+        Some(&1)
+    );
+    Ok(())
+}
+
+#[test]
+fn boot_time_uses_later_source_and_stops_after_btime() -> io::Result<()> {
+    let tmp = root()?;
+    let stat = tmp.path().join("stat");
+    fs::write(&stat, format!("btime 123\n{}", "x".repeat(131073)))?;
+    assert_eq!(boot_time(tmp.path())?, 123);
+    fs::create_dir(tmp.path().join("1"))?;
+    File::open(tmp.path().join("1"))?
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(456))?;
+    assert_eq!(boot_time(tmp.path())?, 456);
+    fs::write(stat, "btime 789\n")?;
+    assert_eq!(boot_time(tmp.path())?, 789);
+    Ok(())
+}
+
+#[test]
+fn ipv4_binding_for_wildcard_ipv6_listener_is_possible() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = root()?;
+    let dir = pid(tmp.path(), 1, 1, 42)?;
+    let zero = "0".repeat(32);
+    fs::write(
+        dir.join("net/tcp6"),
+        format!("0: {zero}:01BB {zero}:0000 0A 0:0 0:0 0 0 0 91\n"),
+    )?;
+    let mut report = collect(tmp.path(), &Redactor::default())?;
+    let published = "127.0.0.1:8443".parse()?;
+    let bindings = [PortBinding {
+        netns_inode: 42,
+        protocol: Protocol::Tcp,
+        destination_ip: Some("192.0.2.1".parse()?),
+        destination_port: 443,
+        published,
+    }];
+    for (option, expected) in [
+        (None, None),
+        (Some(true), Some(false)),
+        (Some(false), Some(true)),
+    ] {
+        report.apply_port_bindings_with_v6only(42, &bindings, |inode| {
+            assert_eq!(inode, 91);
+            option
+        });
+        let [listener] = report.listeners.as_slice() else {
+            return Err("missing listener".into());
+        };
+        assert_eq!(
+            listener
+                .host_published
+                .as_ref()
+                .map(|p| p.contains(&published)),
+            expected
+        );
+    }
     Ok(())
 }

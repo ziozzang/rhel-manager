@@ -43,24 +43,57 @@ impl Snapshot {
     /// Missing runtime metadata stays unknown. A verified empty binding set
     /// for a namespace produces a known empty set on its listeners.
     pub fn apply_port_bindings(&mut self, netns: u64, bindings: &[PortBinding]) {
+        self.apply_port_bindings_with_v6only(netns, bindings, |_| None);
+    }
+
+    /// Supply IPV6_V6ONLY by socket inode when the runtime observed the
+    /// socket option. Without that evidence a cross-family match is unknown.
+    pub fn apply_port_bindings_with_v6only(
+        &mut self,
+        netns: u64,
+        bindings: &[PortBinding],
+        mut v6only: impl FnMut(u64) -> Option<bool>,
+    ) {
         for listener in self.listeners.iter_mut().filter(|s| s.netns_inode == netns) {
             let Endpoint::Inet(addr) = listener.socket.endpoint else {
                 continue;
             };
-            let published: BTreeSet<_> = bindings
+            let mut published = BTreeSet::new();
+            let mut known = true;
+            let ipv6_only = if addr.is_ipv6() && addr.ip().is_unspecified() {
+                v6only(listener.socket.inode)
+            } else {
+                None
+            };
+            for b in bindings
                 .iter()
-                .filter(|b| {
-                    b.netns_inode == netns
-                        && b.protocol == listener.socket.protocol
-                        && b.destination_port == addr.port()
-                        && b.destination_ip.is_none_or(|ip| {
-                            ip == addr.ip()
-                                || (addr.ip().is_unspecified() && addr.is_ipv4() == ip.is_ipv4())
-                        })
-                })
-                .map(|b| b.published)
-                .collect();
-            listener.host_published = Some(published);
+                .filter(|b| b.netns_inode == netns && b.destination_port == addr.port())
+            {
+                if b.protocol == listener.socket.protocol
+                    && b.destination_ip.is_none_or(|ip| {
+                        ip == addr.ip()
+                            || (addr.ip().is_unspecified() && addr.is_ipv4() == ip.is_ipv4())
+                    })
+                {
+                    published.insert(b.published);
+                } else if addr.is_ipv6()
+                    && addr.ip().is_unspecified()
+                    && b.destination_ip.is_none_or(|ip| ip.is_ipv4())
+                    && matches!(
+                        (listener.socket.protocol, b.protocol),
+                        (Protocol::Tcp6, Protocol::Tcp) | (Protocol::Udp6, Protocol::Udp)
+                    )
+                {
+                    match ipv6_only {
+                        Some(false) => {
+                            published.insert(b.published);
+                        }
+                        Some(true) => (),
+                        None => known = false,
+                    }
+                }
+            }
+            listener.host_published = known.then_some(published);
         }
     }
 }

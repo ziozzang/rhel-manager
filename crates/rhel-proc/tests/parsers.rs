@@ -160,7 +160,8 @@ fn sensitive_values_are_removed_before_storage() -> io::Result<()> {
 #[test] // PRIV-01; TEST_BASIS 3.2-3
 fn capabilities_and_reboot_policy_use_the_complete_required_sets() -> io::Result<()> {
     for (effective, caps, level) in [
-        (0, "0", Privilege::Root),
+        (0, "0", Privilege::RestrictedRoot),
+        (0, "80004", Privilege::Root),
         (1000, "80004", Privilege::NonRootWithCaps),
         (1000, "80000", Privilege::NonRoot),
         (1000, "4", Privilege::NonRoot),
@@ -189,5 +190,56 @@ fn capabilities_and_reboot_policy_use_the_complete_required_sets() -> io::Result
     for p in ["udev", "kernel-devel", "glibc-common"] {
         assert!(!recommends_reboot(p, 11, 10))
     }
+    Ok(())
+}
+
+#[test]
+fn common_credentials_and_custom_headers() -> io::Result<()> {
+    let redact = Redactor::with_keys(["private-key"]);
+    for cmd in [
+        "curl\0-H\0Authorization: Bearer value123",
+        "curl\0-u\0admin:value123",
+        "curl\0--user=admin:value123",
+        "gpg\0--passphrase\0value123",
+        "--pass=value123",
+        "--api-key=value123",
+        "API_KEY=value123",
+        "Private-Key: value123",
+        "--my-private-key=value123",
+        "postgres://admin:p/value123@db/app",
+        "postgres://u:p?value123@db/",
+        "postgres://u:p#value123@db/",
+    ] {
+        assert!(!redact.argv(cmd.as_bytes())?.join(" ").contains("value123"));
+    }
+    Ok(())
+}
+
+#[test]
+fn hybrid_cgroup_keeps_unit_in_either_order() {
+    for text in [
+        "0::/foo.service\n1:name=systemd:/",
+        "1:name=systemd:/\n0::/foo.service",
+    ] {
+        assert_eq!(parse_cgroup(text).unit.as_deref(), Some("foo.service"));
+    }
+}
+
+#[test]
+fn tables_limit_rows_and_total_bytes() {
+    use std::io::{BufReader, Read};
+    let empty_rows = BufReader::new(io::repeat(b'\n'));
+    assert!(read_sockets(empty_rows, Protocol::Tcp).is_err());
+    let row = format!("0-1 r-xp 0 0 1 /{}lib.so\n", "a".repeat(65536));
+    let data = row.repeat(257);
+    assert!(read_maps(data.as_bytes()).is_err());
+    assert!(read_maps(BufReader::new(io::repeat(b'a').take(131073))).is_err());
+}
+
+#[test]
+fn unix_datagrams_require_a_bound_unconnected_endpoint() -> io::Result<()> {
+    let rows = b"00: 2 0 00000000 0002 01 10 /run/log\n00: 2 0 00000000 0002 01 11\n00: 2 0 00000000 0002 03 12 /run/client\n";
+    let sockets = read_sockets(rows.as_slice(), Protocol::Unix)?;
+    assert_eq!(sockets.iter().map(|s| s.inode).collect::<Vec<_>>(), [10]);
     Ok(())
 }

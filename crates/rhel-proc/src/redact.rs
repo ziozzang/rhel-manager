@@ -14,18 +14,35 @@ impl Redactor {
         Self {
             extra_keys: keys
                 .into_iter()
-                .map(|k| k.as_ref().trim_start_matches('-').to_ascii_lowercase())
+                .map(|k| {
+                    k.as_ref()
+                        .trim_start_matches('-')
+                        .to_ascii_lowercase()
+                        .replace('_', "-")
+                })
                 .filter(|k| !k.is_empty())
                 .collect(),
         }
     }
 
     fn sensitive_key(&self, key: &str) -> bool {
-        let key = key.trim_start_matches('-').to_ascii_lowercase();
-        ["password", "passwd", "token", "secret"]
-            .iter()
-            .any(|word| key.contains(word))
-            || self.extra_keys.contains(&key)
+        let key = key
+            .trim_start_matches('-')
+            .to_ascii_lowercase()
+            .replace('_', "-");
+        [
+            "password",
+            "passwd",
+            "passphrase",
+            "api-key",
+            "authorization",
+            "token",
+            "secret",
+        ]
+        .iter()
+        .any(|word| key.contains(word))
+            || matches!(key.as_str(), "pass" | "user")
+            || self.extra_keys.iter().any(|extra| key.contains(extra))
     }
 
     pub fn argv(&self, cmdline: &[u8]) -> io::Result<Vec<String>> {
@@ -45,13 +62,20 @@ impl Redactor {
                 return Err(crate::invalid("too many command line arguments"));
             }
             let arg = String::from_utf8_lossy(bytes);
-            if arg.starts_with("-p") {
-                hide_next = arg == "-p";
-                result.push("-p[REDACTED]".to_owned());
+            if arg.starts_with("-p") || arg.starts_with("-u") {
+                hide_next = arg == "-p" || arg == "-u";
+                result.push(
+                    if arg.starts_with("-p") {
+                        "-p[REDACTED]"
+                    } else {
+                        "-u[REDACTED]"
+                    }
+                    .to_owned(),
+                );
                 continue;
             }
             let (key, assigned) = arg
-                .split_once('=')
+                .split_once(['=', ':'])
                 .map_or((arg.as_ref(), false), |(k, _)| (k, true));
             let sensitive = self.sensitive_key(key);
             // A shell command or query may carry several options within one
@@ -59,11 +83,11 @@ impl Redactor {
             let nested = arg
                 .split(|c: char| c.is_ascii_whitespace() || "&;|?'\"".contains(c))
                 .any(|part| {
-                    let name = part.split_once('=').map_or(part, |(key, _)| key);
-                    part.starts_with("-p") || self.sensitive_key(name)
+                    let name = part.split_once(['=', ':']).map_or(part, |(key, _)| key);
+                    part.starts_with("-p") || part.starts_with("-u") || self.sensitive_key(name)
                 });
             if sensitive || nested {
-                hide_next = sensitive && !assigned;
+                hide_next = sensitive && (!assigned || arg.ends_with(':'));
                 // Keys may themselves contain credentials (e.g. a URL).
                 result.push("[REDACTED]".to_owned());
             } else if hide_next {
@@ -82,9 +106,7 @@ fn mask_url(arg: &str) -> String {
     while let Some((prefix, after)) = rest.split_once("://") {
         out.push_str(prefix);
         out.push_str("://");
-        let end = after
-            .find(['/', '?', '#', ' ', '\t'])
-            .unwrap_or(after.len());
+        let end = after.find(char::is_whitespace).unwrap_or(after.len());
         let (authority, tail) = after.split_at(end);
         if let Some((_, host)) = authority.rsplit_once('@') {
             out.push_str("[REDACTED]@");

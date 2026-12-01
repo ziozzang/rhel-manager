@@ -17,16 +17,21 @@ let restarts = snapshot.restart_groups();
 
 Read field coverage alongside empty values. Each area counts successes and
 failed operations by reason. Records from disappearing PIDs are discarded.
-Non-root collection and partial snapshots have status 3. Private collector
+Partial snapshots and collectors lacking the required capabilities (including UID 0) have status 3. Private collector
 namespaces are flagged because they can hide host PIDs and cgroup paths.
 Argv over 256 KiB or 8,192 arguments is omitted with a metadata failure.
-The sensor opens only procfs for production collection.
+Each maps, socket, mountinfo or stat stream has limits of 128 KiB per line,
+16 MiB total and 131,072 rows. Oversized tables reduce field coverage. Procfs
+inputs must be regular files. For an executable with a literal or kernel-added
+` (deleted)` suffix, the collector checks file identity using metadata.
 
 The caller can use `Snapshot::attribute_packages` with its RPM file catalog,
 choosing the catalog using the process's container ID and mount namespace.
 `Snapshot::apply_port_bindings` accepts port bindings from the runtime adapter
 for a known network namespace. An unknown publication state is `None`. A
-verified unpublished endpoint has an empty set. Restart groups carry the
+verified unpublished endpoint has an empty set. For a wildcard IPv6 socket,
+`apply_port_bindings_with_v6only` accepts the runtime's observed socket option
+to resolve an IPv4 publication. Restart groups carry the
 container ID and system manager unit. PID 1 ownership alone does not establish
 an activation socket's unit name.
 

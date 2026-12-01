@@ -135,7 +135,10 @@ pub fn read_sockets(reader: impl BufRead, protocol: Protocol) -> io::Result<Vec<
                 .and_then(|f| std::str::from_utf8(f).ok())
                 .and_then(|s| u32::from_str_radix(s, 16).ok())
                 .ok_or_else(|| invalid("invalid Unix flags"))?;
-            if flags & 0x10000 == 0 {
+            let bound_datagram = fields.get(4) == Some(&b"0002".as_slice())
+                && fields.get(5) == Some(&b"01".as_slice())
+                && !rest.is_empty();
+            if flags & 0x10000 == 0 && !bound_datagram {
                 return Ok(());
             }
             let inode = fields
