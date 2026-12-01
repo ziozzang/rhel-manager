@@ -6,11 +6,15 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::cmp::Ordering;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
 pub enum Status {
+    #[serde(alias = "fixed")]
     Fixed,
+    #[serde(alias = "known_affected")]
     KnownAffected,
+    #[serde(alias = "known_not_affected")]
     NotAffected,
+    #[serde(alias = "under_investigation")]
     UnderInvestigation,
 }
 
@@ -36,7 +40,7 @@ impl Status {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
 pub struct Product {
     pub package: String,
     pub cpe: String,

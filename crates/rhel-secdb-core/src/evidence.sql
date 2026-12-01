@@ -27,9 +27,18 @@ SELECT r.id,r.source,r.advisory,
 CREATE VIEW IF NOT EXISTS observed_revision AS
 SELECT r.* FROM publisher_revision r WHERE EXISTS (SELECT 1 FROM source_receipt s
     WHERE s.revision=r.id AND s.collected_us>=r.modified_us);
+-- A complete document replaces all its previous aliases, even for out-of-order receipt.
+CREATE TABLE IF NOT EXISTS source_document (
+    source TEXT NOT NULL, advisory TEXT NOT NULL, modified_us INTEGER NOT NULL,
+    PRIMARY KEY(source, advisory)
+);
+CREATE TABLE IF NOT EXISTS source_import_history (
+    source TEXT PRIMARY KEY, checkpoint TEXT NOT NULL
+);
 CREATE VIEW IF NOT EXISTS latest_revision AS
 SELECT r.* FROM observed_revision r
-WHERE NOT EXISTS (SELECT 1 FROM observed_revision n
+WHERE NOT EXISTS (SELECT 1 FROM source_document d WHERE d.source=r.source AND d.advisory=r.advisory AND d.modified_us>r.modified_us)
+AND NOT EXISTS (SELECT 1 FROM observed_revision n
     WHERE n.source=r.source AND n.advisory=r.advisory AND n.vulnerability=r.vulnerability
     AND n.modified_us>r.modified_us);
 

@@ -10,6 +10,8 @@ name = "rhel-secdb"
 path = "src/main.rs"
 
 [dependencies]
+rhel-crypto = { path = "../rhel-crypto" }
+rhel-trust-store = { path = "../rhel-trust-store" }
 anyhow.workspace = true
 jiff.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }

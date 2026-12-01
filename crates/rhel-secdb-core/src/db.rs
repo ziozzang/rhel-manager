@@ -182,8 +182,8 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch("SAVEPOINT secdb_init")?;
     let result = (|| -> Result<()> {
         let version: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        anyhow::ensure!(version <= 1, "unsupported secdb schema version {version}");
-        if version == 0 {
+        anyhow::ensure!(version <= 2, "unsupported secdb schema version {version}");
+        if version < 2 {
             conn.execute_batch(
                 "DROP VIEW IF EXISTS current_revision; DROP VIEW IF EXISTS latest_revision;",
             )?;
@@ -194,7 +194,7 @@ pub fn init_schema(conn: &Connection) -> Result<()> {
             .context("failed to initialize source evidence schema")?;
         conn.execute_batch(INDEX_SQL)
             .context("failed to initialize indexes")?;
-        conn.execute_batch("PRAGMA user_version=1; RELEASE secdb_init")?;
+        conn.execute_batch("PRAGMA user_version=2; RELEASE secdb_init")?;
         Ok(())
     })();
     if result.is_err() {

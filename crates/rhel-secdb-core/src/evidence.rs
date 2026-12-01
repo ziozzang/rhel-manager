@@ -4,7 +4,7 @@
 use crate::{unmanaged::ArtifactRange, vendor::Product};
 use anyhow::{ensure, Result};
 use rusqlite::{params, Connection, TransactionBehavior};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,7 +34,7 @@ impl Source {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Metric {
     pub kind: String,
     pub value: Option<String>,
@@ -139,8 +139,16 @@ pub(crate) fn vulnerability_key(id: &str) -> std::borrow::Cow<'_, str> {
 
 /// Insert a revision atomically. The same publisher revision may be observed
 /// repeatedly. Conflicting variants are retained for audit and both excluded from decisions.
-pub fn record(
-    conn: &mut Connection,
+pub fn record(conn: &mut Connection, r: Revision<'_>, facts: Facts) -> Result<RecordOutcome> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = record_in(&tx, r, facts)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+/// Store one member of an authenticated batch in its caller's atomic transaction.
+pub fn record_in(
+    tx: &rusqlite::Transaction<'_>,
     mut r: Revision<'_>,
     mut facts: Facts,
 ) -> Result<RecordOutcome> {
@@ -230,7 +238,6 @@ pub fn record(
     serde_json::to_writer(&mut hash, &facts)?;
     let projection_hash = format!("{:x}", hash.finalize());
     let raw_hash = format!("{:x}", Sha256::digest(r.raw));
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // An older archive may have stored the same CVE with a lowercase prefix.
     let inserted = tx.execute(
         "INSERT INTO source_revision(source,advisory,vulnerability,modified_us,withdrawn,raw,projection_hash,raw_hash)
@@ -296,7 +303,6 @@ pub fn record(
         ],
         |row| row.get(0),
     )?;
-    tx.commit()?;
     Ok(if conflict {
         RecordOutcome::ConflictingRevision
     } else if inserted == 0 {
@@ -367,7 +373,11 @@ pub fn detail(conn: &Connection, id: i64) -> Result<Detail> {
             CASE WHEN octet_length(issuer)>?3 THEN x'' ELSE issuer END
          FROM source_metric WHERE revision=?1 LIMIT ?2",
     )?;
-    let mut rows = stmt.query(params![id, i64::try_from(MAX_ROWS + 1)?, i64::try_from(MAX_FIELD)?])?;
+    let mut rows = stmt.query(params![
+        id,
+        i64::try_from(MAX_ROWS + 1)?,
+        i64::try_from(MAX_FIELD)?
+    ])?;
     let mut metrics = Vec::new();
     let mut budget = MAX_TEXT;
     while let Some(row) = rows.next()? {

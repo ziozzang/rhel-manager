@@ -4,11 +4,14 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::BTreeMap, str::FromStr};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
 pub enum Ecosystem {
+    #[serde(alias = "npm")]
     Npm,
+    #[serde(alias = "crates.io")]
     Cargo,
     Go,
+    #[serde(alias = "PyPI")]
     Pypi,
     Maven,
 }
@@ -129,7 +132,7 @@ pub enum Constraint {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, serde::Deserialize)]
 pub struct ArtifactRange {
     pub ecosystem: Ecosystem,
     pub package: String,
