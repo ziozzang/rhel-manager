@@ -143,6 +143,10 @@ impl TrustedPolicy {
         Ok(next)
     }
 
+    pub fn authorize_plan_key(&self, key: KeyId, now: u64) -> Result<(), Error> {
+        self.signer(key, Role::Plan, now).map(|_| ())
+    }
+
     pub(crate) fn signer(&self, key: KeyId, role: Role, now: u64) -> Result<VerifyingKey, Error> {
         let policy = &self.signed.policy;
         policy

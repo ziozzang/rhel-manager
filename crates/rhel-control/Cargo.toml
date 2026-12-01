@@ -8,6 +8,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+rhel-crypto = { path = "../rhel-crypto" }
+rhel-trust-store = { path = "../rhel-trust-store" }
 zeroize.workspace = true
 rhel-core = { path = "../rhel-core" }
 getrandom.workspace = true

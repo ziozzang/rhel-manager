@@ -231,6 +231,24 @@ impl<'a> ClaimedPlan<'a> {
 pub const MAX_PLAN_IDS: usize = 4096;
 
 impl Signed<PatchPlan> {
+    /// Authenticate a plan for delivery. The executor checks its own durable journal
+    /// under the host lock before applying it, including the completed original for undo.
+    pub fn verify_target(
+        &self,
+        trusted: &TrustedPolicy,
+        now: u64,
+        host_id: &str,
+        snapshot: &str,
+    ) -> Result<VerifiedPlan<'_>, Error> {
+        self.authenticate(trusted, now)?;
+        if self.payload.action.host_id != host_id {
+            return Err(Error::Host);
+        }
+        if self.payload.snapshot_id != snapshot {
+            return Err(Error::Snapshot);
+        }
+        Ok(VerifiedPlan(&self.payload))
+    }
     /// Authenticate before using any field to prepare a DNF dry run.
     pub fn verify_plan(
         &self,
@@ -240,14 +258,8 @@ impl Signed<PatchPlan> {
         pinned_snapshot: &str,
         previous: &PlanHistory,
     ) -> Result<VerifiedPlan<'_>, Error> {
-        self.authenticate(trusted, now)?;
-        let plan = &self.payload;
-        if plan.action.host_id != host_id {
-            return Err(Error::Host);
-        }
-        if plan.snapshot_id != pinned_snapshot {
-            return Err(Error::Snapshot);
-        }
+        let verified = self.verify_target(trusted, now, host_id, pinned_snapshot)?;
+        let plan = verified.plan();
         if previous.consumed.contains(&plan.plan_id) {
             return Err(Error::PlanReplay);
         }
@@ -259,7 +271,7 @@ impl Signed<PatchPlan> {
                 return Err(Error::UnknownUndo);
             }
         }
-        Ok(VerifiedPlan(plan))
+        Ok(verified)
     }
 
     /// Re-check trust and freshness under the caller's transaction lock just

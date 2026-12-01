@@ -2176,6 +2176,8 @@ name = "rhel-agent-exec"
 version = "0.1.0"
 dependencies = [
  "rhel-core",
+ "rhel-crypto",
+ "rhel-trust-store",
  "ring",
  "rustix",
  "serde",
@@ -2264,6 +2266,8 @@ dependencies = [
  "hex",
  "proptest",
  "rhel-core",
+ "rhel-crypto",
+ "rhel-trust-store",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2393,6 +2397,8 @@ name = "rhel-rpmdb"
 version = "0.1.0"
 dependencies = [
  "rhel-core",
+ "rustix",
+ "tempfile",
 ]
 
 [[package]]
@@ -2515,6 +2521,14 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "rhel-trust-store"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "rhel-crypto",
 ]
 
 [[package]]

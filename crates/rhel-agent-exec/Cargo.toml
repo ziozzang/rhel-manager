@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+rhel-crypto = { path = "../rhel-crypto" }
+rhel-trust-store = { path = "../rhel-trust-store" }
 rhel-core = { path = "../rhel-core" }
 rustix = { version = "1", features = ["process", "fs"] }
 serde = { workspace = true }

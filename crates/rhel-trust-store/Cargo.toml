@@ -1,0 +1,12 @@
+[package]
+name = "rhel-trust-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rhel-crypto = { path = "../rhel-crypto" }
+hex.workspace = true
+
+[lints]
+workspace = true

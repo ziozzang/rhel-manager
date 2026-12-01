@@ -2,7 +2,7 @@ use rhel_core::sha256::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-pub const MAX_FRAME: usize = 1024 * 1024;
+pub const MAX_FRAME: usize = rhel_crypto::MAX_PLAN_BYTES;
 
 /// Authenticate the entire envelope under the delegated Ed25519 plan-signing
 /// policy and current revocations, then return only signed fields. The crypto
@@ -207,5 +207,35 @@ impl PatchPlan {
             }
             _ => Err("invalid_operation".into()),
         }
+    }
+}
+
+/// Trust, host identity and repository snapshot supplied by local provisioning.
+pub struct LocalPlanVerifier {
+    pub policy: rhel_trust_store::LocalPolicy,
+    pub host: String,
+    pub snapshot: String,
+}
+impl PlanVerifier for LocalPlanVerifier {
+    fn verify(&self, envelope: &[u8]) -> Result<PatchPlan, String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        let trusted = self.policy.current(now).map_err(|e| e.to_string())?;
+        let signed = rhel_crypto::decode_plan(envelope).map_err(|e| e.to_string())?;
+        let verified = signed
+            .verify_target(&trusted, now, &self.host, &self.snapshot)
+            .map_err(|e| e.to_string())?;
+        let plan = verified.plan();
+        Ok(PatchPlan {
+            plan_id: plan.plan_id.clone(),
+            snapshot_id: plan.snapshot_id.clone(),
+            expires_at: plan.validity.expires_at,
+            action: serde_json::from_value(
+                serde_json::to_value(&plan.action).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?,
+        })
     }
 }

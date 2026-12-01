@@ -42,7 +42,7 @@ pub fn verify_envelope(
     plan: &PatchPlan,
     now: u64,
 ) -> Result<()> {
-    if bytes.len() > 1024 * 1024 {
+    if bytes.len() > rhel_crypto::MAX_PLAN_BYTES {
         return Err(Error::Signing);
     }
     let wire: Envelope =
@@ -71,4 +71,17 @@ pub fn verify_envelope(
     public
         .verify_strict(&message, &Signature::from_bytes(&signature))
         .map_err(|_| Error::Signing)
+}
+
+impl PlanTrust for rhel_trust_store::LocalPolicy {
+    fn authorize(&self, policy: &str, key: &[u8; 32], now: u64) -> Result<()> {
+        let trusted = self.current(now).map_err(|_| Error::TrustUnavailable)?;
+        let signed = rhel_crypto::decode_policy(policy.as_bytes()).map_err(|_| Error::Signing)?;
+        if trusted.checkpoint() != &signed {
+            return Err(Error::Signing);
+        }
+        trusted
+            .authorize_plan_key(rhel_crypto::Bytes(*key), now)
+            .map_err(|_| Error::Signing)
+    }
 }

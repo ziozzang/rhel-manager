@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/rhel-trust-store",
     "crates/deb-core",
     "crates/rhel-agent-exec",
     "crates/rhel-artifact",

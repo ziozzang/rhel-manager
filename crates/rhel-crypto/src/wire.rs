@@ -26,7 +26,12 @@ pub(crate) fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T,
 pub fn decode_bundle(bytes: &[u8]) -> Result<Signed<BundleManifest>, Error> {
     decode(bytes)
 }
+pub const MAX_PLAN_BYTES: usize = 1024 * 1024;
+
 pub fn decode_plan(bytes: &[u8]) -> Result<Signed<PatchPlan>, Error> {
+    if bytes.len() > MAX_PLAN_BYTES {
+        return Err(Error::Size);
+    }
     decode(bytes)
 }
 pub fn decode_policy(bytes: &[u8]) -> Result<SignedPolicy, Error> {
