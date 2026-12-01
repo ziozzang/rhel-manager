@@ -1,5 +1,4 @@
 use rhel_secdb_core::{
-    cvss::cvss_roundup,
     db::open_in_memory,
     evidence::{record, Facts, Metric, Revision, Source},
     vendor::{assess, Product, Status},
@@ -104,6 +103,16 @@ fn check_inventory(live: bool) {
                     status.to_owned(),
                     fix.unwrap_or("").to_owned(),
                 ));
+                let remediation = vuln["remediations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|r| {
+                        r["category"] == "vendor_fix"
+                            && r["product_ids"]
+                                .as_array()
+                                .is_some_and(|ids| ids.contains(id))
+                    });
                 facts.products.push(Product {
                     package: name.to_string(),
                     cpe: area.to_string(),
@@ -114,9 +123,13 @@ fn check_inventory(live: bool) {
                     } else {
                         Status::NotAffected
                     },
-                    action: None,
+                    action: remediation
+                        .and_then(|r| r["category"].as_str())
+                        .map(str::to_owned),
                     fixed_nevra: fix.map(str::to_owned),
-                    erratum: None,
+                    erratum: remediation
+                        .and_then(|r| r["url"].as_str()?.rsplit('/').next())
+                        .map(str::to_owned),
                 });
             }
         }
@@ -172,6 +185,25 @@ fn check_inventory(live: bool) {
             )
             .unwrap();
         }
+        // Red Hat lists this exact 9.2 EUS binary in RHSA-2023:5763.
+        // Comparing it with the higher 9.3 fix would incorrectly flag it.
+        let binary = "curl-minimal-0:7.76.1-23.el9_2.4.x86_64";
+        let branch = assess(
+            &conn,
+            binary,
+            "CVE-2023-38545",
+            "cpe:/o:redhat:enterprise_linux:9::baseos",
+            "",
+        )
+        .unwrap();
+        assert_eq!(branch.verdict.to_string(), "FIXED");
+        assert_eq!(branch.compared_fix.as_deref(), Some(binary));
+        assert!(branch
+            .evidence
+            .iter()
+            .any(|e| e.product.fixed_nevra.as_deref() == Some(binary)
+                && e.product.erratum.as_deref() == Some("RHSA-2023:5763")
+                && e.product.action.as_deref() == Some("vendor_fix")));
         if live {
             for package in ["curl-minimal", "libcurl-minimal"] {
                 let output = std::process::Command::new("rpm")
@@ -215,17 +247,16 @@ fn collect_cpes<'a>(node: &'a serde_json::Value, result: &mut BTreeMap<&'a str, 
 }
 
 #[test]
-fn first_example_vectors() {
-    for ver in ["3.0", "3.1"] {
-        for (metrics, want) in [
-            ("AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N", 3.1),
-            ("AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:L/A:N", 6.4),
-        ] {
-            assert_eq!(
-                rhel_secdb_core::cvss::base_score(&format!("CVSS:{ver}/{metrics}")).unwrap(),
-                want
-            );
-        }
+fn base_scores_match_recorded_first_calculators() {
+    let cases = include_str!("data/first_scores.tsv");
+    assert_eq!(cases.lines().count(), 130);
+    for row in cases.lines() {
+        let (vector, score) = row.split_once('\t').unwrap();
+        assert_eq!(
+            rhel_secdb_core::cvss::base_score(vector).unwrap(),
+            score.parse::<f64>().unwrap(),
+            "{vector}"
+        );
     }
     let base = "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:L/A:N";
     assert_eq!(
@@ -234,11 +265,6 @@ fn first_example_vectors() {
     );
     for extra in ["E:Q", "AV:L", "RC:CC"] {
         assert!(rhel_secdb_core::cvss::base_score(&format!("{base}/{extra}")).is_err());
-    }
-    assert_eq!(cvss_roundup(4.000000000000001), Some(4.0));
-    assert_eq!(cvss_roundup(4.000006), Some(4.1));
-    for invalid in [-1.0, 10.1, f64::NAN, f64::INFINITY] {
-        assert!(cvss_roundup(invalid).is_none());
     }
 }
 

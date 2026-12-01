@@ -1,0 +1,23 @@
++ cargo test --offline --locked -p rhel-secdb-builder --test test_reload -- --exact test_server_reload_http_trigger
+   Compiling rhel-secdb-builder v0.1.0 (/tmp/baseline/crates/rhel-secdb-builder)
+    Finished `test` profile [unoptimized] target(s) in 0.59s
+     Running tests/test_reload.rs (/tmp/target/debug/build/rhel-secdb-builder/e40c5d1235c82e92/out/test_reload-e40c5d1235c82e92)
+
+running 1 test
+test test_server_reload_http_trigger ... FAILED
+
+failures:
+
+---- test_server_reload_http_trigger stdout ----
+
+thread 'test_server_reload_http_trigger' (21157) panicked at crates/rhel-secdb-builder/tests/test_reload.rs:69:5:
+assertion failed: resp_body.contains("\"reloaded\": true")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    test_server_reload_http_trigger
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p rhel-secdb-builder --test test_reload`

@@ -1,5 +1,7 @@
 """Regenerate ecosystem.tsv with native tools. Run with Python 3 from any folder."""
 from pathlib import Path
+import argparse
+import difflib
 import os
 import subprocess
 import tempfile
@@ -28,6 +30,9 @@ def check_cargo(root, installed, limit):
     raise ValueError((installed, limit))
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="fail on drift from ecosystem.tsv")
+    args = parser.parse_args()
     rows = []
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -61,7 +66,15 @@ def main():
                 else:
                     order=(Version(a)>Version(b))-(Version(a)<Version(b))
                 rows.append(f"{eco}\t{a}\t{b}\t{order}\n")
-    print("".join(rows),end="")
+    if args.check:
+        fixture = Path(__file__).with_name("ecosystem.tsv")
+        diff = list(difflib.unified_diff(fixture.read_text().splitlines(True), rows,
+                                         fromfile=str(fixture), tofile="native tools"))
+        if diff:
+            raise SystemExit("".join(diff))
+        print(f"{len(rows)} native tool comparisons match {fixture.name}")
+    else:
+        print("".join(rows), end="")
 
 if __name__ == "__main__":
     main()

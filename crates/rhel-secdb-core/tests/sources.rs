@@ -437,7 +437,10 @@ fn legacy_entry_point_cannot_resurrect_a_withdrawn_or_conflicting_fix() {
             if i == 0 {
                 assert_eq!(rows.len(), 1);
                 assert_ne!(rows[0].fixed_nevra, "pkg-99-1.x86_64");
-                assert!(check_package_cve(&db, "pkg-1-1.x86_64", None, None, None).is_err());
+                assert_eq!(
+                    check_package_cve(&db, "pkg-1-1.x86_64", None, None, None).unwrap()[0].verdict,
+                    Verdict::Unknown
+                );
             } else {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].verdict, Verdict::Unknown);
@@ -719,6 +722,7 @@ fn cvss_metrics_retained_and_erratum_selected() {
     p.erratum = Some("RHSA-test".into());
     f.products.push(p.clone());
     let mut m = metric("9.8");
+    m.kind = "cvss_v3".into();
     m.version = Some("3.1".into());
     m.vector = Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H".into());
     f.metrics.push(m.clone());
@@ -766,27 +770,47 @@ fn cvss_metrics_retained_and_erratum_selected() {
         (&*rows[0].severity, rows[0].cvss_v3_score),
         ("moderate", Some(9.8))
     );
-    for (version, vector, value) in [
+    for (i, (version, vector, value)) in [
         ("3.0", m.vector.clone(), "9.8"),
         ("3.1", m.vector.clone(), "1"),
         ("3.1", Some("CVSS:3.1/AV:N".into()), "9.8"),
         ("3.1", None, "NaN"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let bad = Metric {
             version: Some(version.into()),
             vector,
             value: Some(value.into()),
             ..m.clone()
         };
-        assert!(record(
-            &mut db,
-            revision(Source::Csaf, 2, false),
-            Facts {
-                metrics: vec![bad],
-                ..Default::default()
-            }
+        let mut facts = vendor_fact(product(Status::NotAffected));
+        facts.metrics = vec![bad, m.clone()];
+        record(&mut db, revision(Source::Csaf, 3 + i as i64, false), facts).unwrap();
+        let id = current(&db, "CVE").unwrap()[0].id;
+        let saved = detail(&db, id).unwrap();
+        assert_eq!(saved.raw, b"original bytes");
+        assert_eq!(saved.metrics, vec![m.clone()]);
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM rejected_metric WHERE revision=?1",
+                [id],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        let rows = check_package_cve(
+            &db,
+            "pkg-1-1.x86_64",
+            Some("CVE"),
+            Some(&p.cpe),
+            Some(&p.module_stream),
         )
-        .is_err());
+        .unwrap();
+        assert_eq!(rows[0].verdict, Verdict::NotAffected);
+        assert_eq!(rows[0].cvss_v3_score, Some(9.8));
     }
 }
 
@@ -856,7 +880,8 @@ fn source_limits_apply_before_writing_and_to_preexisting_database_rows() {
     assert!(detail(&db, 1).is_err());
     let mut next = revision(Source::Osv, 1, false);
     next.collected_us = 70000;
-    assert!(record(&mut db, next, Facts::default()).is_err());
+    record(&mut db, next, Facts::default()).unwrap();
+    assert_eq!(detail(&db, 1).unwrap().collected_us.len(), 65536);
     assert_eq!(
         db.query_row(
             "SELECT COUNT(*) FROM source_receipt WHERE collected_us=70000",
@@ -864,7 +889,7 @@ fn source_limits_apply_before_writing_and_to_preexisting_database_rows() {
             |r| r.get::<_, i64>(0)
         )
         .unwrap(),
-        0
+        1
     );
 }
 
@@ -897,4 +922,182 @@ fn conflicting_scoped_notice_prevents_a_definite_parallel_verdict() {
     .unwrap();
     assert_eq!(rows[0].verdict, Verdict::Unknown);
     assert!(rows[0].fixed_nevra.is_empty());
+}
+
+#[test]
+fn future_withdrawal_cannot_hide_vendor_revision() {
+    let mut db = open_in_memory().unwrap();
+    let p = product(Status::NotAffected);
+    record(
+        &mut db,
+        revision(Source::Csaf, 100, false),
+        vendor_fact(p.clone()),
+    )
+    .unwrap();
+    for stamp in [101, i64::MAX] {
+        assert!(record(
+            &mut db,
+            revision(Source::Csaf, stamp, true),
+            Facts::default()
+        )
+        .is_err());
+    }
+    // Simulate an invalid withdrawal stored before the timestamp check existed.
+    db.execute("INSERT INTO source_revision SELECT 2,source,advisory,vulnerability,?1,1,raw,raw_hash,projection_hash FROM source_revision WHERE id=1", [i64::MAX]).unwrap();
+    db.execute("INSERT INTO source_receipt VALUES (2, 101)", [])
+        .unwrap();
+    db.execute_batch(
+        "DROP VIEW current_revision; DROP VIEW latest_revision;
+        CREATE VIEW latest_revision AS SELECT * FROM source_revision;
+        CREATE VIEW current_revision AS SELECT * FROM latest_revision;
+        PRAGMA user_version=0",
+    )
+    .unwrap();
+    init_schema(&db).unwrap();
+    assert_eq!(current(&db, "CVE").unwrap()[0].modified_us, 100);
+    assert_eq!(
+        vendor::assess(&db, "pkg-1-1.x86_64", "CVE", &p.cpe, &p.module_stream)
+            .unwrap()
+            .verdict,
+        Verdict::NotAffected
+    );
+}
+
+#[test]
+fn newer_schema_is_preserved() {
+    let db = open_in_memory().unwrap();
+    db.execute_batch("PRAGMA user_version=2").unwrap();
+    assert!(init_schema(&db).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
+fn cve_prefix_case_does_not_split_revisions() {
+    let mut db = open_in_memory().unwrap();
+    let p = product(Status::KnownAffected);
+    let mut r = revision(Source::Csaf, 1, false);
+    r.vulnerability = "cve-2023-1234";
+    record(&mut db, r, vendor_fact(p.clone())).unwrap();
+    db.execute(
+        "UPDATE source_revision SET vulnerability='cve-2023-1234'",
+        [],
+    )
+    .unwrap();
+    let mut repeated = revision(Source::Csaf, 1, false);
+    repeated.vulnerability = "CVE-2023-1234";
+    assert_eq!(
+        record(&mut db, repeated, vendor_fact(p.clone())).unwrap(),
+        RecordOutcome::Repeated
+    );
+    for id in ["cve-2023-1234", "CVE-2023-1234", " CvE-2023-1234 "] {
+        assert_eq!(current(&db, id).unwrap().len(), 1);
+        assert_eq!(
+            check_package_cve(
+                &db,
+                "pkg-1-1.x86_64",
+                Some(id),
+                Some(&p.cpe),
+                Some(&p.module_stream)
+            )
+            .unwrap()[0]
+                .verdict,
+            Verdict::Vulnerable
+        );
+        assert_eq!(
+            vendor::assess(&db, "pkg-1-1.x86_64", id, &p.cpe, &p.module_stream)
+                .unwrap()
+                .verdict,
+            Verdict::Vulnerable
+        );
+    }
+}
+
+#[test]
+fn legacy_archless_fixes_are_discoverable_but_do_not_assert_a_scoped_verdict() {
+    let db = open_in_memory().unwrap();
+    db.execute_batch(
+        "INSERT INTO cves(cve_id) VALUES ('CVE');
+        INSERT INTO vuln_status(cve_id,cpe,pkg_name,status,fixed_nevra)
+        VALUES ('CVE','rhel9','pkg','fixed','pkg-1:2-3.el9')",
+    )
+    .unwrap();
+    for (stream, verdict) in [(None, Verdict::Vulnerable), (Some(""), Verdict::Unknown)] {
+        let rows = check_package_cve(
+            &db,
+            "pkg-1:1-1.el9.x86_64",
+            Some("CVE"),
+            Some("rhel9"),
+            stream,
+        )
+        .unwrap();
+        assert_eq!(rows[0].verdict, verdict);
+    }
+}
+
+#[test]
+fn bundled_sqlite_counts_utf8_bytes() {
+    let db = open_in_memory().unwrap();
+    let (bytes, characters): (usize, usize) = db
+        .query_row("SELECT octet_length('한'),length('한')", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((bytes, characters), (3, 1));
+}
+
+#[test]
+fn versions_in_the_same_product_scope_keep_individual_verdicts() {
+    let mut db = open_in_memory().unwrap();
+    let p = product(Status::Fixed);
+    db.execute("INSERT INTO repo_cpe VALUES ('repo',?1)", [&p.cpe])
+        .unwrap();
+    for version in ["1.0", "2.0", "3.0"] {
+        db.execute(
+            "INSERT INTO packages(nevra,name,epoch,version,release,arch,repo_id,module_stream)
+            VALUES (?1,'pkg','1',?2,'1','x86_64','repo',?3)",
+            rusqlite::params![
+                format!("pkg-1:{version}-1.x86_64"),
+                version,
+                p.module_stream
+            ],
+        )
+        .unwrap();
+    }
+    record(&mut db, revision(Source::Csaf, 1, false), vendor_fact(p)).unwrap();
+    assert_eq!(
+        rhel_secdb_core::query::find_pkg_ids_by_cve(&db, "CVE").unwrap(),
+        [1]
+    );
+}
+
+#[test]
+fn oversized_query_results_report_an_error() {
+    let db = open_in_memory().unwrap();
+    // A virtual result set exercises both read limits without a huge fixture.
+    db.execute_batch(
+        "CREATE TEMP VIEW latest_revision AS
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<65537)
+         SELECT i AS id,'CSAF' AS source,'notice' AS advisory,'CVE' AS vulnerability,
+                1 AS modified_us,0 AS withdrawn,'' AS raw_hash,'' AS projection_hash FROM n;
+         CREATE TEMP VIEW current_revision AS SELECT 0 AS id WHERE 0;
+         INSERT INTO cves(cve_id) VALUES ('legacy');
+         CREATE TEMP VIEW vuln_status AS SELECT 'legacy' AS cve_id,'package' AS pkg_name,
+              '' AS module_stream,'area' AS cpe,'known_affected' AS status,
+              '' AS fixed_nevra,'' AS rhsa_id FROM latest_revision;",
+    )
+    .unwrap();
+    assert!(current(&db, "CVE")
+        .unwrap_err()
+        .to_string()
+        .contains("too many current revisions"));
+    assert!(
+        check_package_cve(&db, "package-1-1.x86_64", Some("legacy"), None, None)
+            .unwrap_err()
+            .to_string()
+            .contains("too many legacy rows")
+    );
 }

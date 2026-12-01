@@ -52,6 +52,8 @@ pub fn check_package_cve(
     cpe_filter: Option<&str>,
     module_stream: Option<&str>,
 ) -> Result<Vec<CveCheckResult>> {
+    let key = cve_id.map(crate::evidence::vulnerability_key);
+    let cve_id = key.as_deref();
     let installed = binary_rpm(installed_nevra_str)
         .ok_or_else(|| anyhow!("invalid NEVRA string: {installed_nevra_str}"))?;
 
@@ -77,13 +79,22 @@ pub fn check_package_cve(
     ])?;
     while let Some(row) = rows.next()? {
         anyhow::ensure!(
-            cpe_filter.is_some() && module_stream.is_some(),
-            "current CSAF records require a CPE and explicit module stream"
+            result.len() < crate::evidence::MAX_ROWS,
+            "too many package results"
         );
         let cid: String = row.get(0)?;
         let cpe: String = row.get(1)?;
         let stream: String = row.get(2)?;
-        let assessment = crate::vendor::assess_current(conn, &installed, &cid, &cpe, &stream)?;
+        let assessment = if cpe_filter.is_some() && module_stream.is_some() {
+            crate::vendor::assess_current(conn, &installed, &cid, &cpe, &stream)?
+        } else {
+            crate::vendor::Assessment {
+                verdict: Verdict::Unknown,
+                available_fix: None,
+                compared_fix: None,
+                evidence: Vec::new(),
+            }
+        };
         let fixed = assessment.compared_fix.as_deref();
         let erratum = assessment
             .evidence
@@ -118,7 +129,7 @@ fn vendor_metrics(conn: &Connection, cve: &str) -> Result<(String, Option<f64>)>
             JOIN source_metric m ON m.revision=r.id
             WHERE r.source='CSAF' AND r.withdrawn=0 AND r.vulnerability=?1
         ), score AS (
-            SELECT value,vector FROM metrics WHERE upper(kind)='CVSS'
+            SELECT value,vector FROM metrics WHERE (instr(lower(kind),'cvss')>0 OR vector GLOB 'CVSS:*')
             AND (version IN ('3.0','3.1') OR vector GLOB 'CVSS:3.[01]/*')
             ORDER BY modified_us DESC,advisory,value,vector LIMIT 1
         )
@@ -158,7 +169,7 @@ pub(crate) fn legacy_rows(
          WHERE v.pkg_name = ?1",
     );
     if crate::db::has_source_schema(conn)? {
-        sql.push_str(" AND NOT EXISTS(SELECT 1 FROM source_revision r WHERE r.source='CSAF' AND r.vulnerability=v.cve_id)");
+        sql.push_str(" AND NOT EXISTS(SELECT 1 FROM latest_revision r WHERE r.source='CSAF' AND r.vulnerability=v.cve_id)");
     }
     let mut param_values: Vec<String> = vec![installed.name.clone()];
 
@@ -207,7 +218,8 @@ pub(crate) fn legacy_rows(
     })?;
 
     let mut grouped: HashMap<(String, String, String), Vec<RawRow>> = HashMap::new();
-    for r in rows {
+    for (index, r) in rows.enumerate() {
+        anyhow::ensure!(index < crate::evidence::MAX_ROWS, "too many legacy rows");
         let row = r?;
         grouped
             .entry((
@@ -228,8 +240,12 @@ pub(crate) fn legacy_rows(
             .iter()
             .filter(|r| r.status == "fixed")
             .filter_map(|r| {
-                let fixed = binary_rpm(&r.fixed_nevra)?;
-                (fixed.name == installed.name && fixed.arch == installed.arch).then_some((r, fixed))
+                let fixed = crate::rpmver::parse_nevra(&r.fixed_nevra)?;
+                // The legacy builder stores NEVR (without architecture) in its
+                // discovery index. Only the unscoped compatibility lookup uses it.
+                let compatible = fixed.arch == installed.arch
+                    || (module_stream.is_none() && fixed.arch.is_empty());
+                (fixed.name == installed.name && compatible).then_some((r, fixed))
             });
         let selected_fix = candidates.max_by(|(a, x), (b, y)| {
             crate::vendor::fix_priority(installed, x, y)
@@ -278,13 +294,9 @@ pub(crate) fn legacy_rows(
         .iter()
         .filter(|r| !r.fixed_nevra.is_empty() && r.cpe.contains("::"))
         .filter_map(|r| {
-            r.cpe.split_once("::").map(|(parent, _)| {
-                (
-                    r.cve_id.clone(),
-                    r.module_stream.clone(),
-                    parent.to_string(),
-                )
-            })
+            r.cpe
+                .split_once("::")
+                .map(|(parent, _)| (r.cve_id.clone(), r.module_stream.clone(), parent.to_string()))
         })
         .collect();
 
@@ -413,8 +425,9 @@ pub fn blast_radius_by_pkg_ids(
 }
 
 pub fn find_pkg_ids_by_name_or_nevra(conn: &Connection, query: &str) -> Result<Vec<i64>> {
-    let mut stmt =
-        conn.prepare("SELECT pkg_id FROM packages WHERE nevra = ?1 OR name = ?1 ORDER BY pkg_id")?;
+    let mut stmt = conn.prepare(
+        "SELECT pkg_id FROM packages WHERE nevra = ?1 OR name = ?1 ORDER BY pkg_id",
+    )?;
     let rows = stmt.query_map(params![query], |r| r.get::<_, i64>(0))?;
     let mut ids = Vec::new();
     for r in rows {
@@ -424,6 +437,8 @@ pub fn find_pkg_ids_by_name_or_nevra(conn: &Connection, query: &str) -> Result<V
 }
 
 pub fn find_pkg_ids_by_cve(conn: &Connection, cve_id: &str) -> Result<Vec<i64>> {
+    let key = crate::evidence::vulnerability_key(cve_id);
+    let cve_id = key.as_ref();
     if crate::vendor::has_csaf_revision(conn, cve_id)? {
         let mut stmt = conn.prepare(
             "SELECT DISTINCT p.pkg_id,p.nevra,c.cpe,p.module_stream
@@ -431,22 +446,29 @@ pub fn find_pkg_ids_by_cve(conn: &Connection, cve_id: &str) -> Result<Vec<i64>> 
             JOIN packages p ON p.name=v.package AND (v.arch IS NULL OR v.arch=p.arch)
                 AND v.module_stream=p.module_stream
             JOIN repo_cpe c ON c.repo_id=p.repo_id AND c.cpe=v.cpe
-            WHERE r.source='CSAF' AND r.withdrawn=0 AND r.vulnerability=?1 ORDER BY p.pkg_id",
+            WHERE r.source='CSAF' AND r.withdrawn=0 AND r.vulnerability=?1 ORDER BY p.name,p.arch,c.cpe,p.module_stream,p.pkg_id",
         )?;
         let mut rows = stmt.query([cve_id])?;
         let mut ids = std::collections::BTreeSet::new();
+        let mut previous = None;
         while let Some(row) = rows.next()? {
             let Some(rpm) = binary_rpm(&row.get::<_, String>(1)?) else {
                 continue;
             };
-            let a = crate::vendor::assess_current(
-                conn,
-                &rpm,
-                cve_id,
-                &row.get::<_, String>(2)?,
-                &row.get::<_, String>(3)?,
-            )?;
-            if a.verdict == Verdict::Vulnerable {
+            let key = (
+                rpm.name.clone(),
+                rpm.arch.clone(),
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            );
+            if previous.as_ref().is_none_or(|(scope, _)| scope != &key) {
+                let facts = crate::vendor::load_scope(conn, &rpm, cve_id, &key.2, &key.3)?;
+                previous = Some((key, facts));
+            }
+            if let Some((_, facts)) = &previous {
+                if facts.evaluate(&rpm)?.0 != Verdict::Vulnerable {
+                    continue;
+                }
                 ids.insert(row.get::<_, i64>(0)?);
             }
         }
