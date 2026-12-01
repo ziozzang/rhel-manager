@@ -16,16 +16,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-struct TestSigner(crypto::SigningKey, crypto::SignedPolicy);
-impl ctl::Signer for TestSigner {
-    fn sign(&self, p: &ctl::PatchPlan) -> ctl::Result<Vec<u8>> {
-        let plan: crypto::PatchPlan = serde_json::from_value(serde_json::to_value(p)?)?;
-        let signed = plan
-            .sign(&self.0, self.1.clone())
-            .map_err(|_| ctl::Error::Signing)?;
-        crypto::encode(&signed).map_err(|_| ctl::Error::Signing)
-    }
-}
 fn fresh() -> Result<crypto::SigningKey> {
     let mut key = [0; 32];
     fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
@@ -267,7 +257,23 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
         ms,
     )?;
     control.approve(reviewer, campaign, ms)?;
-    control.sign(admin, campaign, &TestSigner(plan_key, policy.clone()), ms)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let signing_path = d.join("plan.key");
+    let mut signing_file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&signing_path)?;
+    std::io::Write::write_all(&mut signing_file, &plan_key.to_bytes())?;
+    drop(signing_file);
+    ensure!(
+        server()
+            .args(["sign-approved", campaign])
+            .arg(signing_path)
+            .status()?
+            .success(),
+        "campaign signing failed"
+    );
     let repo = Path::new("/verified-repo");
     fs::DirBuilder::new()
         .mode(0o700)

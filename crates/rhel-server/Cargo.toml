@@ -9,6 +9,8 @@ name = "rhel-sec-server"
 path = "src/main.rs"
 
 [dependencies]
+zeroize.workspace = true
+rustix = { version = "1", features = ["fs"] }
 rhel-solv = { path = "../rhel-solv" }
 rhel-mirror-policy = { path = "../rhel-mirror-policy" }
 anyhow.workspace = true

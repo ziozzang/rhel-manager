@@ -2534,11 +2534,13 @@ dependencies = [
  "rhel-solv",
  "rhel-trust-store",
  "rusqlite",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
  "tar",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]

@@ -39,9 +39,9 @@ scripts/dev/test-workspace-el.sh
 
 서버 관리자는 루트 공개키를 `root.pub`, 루트가 서명한 현재 정책을 `policy.json`에 배치합니다. HTTP 서버의 `RHEL_TRUST_DIR`, 노드 서버의 `trust_dir`, 실행기의 설정 디렉터리는 각 프로세스에서 이 파일들을 읽을 수 있어야 합니다. 노드 인증서 발급용 CA와 계획 서명용 키에는 서로 다른 역할이 있습니다.
 
-1. 서버 설정에는 등록 주소와 상호 TLS 주소, DNS 이름, CA 파일, 노드 명부 DB와 제어 DB를 지정합니다. 웹 서버와 노드 서버가 같은 제어 DB를 사용해야 합니다. 최초 발급 CA를 `rhel-node-server SERVER.json activate-ca`로 활성화하고 `rhel-node-server SERVER.json`으로 서비스합니다.
+1. 서버 설정에는 등록 주소와 상호 TLS 주소, DNS 이름, CA 파일, 노드 명부 DB와 제어 DB를 지정합니다. 승인 기록을 작성하는 관리 프로그램과 노드 서버가 같은 제어 DB를 사용해야 합니다. 최초 발급 CA를 `rhel-node-server SERVER.json activate-ca`로 활성화하고 `rhel-node-server SERVER.json`으로 서비스합니다.
 2. 호스트를 배포 그룹에 등록한 뒤 제어 등록 토큰을 발급합니다. `rhel-node-server SERVER.json invite HOST INVITATION.json`으로 해당 호스트용 초대 파일을 만듭니다. 노드에 CA 지문, 권한이 제한된 상태 디렉터리, 실행기 소켓을 설정하고 `rhel-sec-scanner node enroll NODE.json INVITATION.json CONTROL_TOKEN_FILE`을 실행합니다.
-3. 스캔 결과를 `rhel-sec-scanner node inventory NODE.json SCAN.json`으로 전송합니다. 승인·서명이 끝난 계획은 `rhel-sec-scanner node poll NODE.json`으로 받아 실행기 소켓에 전달합니다. 실행기는 서비스 설정의 저장소 메타데이터와 예상 변경 해시를 실제 DNF 결과와 비교하고 수령·결과를 서버에 기록합니다.
+3. 스캔 결과를 `rhel-sec-scanner node inventory NODE.json SCAN.json`으로 전송합니다. 운영 서버에서 승인된 계획에 위임 키로 서명하는 명령은 `rhel-node-server SERVER.json sign-approved CAMPAIGN KEYFILE`입니다. 키 파일은 소유자만 읽을 수 있는 32바이트 원본 키입니다. 서명이 끝난 계획은 `rhel-sec-scanner node poll NODE.json`으로 받아 실행기 소켓에 전달합니다. 실행기는 서비스 설정의 저장소 메타데이터와 예상 변경 해시를 실제 DNF 결과와 비교하고 수령·결과를 서버에 기록합니다.
 
 서버의 `rhel-repository-plan mirror POLICY.toml ID=PRIMARY ...`는 미러에 필요한 RPM을 계산합니다. `rhel-repository-plan preview INPUT.json`은 고정 저장소의 변경 목록과 해시를 출력합니다. 실행 가능한 설정·호출 예는 [종단 시험](crates/rhel-secdb-builder/tests/el_delivery.rs), 통합된 PR 및 교차 리뷰 판단은 [통합 검토 원장](docs/design/integration-review-ledger.md)에 있습니다.
 

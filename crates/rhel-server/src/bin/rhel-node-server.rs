@@ -215,12 +215,70 @@ fn session(
     }
     Ok(())
 }
+struct DelegatedSigner {
+    key: rhel_crypto::SigningKey,
+    policy: rhel_crypto::SignedPolicy,
+}
+
+impl rhel_control::control::Signer for DelegatedSigner {
+    fn sign(
+        &self,
+        plan: &rhel_control::control::PatchPlan,
+    ) -> rhel_control::control::Result<Vec<u8>> {
+        use rhel_crypto::Document;
+        let payload: rhel_crypto::PatchPlan = serde_json::from_value(serde_json::to_value(plan)?)?;
+        let envelope = payload
+            .sign(&self.key, self.policy.clone())
+            .map_err(|_| rhel_control::control::Error::Signing)?;
+        rhel_crypto::encode(&envelope).map_err(|_| rhel_control::control::Error::Signing)
+    }
+}
+
+fn sign_approved(cfg: &Config, campaign: &str, key_path: &Path, at: i64) -> Result<()> {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::{io::Read, os::unix::fs::PermissionsExt};
+    let mut key_file = fs::File::from(open(
+        key_path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?);
+    let meta = key_file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.permissions().mode() & 0o077 == 0 && meta.len() == 32,
+        "expected a private 32-byte plan signing key"
+    );
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    key_file.read_exact(&mut *bytes)?;
+    let policy = rhel_crypto::decode_policy(&bounded_file(
+        &cfg.trust_dir.join("policy.json"),
+        rhel_crypto::MAX_WIRE_BYTES,
+    )?)?;
+    let signer = DelegatedSigner {
+        key: rhel_crypto::SigningKey::from_bytes(&bytes),
+        policy,
+    };
+    let mut control = SqliteStore::open(&cfg.control_db, &cfg.administrator, at)?
+        .with_plan_trust(LocalPolicy::open(&cfg.trust_dir)?);
+    control.sign(&cfg.administrator, campaign, &signer, at)?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let config = args
         .next()
-        .context("usage: rhel-node-server CONFIG [invite HOST OUTPUT]")?;
+        .context("usage: rhel-node-server CONFIG [activate-ca | invite HOST OUTPUT | sign-approved CAMPAIGN KEYFILE]")?;
     let cfg: Config = serde_json::from_slice(&bounded_file(Path::new(&config), 65536)?)?;
+    let command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("sign-approved")) {
+        let campaign = args
+            .next()
+            .and_then(|arg| arg.into_string().ok())
+            .context("expected campaign ID")?;
+        let key = args.next().context("expected plan signing key path")?;
+        ensure!(args.next().is_none(), "unexpected arguments");
+        return sign_approved(&cfg, &campaign, Path::new(&key), now()?);
+    }
     let pepper: [u8; 32] = bounded_file(&cfg.pepper, 32)?
         .try_into()
         .map_err(|_| anyhow!("expected 32-byte pepper"))?;
@@ -232,7 +290,7 @@ fn main() -> Result<()> {
     let at = now()?;
     let identity = ca.server_identity(&cfg.dns, at, cfg.certificate_seconds)?;
     // CA activation/rotation is an explicit provisioning step. Restart never restores a retired signer.
-    if let Some(cmd) = args.next() {
+    if let Some(cmd) = command {
         if cmd == "activate-ca" && args.next().is_none() {
             registry.activate_ca(&ca, at)?;
             return Ok(());
