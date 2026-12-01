@@ -2,7 +2,7 @@ use crate::{
     identity::{coordinates, identifier, license, Coordinates},
     relations, Artifact, Error, Format, Inventory, Options, Rpm, Target,
 };
-use chrono::{DateTime, Datelike, SecondsFormat, Utc};
+use jiff::{tz::Offset, Timestamp};
 use packageurl::PackageUrl;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,8 +11,8 @@ use uuid::Uuid;
 const TOOL: &str = concat!("Tool: rhel-manager-", env!("CARGO_PKG_VERSION"));
 const UNKNOWN: &str = "NOASSERTION";
 
-fn timestamp(time: DateTime<Utc>) -> String {
-    time.to_rfc3339_opts(SecondsFormat::Secs, true)
+fn timestamp(time: Timestamp) -> String {
+    format!("{time:.0}")
 }
 
 type Object = serde_json::Map<String, Value>;
@@ -227,14 +227,14 @@ pub(crate) fn encode(
     inv: &Inventory,
     format: Format,
     options: Options,
-    generated_at: DateTime<Utc>,
+    generated_at: Timestamp,
     generation_id: Uuid,
 ) -> Result<Vec<u8>, Error> {
     for (field, date) in [
         ("capture time", inv.captured_at),
         ("generation time", generated_at),
     ] {
-        if !(0..=9999).contains(&date.year()) {
+        if !(0..=9999).contains(&Offset::UTC.to_datetime(date).year()) {
             return Err(Error::Invalid {
                 field,
                 item: date.to_string(),

@@ -12,8 +12,8 @@ mod document;
 mod identity;
 mod relations;
 
-use chrono::{DateTime, Utc};
 use clap::{Args, ValueEnum};
+use jiff::Timestamp;
 use rhel_core::model::InstalledPackage;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -112,7 +112,7 @@ pub struct Inventory {
     pub artifacts: Vec<Artifact>,
     /// Missing or partial areas mapped to the collection failure reason.
     pub coverage_gaps: BTreeMap<String, String>,
-    pub captured_at: DateTime<Utc>,
+    pub captured_at: Timestamp,
 }
 
 #[derive(Debug, Error)]
@@ -140,7 +140,7 @@ pub fn encode(
     inventory: &Inventory,
     format: Format,
     options: Options,
-    generated_at: DateTime<Utc>,
+    generated_at: Timestamp,
     generation_id: Uuid,
 ) -> Result<Vec<u8>, Error> {
     document::encode(inventory, format, options, generated_at, generation_id)
@@ -154,7 +154,7 @@ pub fn encode_split(
     inventories: &[Inventory],
     format: Format,
     options: Options,
-    generated_at: DateTime<Utc>,
+    generated_at: Timestamp,
     generation_id: Uuid,
 ) -> Result<BTreeMap<Target, Vec<u8>>, Error> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
@@ -187,7 +187,7 @@ pub fn encode_split(
 fn combine_observations(
     first: &Inventory,
     rest: &[&Inventory],
-    generated_at: DateTime<Utc>,
+    generated_at: Timestamp,
     id: Uuid,
 ) -> Result<Inventory, Error> {
     let mut combined = first.clone();

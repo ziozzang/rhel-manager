@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use clap::Parser;
+use jiff::Timestamp;
 use jsonschema::{Registry, Validator};
 use packageurl::PackageUrl;
 use rhel_core::model::InstalledPackage;
@@ -71,7 +71,7 @@ fn validate(format: Format, doc: &Value) {
     }
 }
 
-fn time() -> DateTime<Utc> {
+fn time() -> Timestamp {
     "2026-12-01T00:00:00Z".parse().unwrap()
 }
 fn inventory() -> Inventory {
@@ -102,6 +102,27 @@ fn rpm(name: &str) -> Rpm {
         false,
     )
 }
+// SBOM-01, Q-13: serialize UTC seconds even when callers supply a
+// subsecond timestamp with a nonzero offset.
+#[test]
+fn document_timestamps_keep_utc_whole_seconds() -> Result<(), Box<dyn std::error::Error>> {
+    let mut inv = inventory();
+    let instant: Timestamp = "2026-12-01T00:30:00.987+01:00".parse()?;
+    inv.captured_at = instant;
+    for (format, pointer) in [
+        (Format::SpdxJson, "/creationInfo/created"),
+        (Format::CyclonedxJson, "/metadata/timestamp"),
+    ] {
+        let encoded = encode(&inv, format, Options::default(), instant, Uuid::nil())?;
+        let doc: Value = serde_json::from_slice(&encoded)?;
+        assert_eq!(
+            doc.pointer(pointer).and_then(Value::as_str),
+            Some("2026-11-30T23:30:00Z")
+        );
+    }
+    Ok(())
+}
+
 fn document(inv: &Inventory, format: Format, options: Options) -> Value {
     serde_json::from_slice(&encode(inv, format, options, time(), Uuid::from_u128(1)).unwrap())
         .unwrap()
@@ -390,7 +411,7 @@ fn relations_coverage_privacy_and_determinism() {
                 &inv,
                 format,
                 Options::default(),
-                time() + chrono::Duration::days(1),
+                time() + std::time::Duration::from_secs(86_400),
                 Uuid::from_u128(2),
             )
             .unwrap(),
@@ -460,7 +481,7 @@ fn target_split_and_invalid_inputs() {
             .unwrap()
             .contains("host-only"));
         let mut replica = image.clone();
-        replica.captured_at += chrono::Duration::seconds(5);
+        replica.captured_at += std::time::Duration::from_secs(5);
         replica.packages[0].runtime = Some(Runtime {
             pids: BTreeSet::from([78231]),
             ..Default::default()

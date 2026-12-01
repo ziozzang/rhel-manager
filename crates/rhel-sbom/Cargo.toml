@@ -7,7 +7,7 @@ description = "In-memory SPDX 2.3 and CycloneDX 1.6 encoders for RHEL inventorie
 
 [dependencies]
 rhel-core = { path = "../rhel-core" }
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+jiff.workspace = true
 clap.workspace = true
 packageurl = "0.7.1"
 serde.workspace = true
