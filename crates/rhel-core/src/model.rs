@@ -9,6 +9,8 @@ pub struct TargetMeta {
     pub ip_addrs: Vec<String>,
     pub tags: Vec<String>,
     pub assigned_admin: String,
+    /// Present only when the RPM database was traversed.
+    pub rpmdb_bad_blobs: Option<usize>,
 }
 
 impl Default for TargetMeta {
@@ -21,6 +23,7 @@ impl Default for TargetMeta {
             ip_addrs: Vec::new(),
             tags: Vec::new(),
             assigned_admin: String::new(),
+            rpmdb_bad_blobs: None,
         }
     }
 }
@@ -29,26 +32,49 @@ impl TargetMeta {
     pub fn from_json(v: &JsonValue) -> Self {
         let tt = v.get_str("target_type");
         Self {
-            target_type: if tt.is_empty() { "host".to_string() } else { tt },
+            target_type: if tt.is_empty() {
+                "host".to_string()
+            } else {
+                tt
+            },
             machine_id: v.get_str("machine_id"),
             container_id: v.get_str("container_id"),
             image_ref: v.get_str("image_ref"),
             ip_addrs: v.get_string_vec("ip_addrs"),
             tags: v.get_string_vec("tags"),
             assigned_admin: v.get_str("assigned_admin"),
+            rpmdb_bad_blobs: v
+                .get("rpmdb_bad_blobs")
+                .and_then(JsonValue::as_f64)
+                .map(|n| n as usize),
         }
     }
 
+    pub fn rpmdb_is_partial(&self) -> bool {
+        self.rpmdb_bad_blobs.is_some_and(|count| count > 0)
+    }
+
     pub fn to_json(&self) -> JsonValue {
-        obj(vec![
+        let mut fields = vec![
             ("target_type", JsonValue::String(self.target_type.clone())),
             ("machine_id", JsonValue::String(self.machine_id.clone())),
             ("container_id", JsonValue::String(self.container_id.clone())),
             ("image_ref", JsonValue::String(self.image_ref.clone())),
             ("ip_addrs", str_array(&self.ip_addrs)),
             ("tags", str_array(&self.tags)),
-            ("assigned_admin", JsonValue::String(self.assigned_admin.clone())),
-        ])
+            (
+                "assigned_admin",
+                JsonValue::String(self.assigned_admin.clone()),
+            ),
+        ];
+        if let Some(count) = self.rpmdb_bad_blobs {
+            fields.push(("rpmdb_bad_blobs", JsonValue::Number(count as f64)));
+            fields.push((
+                "rpmdb_coverage",
+                JsonValue::String(if count > 0 { "partial" } else { "complete" }.into()),
+            ));
+        }
+        obj(fields)
     }
 }
 
@@ -69,6 +95,7 @@ pub struct HostScan {
 
 #[derive(Debug, Clone)]
 pub struct InstalledPackage {
+    pub source_rpm: Option<String>,
     pub name: String,
     pub epoch: String,
     pub version: String,
@@ -80,6 +107,9 @@ pub struct InstalledPackage {
 }
 
 impl InstalledPackage {
+    pub fn has_explicit_epoch(&self) -> bool {
+        !matches!(self.epoch.as_str(), "" | "(none)")
+    }
     pub fn evr(&self) -> String {
         let ep = if self.epoch.is_empty() || self.epoch == "(none)" {
             "0"
@@ -250,7 +280,11 @@ pub struct RepoPackage {
 
 impl RepoPackage {
     pub fn evr(&self) -> String {
-        let ep = if self.epoch.is_empty() { "0" } else { &self.epoch };
+        let ep = if self.epoch.is_empty() {
+            "0"
+        } else {
+            &self.epoch
+        };
         format!("{}:{}-{}", ep, self.version, self.release)
     }
 }
@@ -352,7 +386,10 @@ impl PatchVerificationReport {
             ("restarted_services", str_array(&self.restarted_services)),
             ("services_healthy", JsonValue::Bool(self.services_healthy)),
             ("reboot_required", JsonValue::Bool(self.reboot_required)),
-            ("post_vuln_count", JsonValue::Number(self.post_vuln_count as f64)),
+            (
+                "post_vuln_count",
+                JsonValue::Number(self.post_vuln_count as f64),
+            ),
             ("summary", JsonValue::String(self.summary.clone())),
         ])
     }
@@ -385,7 +422,10 @@ impl AgentRecord {
             ("os_version", JsonValue::String(self.os_version.clone())),
             ("arch", JsonValue::String(self.arch.clone())),
             ("meta", self.meta.to_json()),
-            ("assigned_admin", JsonValue::String(self.assigned_admin.clone())),
+            (
+                "assigned_admin",
+                JsonValue::String(self.assigned_admin.clone()),
+            ),
             ("root_capable", JsonValue::Bool(self.root_capable)),
             ("reboot_required", JsonValue::Bool(self.reboot_required)),
             ("pending_services", str_array(&self.pending_services)),
@@ -461,7 +501,10 @@ impl PackageJob {
             ("hostname", JsonValue::String(self.hostname.clone())),
             ("action", JsonValue::String(self.action.clone())),
             ("packages", str_array(&self.packages)),
-            ("restart_policy", JsonValue::String(self.restart_policy.clone())),
+            (
+                "restart_policy",
+                JsonValue::String(self.restart_policy.clone()),
+            ),
             ("dry_run", JsonValue::Bool(self.dry_run)),
             ("force", JsonValue::Bool(self.force)),
             ("status", JsonValue::String(self.status.clone())),
@@ -518,17 +561,26 @@ impl HostScan {
         if hostname.is_empty() {
             return Err("hostname is required".to_string());
         }
-        let meta = v
-            .get("meta")
-            .map(TargetMeta::from_json)
-            .unwrap_or_default();
+        if let Some(count) = v.get("meta").and_then(|meta| meta.get("rpmdb_bad_blobs")) {
+            if !count
+                .as_f64()
+                .is_some_and(|n| n >= 0.0 && n <= u32::MAX as f64 && n.fract() == 0.0)
+            {
+                return Err("rpmdb_bad_blobs must be an unsigned count".into());
+            }
+        }
+        let meta = v.get("meta").map(TargetMeta::from_json).unwrap_or_default();
 
-        let packages = v
+        let packages: Vec<InstalledPackage> = v
             .get("packages")
             .and_then(|a| a.as_array())
             .map(|arr| {
                 arr.iter()
                     .map(|p| InstalledPackage {
+                        source_rpm: p
+                            .get("source_rpm")
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_owned),
                         name: p.get_str("name"),
                         epoch: p.get_str("epoch"),
                         version: p.get_str("version"),
@@ -541,6 +593,11 @@ impl HostScan {
                     .collect()
             })
             .unwrap_or_default();
+
+        for package in &packages {
+            crate::rpmver::parse_epoch(Some(&package.epoch))
+                .map_err(|e| format!("package {}: {e}", package.name))?;
+        }
 
         let services = v
             .get("services")
@@ -580,7 +637,10 @@ impl HostScan {
             ("arch", JsonValue::String(self.arch.clone())),
             ("kernel", JsonValue::String(self.kernel.clone())),
             ("scanned_at", JsonValue::String(self.scanned_at.clone())),
-            ("scanner_version", JsonValue::String(self.scanner_version.clone())),
+            (
+                "scanner_version",
+                JsonValue::String(self.scanner_version.clone()),
+            ),
             ("meta", self.meta.to_json()),
             (
                 "packages",
@@ -591,6 +651,13 @@ impl HostScan {
                             obj(vec![
                                 ("name", JsonValue::String(p.name.clone())),
                                 ("epoch", JsonValue::String(p.epoch.clone())),
+                                (
+                                    "source_rpm",
+                                    p.source_rpm
+                                        .clone()
+                                        .map(JsonValue::String)
+                                        .unwrap_or(JsonValue::Null),
+                                ),
                                 ("version", JsonValue::String(p.version.clone())),
                                 ("release", JsonValue::String(p.release.clone())),
                                 ("arch", JsonValue::String(p.arch.clone())),
@@ -691,7 +758,10 @@ impl CVEInfo {
             ("cvss_score", JsonValue::Number(self.cvss_score)),
             ("cvss_vector", JsonValue::String(self.cvss_vector.clone())),
             ("kev", JsonValue::Bool(self.kev)),
-            ("kev_date_added", JsonValue::String(self.kev_date_added.clone())),
+            (
+                "kev_date_added",
+                JsonValue::String(self.kev_date_added.clone()),
+            ),
             ("exploit_note", JsonValue::String(self.exploit_note.clone())),
             ("epss", JsonValue::Number(self.epss)),
             ("summary", JsonValue::String(self.summary.clone())),
@@ -703,10 +773,16 @@ impl Finding {
     pub fn to_json(&self) -> JsonValue {
         obj(vec![
             ("package_name", JsonValue::String(self.package_name.clone())),
-            ("installed_evr", JsonValue::String(self.installed_evr.clone())),
+            (
+                "installed_evr",
+                JsonValue::String(self.installed_evr.clone()),
+            ),
             ("fixed_evr", JsonValue::String(self.fixed_evr.clone())),
             ("advisory_id", JsonValue::String(self.advisory_id.clone())),
-            ("advisory_type", JsonValue::String(self.advisory_type.clone())),
+            (
+                "advisory_type",
+                JsonValue::String(self.advisory_type.clone()),
+            ),
             ("severity", JsonValue::String(self.severity.clone())),
             ("title", JsonValue::String(self.title.clone())),
             ("max_cvss", JsonValue::Number(self.max_cvss)),
@@ -736,12 +812,30 @@ impl ScanSummary {
             ("arch", JsonValue::String(self.arch.clone())),
             ("scanned_at", JsonValue::String(self.scanned_at.clone())),
             ("meta", self.meta.to_json()),
-            ("total_packages", JsonValue::Number(self.total_packages as f64)),
-            ("vulnerable_packages", JsonValue::Number(self.vulnerable_packages as f64)),
-            ("total_findings", JsonValue::Number(self.total_findings as f64)),
-            ("critical_count", JsonValue::Number(self.critical_count as f64)),
-            ("important_count", JsonValue::Number(self.important_count as f64)),
-            ("moderate_count", JsonValue::Number(self.moderate_count as f64)),
+            (
+                "total_packages",
+                JsonValue::Number(self.total_packages as f64),
+            ),
+            (
+                "vulnerable_packages",
+                JsonValue::Number(self.vulnerable_packages as f64),
+            ),
+            (
+                "total_findings",
+                JsonValue::Number(self.total_findings as f64),
+            ),
+            (
+                "critical_count",
+                JsonValue::Number(self.critical_count as f64),
+            ),
+            (
+                "important_count",
+                JsonValue::Number(self.important_count as f64),
+            ),
+            (
+                "moderate_count",
+                JsonValue::Number(self.moderate_count as f64),
+            ),
             ("kev_count", JsonValue::Number(self.kev_count as f64)),
             ("findings", findings_val),
         ])
@@ -829,8 +923,14 @@ impl RemovalImpact {
             ("impacted_services", str_array(&self.impacted_services)),
             ("protected_conflicts", str_array(&self.protected_conflicts)),
             ("safe_to_remove", JsonValue::Bool(self.safe_to_remove)),
-            ("dry_run_command", JsonValue::String(self.dry_run_command.clone())),
-            ("remove_command", JsonValue::String(self.remove_command.clone())),
+            (
+                "dry_run_command",
+                JsonValue::String(self.dry_run_command.clone()),
+            ),
+            (
+                "remove_command",
+                JsonValue::String(self.remove_command.clone()),
+            ),
             ("summary", JsonValue::String(self.summary.clone())),
         ])
     }
@@ -845,7 +945,10 @@ impl RepoPackage {
             ("version", JsonValue::String(self.version.clone())),
             ("release", JsonValue::String(self.release.clone())),
             ("arch", JsonValue::String(self.arch.clone())),
-            ("relative_path", JsonValue::String(self.relative_path.clone())),
+            (
+                "relative_path",
+                JsonValue::String(self.relative_path.clone()),
+            ),
             ("size_bytes", JsonValue::Number(self.size_bytes as f64)),
             ("provides", str_array(&self.provides)),
             ("requires", str_array(&self.requires)),
@@ -881,9 +984,18 @@ impl BundlePlan {
                 ),
             ),
             ("missing_deps", str_array(&self.missing_deps)),
-            ("total_size_bytes", JsonValue::Number(self.total_size_bytes as f64)),
-            ("install_command", JsonValue::String(self.install_command.clone())),
-            ("dry_run_command", JsonValue::String(self.dry_run_command.clone())),
+            (
+                "total_size_bytes",
+                JsonValue::Number(self.total_size_bytes as f64),
+            ),
+            (
+                "install_command",
+                JsonValue::String(self.install_command.clone()),
+            ),
+            (
+                "dry_run_command",
+                JsonValue::String(self.dry_run_command.clone()),
+            ),
         ])
     }
 }

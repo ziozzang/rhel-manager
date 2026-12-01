@@ -1,3 +1,4 @@
+#![allow(unsafe_code)] // POSIX process control is isolated in this module.
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
@@ -122,8 +123,7 @@ pub fn current_privilege_status(dropped_from_root: bool) -> PrivilegeStatus {
         let euid = posix::geteuid();
         let gid = posix::getgid();
         let egid = posix::getegid();
-        let detached =
-            posix::isatty(0) == 0 && posix::isatty(1) == 0 && posix::isatty(2) == 0;
+        let detached = posix::isatty(0) == 0 && posix::isatty(1) == 0 && posix::isatty(2) == 0;
         PrivilegeStatus {
             uid,
             euid,
@@ -254,7 +254,8 @@ pub fn determine_target_non_root_user(
     if let (Ok(su), Ok(sg)) = (std::env::var("SUDO_UID"), std::env::var("SUDO_GID")) {
         if let (Ok(uid), Ok(gid)) = (su.trim().parse::<u32>(), sg.trim().parse::<u32>()) {
             if uid > 0 {
-                let sname = std::env::var("SUDO_USER").unwrap_or_else(|_| format!("{}:{}", uid, gid));
+                let sname =
+                    std::env::var("SUDO_USER").unwrap_or_else(|_| format!("{}:{}", uid, gid));
                 return Ok(Some((uid, gid, sname)));
             }
         }
@@ -525,7 +526,9 @@ fn macos_proc_exe_path(pid: u32) -> Option<String> {
     let mut buf = [0u8; 4096];
     let len = unsafe { posix::proc_pidpath(pid as i32, buf.as_mut_ptr(), buf.len() as u32) };
     if len > 0 {
-        let s = String::from_utf8_lossy(&buf[..len as usize]).trim().to_string();
+        let s = String::from_utf8_lossy(&buf[..len as usize])
+            .trim()
+            .to_string();
         if !s.is_empty() {
             return Some(s);
         }
@@ -606,7 +609,11 @@ pub fn inspect_pid_with_expectation(pid: u32, expected_bin: &str) -> ProcessIden
                     .join(" ")
             })
             .unwrap_or_default();
-        let combined = if !cmdline.is_empty() { cmdline } else { comm.clone() };
+        let combined = if !cmdline.is_empty() {
+            cmdline
+        } else {
+            comm.clone()
+        };
         if combined.is_empty() {
             return ProcessIdentity::NotRunning;
         }
@@ -716,12 +723,7 @@ pub fn find_listening_pids_on_port(port: u16) -> Vec<u32> {
     let mut pids = Vec::new();
 
     if let Ok(out) = Command::new("lsof")
-        .args([
-            "-nP",
-            &format!("-iTCP:{}", port),
-            "-sTCP:LISTEN",
-            "-t",
-        ])
+        .args(["-nP", &format!("-iTCP:{}", port), "-sTCP:LISTEN", "-t"])
         .output()
     {
         if out.status.success() {

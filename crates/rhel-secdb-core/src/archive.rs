@@ -54,7 +54,11 @@ pub fn compress_to_zst_and_remove(
     }
 
     tmp_out.persist(output_zst_path).map_err(|e| {
-        anyhow::anyhow!("failed to persist {}: {}", output_zst_path.display(), e.error)
+        anyhow::anyhow!(
+            "failed to persist {}: {}",
+            output_zst_path.display(),
+            e.error
+        )
     })?;
 
     // Remove uncompressed sqlite and WAL/SHM sidecars
@@ -74,8 +78,8 @@ pub fn decompress_to_temp(zst_path: &Path) -> Result<(TempDir, PathBuf)> {
     let tmp_dir = tempfile::tempdir().context("failed to create temp directory")?;
     let sqlite_path = tmp_dir.path().join("secdb.sqlite");
 
-    let src = File::open(zst_path)
-        .with_context(|| format!("failed to open {}", zst_path.display()))?;
+    let src =
+        File::open(zst_path).with_context(|| format!("failed to open {}", zst_path.display()))?;
     let mut decoder = zstd::stream::Decoder::new(BufReader::with_capacity(256 * 1024, src))
         .context("failed to initialize zstd decoder")?;
     let dst = File::create(&sqlite_path)

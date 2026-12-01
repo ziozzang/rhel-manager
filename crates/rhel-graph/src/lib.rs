@@ -17,8 +17,9 @@ const PROTECTED_PACKAGES: &[&str] = &[
 
 /// Builds a directed dependency graph where edge (from -> to) means `from` requires `to`.
 pub fn build_dependency_graph(scan: &HostScan, summary: &ScanSummary) -> DependencyGraph {
+    let packages = scan.packages.iter().filter(|p| p.name != "gpg-pubkey");
     let mut providers: HashMap<String, String> = HashMap::new();
-    for p in &scan.packages {
+    for p in packages.clone() {
         providers.insert(p.name.clone(), p.name.clone());
         for prov in &p.provides {
             let cap = normalize_cap(prov);
@@ -30,7 +31,10 @@ pub fn build_dependency_graph(scan: &HostScan, summary: &ScanSummary) -> Depende
 
     let mut pkg_findings: HashMap<&str, Vec<&Finding>> = HashMap::new();
     for f in &summary.findings {
-        pkg_findings.entry(f.package_name.as_str()).or_default().push(f);
+        pkg_findings
+            .entry(f.package_name.as_str())
+            .or_default()
+            .push(f);
     }
 
     let mut pkg_services: HashMap<&str, BTreeSet<String>> = HashMap::new();
@@ -47,7 +51,7 @@ pub fn build_dependency_graph(scan: &HostScan, summary: &ScanSummary) -> Depende
     let mut reverse_deps: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut edges = Vec::new();
 
-    for p in &scan.packages {
+    for p in packages.clone() {
         let entry = direct_deps.entry(p.name.clone()).or_default();
         for req in &p.requires {
             let cap = normalize_cap(req);
@@ -71,10 +75,10 @@ pub fn build_dependency_graph(scan: &HostScan, summary: &ScanSummary) -> Depende
         }
     }
 
-    let layers = compute_layers(&scan.packages, &direct_deps);
+    let layers = compute_layers(packages.clone(), &direct_deps);
 
     let mut nodes = Vec::with_capacity(scan.packages.len());
-    for p in &scan.packages {
+    for p in packages.clone() {
         let findings = pkg_findings.get(p.name.as_str());
         let mut sev = "Safe".to_string();
         let mut has_kev = false;
@@ -138,15 +142,11 @@ pub fn build_dependency_graph(scan: &HostScan, summary: &ScanSummary) -> Depende
 }
 
 /// Calculates blast radius (required deps, reverse dependents, impacted services, upgrade order).
-pub fn analyze_impact(
-    g: &DependencyGraph,
-    scan: &HostScan,
-    targets: &[String],
-) -> ImpactAnalysis {
+pub fn analyze_impact(g: &DependencyGraph, scan: &HostScan, targets: &[String]) -> ImpactAnalysis {
     let node_map: HashMap<&str, &GraphNode> = g.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut target_set = BTreeSet::new();
     for t in targets {
-        if node_map.contains_key(t.as_str()) {
+        if t != "gpg-pubkey" && node_map.contains_key(t.as_str()) {
             target_set.insert(t.clone());
         }
     }
@@ -229,7 +229,10 @@ pub fn analyze_impact(
 }
 
 /// Identifies leaf packages (no other package depends on them and no running service uses them).
-pub fn find_unused_leaf_packages(g: &DependencyGraph, scan: &HostScan) -> Vec<UnusedPackageCandidate> {
+pub fn find_unused_leaf_packages(
+    g: &DependencyGraph,
+    scan: &HostScan,
+) -> Vec<UnusedPackageCandidate> {
     let mut service_pkgs = BTreeSet::new();
     for svc in &scan.services {
         for p in &svc.packages {
@@ -239,7 +242,7 @@ pub fn find_unused_leaf_packages(g: &DependencyGraph, scan: &HostScan) -> Vec<Un
 
     let mut out = Vec::new();
     for n in &g.nodes {
-        if !n.reverse_deps.is_empty() {
+        if n.name == "gpg-pubkey" || !n.reverse_deps.is_empty() {
             continue;
         }
         if service_pkgs.contains(n.name.as_str()) {
@@ -249,9 +252,11 @@ pub fn find_unused_leaf_packages(g: &DependencyGraph, scan: &HostScan) -> Vec<Un
             continue;
         }
         let reason = if n.has_kev {
-            "역의존 0 · 실행 서비스 미연결 · CISA KEV 취약점 포함 (제거 시 공격면 즉시 축소)".to_string()
+            "역의존 0 · 실행 서비스 미연결 · CISA KEV 취약점 포함 (제거 시 공격면 즉시 축소)"
+                .to_string()
         } else if n.advisory_count > 0 {
-            "역의존 0 · 실행 서비스 미연결 · 취약 패키지 (업그레이드 대신 제거 검토 가능)".to_string()
+            "역의존 0 · 실행 서비스 미연결 · 취약 패키지 (업그레이드 대신 제거 검토 가능)"
+                .to_string()
         } else {
             "역의존 0 · 실행 서비스 미연결 리프(Leaf) 패키지".to_string()
         };
@@ -275,7 +280,7 @@ pub fn analyze_removal_impact(
     let node_map: HashMap<&str, &GraphNode> = g.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut target_set = BTreeSet::new();
     for t in targets {
-        if node_map.contains_key(t.as_str()) {
+        if t != "gpg-pubkey" && node_map.contains_key(t.as_str()) {
             target_set.insert(t.clone());
         }
     }
@@ -356,8 +361,8 @@ pub fn analyze_removal_impact(
     }
 }
 
-fn compute_layers(
-    pkgs: &[InstalledPackage],
+fn compute_layers<'a>(
+    pkgs: impl Iterator<Item = &'a InstalledPackage>,
     direct_deps: &HashMap<String, BTreeMap<String, String>>,
 ) -> HashMap<String, usize> {
     let mut layers = HashMap::new();
@@ -393,7 +398,13 @@ fn compute_layers(
     }
 
     for p in pkgs {
-        dfs(&p.name, direct_deps, &mut layers, &mut visiting, &mut visited);
+        dfs(
+            &p.name,
+            direct_deps,
+            &mut layers,
+            &mut visiting,
+            &mut visited,
+        );
     }
     layers
 }
@@ -428,7 +439,14 @@ fn topo_order(sub_nodes: &BTreeSet<String>, node_map: &HashMap<&str, &GraphNode>
     }
 
     for k in sub_nodes {
-        visit(k, sub_nodes, node_map, &mut visited, &mut visiting, &mut order);
+        visit(
+            k,
+            sub_nodes,
+            node_map,
+            &mut visited,
+            &mut visiting,
+            &mut order,
+        );
     }
     order
 }
@@ -460,4 +478,34 @@ fn highest_severity<'a>(current: &'a str, next: &'a str, has_kev: bool) -> &'a s
     } else {
         current
     }
+}
+
+#[test]
+fn inventory_keys_are_absent_from_graph_and_removal() -> Result<(), String> {
+    let scan = HostScan::from_json(&rhel_core::json::parse(
+        r#"{"hostname":"host","packages":[{"name":"gpg-pubkey"},{"name":"demo","requires":["gpg-pubkey"]}]}"#,
+    )?)?;
+    let summary = ScanSummary {
+        scan_id: String::new(),
+        hostname: String::new(),
+        os_name: String::new(),
+        os_version: String::new(),
+        arch: String::new(),
+        scanned_at: String::new(),
+        meta: Default::default(),
+        total_packages: 1,
+        vulnerable_packages: 0,
+        total_findings: 0,
+        critical_count: 0,
+        important_count: 0,
+        moderate_count: 0,
+        kev_count: 0,
+        findings: vec![],
+    };
+    let graph = build_dependency_graph(&scan, &summary);
+    assert_eq!(graph.nodes.len(), 1);
+    assert!(graph.edges.is_empty());
+    assert_eq!(find_unused_leaf_packages(&graph, &scan)[0].name, "demo");
+    assert!(!analyze_removal_impact(&graph, &scan, &["gpg-pubkey".into()]).safe_to_remove);
+    Ok(())
 }

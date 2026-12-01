@@ -3,7 +3,7 @@
 
 use crate::ingest_cpe::is_rhel_cpe_for_versions;
 use anyhow::{anyhow, Context, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use rhel_secdb_core::rpmver::parse_nevra;
 use rusqlite::{params, Connection};
 use serde::Deserialize;
@@ -226,8 +226,8 @@ pub fn ingest_csaf_feed_remote(
     let mut stats = ingest_csaf_tar_zst_reader(conn, resp, rhel_versions, include_eus)?;
 
     // Derive archive snapshot timestamp from archive filename (e.g. csaf_vex_2026-11-30.tar.zst -> 2026-11-30T00:00:00+00:00)
-    let archive_ts = extract_archive_date_iso(&archive_name)
-        .unwrap_or_else(|| Utc::now().to_rfc3339());
+    let archive_ts =
+        extract_archive_date_iso(&archive_name).unwrap_or_else(|| Timestamp::now().to_string());
     record_sync_meta(conn, source_name, &archive_ts, &archive_name)?;
 
     // Catch up any delta published after the archive snapshot was cut
@@ -359,8 +359,13 @@ fn ingest_csaf_json_bytes_with_mode(
     replace_existing: bool,
 ) -> Result<CsafStats> {
     let tx = conn.transaction()?;
-    let mut stats =
-        ingest_csaf_json_in_tx(&tx, json_bytes, rhel_versions, include_eus, replace_existing)?;
+    let mut stats = ingest_csaf_json_in_tx(
+        &tx,
+        json_bytes,
+        rhel_versions,
+        include_eus,
+        replace_existing,
+    )?;
     stats.files_scanned = 1;
     tx.commit()?;
     Ok(stats)
@@ -532,7 +537,7 @@ pub fn apply_remote_delta_plan(
                         }
                     }
                     let finished = done_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    if finished % 250 == 0 || finished == plan.pending_changes.len() {
+                    if finished.is_multiple_of(250) || finished == plan.pending_changes.len() {
                         eprintln!(
                             "      -> [{source_name}] fetched {finished}/{} changed files",
                             plan.pending_changes.len()
@@ -549,7 +554,7 @@ pub fn apply_remote_delta_plan(
     };
 
     let tx = conn.transaction()?;
-    for ((rel_path, _ts), maybe_bytes) in plan.pending_changes.iter().zip(downloaded.into_iter()) {
+    for ((rel_path, _ts), maybe_bytes) in plan.pending_changes.iter().zip(downloaded) {
         total.files_scanned += 1;
         let Some(bytes) = maybe_bytes else {
             continue;
@@ -615,7 +620,7 @@ fn record_sync_meta(
     last_ts: &str,
     last_file: &str,
 ) -> Result<()> {
-    let now = Utc::now().to_rfc3339();
+    let now = Timestamp::now().to_string();
     conn.execute(
         "INSERT INTO sync_meta (source_name, last_sync_timestamp, last_file, updated_at)
          VALUES (?1, ?2, ?3, ?4)
@@ -807,16 +812,13 @@ fn ingest_csaf_json_in_tx(
                 } else {
                     String::new()
                 };
-                let rhsa_id = prod_rhsa
-                    .get(pid.as_str())
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        if status_label == "fixed" {
-                            doc_rhsa.clone()
-                        } else {
-                            String::new()
-                        }
-                    });
+                let rhsa_id = prod_rhsa.get(pid.as_str()).cloned().unwrap_or_else(|| {
+                    if status_label == "fixed" {
+                        doc_rhsa.clone()
+                    } else {
+                        String::new()
+                    }
+                });
                 let tuple = (
                     info.cpe.clone(),
                     info.pkg_name.clone(),
@@ -846,7 +848,13 @@ fn ingest_csaf_json_in_tx(
             .scores
             .iter()
             .find_map(|s| s.cvss_v3.as_ref())
-            .map(|c| (c.base_score, c.vector_string.clone(), c.base_severity.clone()))
+            .map(|c| {
+                (
+                    c.base_score,
+                    c.vector_string.clone(),
+                    c.base_severity.clone(),
+                )
+            })
             .unwrap_or((None, String::new(), String::new()));
 
         let severity = if !cvss_sev.is_empty() {
@@ -869,12 +877,7 @@ fn ingest_csaf_json_in_tx(
         };
 
         cve_stmt.execute(params![
-            vuln.cve,
-            cvss_score,
-            cvss_vec,
-            cwe,
-            severity,
-            pub_date,
+            vuln.cve, cvss_score, cvss_vec, cwe, severity, pub_date,
         ])?;
         if cves_seen.insert(vuln.cve.clone()) {
             stats.cves_upserted += 1;
@@ -1008,7 +1011,10 @@ fn parse_component_ref(reference: &str, info: &mut ComponentInfo) {
             info.pkg_name = nevra.name.clone();
         }
         if info.nevr.is_empty() {
-            info.nevr = format!("{}-{}:{}-{}", nevra.name, nevra.epoch, nevra.version, nevra.release);
+            info.nevr = format!(
+                "{}-{}:{}-{}",
+                nevra.name, nevra.epoch, nevra.version, nevra.release
+            );
         }
     } else if !comp.contains(':') && !comp.contains(' ') && info.pkg_name.is_empty() {
         info.pkg_name = comp.to_string();

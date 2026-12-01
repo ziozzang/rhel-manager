@@ -17,6 +17,10 @@ impl JobQueue {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preserve the existing control-plane call contract"
+    )]
     pub fn enqueue(
         &self,
         agent_id: &str,
@@ -158,8 +162,18 @@ impl JobQueue {
     pub fn list(&self) -> Vec<PackageJob> {
         let guard = self.jobs.lock().unwrap();
         let mut list: Vec<PackageJob> = guard.values().cloned().collect();
-        list.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.job_id.cmp(&a.job_id)));
+        list.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.job_id.cmp(&a.job_id))
+        });
         list
+    }
+}
+
+impl Default for JobQueue {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

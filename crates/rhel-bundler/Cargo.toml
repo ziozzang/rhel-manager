@@ -2,9 +2,13 @@
 name = "rhel-bundler"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
-rhel-core = { path = "../rhel-core" }
+rhel-core = { path = "../rhel-core", features = ["quick-xml"] }
 flate2 = { workspace = true }
 quick-xml = { workspace = true }
 zstd = { workspace = true }
+
+[lints]
+workspace = true

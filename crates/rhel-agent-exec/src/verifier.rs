@@ -76,11 +76,17 @@ pub fn verify_upgraded_packages(
 
         if run_rpm_verify_cli {
             // Skip config-file (`-c`) diffs so legitimate operator `/etc` edits don't fail verification
-            if let Ok(out) = Command::new("rpm").args(["-V", "--noconfig", pkg_name]).output() {
+            if let Ok(out) = Command::new("rpm")
+                .args(["-V", "--noconfig", pkg_name])
+                .output()
+            {
                 if !out.status.success() {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     // Flag only if binary/library digest (`5`) or missing file (`missing`) is reported
-                    if stdout.lines().any(|l| l.contains("missing") || l.chars().nth(2) == Some('5')) {
+                    if stdout
+                        .lines()
+                        .any(|l| l.contains("missing") || l.chars().nth(2) == Some('5'))
+                    {
                         all_ok = false;
                         errors.push(format!(
                             "rpm -V integrity mismatch for '{}': {}",

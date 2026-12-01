@@ -1,11 +1,12 @@
 //! RHEL 8/9/10+ & UBI repodata (`repomd.xml`, `primary.xml.gz`, `modules.yaml.gz`)
 //! streaming ingestion and pre-resolved dependency edge computation.
 
-use rhel_secdb_core::rpmver::{check_evr_match, normalize_evr, parse_nevra};
 use anyhow::{anyhow, Context, Result};
 use flate2::read::GzDecoder;
 use quick_xml::events::Event;
 use quick_xml::Reader;
+use rhel_core::repodata_text::element;
+use rhel_secdb_core::rpmver::{check_evr_match, normalize_evr, parse_nevra};
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -214,19 +215,11 @@ fn parse_repomd(bytes: &[u8]) -> Result<RepomdLocations> {
 }
 
 #[derive(Debug, Deserialize)]
-struct ModuleDoc {
-    #[serde(default)]
-    document: String,
-    #[serde(default)]
-    data: Option<ModuleData>,
-}
-
-#[derive(Debug, Deserialize)]
 struct ModuleData {
     #[serde(default)]
     name: String,
     #[serde(default)]
-    stream: serde_yaml::Value,
+    stream: serde_json::Value,
     #[serde(default)]
     artifacts: Option<ModuleArtifacts>,
 }
@@ -237,36 +230,45 @@ struct ModuleArtifacts {
     rpms: Vec<String>,
 }
 
-/// Parse a `modules.yaml` multi-document stream into a map of `canonical_nevra -> "name:stream"`.
+/// Read all modulemd mappings. Ignore empty or unrelated documents. Malformed YAML
+/// or malformed modulemd aborts this repository before primary ingestion: an
+/// incomplete map would silently make modular RPMs appear non-modular.
 pub fn parse_modules_yaml<R: Read>(mut reader: R) -> Result<HashMap<String, String>> {
-    let mut content = String::new();
-    reader.read_to_string(&mut content)?;
-
     let mut map = HashMap::new();
-    for doc in serde_yaml::Deserializer::from_str(&content) {
-        if let Ok(parsed) = ModuleDoc::deserialize(doc) {
-            if parsed.document != "modulemd" {
-                continue;
-            }
-            if let Some(data) = parsed.data {
-                let stream_str = match &data.stream {
-                    serde_yaml::Value::String(s) => s.clone(),
-                    serde_yaml::Value::Number(n) => n.to_string(),
-                    serde_yaml::Value::Bool(b) => b.to_string(),
-                    _ => String::new(),
-                };
-                if data.name.is_empty() || stream_str.is_empty() {
-                    continue;
+    // Untyped fields such as the EL8 context ID "200e0407" may look like
+    // overflowing floats while serde buffers the tagged document.
+    let options = serde_saphyr::options! {
+        non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::AsString
+    };
+    for (index, parsed) in
+        serde_saphyr::read_with_options::<_, serde_json::Value>(&mut reader, options).enumerate()
+    {
+        let context = || format!("modules.yaml document {}", index + 1);
+        let mut document = parsed.with_context(context)?;
+        if document.get("document").and_then(|v| v.as_str()) != Some("modulemd") {
+            continue;
+        }
+        let value = document.get_mut("data").with_context(context)?;
+        let data: ModuleData = serde_json::from_value(value.take()).with_context(context)?;
+        let stream_str = match &data.stream {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            _ => String::new(),
+        };
+        if data.name.is_empty() || stream_str.is_empty() {
+            return Err(anyhow!(
+                "{}: module name and stream are required",
+                context()
+            ));
+        }
+        let ms = format!("{}:{}", data.name, stream_str);
+        if let Some(artifacts) = data.artifacts {
+            for rpm_str in artifacts.rpms {
+                if let Some(nevra) = parse_nevra(&rpm_str) {
+                    map.insert(nevra.canonical(), ms.clone());
                 }
-                let ms = format!("{}:{}", data.name, stream_str);
-                if let Some(artifacts) = data.artifacts {
-                    for rpm_str in artifacts.rpms {
-                        if let Some(nevra) = parse_nevra(&rpm_str) {
-                            map.insert(nevra.canonical(), ms.clone());
-                        }
-                        map.entry(rpm_str).or_insert_with(|| ms.clone());
-                    }
-                }
+                map.entry(rpm_str).or_insert_with(|| ms.clone());
             }
         }
     }
@@ -307,7 +309,8 @@ pub fn ingest_primary_xml<R: Read>(
 
     let mut cap_cache: HashMap<(String, String, String), i64> = HashMap::new();
     {
-        let mut stmt = conn.prepare("SELECT cap_id, name, COALESCE(flag, ''), evr FROM capabilities")?;
+        let mut stmt =
+            conn.prepare("SELECT cap_id, name, COALESCE(flag, ''), evr FROM capabilities")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -332,9 +335,8 @@ pub fn ingest_primary_xml<R: Read>(
                module_stream = CASE WHEN excluded.module_stream != '' THEN excluded.module_stream ELSE packages.module_stream END
              RETURNING pkg_id",
         )?;
-        let mut cap_stmt = tx.prepare_cached(
-            "INSERT INTO capabilities (name, flag, evr) VALUES (?1, ?2, ?3)",
-        )?;
+        let mut cap_stmt =
+            tx.prepare_cached("INSERT INTO capabilities (name, flag, evr) VALUES (?1, ?2, ?3)")?;
         let mut prov_stmt = tx.prepare_cached(
             "INSERT OR IGNORE INTO pkg_provides (pkg_id, cap_id) VALUES (?1, ?2)",
         )?;
@@ -345,7 +347,6 @@ pub fn ingest_primary_xml<R: Read>(
         let mut in_package = false;
         let mut in_provides = false;
         let mut in_requires = false;
-        let mut current_tag = String::new();
         let mut cur = ParsedPkg::default();
 
         loop {
@@ -362,7 +363,10 @@ pub fn ingest_primary_xml<R: Read>(
                         "provides" if in_package => in_provides = true,
                         "requires" if in_package => in_requires = true,
                         "version" if in_package => {
-                            cur.epoch = get_attr(e, b"epoch").unwrap_or_else(|| "0".to_string());
+                            cur.epoch = rhel_secdb_core::rpmver::parse_epoch(
+                                get_attr(e, b"epoch").as_deref(),
+                            )?
+                            .to_string();
                             cur.version = get_attr(e, b"ver").unwrap_or_default();
                             cur.release = get_attr(e, b"rel").unwrap_or_default();
                         }
@@ -375,8 +379,11 @@ pub fn ingest_primary_xml<R: Read>(
                                 }
                             }
                         }
-                        _ if in_package => {
-                            current_tag = local;
+                        "name" if in_package => cur.name = element(&mut xml, e.name())?,
+                        "arch" if in_package => cur.arch = element(&mut xml, e.name())?,
+                        "sourcerpm" if in_package => {
+                            let srpm = element(&mut xml, e.name())?;
+                            cur.srpm_name = parse_nevra(&srpm).map(|n| n.name).unwrap_or(srpm);
                         }
                         _ => {}
                     }
@@ -389,7 +396,10 @@ pub fn ingest_primary_xml<R: Read>(
                     let local = e.local_name();
                     match local.as_ref() {
                         b"version" => {
-                            cur.epoch = get_attr(e, b"epoch").unwrap_or_else(|| "0".to_string());
+                            cur.epoch = rhel_secdb_core::rpmver::parse_epoch(
+                                get_attr(e, b"epoch").as_deref(),
+                            )?
+                            .to_string();
                             cur.version = get_attr(e, b"ver").unwrap_or_default();
                             cur.release = get_attr(e, b"rel").unwrap_or_default();
                         }
@@ -403,23 +413,6 @@ pub fn ingest_primary_xml<R: Read>(
                             }
                         }
                         _ => {}
-                    }
-                }
-                Ok(Event::Text(ref e)) => {
-                    if in_package && !current_tag.is_empty() {
-                        if let Ok(text) = e.unescape() {
-                            match current_tag.as_str() {
-                                "name" => cur.name = text.into_owned(),
-                                "arch" => cur.arch = text.into_owned(),
-                                "sourcerpm" => {
-                                    let srpm = text.into_owned();
-                                    cur.srpm_name = parse_nevra(&srpm)
-                                        .map(|n| n.name)
-                                        .unwrap_or(srpm);
-                                }
-                                _ => {}
-                            }
-                        }
                     }
                 }
                 Ok(Event::End(ref e)) => {
@@ -439,10 +432,8 @@ pub fn ingest_primary_xml<R: Read>(
                                     "{}-{}:{}-{}.{}",
                                     cur.name, epoch, cur.version, cur.release, cur.arch
                                 );
-                                let module_stream = module_map
-                                    .get(&nevra)
-                                    .cloned()
-                                    .unwrap_or_default();
+                                let module_stream =
+                                    module_map.get(&nevra).cloned().unwrap_or_default();
 
                                 let pkg_id: i64 = pkg_stmt.query_row(
                                     params![
@@ -505,9 +496,7 @@ pub fn ingest_primary_xml<R: Read>(
                                 }
                             }
                         }
-                        _ => {
-                            current_tag.clear();
-                        }
+                        _ => {}
                     }
                 }
                 Ok(Event::Eof) => break,
@@ -541,7 +530,7 @@ fn parse_rpm_entry(e: &quick_xml::events::BytesStart<'_>) -> Option<ParsedCap> {
 fn get_attr(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
     for attr in e.attributes().flatten() {
         if attr.key.local_name().as_ref() == key {
-            if let Ok(val) = attr.unescape_value() {
+            if let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                 return Some(val.into_owned());
             }
         }
@@ -721,4 +710,95 @@ fn arch_compatible(src_arch: &str, dst_arch: &str) -> bool {
 
 fn module_compatible(src_mod: &str, dst_mod: &str) -> bool {
     src_mod.is_empty() || dst_mod.is_empty() || src_mod == dst_mod
+}
+
+#[test]
+fn mixed_appstream_documents_keep_module_artifacts() -> Result<()> {
+    // Relevant fields from UBI 8 AppStream maven and EL9 AppStream mariadb.
+    let stream = r#"---
+document: modulemd
+version: 2
+data:
+  name: maven
+  stream: "3.5"
+  context: 200e0407
+  artifacts:
+    rpms: [aopalliance-0:1.0-17.module+el8+2452+b359bfcd.noarch]
+---
+---
+document: modulemd-defaults
+version: 1
+data:
+  module: mariadb
+  profiles:
+    10.11: [server]
+---
+metadata: auxiliary
+---
+[unrelated, sequence]
+---
+document: modulemd-translations
+data: {name: [unexpected, shape]}
+---
+document: modulemd
+version: 2
+data:
+  name: mariadb
+  stream: "10.11"
+  artifacts:
+    rpms: [galera-0:26.4.27-1.module+el9.8.0+40232+a354f53a.src]
+"#;
+    let map = parse_modules_yaml(stream.as_bytes())?;
+    assert_eq!(map.len(), 2);
+    assert!(map.values().any(|m| m == "maven:3.5"));
+    assert!(map.values().any(|m| m == "mariadb:10.11"));
+    assert!(parse_modules_yaml(b"document: modulemd\ndata: [".as_slice()).is_err());
+    Ok(())
+}
+
+#[test]
+fn real_ubi_appstream_mappings_and_invalid_tail() -> Result<()> {
+    for (archive, documents, mappings, digest, rpm, stream) in [
+        (
+            include_bytes!("../tests/fixtures/ubi8-modules.yaml.gz").as_slice(),
+            63,
+            3114,
+            "bd58ed9456ae0a09458e9f22f0c12ba1ad5059c0d1c47782f1683cbd8b4f535f",
+            "aopalliance-0:1.0-17.module+el8+2452+b359bfcd.noarch",
+            "maven:3.5",
+        ),
+        (
+            include_bytes!("../tests/fixtures/ubi9-modules.yaml.gz").as_slice(),
+            17,
+            653,
+            "fe8bd2c4d65b7ee3be7b88a5f2732395e629583edd36f8e1cc59123f7613bbee",
+            "nodejs-1:18.20.8-1.module+el9.6.0+23094+56b98c98.src",
+            "nodejs:18",
+        ),
+    ] {
+        let mut yaml = String::new();
+        GzDecoder::new(archive).read_to_string(&mut yaml)?;
+        assert_eq!(
+            yaml.lines()
+                .filter(|line| *line == "document: modulemd")
+                .count(),
+            documents
+        );
+        let map = parse_modules_yaml(yaml.as_bytes())?;
+        assert_eq!(map.len(), mappings);
+        // Digest of every (RPM, stream) pair independently extracted with PyYAML.
+        let sorted: std::collections::BTreeMap<_, _> = map.iter().collect();
+        let rows: String = sorted
+            .iter()
+            .map(|(rpm, stream)| format!("{rpm}\t{stream}\n"))
+            .collect();
+        assert_eq!(rhel_core::sha256::sha256_hex(rows.as_bytes()), digest);
+        assert_eq!(map.get(rpm).map(String::as_str), Some(stream));
+        for invalid in ["data: [", "data: {artifacts: {rpms: 123}}", "data: {}"] {
+            let broken = format!("{yaml}\n---\ndocument: modulemd\n{invalid}\n");
+            let err = parse_modules_yaml(broken.as_bytes()).unwrap_err();
+            assert!(err.to_string().contains("modules.yaml document"), "{err}");
+        }
+    }
+    Ok(())
 }

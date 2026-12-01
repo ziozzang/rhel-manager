@@ -126,8 +126,20 @@ pub fn query_repos_overview(
          WHERE pr.pkg_id = ?1",
     )?;
 
-    let raw_rows: Vec<(i64, String, String, String, String, String, String, String, i64, String)> =
-        stmt.query_map(params![limit.max(1) as i64], |r| {
+    type PackageRow = (
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+    );
+    let raw_rows: Vec<PackageRow> = stmt
+        .query_map(params![limit.max(1) as i64], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -279,8 +291,8 @@ pub fn query_dependency_plan(
 
     let mut enabled_repos = Vec::new();
     {
-        let mut s_stmt =
-            conn.prepare("SELECT repo_id FROM repo_sources WHERE enabled = 1 ORDER BY priority ASC")?;
+        let mut s_stmt = conn
+            .prepare("SELECT repo_id FROM repo_sources WHERE enabled = 1 ORDER BY priority ASC")?;
         for r in s_stmt.query_map([], |row| row.get::<_, String>(0))? {
             enabled_repos.push(r?);
         }
@@ -495,7 +507,10 @@ pub fn query_dependency_plan(
         ("repos", str_array(&enabled_repos)),
         ("requested_packages", str_array(targets)),
         ("not_found_targets", str_array(&not_found)),
-        ("total_download_bytes", JsonValue::Number(total_bytes as f64)),
+        (
+            "total_download_bytes",
+            JsonValue::Number(total_bytes as f64),
+        ),
         ("resolved_packages", JsonValue::Array(resolved_packages)),
         ("download_manifest", JsonValue::Array(manifest)),
         ("cross_repo_edges", JsonValue::Array(edges)),

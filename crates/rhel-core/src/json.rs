@@ -209,11 +209,8 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() {
-            match self.bytes[self.pos] {
-                b' ' | b'\n' | b'\r' | b'\t' => self.pos += 1,
-                _ => break,
-            }
+        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.pos += 1;
         }
     }
 
@@ -237,7 +234,11 @@ impl<'a> Parser<'a> {
     }
 
     fn expect_lit(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
-        if self.bytes[self.pos..].starts_with(lit) {
+        if self
+            .bytes
+            .get(self.pos..)
+            .is_some_and(|s| s.starts_with(lit))
+        {
             self.pos += lit.len();
             Ok(val)
         } else {
@@ -306,8 +307,7 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1;
         let mut out = String::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
+        while let Some(b) = self.peek() {
             if b == b'"' {
                 self.pos += 1;
                 return Ok(out);
@@ -317,7 +317,7 @@ impl<'a> Parser<'a> {
                 if self.pos >= self.bytes.len() {
                     return Err("unterminated escape".to_string());
                 }
-                let esc = self.bytes[self.pos];
+                let esc = self.peek().ok_or("unterminated escape")?;
                 self.pos += 1;
                 match esc {
                     b'"' => out.push('"'),
@@ -332,8 +332,12 @@ impl<'a> Parser<'a> {
                         if self.pos + 4 > self.bytes.len() {
                             return Err("invalid unicode escape".to_string());
                         }
-                        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                            .map_err(|e| e.to_string())?;
+                        let hex = std::str::from_utf8(
+                            self.bytes
+                                .get(self.pos..self.pos + 4)
+                                .ok_or("invalid unicode escape")?,
+                        )
+                        .map_err(|e| e.to_string())?;
                         let code = u32::from_str_radix(hex, 16).map_err(|e| e.to_string())?;
                         self.pos += 4;
                         if let Some(c) = char::from_u32(code) {
@@ -344,9 +348,13 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 // Handle UTF-8 multi-byte character cleanly
-                let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|e| format!("invalid utf-8: {}", e))?;
-                let ch = rest.chars().next().ok_or_else(|| "eof in string".to_string())?;
+                let rest =
+                    std::str::from_utf8(self.bytes.get(self.pos..).ok_or("invalid string offset")?)
+                        .map_err(|e| format!("invalid utf-8: {}", e))?;
+                let ch = rest
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "eof in string".to_string())?;
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }
@@ -377,8 +385,15 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
         }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|e| e.to_string())?;
-        let n = s.parse::<f64>().map_err(|e| format!("bad number '{}': {}", s, e))?;
+        let s = std::str::from_utf8(
+            self.bytes
+                .get(start..self.pos)
+                .ok_or("invalid numeric range")?,
+        )
+        .map_err(|e| e.to_string())?;
+        let n = s
+            .parse::<f64>()
+            .map_err(|e| format!("bad number '{}': {}", s, e))?;
         Ok(JsonValue::Number(n))
     }
 }

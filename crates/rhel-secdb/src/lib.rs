@@ -10,8 +10,8 @@ use rhel_core::rpmver::compare_evr;
 use rhel_secdb_core::archive::resolve_readable_db;
 use rhel_secdb_core::db::open_connection;
 use rhel_secdb_core::query::{
-    blast_radius_by_pkg_ids, check_package_cve, find_pkg_ids_by_cve,
-    find_pkg_ids_by_name_or_nevra, Verdict,
+    blast_radius_by_pkg_ids, check_package_cve, find_pkg_ids_by_cve, find_pkg_ids_by_name_or_nevra,
+    Verdict,
 };
 use rhel_secdb_core::rpmver::parse_nevra;
 use rusqlite::Connection;
@@ -58,8 +58,8 @@ impl Matcher {
     fn load_sqlite(path: &Path) -> Result<Self, String> {
         let (temp_guard, readable_path) =
             resolve_readable_db(path).map_err(|e| format!("resolve sqlite secdb: {}", e))?;
-        let conn =
-            open_connection(&readable_path, false).map_err(|e| format!("open sqlite secdb: {}", e))?;
+        let conn = open_connection(&readable_path, false)
+            .map_err(|e| format!("open sqlite secdb: {}", e))?;
 
         let cve_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM cves", [], |r| r.get(0))
@@ -122,7 +122,10 @@ impl Matcher {
         max_depth: Option<usize>,
     ) -> Result<JsonValue, String> {
         let SecDbBackend::Sqlite { conn, .. } = &self.backend else {
-            return Err("repository-wide SQLite blast-radius requires a .sqlite or .sqlite.zst Sec-DB".to_string());
+            return Err(
+                "repository-wide SQLite blast-radius requires a .sqlite or .sqlite.zst Sec-DB"
+                    .to_string(),
+            );
         };
         let guard = conn.lock().unwrap();
         let mut seed_ids = Vec::new();
@@ -144,9 +147,18 @@ impl Matcher {
 
         Ok(obj(vec![
             ("root_packages", str_array(&br.root_packages)),
-            ("total_impacted", JsonValue::Number(br.total_impacted as f64)),
-            ("max_depth_reached", JsonValue::Number(br.max_depth_reached as f64)),
-            ("elapsed_ms", JsonValue::Number((br.elapsed_ms * 100.0).round() / 100.0)),
+            (
+                "total_impacted",
+                JsonValue::Number(br.total_impacted as f64),
+            ),
+            (
+                "max_depth_reached",
+                JsonValue::Number(br.max_depth_reached as f64),
+            ),
+            (
+                "elapsed_ms",
+                JsonValue::Number((br.elapsed_ms * 100.0).round() / 100.0),
+            ),
             (
                 "impacted",
                 JsonValue::Array(
@@ -176,6 +188,10 @@ fn is_sqlite_magic(path: &Path) -> bool {
     }
 }
 
+fn matching_packages(scan: &HostScan) -> impl Iterator<Item = &InstalledPackage> + Clone {
+    scan.packages.iter().filter(|pkg| pkg.name != "gpg-pubkey")
+}
+
 fn analyze_sqlite(conn: &Connection, scan: &HostScan) -> ScanSummary {
     let os_major = scan.os_version.trim().split('.').next().unwrap_or("");
     let cpe_major_marker = if os_major.is_empty() {
@@ -189,19 +205,18 @@ fn analyze_sqlite(conn: &Connection, scan: &HostScan) -> ScanSummary {
         BTreeMap::new();
     let mut pkg_lookup: HashMap<&str, &InstalledPackage> = HashMap::new();
 
-    for pkg in &scan.packages {
+    for pkg in matching_packages(scan) {
         pkg_lookup.insert(pkg.name.as_str(), pkg);
-        let ep = if pkg.epoch.is_empty() || pkg.epoch == "(none)" {
-            "0"
-        } else {
-            &pkg.epoch
-        };
         let arch = if pkg.arch.is_empty() {
-            if scan.arch.is_empty() { "x86_64" } else { &scan.arch }
+            if scan.arch.is_empty() {
+                "x86_64"
+            } else {
+                &scan.arch
+            }
         } else {
             &pkg.arch
         };
-        let nevra = format!("{}-{}:{}-{}.{}", pkg.name, ep, pkg.version, pkg.release, arch);
+        let nevra = format!("{}-{}.{}", pkg.name, pkg.evr(), arch);
 
         let Ok(checks) = check_package_cve(conn, &nevra, None, None, None) else {
             continue;
@@ -314,7 +329,7 @@ fn analyze_sqlite(conn: &Connection, scan: &HostScan) -> ScanSummary {
         arch: scan.arch.clone(),
         scanned_at: scan.scanned_at.clone(),
         meta: scan.meta.clone(),
-        total_packages: scan.packages.len(),
+        total_packages: matching_packages(scan).count(),
         vulnerable_packages: vuln_pkgs.len(),
         total_findings: findings.len(),
         critical_count: crit,
@@ -328,7 +343,7 @@ fn analyze_sqlite(conn: &Connection, scan: &HostScan) -> ScanSummary {
 fn analyze_json(db: &SecDB, scan: &HostScan) -> ScanSummary {
     let os_major = scan.os_version.trim().split('.').next().unwrap_or("");
     let mut installed: HashMap<&str, &InstalledPackage> = HashMap::new();
-    for p in &scan.packages {
+    for p in matching_packages(scan) {
         installed.insert(p.name.as_str(), p);
     }
 
@@ -413,7 +428,7 @@ fn analyze_json(db: &SecDB, scan: &HostScan) -> ScanSummary {
         arch: scan.arch.clone(),
         scanned_at: scan.scanned_at.clone(),
         meta: scan.meta.clone(),
-        total_packages: scan.packages.len(),
+        total_packages: matching_packages(scan).count(),
         vulnerable_packages: vuln_pkgs.len(),
         total_findings: findings.len(),
         critical_count: crit,
@@ -428,8 +443,16 @@ fn sort_findings(findings: &mut [Finding]) {
     findings.sort_by(|a, b| {
         b.has_kev
             .cmp(&a.has_kev)
-            .then_with(|| b.risk_score.partial_cmp(&a.risk_score).unwrap_or(Ordering::Equal))
-            .then_with(|| b.max_cvss.partial_cmp(&a.max_cvss).unwrap_or(Ordering::Equal))
+            .then_with(|| {
+                b.risk_score
+                    .partial_cmp(&a.risk_score)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| {
+                b.max_cvss
+                    .partial_cmp(&a.max_cvss)
+                    .unwrap_or(Ordering::Equal)
+            })
             .then_with(|| a.package_name.cmp(&b.package_name))
     });
 }
@@ -471,4 +494,21 @@ fn compute_risk_score(cvss: f64, epss: f64, kev: bool, severity: &str) -> f64 {
         score = 100.0;
     }
     (score * 10.0).round() / 10.0
+}
+
+#[test]
+fn both_backends_exclude_inventory_keys() -> Result<(), String> {
+    let scan = HostScan::from_json(&json::parse(
+        r#"{"hostname":"host","packages":[{"name":"gpg-pubkey"},{"name":"demo","epoch":"(none)"}]}"#,
+    )?)?;
+    let db = SecDB {
+        version: String::new(),
+        updated_at: String::new(),
+        advisories: vec![],
+    };
+    let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
+    assert_eq!(analyze_json(&db, &scan).total_packages, 1);
+    assert_eq!(analyze_sqlite(&conn, &scan).total_packages, 1);
+    assert_eq!(scan.packages.len(), 2);
+    Ok(())
 }

@@ -50,7 +50,14 @@ impl AuditLog {
         }
     }
 
-    pub fn record(&self, actor: &str, action: &str, target: &str, status: &str, detail: &str) -> AuditEntry {
+    pub fn record(
+        &self,
+        actor: &str,
+        action: &str,
+        target: &str,
+        status: &str,
+        detail: &str,
+    ) -> AuditEntry {
         let mut guard = self.entries.lock().unwrap();
         let (seq, prev_hash) = match guard.last() {
             Some(last) => (last.seq + 1, last.entry_hash.clone()),
@@ -61,7 +68,9 @@ impl AuditLog {
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        let entry_hash = compute_hash(&prev_hash, seq, timestamp, actor, action, target, status, detail);
+        let entry_hash = compute_hash(
+            &prev_hash, seq, timestamp, actor, action, target, status, detail,
+        );
         let entry = AuditEntry {
             seq,
             timestamp,
@@ -74,7 +83,11 @@ impl AuditLog {
             entry_hash,
         };
 
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
             let _ = writeln!(f, "{}", entry.to_json().to_json_string());
         }
         guard.push(entry.clone());
@@ -114,6 +127,10 @@ impl AuditLog {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Preserve the existing control-plane call contract"
+)]
 fn compute_hash(
     prev_hash: &str,
     seq: u64,
@@ -124,7 +141,10 @@ fn compute_hash(
     status: &str,
     detail: &str,
 ) -> String {
-    let material = format!("{}|{}|{}|{}|{}|{}|{}|{}", prev_hash, seq, ts, actor, action, target, status, detail);
+    let material = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}",
+        prev_hash, seq, ts, actor, action, target, status, detail
+    );
     sha256_hex(material.as_bytes())
 }
 
@@ -138,8 +158,20 @@ mod tests {
         let tmp = env::temp_dir().join(format!("rhel-audit-test-{}.jsonl", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let log = AuditLog::open(&tmp);
-        log.record("admin", "enrollment.create", "global", "ok", "created token");
-        log.record("agent:web01", "agent.enroll", "web01", "ok", "enrolled host");
+        log.record(
+            "admin",
+            "enrollment.create",
+            "global",
+            "ok",
+            "created token",
+        );
+        log.record(
+            "agent:web01",
+            "agent.enroll",
+            "web01",
+            "ok",
+            "enrolled host",
+        );
         let (valid, count) = log.verify_chain();
         assert!(valid);
         assert_eq!(count, 2);

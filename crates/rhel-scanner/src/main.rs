@@ -12,7 +12,7 @@ use rhel_agent_exec::system::is_effective_root;
 use rhel_agent_exec::{execute_patch_job, ExecutionConfig};
 use rhel_core::json::{self, obj, str_array, JsonValue};
 use rhel_core::model::{HostScan, InstalledPackage, PackageJob, TargetMeta};
-use rhel_rpmdb::parse_rpmdb_sqlite_file;
+use rhel_rpmdb::parse_rpmdb_file_report;
 
 const SCANNER_VERSION: &str = "0.4.0-agent-patch-exec";
 const DEFAULT_RPMDB_SQLITE: &str = "/var/lib/rpm/rpmdb.sqlite";
@@ -372,8 +372,15 @@ fn poll_and_execute_single_job(
     exec_cfg: &ExecutionConfig,
 ) -> Result<bool, String> {
     let poll_path = format!("/api/v1/agents/{}/jobs/next", agent_id);
-    let (status, body_bytes) =
-        http_request_raw("GET", server_url, &poll_path, "application/json", &[], &[], bearer_token)?;
+    let (status, body_bytes) = http_request_raw(
+        "GET",
+        server_url,
+        &poll_path,
+        "application/json",
+        &[],
+        &[],
+        bearer_token,
+    )?;
     if status == 204 {
         return Ok(false);
     }
@@ -431,7 +438,8 @@ fn poll_and_execute_single_job(
                 b_status,
                 String::from_utf8_lossy(&b_bytes)
             );
-            let _ = report_job_failure(server_url, &job.job_id, bearer_token, "failed", 2, &err_msg);
+            let _ =
+                report_job_failure(server_url, &job.job_id, bearer_token, "failed", 2, &err_msg);
             return Ok(true);
         }
         Some(b_bytes)
@@ -609,7 +617,15 @@ fn collect_from_rpmdb_sqlite(
     tags_csv: &str,
     assigned_admin: &str,
 ) -> Result<HostScan, String> {
-    let packages = parse_rpmdb_sqlite_file(db_path)?;
+    let report = parse_rpmdb_file_report(db_path).map_err(|e| e.to_string())?;
+    let mut meta = build_meta(target_type, image_ref, tags_csv, assigned_admin);
+    meta.rpmdb_bad_blobs = Some(report.bad_blobs);
+    if meta.rpmdb_is_partial() {
+        eprintln!(
+            "[scanner] partial rpmdb inventory: {} unreadable headers",
+            report.bad_blobs
+        );
+    }
     let hostname = resolve_hostname(override_host);
     let (os_name, os_version) = read_os_release();
     let kernel = run_cmd_trim("uname", &["-r"]).unwrap_or_default();
@@ -624,8 +640,8 @@ fn collect_from_rpmdb_sqlite(
         kernel,
         scanned_at: format!("{}", ts),
         scanner_version: SCANNER_VERSION.to_string(),
-        meta: build_meta(target_type, image_ref, tags_csv, assigned_admin),
-        packages,
+        meta,
+        packages: report.packages,
         services: Vec::new(),
     })
 }
@@ -661,6 +677,7 @@ fn build_meta(
         ip_addrs: Vec::new(),
         tags,
         assigned_admin: assigned_admin.to_string(),
+        rpmdb_bad_blobs: None,
     }
 }
 
@@ -691,7 +708,7 @@ fn collect_live_rhel_cli(
         .args([
             "-qa",
             "--qf",
-            "%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{INSTALLTIME}\n",
+            "%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{INSTALLTIME}|%{SOURCERPM}\n",
         ])
         .output()
         .map_err(|e| format!("failed to execute `rpm`: {}", e))?;
@@ -712,28 +729,10 @@ fn collect_live_rhel_cli(
         if line.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = line.split('|').collect();
-        if parts.len() < 5 {
-            continue;
-        }
-        let name = parts[0].to_string();
-        let epoch = if parts[1].is_empty() || parts[1] == "(none)" {
-            "0".to_string()
-        } else {
-            parts[1].to_string()
-        };
-        let install_time = parts.get(5).copied().unwrap_or("").to_string();
-
-        packages.push(InstalledPackage {
-            requires: query_rpm_list(&["-qR", &name]),
-            provides: query_rpm_list(&["-q", "--provides", &name]),
-            name,
-            epoch,
-            version: parts[2].to_string(),
-            release: parts[3].to_string(),
-            arch: parts[4].to_string(),
-            install_time,
-        });
+        let mut pkg = parse_rpm_query_row(line)?;
+        pkg.requires = query_rpm_list(&["-qR", &pkg.name]);
+        pkg.provides = query_rpm_list(&["-q", "--provides", &pkg.name]);
+        packages.push(pkg);
     }
 
     let ts = unix_now();
@@ -750,6 +749,43 @@ fn collect_live_rhel_cli(
         packages,
         services: Vec::new(),
     })
+}
+
+fn parse_rpm_query_row(line: &str) -> Result<InstalledPackage, String> {
+    let fields: Vec<_> = line.split('|').collect();
+    let [name, epoch, version, release, arch, install_time, source] = fields.as_slice() else {
+        return Err("unexpected rpm query columns".into());
+    };
+    let optional = |s: &str| (!matches!(s, "" | "(none)")).then(|| s.to_owned());
+    let numeric =
+        rhel_core::rpmver::parse_epoch(Some(epoch)).map_err(|e| format!("{name}: {e}"))?;
+    Ok(InstalledPackage {
+        name: (*name).into(),
+        epoch: optional(epoch)
+            .map(|_| numeric.to_string())
+            .unwrap_or_default(),
+        version: (*version).into(),
+        release: (*release).into(),
+        arch: optional(arch).unwrap_or_default(),
+        install_time: (*install_time).into(),
+        source_rpm: optional(source),
+        requires: Vec::new(),
+        provides: Vec::new(),
+    })
+}
+
+#[test]
+fn rpm_query_preserves_missing_tags_and_explicit_zero() -> Result<(), String> {
+    let key = parse_rpm_query_row("gpg-pubkey|(none)|1|1|(none)|1|(none)")?;
+    assert_eq!(
+        (key.epoch.as_str(), key.arch.as_str(), key.source_rpm),
+        ("", "", None)
+    );
+    let pkg = parse_rpm_query_row("pkg|0|1|1|noarch|1|pkg-1-1.src.rpm")?;
+    assert_eq!(pkg.epoch, "0");
+    assert_eq!(pkg.source_rpm.as_deref(), Some("pkg-1-1.src.rpm"));
+    assert!(parse_rpm_query_row("pkg|bad|1|1|noarch|1|(none)").is_err());
+    Ok(())
 }
 
 fn query_rpm_list(args: &[&str]) -> Vec<String> {
@@ -801,8 +837,15 @@ fn http_post_text(
     extra_headers: &[(&str, String)],
     bearer: &str,
 ) -> Result<(u16, String), String> {
-    let (status, bytes) =
-        http_request_raw("POST", base_url, path, content_type, body, extra_headers, bearer)?;
+    let (status, bytes) = http_request_raw(
+        "POST",
+        base_url,
+        path,
+        content_type,
+        body,
+        extra_headers,
+        bearer,
+    )?;
     Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
@@ -901,5 +944,30 @@ fn sanitize_id(s: &str) -> String {
         "host".to_string()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod rpmdb_coverage_tests {
+    use super::*;
+    #[test]
+    fn partial_inventory_survives_scanner_json_roundtrip() -> Result<(), String> {
+        let scan = collect_from_rpmdb_sqlite(
+            "../rhel-rpmdb/tests/fixtures/partial.sqlite",
+            "partial-host",
+            "host",
+            "",
+            "",
+            "",
+        )?;
+        let wire = scan.to_json();
+        assert_eq!(
+            wire.get("meta").map(|m| m.get_str("rpmdb_coverage")),
+            Some("partial".into())
+        );
+        let stored = HostScan::from_json(&wire)?;
+        assert_eq!(stored.meta.rpmdb_bad_blobs, Some(1));
+        assert_eq!(stored.packages.len(), 1);
+        Ok(())
     }
 }

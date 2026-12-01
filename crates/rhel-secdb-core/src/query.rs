@@ -212,9 +212,13 @@ pub fn check_package_cve(
         .iter()
         .filter(|r| !r.fixed_nevra.is_empty() && r.cpe.contains("::"))
         .filter_map(|r| {
-            r.cpe
-                .split_once("::")
-                .map(|(parent, _)| (r.cve_id.clone(), r.module_stream.clone(), parent.to_string()))
+            r.cpe.split_once("::").map(|(parent, _)| {
+                (
+                    r.cve_id.clone(),
+                    r.module_stream.clone(),
+                    parent.to_string(),
+                )
+            })
         })
         .collect();
 
@@ -338,9 +342,8 @@ pub fn blast_radius_by_pkg_ids(
 }
 
 pub fn find_pkg_ids_by_name_or_nevra(conn: &Connection, query: &str) -> Result<Vec<i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT pkg_id FROM packages WHERE nevra = ?1 OR name = ?1 ORDER BY pkg_id",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT pkg_id FROM packages WHERE nevra = ?1 OR name = ?1 ORDER BY pkg_id")?;
     let rows = stmt.query_map(params![query], |r| r.get::<_, i64>(0))?;
     let mut ids = Vec::new();
     for r in rows {

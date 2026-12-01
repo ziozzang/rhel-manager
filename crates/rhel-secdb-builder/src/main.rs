@@ -272,8 +272,7 @@ fn main() -> Result<()> {
                 "[1/4] Ingesting repository-to-cpe.json (RHEL versions: {:?}, include_eus: {})...",
                 rhel_versions, include_eus
             );
-            let cpe_count =
-                ingest_repo_cpe(&mut conn, &repo_cpe_url, &rhel_versions, include_eus)?;
+            let cpe_count = ingest_repo_cpe(&mut conn, &repo_cpe_url, &rhel_versions, include_eus)?;
             eprintln!("      -> {cpe_count} repo-to-CPE mappings loaded.");
 
             if !skip_repodata {
@@ -303,9 +302,7 @@ fn main() -> Result<()> {
                                     "      -> {rid}: {} packages, {} caps, {} module maps",
                                     s.packages, s.capabilities, s.module_mappings
                                 ),
-                                Err(e) => eprintln!(
-                                    "      -> [WARN] skipped {rid} ({url}): {e}"
-                                ),
+                                Err(e) => eprintln!("      -> [WARN] skipped {rid} ({url}): {e}"),
                             }
                         }
                     }

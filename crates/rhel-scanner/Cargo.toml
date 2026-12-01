@@ -12,3 +12,6 @@ path = "src/main.rs"
 rhel-agent-exec = { path = "../rhel-agent-exec" }
 rhel-core = { path = "../rhel-core" }
 rhel-rpmdb = { path = "../rhel-rpmdb" }
+
+[lints]
+workspace = true

@@ -148,7 +148,10 @@ impl RepoCacheStore {
     pub fn remove_source(&self, repo_id: &str) -> Result<bool, String> {
         let mut guard = self.conn.lock().unwrap();
         let affected = guard
-            .execute("DELETE FROM repo_sources WHERE repo_id = ?1", params![repo_id])
+            .execute(
+                "DELETE FROM repo_sources WHERE repo_id = ?1",
+                params![repo_id],
+            )
             .map_err(|e| e.to_string())?;
         let raw_dir = self.cache_dir.join("raw").join(repo_id);
         if raw_dir.is_dir() {
@@ -167,8 +170,8 @@ impl RepoCacheStore {
     /// Returns `(repo_id, raw/<repo_id>)` for all enabled repositories that have cached `repodata` on disk.
     pub fn enabled_cached_repo_dirs(&self) -> Vec<(String, PathBuf)> {
         let guard = self.conn.lock().unwrap();
-        let Ok(mut stmt) =
-            guard.prepare("SELECT repo_id FROM repo_sources WHERE enabled = 1 ORDER BY priority ASC")
+        let Ok(mut stmt) = guard
+            .prepare("SELECT repo_id FROM repo_sources WHERE enabled = 1 ORDER BY priority ASC")
         else {
             return Vec::new();
         };
@@ -425,6 +428,7 @@ mod tests {
             meta: TargetMeta::default(),
             packages: vec![
                 InstalledPackage {
+                    source_rpm: None,
                     name: "openssl-libs".to_string(),
                     epoch: "1".to_string(),
                     version: "3.0.7".to_string(),
@@ -435,6 +439,7 @@ mod tests {
                     requires: Vec::new(),
                 },
                 InstalledPackage {
+                    source_rpm: None,
                     name: "nginx".to_string(),
                     epoch: "1".to_string(),
                     version: "1.22.1".to_string(),

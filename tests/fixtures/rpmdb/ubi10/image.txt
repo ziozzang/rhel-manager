@@ -1,0 +1,1 @@
+registry.access.redhat.com/ubi10/ubi@sha256:ac0dfc55048609de3659a310b79205c0252588a85e0e43cf5a39d4a59bee7a40

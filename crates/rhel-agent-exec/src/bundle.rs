@@ -31,7 +31,10 @@ pub struct VerifiedBundle {
 
 /// Safely extracts a `rhel-patch-bundle.tar.gz` into `dest_dir`, blocking path traversal,
 /// and verifies every RPM file against both `SHA256SUMS` and `manifest.json`.
-pub fn unpack_and_verify_bundle(bundle_bytes: &[u8], dest_dir: &Path) -> Result<VerifiedBundle, String> {
+pub fn unpack_and_verify_bundle(
+    bundle_bytes: &[u8],
+    dest_dir: &Path,
+) -> Result<VerifiedBundle, String> {
     fs::create_dir_all(dest_dir).map_err(|e| format!("create bundle workdir: {}", e))?;
 
     let gz = GzDecoder::new(bundle_bytes);
@@ -69,8 +72,7 @@ pub fn unpack_and_verify_bundle(bundle_bytes: &[u8], dest_dir: &Path) -> Result<
         entry
             .read_to_end(&mut buf)
             .map_err(|e| format!("extract {}: {}", rel_path.display(), e))?;
-        fs::write(&out_path, &buf)
-            .map_err(|e| format!("write {}: {}", out_path.display(), e))?;
+        fs::write(&out_path, &buf).map_err(|e| format!("write {}: {}", out_path.display(), e))?;
     }
 
     let bundle_root = {
@@ -84,8 +86,13 @@ pub fn unpack_and_verify_bundle(bundle_bytes: &[u8], dest_dir: &Path) -> Result<
 
     // 1. Parse and verify SHA256SUMS
     let sha_file = bundle_root.join("SHA256SUMS");
-    let sha_raw = fs::read_to_string(&sha_file)
-        .map_err(|e| format!("missing SHA256SUMS in bundle ({}): {}", sha_file.display(), e))?;
+    let sha_raw = fs::read_to_string(&sha_file).map_err(|e| {
+        format!(
+            "missing SHA256SUMS in bundle ({}): {}",
+            sha_file.display(),
+            e
+        )
+    })?;
 
     let mut verified_hashes: HashMap<String, String> = HashMap::new();
     for line in sha_raw.lines() {
@@ -128,7 +135,10 @@ pub fn unpack_and_verify_bundle(bundle_bytes: &[u8], dest_dir: &Path) -> Result<
     let scan_id = manifest_val.get_str("scan_id");
     let mut items = Vec::new();
 
-    if let Some(arr) = manifest_val.get("resolved_items").and_then(|v| v.as_array()) {
+    if let Some(arr) = manifest_val
+        .get("resolved_items")
+        .and_then(|v| v.as_array())
+    {
         for it in arr {
             let name = it.get_str("name");
             let action = it.get_str("action");
@@ -142,10 +152,7 @@ pub fn unpack_and_verify_bundle(bundle_bytes: &[u8], dest_dir: &Path) -> Result<
                 return Err(format!("bundle missing RPM file rpms/{}", filename));
             }
             let Some(checked_sha) = verified_hashes.get(&filename) else {
-                return Err(format!(
-                    "RPM rpms/{} not covered by SHA256SUMS",
-                    filename
-                ));
+                return Err(format!("RPM rpms/{} not covered by SHA256SUMS", filename));
             };
             if !manifest_sha.is_empty() && !checked_sha.eq_ignore_ascii_case(&manifest_sha) {
                 return Err(format!(

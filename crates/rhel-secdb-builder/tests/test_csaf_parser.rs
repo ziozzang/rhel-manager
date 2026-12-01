@@ -224,16 +224,19 @@ const SAMPLE_NON_MATCHING_VEX: &str = r#"{
 fn test_csaf_mainstream_vs_eus_and_verdict() {
     let mut conn = open_in_memory().unwrap();
 
-    let s1 =
-        ingest_csaf_json_bytes(&mut conn, SAMPLE_MULTI_RHEL_VEX.as_bytes(), &[9, 10], false)
-            .unwrap();
+    let s1 = ingest_csaf_json_bytes(&mut conn, SAMPLE_MULTI_RHEL_VEX.as_bytes(), &[9, 10], false)
+        .unwrap();
     assert_eq!(s1.files_matched, 1);
     assert_eq!(s1.cves_upserted, 1);
     assert_eq!(s1.vuln_rows_upserted, 2);
 
-    let s2 =
-        ingest_csaf_json_bytes(&mut conn, SAMPLE_NON_MATCHING_VEX.as_bytes(), &[9, 10], false)
-            .unwrap();
+    let s2 = ingest_csaf_json_bytes(
+        &mut conn,
+        SAMPLE_NON_MATCHING_VEX.as_bytes(),
+        &[9, 10],
+        false,
+    )
+    .unwrap();
     assert_eq!(s2.files_matched, 0);
     assert_eq!(s2.vuln_rows_upserted, 0);
 
@@ -290,9 +293,8 @@ fn test_csaf_diff_update_replaces_stale_status() {
     assert_eq!(before[0].verdict, Verdict::Vulnerable);
 
     // Day 2: Incremental diff update arrives with vendor fix (RHSA-2024:0001)
-    let day2 =
-        apply_csaf_diff_json_bytes(&mut conn, SAMPLE_MULTI_RHEL_VEX.as_bytes(), &[9], false)
-            .unwrap();
+    let day2 = apply_csaf_diff_json_bytes(&mut conn, SAMPLE_MULTI_RHEL_VEX.as_bytes(), &[9], false)
+        .unwrap();
     assert_eq!(day2.vuln_rows_replaced, 1);
     assert_eq!(day2.vuln_rows_upserted, 1);
 
@@ -352,7 +354,8 @@ fn test_csaf_streaming_tar_zst_in_memory() {
     let compressed = zstd::stream::encode_all(Cursor::new(tar_bytes), 3).unwrap();
 
     let mut conn = open_in_memory().unwrap();
-    let stats = ingest_csaf_tar_zst_reader(&mut conn, Cursor::new(compressed), &[9], false).unwrap();
+    let stats =
+        ingest_csaf_tar_zst_reader(&mut conn, Cursor::new(compressed), &[9], false).unwrap();
     assert_eq!(stats.files_scanned, 2);
     assert_eq!(stats.files_matched, 1);
     assert_eq!(stats.cves_upserted, 1);

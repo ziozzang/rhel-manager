@@ -9,11 +9,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use chrono::Utc;
 use flate2::read::GzDecoder;
+use jiff::Timestamp;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use rhel_core::json::{obj, str_array, JsonValue};
+use rhel_core::repodata_text::element;
 use rhel_core::rpmver::compare_evr;
 use rhel_core::sha256::sha256_hex;
 use rhel_secdb_core::rpmver::{check_evr_match, normalize_evr, parse_nevra};
@@ -157,7 +158,10 @@ pub fn probe_repo_source(
             "primary_open_size_bytes",
             JsonValue::Number(info.primary_open_size as f64),
         ),
-        ("primary_timestamp", JsonValue::String(info.primary_timestamp)),
+        (
+            "primary_timestamp",
+            JsonValue::String(info.primary_timestamp),
+        ),
     ]))
 }
 
@@ -179,8 +183,6 @@ fn parse_repomd_detailed(bytes: &[u8]) -> Result<RepomdDetailed> {
     let mut out = RepomdDetailed::default();
 
     let mut cur_data_type = String::new();
-    let mut cur_tag = String::new();
-    let mut is_sha256_chk = false;
 
     loop {
         match xml.read_event_into(&mut buf) {
@@ -194,14 +196,28 @@ fn parse_repomd_detailed(bytes: &[u8]) -> Result<RepomdDetailed> {
                         }
                         cur_data_type = dt;
                     }
-                    "checksum" => {
-                        cur_tag = "checksum".to_string();
-                        is_sha256_chk = attr(e, b"type").as_deref() == Some("sha256");
+                    "checksum"
+                        if cur_data_type == "primary"
+                            && attr(e, b"type").as_deref() == Some("sha256") =>
+                    {
+                        out.primary_sha256 = element(&mut xml, e.name())?
+                    }
+                    "revision" if cur_data_type.is_empty() => {
+                        out.revision = element(&mut xml, e.name())?
+                    }
+                    "size" if cur_data_type == "primary" => {
+                        out.primary_size = element(&mut xml, e.name())?.parse().unwrap_or(0)
+                    }
+                    "open-size" if cur_data_type == "primary" => {
+                        out.primary_open_size = element(&mut xml, e.name())?.parse().unwrap_or(0)
+                    }
+                    "timestamp" if cur_data_type == "primary" => {
+                        out.primary_timestamp = element(&mut xml, e.name())?
                     }
                     "location" if cur_data_type == "primary" => {
                         out.primary_href = attr(e, b"href").unwrap_or_default();
                     }
-                    _ => cur_tag = local,
+                    _ => {}
                 }
             }
             Ok(Event::Empty(ref e)) => {
@@ -209,33 +225,7 @@ fn parse_repomd_detailed(bytes: &[u8]) -> Result<RepomdDetailed> {
                     out.primary_href = attr(e, b"href").unwrap_or_default();
                 }
             }
-            Ok(Event::Text(ref e)) => {
-                if let Ok(t) = e.unescape() {
-                    let val = t.trim();
-                    if cur_tag == "revision" && cur_data_type.is_empty() {
-                        out.revision = val.to_string();
-                    } else if cur_data_type == "primary" {
-                        match cur_tag.as_str() {
-                            "checksum" if is_sha256_chk => out.primary_sha256 = val.to_string(),
-                            "size" => out.primary_size = val.parse().unwrap_or(0),
-                            "open-size" => out.primary_open_size = val.parse().unwrap_or(0),
-                            "timestamp" => out.primary_timestamp = val.to_string(),
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Ok(Event::End(ref e)) => match e.local_name().as_ref() {
-                b"data" => {
-                    cur_data_type.clear();
-                    cur_tag.clear();
-                }
-                b"checksum" => {
-                    is_sha256_chk = false;
-                    cur_tag.clear();
-                }
-                _ => cur_tag.clear(),
-            },
+            Ok(Event::End(ref e)) if e.local_name().as_ref() == b"data" => cur_data_type.clear(),
             Ok(Event::Eof) => break,
             Err(e) => return Err(anyhow!("repomd.xml parse error: {e}")),
             _ => {}
@@ -244,7 +234,9 @@ fn parse_repomd_detailed(bytes: &[u8]) -> Result<RepomdDetailed> {
     }
 
     if out.primary_href.is_empty() {
-        return Err(anyhow!("repomd.xml missing <data type=\"primary\"> location"));
+        return Err(anyhow!(
+            "repomd.xml missing <data type=\"primary\"> location"
+        ));
     }
     Ok(out)
 }
@@ -325,7 +317,7 @@ pub fn sync_repo_source_with_settings(
         }
     }
 
-    let now_str = Utc::now().to_rfc3339();
+    let now_str = Timestamp::now().to_string();
     let local_root_opt = if is_http {
         None
     } else {
@@ -432,7 +424,10 @@ fn resolve_local_repodata(source_url: &str, raw_repo_dir: &Path) -> Result<Resol
     let clean = source_url.strip_prefix("file://").unwrap_or(source_url);
     let root = Path::new(clean);
     if !root.exists() {
-        return Err(anyhow!("local repo directory does not exist: {}", root.display()));
+        return Err(anyhow!(
+            "local repo directory does not exist: {}",
+            root.display()
+        ));
     }
     let repodata = root.join("repodata");
     if !repodata.is_dir() {
@@ -658,8 +653,6 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
         let mut in_pkg = false;
         let mut in_prov = false;
         let mut in_req = false;
-        let mut in_checksum = false;
-        let mut cur_tag = String::new();
         let mut cur = PkgBuilder::default();
 
         loop {
@@ -677,10 +670,14 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
                         "provides" if in_pkg => in_prov = true,
                         "requires" if in_pkg => in_req = true,
                         "checksum" if in_pkg => {
-                            in_checksum = attr(e, b"type").as_deref() == Some("sha256");
+                            if attr(e, b"type").as_deref() == Some("sha256") {
+                                cur.pkg_sha256 = element(&mut xml, e.name())?;
+                            }
                         }
                         "version" if in_pkg => {
-                            cur.epoch = attr(e, b"epoch").unwrap_or_else(|| "0".to_string());
+                            cur.epoch =
+                                rhel_secdb_core::rpmver::parse_epoch(attr(e, b"epoch").as_deref())?
+                                    .to_string();
                             cur.version = attr(e, b"ver").unwrap_or_default();
                             cur.release = attr(e, b"rel").unwrap_or_default();
                         }
@@ -701,7 +698,13 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
                                 }
                             }
                         }
-                        _ if in_pkg => cur_tag = local,
+                        "name" if in_pkg => cur.name = element(&mut xml, e.name())?,
+                        "arch" if in_pkg => cur.arch = element(&mut xml, e.name())?,
+                        "summary" if in_pkg => cur.summary = element(&mut xml, e.name())?,
+                        "sourcerpm" if in_pkg => {
+                            let srpm = element(&mut xml, e.name())?;
+                            cur.srpm_name = parse_nevra(&srpm).map(|n| n.name).unwrap_or(srpm);
+                        }
                         _ => {}
                     }
                 }
@@ -712,7 +715,9 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
                     }
                     match e.local_name().as_ref() {
                         b"version" => {
-                            cur.epoch = attr(e, b"epoch").unwrap_or_else(|| "0".to_string());
+                            cur.epoch =
+                                rhel_secdb_core::rpmver::parse_epoch(attr(e, b"epoch").as_deref())?
+                                    .to_string();
                             cur.version = attr(e, b"ver").unwrap_or_default();
                             cur.release = attr(e, b"rel").unwrap_or_default();
                         }
@@ -734,31 +739,9 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
                         _ => {}
                     }
                 }
-                Ok(Event::Text(ref e)) => {
-                    if in_pkg {
-                        if let Ok(t) = e.unescape() {
-                            if in_checksum {
-                                cur.pkg_sha256 = t.trim().to_string();
-                            } else {
-                                match cur_tag.as_str() {
-                                    "name" => cur.name = t.into_owned(),
-                                    "arch" => cur.arch = t.into_owned(),
-                                    "summary" => cur.summary = t.into_owned(),
-                                    "sourcerpm" => {
-                                        let s = t.into_owned();
-                                        cur.srpm_name =
-                                            parse_nevra(&s).map(|n| n.name).unwrap_or(s);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
                 Ok(Event::End(ref e)) => match e.local_name().as_ref() {
                     b"provides" => in_prov = false,
                     b"requires" => in_req = false,
-                    b"checksum" => in_checksum = false,
                     b"package" if in_pkg => {
                         in_pkg = false;
                         if !cur.name.is_empty()
@@ -849,7 +832,7 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
                             }
                         }
                     }
-                    _ => cur_tag.clear(),
+                    _ => {}
                 },
                 Ok(Event::Eof) => break,
                 Err(e) => return Err(anyhow!("primary.xml stream error: {e}")),
@@ -1172,7 +1155,7 @@ fn parse_cap_entry(e: &BytesStart<'_>) -> Option<CapEntry> {
 fn attr(e: &BytesStart<'_>, key: &[u8]) -> Option<String> {
     for a in e.attributes().flatten() {
         if a.key.local_name().as_ref() == key {
-            if let Ok(v) = a.unescape_value() {
+            if let Ok(v) = a.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                 return Some(v.into_owned());
             }
         }
