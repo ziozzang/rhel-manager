@@ -76,6 +76,7 @@ pub struct HostScan {
 
 #[derive(Debug, Clone)]
 pub struct InstalledPackage {
+    pub source_rpm: Option<String>,
     pub name: String,
     pub epoch: String,
     pub version: String,
@@ -87,6 +88,9 @@ pub struct InstalledPackage {
 }
 
 impl InstalledPackage {
+    pub fn has_explicit_epoch(&self) -> bool {
+        !matches!(self.epoch.as_str(), "" | "(none)")
+    }
     pub fn evr(&self) -> String {
         let ep = if self.epoch.is_empty() || self.epoch == "(none)" {
             "0"
@@ -540,12 +544,16 @@ impl HostScan {
         }
         let meta = v.get("meta").map(TargetMeta::from_json).unwrap_or_default();
 
-        let packages = v
+        let packages: Vec<InstalledPackage> = v
             .get("packages")
             .and_then(|a| a.as_array())
             .map(|arr| {
                 arr.iter()
                     .map(|p| InstalledPackage {
+                        source_rpm: p
+                            .get("source_rpm")
+                            .and_then(JsonValue::as_str)
+                            .map(str::to_owned),
                         name: p.get_str("name"),
                         epoch: p.get_str("epoch"),
                         version: p.get_str("version"),
@@ -558,6 +566,11 @@ impl HostScan {
                     .collect()
             })
             .unwrap_or_default();
+
+        for package in &packages {
+            crate::rpmver::parse_epoch(Some(&package.epoch))
+                .map_err(|e| format!("package {}: {e}", package.name))?;
+        }
 
         let services = v
             .get("services")
@@ -611,6 +624,13 @@ impl HostScan {
                             obj(vec![
                                 ("name", JsonValue::String(p.name.clone())),
                                 ("epoch", JsonValue::String(p.epoch.clone())),
+                                (
+                                    "source_rpm",
+                                    p.source_rpm
+                                        .clone()
+                                        .map(JsonValue::String)
+                                        .unwrap_or(JsonValue::Null),
+                                ),
                                 ("version", JsonValue::String(p.version.clone())),
                                 ("release", JsonValue::String(p.release.clone())),
                                 ("arch", JsonValue::String(p.arch.clone())),

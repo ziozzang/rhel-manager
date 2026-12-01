@@ -126,7 +126,7 @@ pub fn query_repos_overview(
          WHERE pr.pkg_id = ?1",
     )?;
 
-    let raw_rows: Vec<(
+    type PackageRow = (
         i64,
         String,
         String,
@@ -137,7 +137,8 @@ pub fn query_repos_overview(
         String,
         i64,
         String,
-    )> = stmt
+    );
+    let raw_rows: Vec<PackageRow> = stmt
         .query_map(params![limit.max(1) as i64], |r| {
             Ok((
                 r.get(0)?,

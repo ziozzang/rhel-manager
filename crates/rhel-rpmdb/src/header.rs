@@ -1,3 +1,4 @@
+use crate::error::{bytes, word, Error};
 use rhel_core::model::InstalledPackage;
 
 // Standard RPM Header Tags (rpmtag.h)
@@ -7,6 +8,7 @@ pub const RPMTAG_RELEASE: u32 = 1002;
 pub const RPMTAG_EPOCH: u32 = 1003;
 pub const RPMTAG_INSTALLTIME: u32 = 1008;
 pub const RPMTAG_ARCH: u32 = 1022;
+pub const RPMTAG_SOURCERPM: u32 = 1044;
 pub const RPMTAG_PROVIDENAME: u32 = 1047;
 pub const RPMTAG_REQUIREFLAGS: u32 = 1048;
 pub const RPMTAG_REQUIRENAME: u32 = 1049;
@@ -29,43 +31,40 @@ const RPM_HEADER_MAGIC: [u8; 4] = [0x8e, 0xad, 0xe8, 0x01];
 
 /// Parses an authentic binary RPM header blob (as stored in `rpmdb.sqlite` `Packages.blob`
 /// or inside a `.rpm` package header section).
-pub fn parse_rpm_header_blob(blob: &[u8]) -> Result<InstalledPackage, String> {
-    if blob.len() < 8 {
-        return Err("rpm header blob too short".to_string());
-    }
-
-    // `rpmdb.sqlite` blobs omit the 8-byte magic+reserved header; `.rpm` files include it.
+pub fn parse_rpm_header_blob(blob: &[u8]) -> Result<InstalledPackage, Error> {
     let start = if blob.starts_with(&RPM_HEADER_MAGIC) {
-        if blob.len() < 16 {
-            return Err("rpm header with magic too short".to_string());
-        }
-        8usize
+        8
     } else {
-        0usize
+        0
     };
-
-    let nindex = read_u32_be(blob, start)? as usize;
-    let hsize = read_u32_be(blob, start + 4)? as usize;
-
-    let index_start = start + 8;
-    let store_start = index_start
-        .checked_add(nindex.checked_mul(16).ok_or("index overflow")?)
-        .ok_or("store offset overflow")?;
-
-    if store_start > blob.len() || store_start + hsize > blob.len() {
-        return Err(format!(
-            "rpm header truncated: nindex={}, hsize={}, len={}",
-            nindex,
-            hsize,
-            blob.len()
-        ));
+    let nindex = u32::from_be_bytes(word(blob, start, "RPM index count")?);
+    let hsize = u32::from_be_bytes(word(blob, start + 4, "RPM data length")?);
+    // RPMDB-08. Main-header limits from hdrblobInit, not the signature-header limits.
+    if nindex > 0xffff {
+        return Err(Error::Limit {
+            field: "RPM index count",
+            value: nindex.into(),
+        });
     }
-    let store = &blob[store_start..store_start + hsize];
-
+    if hsize > 0x0fff_ffff {
+        return Err(Error::Limit {
+            field: "RPM data length",
+            value: hsize.into(),
+        });
+    }
+    let index_start = start + 8;
+    let entries = bytes(blob, index_start, nindex as usize * 16, "RPM index")?;
+    let store = bytes(
+        blob,
+        index_start + entries.len(),
+        hsize as usize,
+        "RPM data",
+    )?;
+    let mut source_rpm = None;
     let mut name = String::new();
     let mut version = String::new();
     let mut release = String::new();
-    let mut epoch = "0".to_string();
+    let mut epoch = String::new();
     let mut arch = String::new();
     let mut install_time = String::new();
 
@@ -77,64 +76,61 @@ pub fn parse_rpm_header_blob(blob: &[u8]) -> Result<InstalledPackage, String> {
     let mut req_flags: Vec<u32> = Vec::new();
     let mut req_vers: Vec<String> = Vec::new();
 
-    for i in 0..nindex {
-        let entry_off = index_start + i * 16;
-        let tag = read_u32_be(blob, entry_off)?;
-        let rtype = read_u32_be(blob, entry_off + 4)?;
-        let offset = read_u32_be(blob, entry_off + 8)? as usize;
-        let count = read_u32_be(blob, entry_off + 12)? as usize;
-
-        if offset >= store.len() {
-            continue;
-        }
-
+    let mut remaining = store.len();
+    for entry in entries.as_chunks::<16>().0 {
+        let tag = read_u32_be(entry, 0)?;
+        let rtype = read_u32_be(entry, 4)?;
+        let offset = read_u32_be(entry, 8)? as usize;
+        let count = read_u32_be(entry, 12)? as usize;
+        let data = field_data(store, offset, rtype, count, remaining)?;
+        remaining -= data.len();
         match tag {
             RPMTAG_NAME if matches!(rtype, RPM_STRING_TYPE | RPM_I18NSTRING_TYPE) => {
-                name = read_cstr(store, offset);
+                name = read_cstr(data);
             }
             RPMTAG_VERSION if matches!(rtype, RPM_STRING_TYPE | RPM_I18NSTRING_TYPE) => {
-                version = read_cstr(store, offset);
+                version = read_cstr(data);
             }
             RPMTAG_RELEASE if matches!(rtype, RPM_STRING_TYPE | RPM_I18NSTRING_TYPE) => {
-                release = read_cstr(store, offset);
+                release = read_cstr(data);
             }
             RPMTAG_ARCH if matches!(rtype, RPM_STRING_TYPE | RPM_I18NSTRING_TYPE) => {
-                arch = read_cstr(store, offset);
+                arch = read_cstr(data);
             }
             RPMTAG_EPOCH if rtype == RPM_INT32_TYPE && count >= 1 => {
-                if let Ok(ep) = read_u32_be(store, offset) {
-                    epoch = ep.to_string();
-                }
+                epoch = read_u32_be(data, 0)?.to_string();
             }
-            RPMTAG_INSTALLTIME if rtype == RPM_INT32_TYPE && count >= 1 => {
-                if let Ok(ts) = read_u32_be(store, offset) {
-                    install_time = ts.to_string();
-                }
+            RPMTAG_INSTALLTIME if rtype == RPM_INT32_TYPE => {
+                install_time = read_u32_be(data, 0)?.to_string();
             }
+            RPMTAG_SOURCERPM if rtype == RPM_STRING_TYPE => source_rpm = Some(read_cstr(data)),
             RPMTAG_PROVIDENAME if rtype == RPM_STRING_ARRAY_TYPE => {
-                prov_names = read_cstr_array(store, offset, count);
+                prov_names = read_cstr_array(data, count)?;
             }
             RPMTAG_PROVIDEFLAGS if rtype == RPM_INT32_TYPE => {
-                prov_flags = read_u32_array(store, offset, count);
+                prov_flags = read_u32_array(data);
             }
             RPMTAG_PROVIDEVERSION if rtype == RPM_STRING_ARRAY_TYPE => {
-                prov_vers = read_cstr_array(store, offset, count);
+                prov_vers = read_cstr_array(data, count)?;
             }
             RPMTAG_REQUIRENAME if rtype == RPM_STRING_ARRAY_TYPE => {
-                req_names = read_cstr_array(store, offset, count);
+                req_names = read_cstr_array(data, count)?;
             }
             RPMTAG_REQUIREFLAGS if rtype == RPM_INT32_TYPE => {
-                req_flags = read_u32_array(store, offset, count);
+                req_flags = read_u32_array(data);
             }
             RPMTAG_REQUIREVERSION if rtype == RPM_STRING_ARRAY_TYPE => {
-                req_vers = read_cstr_array(store, offset, count);
+                req_vers = read_cstr_array(data, count)?;
             }
             _ => {}
         }
     }
 
     if name.is_empty() {
-        return Err("rpm header missing RPMTAG_NAME".to_string());
+        return Err(Error::Invalid {
+            field: "RPMTAG_NAME",
+            offset: index_start,
+        });
     }
 
     let provides = combine_deps(&prov_names, &prov_flags, &prov_vers);
@@ -145,6 +141,7 @@ pub fn parse_rpm_header_blob(blob: &[u8]) -> Result<InstalledPackage, String> {
 
     Ok(InstalledPackage {
         name,
+        source_rpm,
         epoch,
         version,
         release,
@@ -170,7 +167,7 @@ pub fn build_rpm_header_blob(pkg: &InstalledPackage) -> Vec<u8> {
 
     let push_u32 =
         |tag: u32, val: u32, entries: &mut Vec<(u32, u32, u32, u32)>, store: &mut Vec<u8>| {
-            while store.len() % 4 != 0 {
+            while !store.len().is_multiple_of(4) {
                 store.push(0);
             }
             let off = store.len() as u32;
@@ -196,8 +193,12 @@ pub fn build_rpm_header_blob(pkg: &InstalledPackage) -> Vec<u8> {
     push_str(RPMTAG_NAME, &pkg.name, &mut entries, &mut store);
     push_str(RPMTAG_VERSION, &pkg.version, &mut entries, &mut store);
     push_str(RPMTAG_RELEASE, &pkg.release, &mut entries, &mut store);
-    let ep: u32 = pkg.epoch.parse().unwrap_or(0);
-    push_u32(RPMTAG_EPOCH, ep, &mut entries, &mut store);
+    if let Ok(ep) = pkg.epoch.parse() {
+        push_u32(RPMTAG_EPOCH, ep, &mut entries, &mut store);
+    }
+    if let Some(source) = &pkg.source_rpm {
+        push_str(RPMTAG_SOURCERPM, source, &mut entries, &mut store);
+    }
     push_str(RPMTAG_ARCH, &pkg.arch, &mut entries, &mut store);
     push_str_arr(RPMTAG_PROVIDENAME, &pkg.provides, &mut entries, &mut store);
     push_str_arr(RPMTAG_REQUIRENAME, &pkg.requires, &mut entries, &mut store);
@@ -242,46 +243,81 @@ fn combine_deps(names: &[String], flags: &[u32], vers: &[String]) -> Vec<String>
         .collect()
 }
 
-fn read_u32_be(buf: &[u8], off: usize) -> Result<u32, String> {
-    if off + 4 > buf.len() {
-        return Err("u32 out of bounds".to_string());
+fn read_u32_be(input: &[u8], at: usize) -> Result<u32, Error> {
+    Ok(u32::from_be_bytes(word(input, at, "RPM integer")?))
+}
+
+// Validate even unconsumed tags. Bound aggregate work by the declared store length.
+fn field_data(
+    store: &[u8],
+    offset: usize,
+    kind: u32,
+    count: usize,
+    budget: usize,
+) -> Result<&[u8], Error> {
+    let invalid = |field| Error::Invalid { field, offset };
+    let tail = store
+        .get(offset..)
+        .ok_or_else(|| invalid("RPM tag offset"))?;
+    let tail = tail.get(..tail.len().min(budget)).unwrap_or_default();
+    if count == 0 {
+        return Err(invalid("RPM tag count"));
     }
-    Ok(u32::from_be_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-    ]))
-}
-
-fn read_cstr(store: &[u8], off: usize) -> String {
-    let slice = &store[off..];
-    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    String::from_utf8_lossy(&slice[..end]).to_string()
-}
-
-fn read_cstr_array(store: &[u8], mut off: usize, count: usize) -> Vec<String> {
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        if off >= store.len() {
-            break;
+    let width = match kind {
+        1 | 2 | 7 => 1,
+        3 => 2,
+        4 => 4,
+        5 => 8,
+        6 | 8 | 9 => {
+            if (kind == 6 && count != 1) || count > tail.len() {
+                return Err(invalid("RPM string count"));
+            }
+            let length = tail
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| **b == 0)
+                .nth(count - 1)
+                .map(|(i, _)| i + 1)
+                .ok_or_else(|| invalid("RPM string terminator"))?;
+            return bytes(tail, 0, length, "RPM string");
         }
-        let slice = &store[off..];
-        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-        out.push(String::from_utf8_lossy(&slice[..end]).to_string());
-        off += end + 1;
+        _ => return Err(invalid("RPM tag type")),
+    };
+    if !offset.is_multiple_of(width) {
+        return Err(invalid("RPM tag alignment"));
     }
-    out
+    let len = count
+        .checked_mul(width)
+        .ok_or_else(|| invalid("RPM tag length"))?;
+    tail.get(..len).ok_or_else(|| invalid("RPM tag length"))
 }
 
-fn read_u32_array(store: &[u8], off: usize, count: usize) -> Vec<u32> {
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        if let Ok(v) = read_u32_be(store, off + i * 4) {
-            out.push(v);
-        }
+fn read_cstr(data: &[u8]) -> String {
+    String::from_utf8_lossy(data.split(|b| *b == 0).next().unwrap_or_default()).into_owned()
+}
+
+fn read_cstr_array(data: &[u8], count: usize) -> Result<Vec<String>, Error> {
+    // Keep owned dependency strings below a fixed allocation budget.
+    if count > 1 << 20 {
+        return Err(Error::Limit {
+            field: "dependency count",
+            value: count as u64,
+        });
     }
-    out
+    Ok(data
+        .split(|b| *b == 0)
+        .take(count)
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect())
+}
+
+fn read_u32_array(data: &[u8]) -> Vec<u32> {
+    data.as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_be_bytes)
+        .collect()
 }
 
 #[cfg(test)]
@@ -289,8 +325,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_rpm_header_roundtrip() {
+    fn test_rpm_header_roundtrip() -> Result<(), Error> {
         let orig = InstalledPackage {
+            source_rpm: None,
             name: "openssl-libs".to_string(),
             epoch: "1".to_string(),
             version: "3.0.7".to_string(),
@@ -304,7 +341,7 @@ mod tests {
             requires: vec!["libc.so.6()(64bit)".to_string()],
         };
         let blob = build_rpm_header_blob(&orig);
-        let parsed = parse_rpm_header_blob(&blob).expect("parse header");
+        let parsed = parse_rpm_header_blob(&blob)?;
         assert_eq!(parsed.name, "openssl-libs");
         assert_eq!(parsed.epoch, "1");
         assert_eq!(parsed.version, "3.0.7");
@@ -312,5 +349,6 @@ mod tests {
         assert_eq!(parsed.arch, "x86_64");
         assert_eq!(parsed.provides, orig.provides);
         assert_eq!(parsed.requires, orig.requires);
+        Ok(())
     }
 }

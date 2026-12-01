@@ -1,148 +1,331 @@
+//! RPM version comparison (`rpmvercmp`) and NEVRA/EVR parsing utilities.
+//!
+//! Faithfully implements the upstream RPM `rpmvercmp` specification:
+//! - Epoch precedence (missing/empty epoch == "0")
+//! - Tilde (`~`) pre-release operator (sorts before everything, including end-of-string)
+//! - Caret (`^`) post-release operator (sorts after end-of-string, before all other chars)
+//! - Non-alphanumeric separator skipping
+//! - Numeric segments always sort newer than alphabetic segments
+//! - Leading zeros stripped for numeric segment comparisons
+
 use std::cmp::Ordering;
 
-/// Compares two RPM Epoch:Version-Release tuples using standard rpmvercmp semantics.
-pub fn compare_evr(
-    epoch_a: &str,
-    ver_a: &str,
-    rel_a: &str,
-    epoch_b: &str,
-    ver_b: &str,
-    rel_b: &str,
-) -> Ordering {
-    let ea = parse_epoch(epoch_a);
-    let eb = parse_epoch(epoch_b);
-    match ea.cmp(&eb) {
-        Ordering::Equal => {}
-        ord => return ord,
-    }
-    match compare_segments(ver_a, ver_b) {
-        Ordering::Equal => compare_segments(rel_a, rel_b),
-        ord => ord,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evr {
+    pub epoch: String,
+    pub version: String,
+    pub release: String,
+}
+
+impl Evr {
+    pub fn normalize_str(&self) -> String {
+        let e = if self.epoch.is_empty() {
+            "0"
+        } else {
+            &self.epoch
+        };
+        if self.release.is_empty() {
+            format!("{e}:{}", self.version)
+        } else {
+            format!("{e}:{}-{}", self.version, self.release)
+        }
     }
 }
 
-fn parse_epoch(e: &str) -> u64 {
-    let s = e.trim();
-    if s.is_empty() || s == "(none)" {
-        return 0;
-    }
-    s.parse::<u64>().unwrap_or(0)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nevra {
+    pub name: String,
+    pub epoch: String,
+    pub version: String,
+    pub release: String,
+    pub arch: String,
 }
 
-/// Standard RPM rpmvercmp implementation.
-pub fn compare_segments(a: &str, b: &str) -> Ordering {
-    if a == b {
-        return Ordering::Equal;
-    }
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let (mut i, mut j) = (0usize, 0usize);
-    let (na, nb) = (ab.len(), bb.len());
-
-    while i < na || j < nb {
-        while i < na && !ab[i].is_ascii_alphanumeric() && ab[i] != b'~' && ab[i] != b'^' {
-            i += 1;
-        }
-        while j < nb && !bb[j].is_ascii_alphanumeric() && bb[j] != b'~' && bb[j] != b'^' {
-            j += 1;
-        }
-
-        // Tilde (~) sorts older than anything
-        if (i < na && ab[i] == b'~') || (j < nb && bb[j] == b'~') {
-            if i >= na || ab[i] != b'~' {
-                return Ordering::Greater;
-            }
-            if j >= nb || bb[j] != b'~' {
-                return Ordering::Less;
-            }
-            i += 1;
-            j += 1;
-            continue;
-        }
-
-        // Caret (^) sorts newer than end-of-string, older than regular segment
-        if (i < na && ab[i] == b'^') || (j < nb && bb[j] == b'^') {
-            if i >= na {
-                return Ordering::Less;
-            }
-            if j >= nb {
-                return Ordering::Greater;
-            }
-            if ab[i] != b'^' {
-                return Ordering::Greater;
-            }
-            if bb[j] != b'^' {
-                return Ordering::Less;
-            }
-            i += 1;
-            j += 1;
-            continue;
-        }
-
-        if i >= na || j >= nb {
-            break;
-        }
-
-        let num_a = ab[i].is_ascii_digit();
-        let num_b = bb[j].is_ascii_digit();
-
-        let start_a = i;
-        if num_a {
-            while i < na && ab[i].is_ascii_digit() {
-                i += 1;
-            }
-        } else {
-            while i < na && ab[i].is_ascii_alphabetic() {
-                i += 1;
-            }
-        }
-
-        let start_b = j;
-        if num_b {
-            while j < nb && bb[j].is_ascii_digit() {
-                j += 1;
-            }
-        } else {
-            while j < nb && bb[j].is_ascii_alphabetic() {
-                j += 1;
-            }
-        }
-
-        if num_a && !num_b {
-            return Ordering::Greater;
-        }
-        if !num_a && num_b {
-            return Ordering::Less;
-        }
-
-        let mut seg_a = &ab[start_a..i];
-        let mut seg_b = &bb[start_b..j];
-
-        if num_a {
-            while !seg_a.is_empty() && seg_a[0] == b'0' {
-                seg_a = &seg_a[1..];
-            }
-            while !seg_b.is_empty() && seg_b[0] == b'0' {
-                seg_b = &seg_b[1..];
-            }
-            match seg_a.len().cmp(&seg_b.len()) {
-                Ordering::Equal => {}
-                ord => return ord,
-            }
-        }
-
-        match seg_a.cmp(seg_b) {
-            Ordering::Equal => {}
-            ord => return ord,
+impl Nevra {
+    pub fn evr(&self) -> Evr {
+        Evr {
+            epoch: self.epoch.clone(),
+            version: self.version.clone(),
+            release: self.release.clone(),
         }
     }
 
-    if i >= na && j >= nb {
-        Ordering::Equal
-    } else if i >= na {
-        Ordering::Less
+    pub fn canonical(&self) -> String {
+        let e = if self.epoch.is_empty() {
+            "0"
+        } else {
+            &self.epoch
+        };
+        if self.arch.is_empty() {
+            format!("{}-{}:{}-{}", self.name, e, self.version, self.release)
+        } else {
+            format!(
+                "{}-{}:{}-{}.{}",
+                self.name, e, self.version, self.release, self.arch
+            )
+        }
+    }
+}
+
+// VER-01, VER-03. The declaration order is the precedence of segment kinds.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Segment<'a> {
+    Tilde,
+    End,
+    Caret,
+    Alpha(&'a [u8]),
+    Numeric(usize, &'a [u8]),
+}
+
+#[inline(always)]
+fn next_segment<'a>(input: &mut &'a [u8]) -> Segment<'a> {
+    while let Some((&first, rest)) = input.split_first() {
+        if first == b'~' || first == b'^' {
+            *input = rest;
+            return if first == b'~' {
+                Segment::Tilde
+            } else {
+                Segment::Caret
+            };
+        }
+        if first.is_ascii_alphanumeric() {
+            let numeric = first.is_ascii_digit();
+            let length = input
+                .iter()
+                .take_while(|b| {
+                    if numeric {
+                        b.is_ascii_digit()
+                    } else {
+                        b.is_ascii_alphabetic()
+                    }
+                })
+                .count();
+            let (word, remaining) = input.split_at(length);
+            *input = remaining;
+            if numeric {
+                let zeros = word.iter().take_while(|&&b| b == b'0').count();
+                let digits = word.split_at(zeros).1;
+                return Segment::Numeric(digits.len(), digits);
+            }
+            return Segment::Alpha(word);
+        }
+        *input = rest;
+    }
+    Segment::End
+}
+
+/// Compare two version or release segments without allocating.
+pub fn rpmvercmp(a: &str, b: &str) -> Ordering {
+    let (mut left, mut right) = (a.as_bytes(), b.as_bytes());
+    loop {
+        let a = next_segment(&mut left);
+        let b = next_segment(&mut right);
+        let order = a.cmp(&b);
+        if order != Ordering::Equal || a == Segment::End {
+            return order;
+        }
+    }
+}
+
+pub use rpmvercmp as compare_segments;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpochError {
+    Invalid,
+    Overflow,
+}
+
+impl std::fmt::Display for EpochError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Invalid => "RPM epoch must contain decimal digits",
+            Self::Overflow => "RPM epoch exceeds u32::MAX",
+        })
+    }
+}
+impl std::error::Error for EpochError {}
+
+// VER-07
+pub fn parse_epoch(raw: Option<&str>) -> Result<u32, EpochError> {
+    match raw {
+        None | Some("" | "(none)") => Ok(0),
+        Some(s) if s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse().map_err(|_| EpochError::Overflow)
+        }
+        _ => Err(EpochError::Invalid),
+    }
+}
+
+fn epoch_or_zero(epoch: &str) -> &str {
+    if matches!(epoch, "" | "(none)") {
+        "0"
     } else {
-        Ordering::Greater
+        epoch
+    }
+}
+
+/// Sorting comparison for RPM labels. A missing release precedes any present one.
+pub fn label_compare(a: (&str, &str, &str), b: (&str, &str, &str)) -> Ordering {
+    rpmvercmp(epoch_or_zero(a.0), epoch_or_zero(b.0))
+        .then_with(|| rpmvercmp(a.1, b.1))
+        .then_with(|| (!a.2.is_empty()).cmp(&(!b.2.is_empty())))
+        .then_with(|| rpmvercmp(a.2, b.2))
+}
+
+pub fn compare_evr(ea: &str, va: &str, ra: &str, eb: &str, vb: &str, rb: &str) -> Ordering {
+    label_compare((ea, va, ra), (eb, vb, rb))
+}
+
+fn split_evr(raw: &str) -> (&str, &str, &str) {
+    let raw = raw.trim();
+    let (epoch, vr) = raw.split_once(':').unwrap_or(("", raw));
+    let (version, release) = vr.rsplit_once('-').unwrap_or((vr, ""));
+    (epoch, version, release)
+}
+
+/// Parse an external EVR, rejecting invalid or overflowing epochs.
+pub fn parse_evr(raw: &str) -> Result<Evr, EpochError> {
+    let (epoch, version, release) = split_evr(raw);
+    Ok(Evr {
+        epoch: parse_epoch(Some(epoch))?.to_string(),
+        version: version.into(),
+        release: release.into(),
+    })
+}
+
+pub fn evr_compare(a: &str, b: &str) -> Ordering {
+    label_compare(split_evr(a), split_evr(b))
+}
+
+#[derive(Clone, Copy)]
+pub enum Sense {
+    Less,
+    LessEqual,
+    Equal,
+    GreaterEqual,
+    Greater,
+}
+
+impl Sense {
+    fn equal(self) -> bool {
+        matches!(self, Self::LessEqual | Self::Equal | Self::GreaterEqual)
+    }
+    fn less(self) -> bool {
+        matches!(self, Self::LessEqual | Self::Less)
+    }
+    fn greater(self) -> bool {
+        matches!(self, Self::GreaterEqual | Self::Greater)
+    }
+}
+
+/// Dependency ranges follow rpmverOverlap, including release-less equality.
+pub fn ranges_overlap(left: &str, lf: Sense, right: &str, rf: Sense) -> Result<bool, EpochError> {
+    let (le, lv, lr) = split_evr(left);
+    let (re, rv, rr) = split_evr(right);
+    let order = parse_epoch(Some(le))?
+        .cmp(&parse_epoch(Some(re))?)
+        .then_with(|| rpmvercmp(lv, rv));
+    let order = if order != Ordering::Equal {
+        order
+    } else if !lr.is_empty() && !rr.is_empty() {
+        rpmvercmp(lr, rr)
+    } else if (!lr.is_empty() && rf.equal()) || (!rr.is_empty() && lf.equal()) {
+        return Ok(true);
+    } else {
+        Ordering::Equal
+    };
+    Ok(match order {
+        Ordering::Less => lf.greater() || rf.less(),
+        Ordering::Greater => lf.less() || rf.greater(),
+        Ordering::Equal => {
+            (lf.equal() && rf.equal()) || (lf.less() && rf.less()) || (lf.greater() && rf.greater())
+        }
+    })
+}
+
+pub fn check_evr_match(provided: &str, flag: Option<&str>, required: &str) -> bool {
+    let Some(flag) = flag.filter(|f| !f.is_empty()) else {
+        return true;
+    };
+    if required.is_empty() {
+        return true;
+    }
+    if provided.is_empty() {
+        return false;
+    }
+    let sense = match flag.to_ascii_uppercase().as_str() {
+        "EQ" | "=" => Sense::Equal,
+        "GE" | ">=" => Sense::GreaterEqual,
+        "GT" | ">" => Sense::Greater,
+        "LE" | "<=" => Sense::LessEqual,
+        "LT" | "<" => Sense::Less,
+        _ => return false,
+    };
+    ranges_overlap(provided, Sense::Equal, required, sense).unwrap_or(false)
+}
+const KNOWN_ARCHES: &[&str] = &[
+    "x86_64", "aarch64", "ppc64le", "s390x", "noarch", "i686", "i386", "src", "nosrc",
+];
+
+/// Parse an RPM NEVRA (or NEVR) string into structured fields.
+/// Handles:
+/// - `openssl-1:3.0.7-27.el9_4.x86_64`
+/// - `openssl-3.0.7-27.el9_4.x86_64`
+/// - `openssl-1:3.0.7-27.el9_4.x86_64.rpm`
+/// - `openssl-1:3.0.7-27.el9_4`
+pub fn parse_nevra(raw: &str) -> Option<Nevra> {
+    let mut s = raw.trim();
+    if let Some(stripped) = s.strip_suffix(".rpm") {
+        s = stripped;
+    }
+    if s.is_empty() {
+        return None;
+    }
+
+    // Split off arch if last dot-token is a known arch
+    let (without_arch, arch) = match s.rsplit_once('.') {
+        Some((head, tail)) if KNOWN_ARCHES.contains(&tail) => (head, tail.to_string()),
+        _ => (s, String::new()),
+    };
+
+    // Split release from the right
+    let (name_ev, release) = without_arch.rsplit_once('-')?;
+    if release.is_empty() {
+        return None;
+    }
+
+    // Split name and epoch:version from the right
+    let (name, ev) = name_ev.rsplit_once('-')?;
+    if name.is_empty() || ev.is_empty() {
+        return None;
+    }
+
+    let (epoch, version) = match ev.split_once(':') {
+        Some((e, v)) if !v.is_empty() && parse_epoch(Some(e)).is_ok() => (epoch_or_zero(e), v),
+        None => ("0", ev),
+        _ => return None,
+    };
+
+    Some(Nevra {
+        name: name.to_string(),
+        epoch: epoch.to_string(),
+        version: version.to_string(),
+        release: release.to_string(),
+        arch,
+    })
+}
+
+/// Normalize `(epoch, version, release)` into canonical EVR string.
+pub fn normalize_evr(epoch: &str, version: &str, release: &str) -> String {
+    let e = if epoch.is_empty() { "0" } else { epoch };
+    if release.is_empty() {
+        if version.is_empty() {
+            String::new()
+        } else {
+            format!("{e}:{version}")
+        }
+    } else {
+        format!("{e}:{version}-{release}")
     }
 }
 

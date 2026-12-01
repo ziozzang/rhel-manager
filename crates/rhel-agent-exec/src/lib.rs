@@ -769,6 +769,7 @@ fn build_post_patch_scan(
             // Side-by-side install for kernel packages
             let arch = scan.arch.clone();
             scan.packages.push(InstalledPackage {
+                source_rpm: None,
                 name: up.name.clone(),
                 epoch: ep,
                 version: ver,
@@ -779,6 +780,7 @@ fn build_post_patch_scan(
                 requires: Vec::new(),
             });
         } else if let Some(existing) = scan.packages.iter_mut().find(|p| p.name == up.name) {
+            existing.source_rpm = None;
             existing.epoch = ep;
             existing.version = ver;
             existing.release = rel;
@@ -786,6 +788,7 @@ fn build_post_patch_scan(
         } else {
             let arch = scan.arch.clone();
             scan.packages.push(InstalledPackage {
+                source_rpm: None,
                 name: up.name.clone(),
                 epoch: ep,
                 version: ver,
@@ -897,6 +900,7 @@ mod tests {
             scanner_version: "test".into(),
             meta: TargetMeta::default(),
             packages: vec![InstalledPackage {
+                source_rpm: None,
                 name: "openssl-libs".into(),
                 epoch: "1".into(),
                 version: "3.0.7".into(),
@@ -1027,6 +1031,7 @@ mod tests {
         );
         let mut scan = sample_host_scan();
         scan.packages.push(InstalledPackage {
+            source_rpm: None,
             name: "kernel-core".into(),
             epoch: "0".into(),
             version: "5.14.0".into(),

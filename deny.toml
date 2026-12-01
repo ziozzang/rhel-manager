@@ -1,0 +1,13 @@
+# Q-10: run advisories, licenses and sources for the workspace. The bans check
+# uses --manifest-path crates/rhel-scanner/Cargo.toml, the agent dependency root.
+[licenses]
+allow = ["Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CDLA-Permissive-2.0", "BSL-1.0", "Unlicense"]
+[bans]
+multiple-versions = "allow"
+deny = [
+    { name = "openssl-sys" },
+    { name = "libsqlite3-sys" },
+    { name = "zstd-sys" },
+    { name = "libz-sys" },
+    { name = "bzip2-sys" },
+]

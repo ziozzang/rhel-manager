@@ -25,3 +25,6 @@ tar = { workspace = true }
 rhel-secdb-core = { path = "../rhel-secdb-core" }
 rusqlite = { workspace = true }
 tempfile = { workspace = true }
+
+[lints]
+workspace = true

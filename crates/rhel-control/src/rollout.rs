@@ -329,12 +329,18 @@ impl RolloutManager {
     pub fn list(&self) -> Vec<RolloutCampaign> {
         let guard = self.campaigns.lock().unwrap();
         let mut out: Vec<RolloutCampaign> = guard.values().cloned().collect();
-        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         out
     }
 
     pub fn get(&self, campaign_id: &str) -> Option<RolloutCampaign> {
         self.campaigns.lock().unwrap().get(campaign_id).cloned()
+    }
+}
+
+impl Default for RolloutManager {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

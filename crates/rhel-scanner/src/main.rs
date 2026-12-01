@@ -617,7 +617,7 @@ fn collect_from_rpmdb_sqlite(
     tags_csv: &str,
     assigned_admin: &str,
 ) -> Result<HostScan, String> {
-    let packages = parse_rpmdb_sqlite_file(db_path)?;
+    let packages = parse_rpmdb_sqlite_file(db_path).map_err(|e| e.to_string())?;
     let hostname = resolve_hostname(override_host);
     let (os_name, os_version) = read_os_release();
     let kernel = run_cmd_trim("uname", &["-r"]).unwrap_or_default();
@@ -725,14 +725,12 @@ fn collect_live_rhel_cli(
             continue;
         }
         let name = parts[0].to_string();
-        let epoch = if parts[1].is_empty() || parts[1] == "(none)" {
-            "0".to_string()
-        } else {
-            parts[1].to_string()
-        };
+        rhel_core::rpmver::parse_epoch(Some(parts[1])).map_err(|e| format!("{name}: {e}"))?;
+        let epoch = parts[1].to_string();
         let install_time = parts.get(5).copied().unwrap_or("").to_string();
 
         packages.push(InstalledPackage {
+            source_rpm: None,
             requires: query_rpm_list(&["-qR", &name]),
             provides: query_rpm_list(&["-q", "--provides", &name]),
             name,

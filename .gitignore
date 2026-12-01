@@ -20,3 +20,5 @@ data/audit/
 data/mirrors/
 data/config/dynamic_repos.json
 data/config/updater.json
+
+!tests/fixtures/rpmdb/*/rpmdb.sqlite

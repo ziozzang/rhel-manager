@@ -428,6 +428,7 @@ mod tests {
             meta: TargetMeta::default(),
             packages: vec![
                 InstalledPackage {
+                    source_rpm: None,
                     name: "openssl-libs".to_string(),
                     epoch: "1".to_string(),
                     version: "3.0.7".to_string(),
@@ -438,6 +439,7 @@ mod tests {
                     requires: Vec::new(),
                 },
                 InstalledPackage {
+                    source_rpm: None,
                     name: "nginx".to_string(),
                     epoch: "1".to_string(),
                     version: "1.22.1".to_string(),

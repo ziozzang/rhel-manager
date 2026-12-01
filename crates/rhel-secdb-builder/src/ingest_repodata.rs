@@ -5,6 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use flate2::read::GzDecoder;
 use quick_xml::events::Event;
 use quick_xml::Reader;
+use rhel_core::repodata_text::element;
 use rhel_secdb_core::rpmver::{check_evr_match, normalize_evr, parse_nevra};
 use rusqlite::{params, Connection};
 use serde::Deserialize;
@@ -226,7 +227,7 @@ struct ModuleData {
     #[serde(default)]
     name: String,
     #[serde(default)]
-    stream: serde_yaml::Value,
+    stream: serde_json::Value,
     #[serde(default)]
     artifacts: Option<ModuleArtifacts>,
 }
@@ -239,33 +240,29 @@ struct ModuleArtifacts {
 
 /// Parse a `modules.yaml` multi-document stream into a map of `canonical_nevra -> "name:stream"`.
 pub fn parse_modules_yaml<R: Read>(mut reader: R) -> Result<HashMap<String, String>> {
-    let mut content = String::new();
-    reader.read_to_string(&mut content)?;
-
     let mut map = HashMap::new();
-    for doc in serde_yaml::Deserializer::from_str(&content) {
-        if let Ok(parsed) = ModuleDoc::deserialize(doc) {
-            if parsed.document != "modulemd" {
+    for parsed in serde_saphyr::read::<_, ModuleDoc>(&mut reader) {
+        let parsed = parsed?;
+        if parsed.document != "modulemd" {
+            continue;
+        }
+        if let Some(data) = parsed.data {
+            let stream_str = match &data.stream {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                _ => String::new(),
+            };
+            if data.name.is_empty() || stream_str.is_empty() {
                 continue;
             }
-            if let Some(data) = parsed.data {
-                let stream_str = match &data.stream {
-                    serde_yaml::Value::String(s) => s.clone(),
-                    serde_yaml::Value::Number(n) => n.to_string(),
-                    serde_yaml::Value::Bool(b) => b.to_string(),
-                    _ => String::new(),
-                };
-                if data.name.is_empty() || stream_str.is_empty() {
-                    continue;
-                }
-                let ms = format!("{}:{}", data.name, stream_str);
-                if let Some(artifacts) = data.artifacts {
-                    for rpm_str in artifacts.rpms {
-                        if let Some(nevra) = parse_nevra(&rpm_str) {
-                            map.insert(nevra.canonical(), ms.clone());
-                        }
-                        map.entry(rpm_str).or_insert_with(|| ms.clone());
+            let ms = format!("{}:{}", data.name, stream_str);
+            if let Some(artifacts) = data.artifacts {
+                for rpm_str in artifacts.rpms {
+                    if let Some(nevra) = parse_nevra(&rpm_str) {
+                        map.insert(nevra.canonical(), ms.clone());
                     }
+                    map.entry(rpm_str).or_insert_with(|| ms.clone());
                 }
             }
         }
@@ -345,7 +342,6 @@ pub fn ingest_primary_xml<R: Read>(
         let mut in_package = false;
         let mut in_provides = false;
         let mut in_requires = false;
-        let mut current_tag = String::new();
         let mut cur = ParsedPkg::default();
 
         loop {
@@ -362,7 +358,10 @@ pub fn ingest_primary_xml<R: Read>(
                         "provides" if in_package => in_provides = true,
                         "requires" if in_package => in_requires = true,
                         "version" if in_package => {
-                            cur.epoch = get_attr(e, b"epoch").unwrap_or_else(|| "0".to_string());
+                            cur.epoch = rhel_secdb_core::rpmver::parse_epoch(
+                                get_attr(e, b"epoch").as_deref(),
+                            )?
+                            .to_string();
                             cur.version = get_attr(e, b"ver").unwrap_or_default();
                             cur.release = get_attr(e, b"rel").unwrap_or_default();
                         }
@@ -375,8 +374,11 @@ pub fn ingest_primary_xml<R: Read>(
                                 }
                             }
                         }
-                        _ if in_package => {
-                            current_tag = local;
+                        "name" if in_package => cur.name = element(&mut xml, e.name())?,
+                        "arch" if in_package => cur.arch = element(&mut xml, e.name())?,
+                        "sourcerpm" if in_package => {
+                            let srpm = element(&mut xml, e.name())?;
+                            cur.srpm_name = parse_nevra(&srpm).map(|n| n.name).unwrap_or(srpm);
                         }
                         _ => {}
                     }
@@ -389,7 +391,10 @@ pub fn ingest_primary_xml<R: Read>(
                     let local = e.local_name();
                     match local.as_ref() {
                         b"version" => {
-                            cur.epoch = get_attr(e, b"epoch").unwrap_or_else(|| "0".to_string());
+                            cur.epoch = rhel_secdb_core::rpmver::parse_epoch(
+                                get_attr(e, b"epoch").as_deref(),
+                            )?
+                            .to_string();
                             cur.version = get_attr(e, b"ver").unwrap_or_default();
                             cur.release = get_attr(e, b"rel").unwrap_or_default();
                         }
@@ -403,22 +408,6 @@ pub fn ingest_primary_xml<R: Read>(
                             }
                         }
                         _ => {}
-                    }
-                }
-                Ok(Event::Text(ref e)) => {
-                    if in_package && !current_tag.is_empty() {
-                        if let Ok(text) = e.unescape() {
-                            match current_tag.as_str() {
-                                "name" => cur.name = text.into_owned(),
-                                "arch" => cur.arch = text.into_owned(),
-                                "sourcerpm" => {
-                                    let srpm = text.into_owned();
-                                    cur.srpm_name =
-                                        parse_nevra(&srpm).map(|n| n.name).unwrap_or(srpm);
-                                }
-                                _ => {}
-                            }
-                        }
                     }
                 }
                 Ok(Event::End(ref e)) => {
@@ -502,9 +491,7 @@ pub fn ingest_primary_xml<R: Read>(
                                 }
                             }
                         }
-                        _ => {
-                            current_tag.clear();
-                        }
+                        _ => {}
                     }
                 }
                 Ok(Event::Eof) => break,
@@ -538,7 +525,7 @@ fn parse_rpm_entry(e: &quick_xml::events::BytesStart<'_>) -> Option<ParsedCap> {
 fn get_attr(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
     for attr in e.attributes().flatten() {
         if attr.key.local_name().as_ref() == key {
-            if let Ok(val) = attr.unescape_value() {
+            if let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
                 return Some(val.into_owned());
             }
         }

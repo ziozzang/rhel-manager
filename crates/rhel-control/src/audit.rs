@@ -127,6 +127,10 @@ impl AuditLog {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Preserve the existing control-plane call contract"
+)]
 fn compute_hash(
     prev_hash: &str,
     seq: u64,

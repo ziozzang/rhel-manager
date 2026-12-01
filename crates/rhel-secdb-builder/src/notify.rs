@@ -2,7 +2,7 @@
 //! and server hot-reload webhook notification.
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use rhel_core::sha256::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -58,7 +58,7 @@ pub fn write_meta_sidecar(
     let payload = DbMetaSidecar {
         sha256: sha256.to_string(),
         size_bytes,
-        updated_at: Utc::now().to_rfc3339(),
+        updated_at: Timestamp::now().to_string(),
         sync_timestamps,
     };
     let json = serde_json::to_vec_pretty(&payload)?;
@@ -103,7 +103,7 @@ pub fn notify_server_reload(
         db_path: canonical_path.display().to_string(),
         size_bytes,
         sha256: sha256.to_string(),
-        rebuilt_at: Utc::now().to_rfc3339(),
+        rebuilt_at: Timestamp::now().to_string(),
     };
     let json_bytes = serde_json::to_vec(&payload)?;
 
@@ -119,7 +119,7 @@ pub fn notify_server_reload(
         .send()
         .with_context(|| format!("failed to POST reload trigger to {reload_url}"))?;
     let status = resp.status();
-    let body = resp.text().unwrap_or_default();
+    let body = resp.text().context("failed to read reload response")?;
     if !status.is_success() {
         anyhow::bail!(
             "server reload endpoint {reload_url} returned HTTP {}: {}",

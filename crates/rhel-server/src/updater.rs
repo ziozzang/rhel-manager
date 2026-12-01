@@ -264,9 +264,7 @@ struct SemVer {
 }
 
 fn parse_semver(raw: &str) -> Option<SemVer> {
-    let trimmed = raw
-        .trim()
-        .trim_start_matches(|c: char| c == 'v' || c == 'V' || c == ' ');
+    let trimmed = raw.trim().trim_start_matches(['v', 'V', ' ']);
     if trimmed.is_empty() {
         return None;
     }
@@ -884,8 +882,10 @@ mod tests {
         assert!(skipped.skipped);
         assert!(!skipped.update_available);
 
-        let mut disabled_cfg = UpdaterConfig::default();
-        disabled_cfg.mode = "disabled".to_string();
+        let disabled_cfg = UpdaterConfig {
+            mode: "disabled".into(),
+            ..Default::default()
+        };
         let dis = check_for_updates(&disabled_cfg, "0.1.0", false).expect("disabled mode");
         assert!(dis.skipped);
     }
@@ -947,9 +947,11 @@ mod tests {
         let manifest_path = mirror_dir.join("latest.json");
         fs::write(&manifest_path, manifest.to_json_pretty()).unwrap();
 
-        let mut cfg = UpdaterConfig::default();
-        cfg.mode = "internal".to_string();
-        cfg.internal_manifest_url = manifest_path.to_string_lossy().to_string();
+        let cfg = UpdaterConfig {
+            mode: "internal".into(),
+            internal_manifest_url: manifest_path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
 
         // 1) Check update for linux/x86_64 against current 0.1.0
         let check =

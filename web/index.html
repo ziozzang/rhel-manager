@@ -813,8 +813,8 @@ function notify(msg) {
 }
 
 function adminHeaders(extra = {}) {
-  const actor = document.getElementById('activeAdminSelect').value || 'ziozzang';
-  return Object.assign({ 'X-Admin-User': actor }, extra);
+  const actor = document.getElementById('activeAdminSelect').value;
+  return actor ? { 'X-Admin-User': actor, ...extra } : { ...extra };
 }
 
 function switchTab(name) {
@@ -1672,7 +1672,7 @@ function renderAdminsTable() {
     <td class="mono">${a.email || '-'}</td>
     <td><span class="pill ${a.role === 'super_admin' ? 'pill-critical' : 'pill-dep'}">${a.role}</span></td>
     <td><span class="pill ${a.active ? 'pill-safe' : 'pill-muted'}">${a.active ? '활성' : '비활성'}</span></td>
-    <td>${a.active && a.username !== 'ziozzang' ? `<button class="sm danger" onclick="deactivateAdmin('${a.admin_id}')">비활성화</button>` : '-'}</td>
+    <td>${a.active ? `<button class="sm danger" onclick="deactivateAdmin('${a.admin_id}')">비활성화</button>` : '-'}</td>
   </tr>`).join('');
 }
 
