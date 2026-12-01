@@ -281,6 +281,17 @@ fn release_tag(release: &str, key: &str) -> String {
         .trim_matches('"')
         .to_owned()
 }
+// Multiple installed RPMs can own the same path, particularly on multilib hosts.
+fn record_owner<'a>(
+    owners: &mut BTreeMap<PathBuf, Option<&'a str>>,
+    path: PathBuf,
+    package_id: &'a str,
+) {
+    let entry = owners.entry(path).or_insert(Some(package_id));
+    if *entry != Some(package_id) {
+        *entry = None;
+    }
+}
 fn host(db: &Path, format: Option<Format>, options: Options) -> Result<Vec<u8>> {
     let mut snapshot = live(db, rhel_rpmdb::open_regular)?;
     let mut gaps = BTreeMap::new();
@@ -301,14 +312,11 @@ fn host(db: &Path, format: Option<Format>, options: Options) -> Result<Vec<u8>> 
     let mut owners = BTreeMap::new();
     for (p, id) in snapshot.packages.iter().zip(&ids) {
         for file in p.files.iter().filter(|f| f.is_installed()) {
-            owners
-                .entry(PathBuf::from(std::ffi::OsString::from_vec(file.path())))
-                .and_modify(|v| {
-                    if *v != Some(id.as_str()) {
-                        *v = None;
-                    }
-                })
-                .or_insert(Some(id.as_str()));
+            record_owner(
+                &mut owners,
+                PathBuf::from(std::ffi::OsString::from_vec(file.path())),
+                id,
+            );
         }
     }
     let Some(format) = format else {
@@ -466,6 +474,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn multilib_runtime_evidence_belongs_only_to_an_unambiguous_package() {
+        let mut owners = BTreeMap::new();
+        for (path, id) in [
+            ("/same", "0"),
+            ("/same", "1"),
+            ("/same", "0"),
+            ("/lib64/only", "0"),
+            ("/lib/only", "1"),
+        ] {
+            record_owner(&mut owners, path.into(), id);
+        }
+        assert_eq!(owners.get(Path::new("/same")), Some(&None));
+        assert_eq!(owners.get(Path::new("/lib/only")), Some(&Some("1")));
+        assert_eq!(owners.get(Path::new("/lib64/only")), Some(&Some("0")));
+    }
     #[test]
     fn shared_sbom_flags_reach_both_inventory_modes() {
         for args in [vec!["host", "--rpmdb", "db"], vec!["images", "image.tar"]] {

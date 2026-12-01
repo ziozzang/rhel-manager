@@ -973,7 +973,14 @@ fn console_serves_only_external_scripts_and_uses_inert_action_arguments() {
     assert!(html.contains("<script src=\"/console.js\"></script>"));
     let js = include_str!("../../web/console.js");
     for page in [html, js] {
-        for handler in ["onclick=", "onchange=", "eval(", "new Function("] {
+        for handler in [
+            "onclick=",
+            "onchange=",
+            "oninput=",
+            "onkeydown=",
+            "eval(",
+            "new Function(",
+        ] {
             assert!(!page.contains(handler));
         }
     }

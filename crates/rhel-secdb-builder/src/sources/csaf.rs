@@ -252,3 +252,51 @@ pub fn parse_csaf(bytes: &[u8]) -> Result<Document> {
         json!(facts),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nested_relationships_resolve_components_and_report_cycles() -> Result<()> {
+        let outer = json!({"category":"default_component_of","product_reference":"inner"});
+        let inner = json!({"category":"optional_component_of","product_reference":"package"});
+        let mut relations = Nodes::from([("outer", &outer), ("inner", &inner)]);
+        assert_eq!(
+            relationship_leaf("outer", "product_reference", &relations)?,
+            Some("package")
+        );
+        relations.insert("package", &outer);
+        assert!(relationship_leaf("outer", "product_reference", &relations).is_err());
+        Ok(())
+    }
+    #[test]
+    fn aggregate_severity_survives_public_document_projection() -> Result<()> {
+        let mut sample: Value =
+            serde_json::from_slice(include_bytes!("../../tests/fixtures/cve-2024-3094.json"))?;
+        sample
+            .get_mut("document")
+            .and_then(Value::as_object_mut)
+            .context("document fixture")?
+            .insert("aggregate_severity".into(), json!({"text":"Important"}));
+        for vulnerability in sample
+            .get_mut("vulnerabilities")
+            .and_then(Value::as_array_mut)
+            .context("vulnerability fixture")?
+        {
+            vulnerability
+                .as_object_mut()
+                .context("vulnerability object")?
+                .remove("threats");
+        }
+        let doc = parse_csaf(&serde_json::to_vec(&sample)?)?;
+        assert!(doc
+            .facts
+            .as_array()
+            .context("projected groups")?
+            .iter()
+            .any(|g| g["metrics"].as_array().is_some_and(|metrics| metrics
+                .iter()
+                .any(|m| m["kind"] == "severity" && m["value"] == "Important"))));
+        Ok(())
+    }
+}
