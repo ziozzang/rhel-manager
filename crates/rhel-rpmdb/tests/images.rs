@@ -148,10 +148,16 @@ fn committed_wal_matrix() -> Result<()> {
         ("T05", "before"),
         ("T06", "before"),
     ] {
+        let start = std::time::Instant::now();
         let result = read_snapshot(
             File::open(dir.join("rpmdb.sqlite"))?,
             Some(&mut File::open(dir.join(format!("{case}.wal")))?),
         )?;
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "{case}: {elapsed:?}"
+        );
         assert_eq!(result.bad_blobs, 0);
         let mut rows: Vec<_> = result.packages.iter().map(|p| coords(p, true)).collect();
         rows.sort();
@@ -188,7 +194,23 @@ fn installed_origins_match_dnf() -> Result<()> {
         rows.join("\n") + "\n",
         fs::read_to_string(data().join("ubi9-origins.txt"))?
     );
-    eprintln!("UBI 9: {matched} repository IDs");
+    assert_eq!(matched, 186);
+    let mut preserved = read_snapshot(File::open(common().join("ubi9/rpmdb.sqlite"))?, None)?;
+    preserved.load_origins(File::open(data().join("ubi9-history"))?, None)?;
+    let mut history = fs::read(data().join("ubi9-history"))?;
+    // trans_item is rooted at page 10 in this captured history.
+    history[9 * 4096] = 0;
+    assert!(result
+        .load_origins(std::io::Cursor::new(history), None)
+        .is_err());
+    assert_eq!(result, preserved);
+    assert!(result
+        .load_origins(
+            File::open(data().join("ubi9-history"))?,
+            Some(&mut std::io::Cursor::new(b"bad WAL"))
+        )
+        .is_err());
+    assert_eq!(result, preserved);
     Ok(())
 }
 

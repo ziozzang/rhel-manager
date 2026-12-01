@@ -54,12 +54,6 @@ impl<'a, R: Read + Seek> Database<'a, R> {
                 offset: usize::try_from(length).unwrap_or(usize::MAX),
             });
         }
-        let declared = u32::from_be_bytes(word(data, 28, "database page count")?);
-        if word::<4>(data, 24, "change counter")? == word::<4>(data, 92, "version-valid-for")?
-            && u64::from(declared) > length / size as u64
-        {
-            return Err(crate::error::invalid("truncated SQLite database"));
-        }
         crate::page_limit(length / size as u64)?;
         let mut wal = wal.map(|r| crate::wal::Wal::open(r, size)).transpose()?;
         let length = if let Some(log) = wal.as_mut() {
@@ -77,6 +71,12 @@ impl<'a, R: Read + Seek> Database<'a, R> {
             length
         };
         let data = header.as_slice();
+        let declared = u32::from_be_bytes(word(data, 28, "database page count")?);
+        if word::<4>(data, 24, "change counter")? == word::<4>(data, 92, "version-valid-for")?
+            && u64::from(declared) > length / size as u64
+        {
+            return Err(crate::error::invalid("truncated SQLite database"));
+        }
         let [reserved] = word(data, 20, "reserved space")?;
         let usable = size - usize::from(reserved);
         if usable < 480 {
@@ -353,6 +353,17 @@ pub(crate) fn packages_with_wal(
         None => Database::open(db)?,
         Some(log) => Database::with_wal(db, Some(log))?,
     };
+    let result = package_rows(&mut database, &mut visit);
+    if let Some(log) = database.wal.as_mut() {
+        log.check_boundary()?;
+    }
+    result
+}
+
+fn package_rows<R: Read + Seek>(
+    database: &mut Database<'_, R>,
+    mut visit: impl FnMut(&[u8]),
+) -> Result<(), Error> {
     let roots = database.roots(&[b"Packages"])?;
     let root = *roots
         .first()

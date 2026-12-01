@@ -9,7 +9,7 @@
 | `select_backend` | 호출자가 조사한 SQLite와 BDB의 수정 시각을 받는다. 둘 다 있으면 최신 파일을 고르고 `both_present`를 설정한다. 동률은 SQLite, 후보가 없으면 `None`이다. |
 | `read_snapshot` | 변하지 않는 `Read + Seek` DB와 선택적 WAL을 받아 형식을 식별한다. `Snapshot`에는 백엔드, 패키지 목록, 손상된 헤더 수가 있다. |
 | `visit_snapshot` | 같은 입력을 한 패키지씩 처리한다. 콜백에서 개별 헤더의 오류 원인을 확인할 수 있다. 최종 반환이 오류면 그동안 받은 행을 폐기한다. 대형 DB에서 메모리를 절약하려면 이 함수를 쓴다. |
-| `read_live_sqlite` | 신뢰하는 로컬 경로에서 본 파일과 같은 이름의 `-wal`을 읽기 전용으로 연다. 읽기 전후의 파일 식별자, 길이, 수정 시각과 헤더를 대조한다. 파일 교체·변경 또는 내용이 있는 롤백 저널이 관측되면 `Error::SnapshotChanged`로 재시도를 요청한다. |
+| `read_live_sqlite` | 신뢰하는 로컬 경로에서 본 파일과 같은 이름의 `-wal`을 읽기 전용으로 연다. 읽기 전후의 파일 식별자, 길이, 수정 시각과 헤더를 대조한다. 기존 WAL 공간이 재사용될 때는 판독이 멈춘 첫 무효 프레임의 내용도 다시 확인한다. 파일 교체·변경 또는 내용이 있는 롤백 저널이 관측되면 `Error::SnapshotChanged`로 재시도를 요청한다. |
 | `parse_header` | RPM 헤더 한 개를 검사해 `Package`를 반환한다. epoch 부재는 `None`, 명시된 0은 `Some(0)`이다. |
 | `Snapshot::load_origins` | libdnf4의 `history.sqlite`와 그 WAL을 받아 설치 출처가 확인된 패키지 수를 반환한다. 일치하는 행이 없으면 `repo_id`는 `None`이다. 조회 실패 시 기존 스냅샷을 보존한다. |
 
@@ -33,7 +33,7 @@ fn installed_names(db: &[u8], wal: Option<&[u8]>) -> Result<Vec<String>, Error> 
 
 ## 파일 형식과 경계
 
-- SQLite의 테이블 B-tree와 오버플로 체인을 페이지 단위로 읽는다. WAL 프레임의 salt와 누적 체크섬을 확인하고 마지막 유효 커밋까지의 페이지 **위치**를 보관한다. 커밋 뒤의 불완전한 기록은 버린다. [SQLite 파일 형식](https://www.sqlite.org/fileformat2.html)
+- SQLite의 테이블 B-tree와 오버플로 체인을 페이지 단위로 읽는다. WAL 프레임의 salt와 누적 체크섬을 확인하고 마지막 유효 커밋까지의 페이지 **위치**를 보관한다. 각 커밋의 크기를 벗어난 페이지와 마지막 커밋 뒤의 불완전한 기록은 버린다. 선언된 DB 크기는 WAL을 반영한 헤더와 커밋 크기로 검사한다. [SQLite 파일 형식](https://www.sqlite.org/fileformat2.html)
 - BDB는 Hash v8–10의 버킷과 넘침 페이지를 순회한다. 양쪽 바이트 순서, 인라인 값, 큰 값, 인스턴스 번호 0의 관리 레코드를 처리한다. [RPM의 읽기 전용 BDB 구현](https://github.com/rpm-software-management/rpm/blob/master/lib/backend/bdb_ro.cc)
 - RPM 인덱스는 최대 65,535개, 데이터는 최대 268,435,455바이트다. 타입, 정렬, 문자열 종결, 필드 범위, 리전 트레일러, 불변 영역과 설치 시 추가된 영역의 경계를 확인한다. 리전이 없는 구형 헤더도 처리한다. DB 페이지와 WAL 프레임 상한은 각각 1,048,576개다. 숫자와 문자열 배열의 소유 메모리를 확보하기 전에 개수와 범위를 확인한다.
 - `bad_blobs > 0`은 일부 패키지 헤더가 손상된 결과다. 페이지 구조나 DB 형식이 깨진 경우 전체 읽기가 오류로 끝난다. 예전 `parse_rpmdb_sqlite_file`도 WAL과 변경 감지를 사용한다. 원본 DB 바이트만 받는 예전 SQLite 함수에는 체크포인트가 끝난 DB를 전달한다.
