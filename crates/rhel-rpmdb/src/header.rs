@@ -297,9 +297,11 @@ fn read_cstr(data: &[u8]) -> String {
     String::from_utf8_lossy(data.split(|b| *b == 0).next().unwrap_or_default()).into_owned()
 }
 
-// Per tag and per header respectively, before constructing owned dependencies.
-const DEPENDENCY_ITEMS: usize = 32_768;
-const DEPENDENCY_BYTES: usize = 4 * 1024 * 1024;
+// Twice the largest measured tag and total string bytes, rounded up to powers of two.
+// Eight x86_64 Rocky 8/9/10 kernel-core and kernel-modules(-core) headers:
+// kernel-core-4.18.0-553.el8_10 had both maxima (23,111 items, 889,830 bytes).
+const DEPENDENCY_ITEMS: usize = (2 * 23_111usize).next_power_of_two();
+const DEPENDENCY_BYTES: usize = (2 * 889_830usize).next_power_of_two();
 
 fn check_dependency_count(count: usize) -> Result<(), Error> {
     if count > DEPENDENCY_ITEMS {

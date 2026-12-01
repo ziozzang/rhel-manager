@@ -17,12 +17,17 @@ use std::{
 };
 
 pub fn parse_rpmdb_sqlite_file(path: impl AsRef<Path>) -> Result<Vec<InstalledPackage>, Error> {
+    parse_rpmdb_file_report(path)?.complete()
+}
+
+/// Read all intact packages and count unreadable RPM headers.
+pub fn parse_rpmdb_file_report(path: impl AsRef<Path>) -> Result<PackageReport, Error> {
     let path = path.as_ref();
     let file = File::open(path).map_err(|source| Error::Io {
         path: path.to_owned(),
         source,
     })?;
-    parse_rpmdb_reader(file)?.complete()
+    parse_rpmdb_reader(file)
 }
 
 #[derive(Debug)]

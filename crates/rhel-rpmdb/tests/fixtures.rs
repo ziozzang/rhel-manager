@@ -150,3 +150,14 @@ fn one_damaged_header_preserves_other_rows() -> Result<(), Box<dyn std::error::E
     assert_eq!(report.packages.len() + 1, original.packages.len());
     Ok(())
 }
+
+// All six dependency arrays copied from Rocky Linux 8 kernel-core-4.18.0-553.el8_10.x86_64.
+#[test]
+fn largest_measured_kernel_dependencies_fit() -> Result<(), Error> {
+    let pkg =
+        rhel_rpmdb::header::parse_rpm_header_blob(include_bytes!("fixtures/kernel-core-el8.deps"))?;
+    assert_eq!(pkg.name, "kernel-core");
+    assert_eq!(pkg.provides.len(), 23111);
+    assert!(!pkg.requires.is_empty());
+    Ok(())
+}

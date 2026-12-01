@@ -230,7 +230,9 @@ struct ModuleArtifacts {
     rpms: Vec<String>,
 }
 
-/// Parse a `modules.yaml` multi-document stream into a map of `canonical_nevra -> "name:stream"`.
+/// Read all modulemd mappings. Ignore empty or unrelated documents. Malformed YAML
+/// or malformed modulemd aborts this repository before primary ingestion: an
+/// incomplete map would silently make modular RPMs appear non-modular.
 pub fn parse_modules_yaml<R: Read>(mut reader: R) -> Result<HashMap<String, String>> {
     let mut map = HashMap::new();
     // Untyped fields such as the EL8 context ID "200e0407" may look like
@@ -238,30 +240,35 @@ pub fn parse_modules_yaml<R: Read>(mut reader: R) -> Result<HashMap<String, Stri
     let options = serde_saphyr::options! {
         non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::AsString
     };
-    for parsed in serde_saphyr::read_with_options::<_, serde_json::Value>(&mut reader, options) {
-        let mut document = parsed?;
+    for (index, parsed) in
+        serde_saphyr::read_with_options::<_, serde_json::Value>(&mut reader, options).enumerate()
+    {
+        let context = || format!("modules.yaml document {}", index + 1);
+        let mut document = parsed.with_context(context)?;
         if document.get("document").and_then(|v| v.as_str()) != Some("modulemd") {
             continue;
         }
-        if let Some(value) = document.get_mut("data").filter(|v| !v.is_null()) {
-            let data: ModuleData = serde_json::from_value(value.take())?;
-            let stream_str = match &data.stream {
-                serde_json::Value::String(s) => s.clone(),
-                serde_json::Value::Number(n) => n.to_string(),
-                serde_json::Value::Bool(b) => b.to_string(),
-                _ => String::new(),
-            };
-            if data.name.is_empty() || stream_str.is_empty() {
-                continue;
-            }
-            let ms = format!("{}:{}", data.name, stream_str);
-            if let Some(artifacts) = data.artifacts {
-                for rpm_str in artifacts.rpms {
-                    if let Some(nevra) = parse_nevra(&rpm_str) {
-                        map.insert(nevra.canonical(), ms.clone());
-                    }
-                    map.entry(rpm_str).or_insert_with(|| ms.clone());
+        let value = document.get_mut("data").with_context(context)?;
+        let data: ModuleData = serde_json::from_value(value.take()).with_context(context)?;
+        let stream_str = match &data.stream {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            _ => String::new(),
+        };
+        if data.name.is_empty() || stream_str.is_empty() {
+            return Err(anyhow!(
+                "{}: module name and stream are required",
+                context()
+            ));
+        }
+        let ms = format!("{}:{}", data.name, stream_str);
+        if let Some(artifacts) = data.artifacts {
+            for rpm_str in artifacts.rpms {
+                if let Some(nevra) = parse_nevra(&rpm_str) {
+                    map.insert(nevra.canonical(), ms.clone());
                 }
+                map.entry(rpm_str).or_insert_with(|| ms.clone());
             }
         }
     }
@@ -746,5 +753,52 @@ data:
     assert!(map.values().any(|m| m == "maven:3.5"));
     assert!(map.values().any(|m| m == "mariadb:10.11"));
     assert!(parse_modules_yaml(b"document: modulemd\ndata: [".as_slice()).is_err());
+    Ok(())
+}
+
+#[test]
+fn real_ubi_appstream_mappings_and_invalid_tail() -> Result<()> {
+    for (archive, documents, mappings, digest, rpm, stream) in [
+        (
+            include_bytes!("../tests/fixtures/ubi8-modules.yaml.gz").as_slice(),
+            63,
+            3114,
+            "bd58ed9456ae0a09458e9f22f0c12ba1ad5059c0d1c47782f1683cbd8b4f535f",
+            "aopalliance-0:1.0-17.module+el8+2452+b359bfcd.noarch",
+            "maven:3.5",
+        ),
+        (
+            include_bytes!("../tests/fixtures/ubi9-modules.yaml.gz").as_slice(),
+            17,
+            653,
+            "fe8bd2c4d65b7ee3be7b88a5f2732395e629583edd36f8e1cc59123f7613bbee",
+            "nodejs-1:18.20.8-1.module+el9.6.0+23094+56b98c98.src",
+            "nodejs:18",
+        ),
+    ] {
+        let mut yaml = String::new();
+        GzDecoder::new(archive).read_to_string(&mut yaml)?;
+        assert_eq!(
+            yaml.lines()
+                .filter(|line| *line == "document: modulemd")
+                .count(),
+            documents
+        );
+        let map = parse_modules_yaml(yaml.as_bytes())?;
+        assert_eq!(map.len(), mappings);
+        // Digest of every (RPM, stream) pair independently extracted with PyYAML.
+        let sorted: std::collections::BTreeMap<_, _> = map.iter().collect();
+        let rows: String = sorted
+            .iter()
+            .map(|(rpm, stream)| format!("{rpm}\t{stream}\n"))
+            .collect();
+        assert_eq!(rhel_core::sha256::sha256_hex(rows.as_bytes()), digest);
+        assert_eq!(map.get(rpm).map(String::as_str), Some(stream));
+        for invalid in ["data: [", "data: {artifacts: {rpms: 123}}", "data: {}"] {
+            let broken = format!("{yaml}\n---\ndocument: modulemd\n{invalid}\n");
+            let err = parse_modules_yaml(broken.as_bytes()).unwrap_err();
+            assert!(err.to_string().contains("modules.yaml document"), "{err}");
+        }
+    }
     Ok(())
 }

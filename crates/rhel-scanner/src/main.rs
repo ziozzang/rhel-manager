@@ -12,7 +12,7 @@ use rhel_agent_exec::system::is_effective_root;
 use rhel_agent_exec::{execute_patch_job, ExecutionConfig};
 use rhel_core::json::{self, obj, str_array, JsonValue};
 use rhel_core::model::{HostScan, InstalledPackage, PackageJob, TargetMeta};
-use rhel_rpmdb::parse_rpmdb_sqlite_file;
+use rhel_rpmdb::parse_rpmdb_file_report;
 
 const SCANNER_VERSION: &str = "0.4.0-agent-patch-exec";
 const DEFAULT_RPMDB_SQLITE: &str = "/var/lib/rpm/rpmdb.sqlite";
@@ -617,7 +617,15 @@ fn collect_from_rpmdb_sqlite(
     tags_csv: &str,
     assigned_admin: &str,
 ) -> Result<HostScan, String> {
-    let packages = parse_rpmdb_sqlite_file(db_path).map_err(|e| e.to_string())?;
+    let report = parse_rpmdb_file_report(db_path).map_err(|e| e.to_string())?;
+    let mut meta = build_meta(target_type, image_ref, tags_csv, assigned_admin);
+    meta.rpmdb_bad_blobs = Some(report.bad_blobs);
+    if meta.rpmdb_is_partial() {
+        eprintln!(
+            "[scanner] partial rpmdb inventory: {} unreadable headers",
+            report.bad_blobs
+        );
+    }
     let hostname = resolve_hostname(override_host);
     let (os_name, os_version) = read_os_release();
     let kernel = run_cmd_trim("uname", &["-r"]).unwrap_or_default();
@@ -632,8 +640,8 @@ fn collect_from_rpmdb_sqlite(
         kernel,
         scanned_at: format!("{}", ts),
         scanner_version: SCANNER_VERSION.to_string(),
-        meta: build_meta(target_type, image_ref, tags_csv, assigned_admin),
-        packages,
+        meta,
+        packages: report.packages,
         services: Vec::new(),
     })
 }
@@ -669,6 +677,7 @@ fn build_meta(
         ip_addrs: Vec::new(),
         tags,
         assigned_admin: assigned_admin.to_string(),
+        rpmdb_bad_blobs: None,
     }
 }
 
@@ -935,5 +944,30 @@ fn sanitize_id(s: &str) -> String {
         "host".to_string()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod rpmdb_coverage_tests {
+    use super::*;
+    #[test]
+    fn partial_inventory_survives_scanner_json_roundtrip() -> Result<(), String> {
+        let scan = collect_from_rpmdb_sqlite(
+            "../rhel-rpmdb/tests/fixtures/partial.sqlite",
+            "partial-host",
+            "host",
+            "",
+            "",
+            "",
+        )?;
+        let wire = scan.to_json();
+        assert_eq!(
+            wire.get("meta").map(|m| m.get_str("rpmdb_coverage")),
+            Some("partial".into())
+        );
+        let stored = HostScan::from_json(&wire)?;
+        assert_eq!(stored.meta.rpmdb_bad_blobs, Some(1));
+        assert_eq!(stored.packages.len(), 1);
+        Ok(())
     }
 }

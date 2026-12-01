@@ -87,3 +87,36 @@ proptest! {
         if ab!=Less && bc!=Less {prop_assert!(ac!=Less);}
     }
 }
+
+#[test]
+fn missing_fields_match_librpm_sort_order() -> Result<(), Box<dyn std::error::Error>> {
+    let rows = include_str!("fixtures/label-order.tsv");
+    assert_eq!(rows.lines().count(), 144);
+    for row in rows.lines() {
+        let fields: Vec<_> = row.split('\t').collect();
+        let [left, right, expected] = fields.as_slice() else {
+            return Err(row.into());
+        };
+        let want = expected.parse::<i8>()?;
+        assert_eq!(try_evr_compare(left, right)? as i8, want, "{row}");
+        assert_eq!(evr_compare(left, right) as i8, want, "{row}");
+        // Separate package fields represent NULL release as an empty string.
+        if !left.ends_with('-') && !right.ends_with('-') {
+            let a = parse_evr(left)?;
+            let b = parse_evr(right)?;
+            assert_eq!(
+                compare_evr(&a.epoch, &a.version, &a.release, &b.epoch, &b.version, &b.release)
+                    as i8,
+                want,
+                "{row}"
+            );
+        }
+    }
+    for invalid in ["abc:1", "4294967296:1"] {
+        assert_eq!(
+            try_evr_compare(invalid, "1").unwrap_err(),
+            ranges_overlap(invalid, Sense::Equal, "1", Sense::Equal).unwrap_err()
+        );
+    }
+    Ok(())
+}

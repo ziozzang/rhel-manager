@@ -5,6 +5,17 @@ const RELOAD: &str = "Authorization: Bearer fixture-reload\r\n";
 const ADMIN: &str = "Authorization: Bearer fixture-admin\r\n";
 
 fn request(state: &Arc<AppState>, method: &str, path: &str, headers: &str, body: &[u8]) -> u16 {
+    let response = request_response(state, method, path, headers, body);
+    response.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+fn request_response(
+    state: &Arc<AppState>,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let state = Arc::clone(state);
@@ -17,7 +28,7 @@ fn request(state: &Arc<AppState>, method: &str, path: &str, headers: &str, body:
     let mut response = String::new();
     client.read_to_string(&mut response).unwrap();
     worker.join().unwrap();
-    response.split_whitespace().nth(1).unwrap().parse().unwrap()
+    response
 }
 
 fn configured(dir: &Path) -> AppState {
@@ -261,4 +272,37 @@ fn upload_and_path_reload_require_verification_before_publication() {
         bytes
     );
     assert_eq!(*shared.secdb_sha256.read().unwrap(), digest);
+}
+
+#[test]
+fn rpmdb_upload_retains_partial_inventory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(configured(tmp.path()));
+    let database = include_bytes!("../../../rhel-rpmdb/tests/fixtures/partial.sqlite");
+    let response = request_response(
+        &state,
+        "POST",
+        "scans/rpmdb",
+        "X-Hostname: partial-host\r\n",
+        database,
+    );
+    assert!(response.starts_with("HTTP/1.1 201"));
+    let body = json::parse(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let meta = body.get("meta").unwrap();
+    assert_eq!(meta.get_str("rpmdb_coverage"), "partial");
+    assert_eq!(meta.get_f64("rpmdb_bad_blobs"), 1.0);
+    let mut scans = BTreeMap::new();
+    load_scans_from_dir(&state.scan_dir.to_string_lossy(), &mut scans);
+    let scan = scans
+        .values()
+        .find(|s| s.hostname == "partial-host")
+        .unwrap();
+    assert_eq!(scan.packages.len(), 1);
+    assert_eq!(scan.meta.rpmdb_bad_blobs, Some(1));
+    let summary = state.matcher.read().unwrap().analyze(scan).to_json(true);
+    assert_eq!(
+        summary.get("meta").unwrap().get_str("rpmdb_coverage"),
+        "partial"
+    );
+    assert_eq!(state.audit.list(1)[0].status, "partial");
 }

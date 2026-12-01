@@ -35,7 +35,7 @@ use rhel_graph::{
 use rhel_repocache::config::{RepoConnectionSettings, RepoEntryConfig, RepoServerConfig};
 use rhel_repocache::sync::RepoSourceSpec;
 use rhel_repocache::RepoCacheStore;
-use rhel_rpmdb::parse_rpmdb_sqlite_bytes;
+use rhel_rpmdb::parse_rpmdb_report;
 use rhel_secdb::Matcher;
 use updater::{
     apply_update_to_binary, check_for_updates, rollback_binary, UpdateCheckResult, UpdaterConfig,
@@ -2499,9 +2499,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         &actor,
                         "scan.upload",
                         &scan.hostname,
-                        "ok",
+                        if scan.meta.rpmdb_is_partial() {
+                            "partial"
+                        } else {
+                            "ok"
+                        },
                         &format!(
-                            "type={}, pkgs={}, vuln={}, kev={}, admin={}",
+                            "rpmdb_bad_blobs={:?}, type={}, pkgs={}, vuln={}, kev={}, admin={}",
+                            scan.meta.rpmdb_bad_blobs,
                             scan.meta.target_type,
                             summary.total_packages,
                             summary.vulnerable_packages,
@@ -2550,8 +2555,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 "ui/cli".to_string()
             };
 
-            match parse_rpmdb_sqlite_bytes(&body) {
-                Ok(packages) => {
+            match parse_rpmdb_report(&body) {
+                Ok(report) => {
                     let ts = unix_now();
                     let hostname = req_headers
                         .get("x-hostname")
@@ -2609,9 +2614,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             image_ref,
                             tags,
                             assigned_admin,
+                            rpmdb_bad_blobs: Some(report.bad_blobs),
                             ..Default::default()
                         },
-                        packages,
+                        packages: report.packages,
                         services: Vec::new(),
                     };
                     let _ = fs::write(
@@ -2623,9 +2629,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         &actor,
                         "rpmdb.upload",
                         &hostname,
-                        "ok",
+                        if scan.meta.rpmdb_is_partial() {
+                            "partial"
+                        } else {
+                            "ok"
+                        },
                         &format!(
-                            "raw_bytes={}, pkgs={}, vuln={}, kev={}",
+                            "bad_blobs={}, raw_bytes={}, pkgs={}, vuln={}, kev={}",
+                            report.bad_blobs,
                             body.len(),
                             summary.total_packages,
                             summary.vulnerable_packages,

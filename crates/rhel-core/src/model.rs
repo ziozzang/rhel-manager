@@ -9,6 +9,8 @@ pub struct TargetMeta {
     pub ip_addrs: Vec<String>,
     pub tags: Vec<String>,
     pub assigned_admin: String,
+    /// Present only when the RPM database was traversed.
+    pub rpmdb_bad_blobs: Option<usize>,
 }
 
 impl Default for TargetMeta {
@@ -21,6 +23,7 @@ impl Default for TargetMeta {
             ip_addrs: Vec::new(),
             tags: Vec::new(),
             assigned_admin: String::new(),
+            rpmdb_bad_blobs: None,
         }
     }
 }
@@ -40,11 +43,19 @@ impl TargetMeta {
             ip_addrs: v.get_string_vec("ip_addrs"),
             tags: v.get_string_vec("tags"),
             assigned_admin: v.get_str("assigned_admin"),
+            rpmdb_bad_blobs: v
+                .get("rpmdb_bad_blobs")
+                .and_then(JsonValue::as_f64)
+                .map(|n| n as usize),
         }
     }
 
+    pub fn rpmdb_is_partial(&self) -> bool {
+        self.rpmdb_bad_blobs.is_some_and(|count| count > 0)
+    }
+
     pub fn to_json(&self) -> JsonValue {
-        obj(vec![
+        let mut fields = vec![
             ("target_type", JsonValue::String(self.target_type.clone())),
             ("machine_id", JsonValue::String(self.machine_id.clone())),
             ("container_id", JsonValue::String(self.container_id.clone())),
@@ -55,7 +66,15 @@ impl TargetMeta {
                 "assigned_admin",
                 JsonValue::String(self.assigned_admin.clone()),
             ),
-        ])
+        ];
+        if let Some(count) = self.rpmdb_bad_blobs {
+            fields.push(("rpmdb_bad_blobs", JsonValue::Number(count as f64)));
+            fields.push((
+                "rpmdb_coverage",
+                JsonValue::String(if count > 0 { "partial" } else { "complete" }.into()),
+            ));
+        }
+        obj(fields)
     }
 }
 
@@ -541,6 +560,14 @@ impl HostScan {
         let hostname = v.get_str("hostname");
         if hostname.is_empty() {
             return Err("hostname is required".to_string());
+        }
+        if let Some(count) = v.get("meta").and_then(|meta| meta.get("rpmdb_bad_blobs")) {
+            if !count
+                .as_f64()
+                .is_some_and(|n| n >= 0.0 && n <= u32::MAX as f64 && n.fract() == 0.0)
+            {
+                return Err("rpmdb_bad_blobs must be an unsigned count".into());
+            }
         }
         let meta = v.get("meta").map(TargetMeta::from_json).unwrap_or_default();
 

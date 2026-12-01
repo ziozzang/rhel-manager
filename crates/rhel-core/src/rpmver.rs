@@ -156,27 +156,56 @@ fn epoch_or_zero(epoch: &str) -> &str {
     }
 }
 
-/// Sorting comparison for RPM labels. A missing release precedes any present one.
-pub fn label_compare(a: (&str, &str, &str), b: (&str, &str, &str)) -> Ordering {
-    rpmvercmp(epoch_or_zero(a.0), epoch_or_zero(b.0))
-        .then_with(|| (!a.1.is_empty()).cmp(&(!b.1.is_empty())))
+// rpmverCmp compares a present (even empty) value after a NULL field.
+fn release_order(a: Option<&str>, b: Option<&str>) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => rpmvercmp(a, b),
+        _ => a.is_some().cmp(&b.is_some()),
+    }
+}
+
+fn present(field: &str) -> Option<&str> {
+    (!field.is_empty()).then_some(field)
+}
+
+type Label<'a> = (&'a str, &'a str, Option<&'a str>);
+
+fn checked_order(a: Label<'_>, b: Label<'_>) -> Result<Ordering, EpochError> {
+    Ok(parse_epoch(Some(a.0))?
+        .cmp(&parse_epoch(Some(b.0))?)
         .then_with(|| rpmvercmp(a.1, b.1))
-        .then_with(|| (!a.2.is_empty()).cmp(&(!b.2.is_empty())))
-        .then_with(|| rpmvercmp(a.2, b.2))
+        .then_with(|| release_order(a.2, b.2)))
+}
+
+// Existing sort callbacks must return an Ordering. For unvalidated legacy
+// labels retain their original byte-segment epoch ordering.
+fn sort_order(a: Label<'_>, b: Label<'_>) -> Ordering {
+    checked_order(a, b).unwrap_or_else(|_| {
+        rpmvercmp(epoch_or_zero(a.0), epoch_or_zero(b.0))
+            .then_with(|| rpmvercmp(a.1, b.1))
+            .then_with(|| release_order(a.2, b.2))
+    })
+}
+
+/// Compare inventory labels. Their empty release represents an absent RPM tag.
+pub fn label_compare(a: (&str, &str, &str), b: (&str, &str, &str)) -> Ordering {
+    sort_order((a.0, a.1, present(a.2)), (b.0, b.1, present(b.2)))
 }
 
 pub fn compare_evr(ea: &str, va: &str, ra: &str, eb: &str, vb: &str, rb: &str) -> Ordering {
     label_compare((ea, va, ra), (eb, vb, rb))
 }
 
-fn split_evr(raw: &str) -> (&str, &str, &str) {
+fn split_evr(raw: &str) -> (&str, &str, Option<&str>) {
     let raw = raw.trim();
     let (epoch, vr) = raw
         .split_once(':')
         .filter(|(prefix, _)| !prefix.trim_start_matches('-').contains('-'))
         .unwrap_or(("", raw));
-    let (version, release) = vr.rsplit_once('-').unwrap_or((vr, ""));
-    (epoch, version, release)
+    match vr.rsplit_once('-') {
+        Some((version, release)) => (epoch, version, Some(release)),
+        None => (epoch, vr, None),
+    }
 }
 
 /// Parse an external EVR, rejecting invalid or overflowing epochs.
@@ -185,12 +214,17 @@ pub fn parse_evr(raw: &str) -> Result<Evr, EpochError> {
     Ok(Evr {
         epoch: parse_epoch(Some(epoch))?.to_string(),
         version: version.into(),
-        release: release.into(),
+        release: release.unwrap_or_default().into(),
     })
 }
 
+/// Sort externally supplied EVRs, rejecting malformed or overflowing epochs.
+pub fn try_evr_compare(a: &str, b: &str) -> Result<Ordering, EpochError> {
+    checked_order(split_evr(a), split_evr(b))
+}
+
 pub fn evr_compare(a: &str, b: &str) -> Ordering {
-    label_compare(split_evr(a), split_evr(b))
+    sort_order(split_evr(a), split_evr(b))
 }
 
 #[derive(Clone, Copy)]
@@ -218,6 +252,7 @@ impl Sense {
 pub fn ranges_overlap(left: &str, lf: Sense, right: &str, rf: Sense) -> Result<bool, EpochError> {
     let (le, lv, lr) = split_evr(left);
     let (re, rv, rr) = split_evr(right);
+    let (lr, rr) = (lr.unwrap_or_default(), rr.unwrap_or_default());
     let order = parse_epoch(Some(le))?
         .cmp(&parse_epoch(Some(re))?)
         .then_with(|| rpmvercmp(lv, rv));
@@ -341,7 +376,10 @@ mod tests {
             assert_eq!(n.evr().normalize_str(), "0:1-1");
             assert_eq!(normalize_evr(missing, "1", "1"), "0:1-1");
         }
-        assert_eq!(label_compare(("", "", ""), ("", "~", "")), Ordering::Less);
+        assert_eq!(
+            label_compare(("", "", ""), ("", "~", "")),
+            Ordering::Greater
+        );
         assert_eq!(parse_evr("1.0-1:2")?.release, "1:2");
         assert_eq!(parse_evr("bad:1"), Err(EpochError::Invalid));
         Ok(())
