@@ -135,7 +135,14 @@ impl UpdaterConfig {
             ),
             ("allow_prerelease", JsonValue::Bool(self.allow_prerelease)),
             ("verify_tls", JsonValue::Bool(self.verify_tls)),
-            ("proxy_url", JsonValue::String(self.proxy_url.clone())),
+            (
+                "proxy_url",
+                JsonValue::String(if mask_secrets && !self.proxy_url.is_empty() {
+                    "********".into()
+                } else {
+                    self.proxy_url.clone()
+                }),
+            ),
             ("timeout_secs", JsonValue::Number(self.timeout_secs as f64)),
         ])
     }
@@ -298,7 +305,7 @@ fn build_http_client(cfg: &UpdaterConfig) -> Result<reqwest::blocking::Client, S
 
     if !cfg.proxy_url.trim().is_empty() {
         let proxy = reqwest::Proxy::all(cfg.proxy_url.trim())
-            .map_err(|e| format!("invalid proxy_url '{}': {}", cfg.proxy_url, e))?;
+            .map_err(|_| "invalid proxy URL".to_string())?;
         builder = builder.proxy(proxy);
     }
     builder.build().map_err(|e| format!("build http client: {}", e))

@@ -18,10 +18,23 @@ pub(super) struct Credentials {
 impl Credentials {
     pub(super) fn new(reload: &str, super_admin: &str, username: &str) -> Self {
         fn digest(token: &str) -> Option<String> {
-            (!token.trim().is_empty()).then(|| sha256_hex(token.as_bytes()))
+            let token = token.trim();
+            (!token.is_empty()).then(|| sha256_hex(token.as_bytes()))
         }
-        let reload = digest(reload);
-        let super_admin = digest(super_admin).filter(|key| Some(key) != reload.as_ref());
+        let mut reload = digest(reload);
+        let mut super_admin = digest(super_admin);
+        if reload.is_some() && reload == super_admin {
+            eprintln!("WARNING: maintenance roles share a token; both roles disabled");
+            reload = None;
+            super_admin = None;
+        } else {
+            if reload.is_none() {
+                eprintln!("WARNING: reload token missing; repository maintenance disabled");
+            }
+            if super_admin.is_none() || username.trim().is_empty() {
+                eprintln!("WARNING: release administrator credentials incomplete");
+            }
+        }
         Self {
             reload,
             super_admin,
@@ -61,6 +74,10 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
         ("POST", "/api/v1/repocache/config") => "repocache.config.save",
         ("POST", "/api/v1/repocache/probe") => "repocache.probe",
         ("POST" | "DELETE", p) if p.starts_with("/api/v1/repocache/sources/") => "repocache.source",
+        ("POST", "/api/v1/admins") => return Some((Role::SuperAdmin, "admin.create")),
+        ("POST", p) if p.starts_with("/api/v1/admins/") => {
+            return Some((Role::SuperAdmin, "admin.manage"))
+        }
         ("POST", "/api/v1/system/update/config") => {
             return Some((Role::SuperAdmin, "system.update.config"))
         }
