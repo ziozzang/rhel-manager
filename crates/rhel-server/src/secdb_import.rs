@@ -205,9 +205,24 @@ impl AppState {
         deployed: bool,
     ) -> Result<(String, String, usize, String, String), ImportError> {
         use ImportError::{Denied, Failed};
-        self.require_secdb_verifier(manifest)?
-            .verify(bytes, manifest)
+        let verifier = self.require_secdb_verifier(manifest)?;
+        verifier
+            .verify(bytes, manifest, &Default::default())
             .map_err(ImportError::Signature)?;
+        let dir = self.scan_dir.join("secdb");
+        fs::create_dir_all(&dir).map_err(|_| Failed("Sec-DB staging unavailable"))?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("publish.lock"))
+            .map_err(|_| Failed("Sec-DB publication lock unavailable"))?;
+        lock.lock()
+            .map_err(|_| Failed("Sec-DB publication lock unavailable"))?;
+        let previous = checkpoint(&dir)
+            .map_err(|_| Failed("invalid Sec-DB checkpoint"))?
+            .map(|p| p.history)
+            .unwrap_or_default();
         let digest = sha256_hex(bytes);
         if expected_sha256
             .map(str::trim)
@@ -223,8 +238,6 @@ impl AppState {
         } else {
             ".json"
         };
-        let dir = self.scan_dir.join("secdb");
-        fs::create_dir_all(&dir).map_err(|_| Failed("Sec-DB staging unavailable"))?;
         let dest = dir.join(format!("secdb-{digest}{suffix}"));
         let mut staged = tempfile::Builder::new()
             .suffix(suffix)
@@ -244,9 +257,37 @@ impl AppState {
             path.clone(),
         );
         let mut matcher = self.matcher.write().unwrap();
+        let history = verifier
+            .verify(bytes, manifest, &previous)
+            .map_err(ImportError::Signature)?;
+        staged
+            .as_file()
+            .sync_all()
+            .map_err(|_| Failed("Sec-DB staging sync failed"))?;
         staged
             .persist(&dest)
             .map_err(|_| Failed("Sec-DB publication failed"))?;
+        let directory = fs::File::open(&dir).map_err(|_| Failed("Sec-DB directory unavailable"))?;
+        directory
+            .sync_all()
+            .map_err(|_| Failed("Sec-DB directory sync failed"))?;
+        let current = Checkpoint {
+            digest: digest.clone(),
+            suffix: suffix.into(),
+            history,
+        };
+        let mut file = tempfile::NamedTempFile::new_in(&dir)
+            .map_err(|_| Failed("checkpoint staging failed"))?;
+        serde_json::to_writer(&mut file, &current)
+            .map_err(|_| Failed("checkpoint write failed"))?;
+        file.as_file()
+            .sync_all()
+            .map_err(|_| Failed("checkpoint sync failed"))?;
+        file.persist(dir.join("active.json"))
+            .map_err(|_| Failed("checkpoint publication failed"))?;
+        directory
+            .sync_all()
+            .map_err(|_| Failed("checkpoint directory sync failed"))?;
         *self.secdb_path.write().unwrap() = if deployed {
             self.secdb_source.to_string_lossy().into_owned()
         } else {
@@ -255,5 +296,86 @@ impl AppState {
         *self.secdb_sha256.write().unwrap() = digest;
         *matcher = next;
         Ok(result)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checkpoint {
+    digest: String,
+    suffix: String,
+    history: rhel_crypto::BundleHistory,
+}
+
+fn checkpoint(dir: &Path) -> std::io::Result<Option<Checkpoint>> {
+    match rhel_trust_store::bounded_file(&dir.join("active.json"), 4096) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn restore(scan_dir: &Path, initial: &Path) -> std::io::Result<(PathBuf, String)> {
+    let dir = scan_dir.join("secdb");
+    let active = checkpoint(&dir)?;
+    let path = match &active {
+        None => initial.to_owned(),
+        Some(p)
+            if p.digest.len() == 64
+                && p.digest.bytes().all(|c| c.is_ascii_hexdigit())
+                && matches!(p.suffix.as_str(), ".json" | ".sqlite" | ".sqlite.zst") =>
+        {
+            dir.join(format!("secdb-{}{}", p.digest, p.suffix))
+        }
+        Some(_) => {
+            return Err(std::io::Error::other(
+                "invalid security database checkpoint",
+            ))
+        }
+    };
+    let bytes = rhel_trust_store::bounded_file(&path, MAX_SECDB_BYTES as usize)?;
+    let digest = sha256_hex(&bytes);
+    if active.is_some_and(|p| p.digest != digest) {
+        return Err(std::io::Error::other(
+            "published security database digest mismatch",
+        ));
+    }
+    Ok((path, digest))
+}
+
+impl SecDbVerifier for rhel_trust_store::LocalPolicy {
+    fn verify(
+        &self,
+        bytes: &[u8],
+        manifest: &str,
+        previous: &rhel_crypto::BundleHistory,
+    ) -> Result<rhel_crypto::BundleHistory, maintenance::SignatureError> {
+        use maintenance::SignatureError as S;
+        let reason = |e| match e {
+            rhel_crypto::Error::Expired(_) => S::Expired,
+            rhel_crypto::Error::UnknownKey | rhel_crypto::Error::Revoked => S::UnknownKey,
+            _ => S::Invalid,
+        };
+        let clock = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|v| v.as_secs())
+                .map_err(|_| S::Invalid)
+        };
+        let at = clock()?;
+        let policy = self.current(at).map_err(|_| S::Invalid)?;
+        let signed = rhel_crypto::decode_bundle(manifest.as_bytes()).map_err(|_| S::Malformed)?;
+        let mut verified = signed
+            .verify_bundle(&policy, at, previous)
+            .map_err(reason)?;
+        if verified.manifest().snapshot_id != "secdb" || verified.manifest().blobs.len() != 1 {
+            return Err(S::Invalid);
+        }
+        let digest = *verified.manifest().blobs.keys().next().ok_or(S::Invalid)?;
+        verified.verify_blob(digest, bytes).map_err(reason)?;
+        let at = clock()?;
+        verified
+            .finish(&self.current(at).map_err(|_| S::Invalid)?, at, previous)
+            .map_err(reason)
     }
 }

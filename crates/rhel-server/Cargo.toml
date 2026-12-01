@@ -9,6 +9,10 @@ name = "rhel-sec-server"
 path = "src/main.rs"
 
 [dependencies]
+rhel-crypto = { path = "../rhel-crypto" }
+rhel-trust-store = { path = "../rhel-trust-store" }
+serde.workspace = true
+serde_json.workspace = true
 flate2 = { workspace = true }
 reqwest = { workspace = true }
 rhel-agent-exec = { path = "../rhel-agent-exec" }

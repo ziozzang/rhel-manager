@@ -1235,11 +1235,13 @@ fn main() {
         std::process::exit(1);
     });
 
-    let secdb_sha = fs::read(&secdb_path)
-        .map(|b| sha256_hex(&b))
-        .unwrap_or_default();
-    let matcher = Matcher::load_from_file(&secdb_path).unwrap_or_else(|e| {
-        eprintln!("[server] failed to load sec-db: {}", e);
+    let trust_dir = env::var_os("RHEL_TRUST_DIR").map(PathBuf::from);
+    let verifier = trust_dir.as_deref().map(rhel_trust_store::LocalPolicy::open)
+        .transpose().unwrap_or_else(|e| { eprintln!("cannot load configured signing policy: {e}"); std::process::exit(1) });
+    let (active_path, secdb_sha) = secdb_import::restore(Path::new(&scan_dir), Path::new(&secdb_path))
+        .unwrap_or_else(|e| { eprintln!("cannot restore active security database: {e}"); std::process::exit(1) });
+    let matcher = Matcher::load_from_file(&active_path).unwrap_or_else(|e| {
+        eprintln!("[server] failed to load sec-db: {e}");
         std::process::exit(1);
     });
     println!(
@@ -1307,7 +1309,7 @@ fn main() {
         secdb_import_dir: env::var_os("RHEL_SECDB_IMPORT_DIR").map(PathBuf::from)
             .unwrap_or_else(|| secdb_import::parent_dir(Path::new(&secdb_path)).to_owned()),
         secdb_source: PathBuf::from(&secdb_path),
-        secdb_path: RwLock::new(secdb_path),
+        secdb_path: RwLock::new(active_path.to_string_lossy().into_owned()),
         secdb_sha256: RwLock::new(secdb_sha),
         repo_dir: RwLock::new(repo_dir),
         repo_config: RwLock::new(repo_cfg),
@@ -1321,7 +1323,7 @@ fn main() {
             &env::var("RHEL_SUPER_ADMIN_TOKEN").unwrap_or_default(),
             &env::var("RHEL_SUPER_ADMIN_USER").unwrap_or_default(),
         ),
-        secdb_verifier: None,
+        secdb_verifier: verifier.map(|p| Box::new(p) as Box<dyn SecDbVerifier>),
         admins,
         auth,
         jobs: JobQueue::new(),
@@ -3872,9 +3874,9 @@ mod tests {
     struct FixtureVerifier(String);
 
     impl SecDbVerifier for FixtureVerifier {
-        fn verify(&self, artifact: &[u8], manifest: &str) -> Result<(), maintenance::SignatureError> {
+        fn verify(&self, artifact: &[u8], manifest: &str, previous: &rhel_crypto::BundleHistory) -> Result<rhel_crypto::BundleHistory, maintenance::SignatureError> {
             if manifest == "fixture" && self.0 == sha256_hex(artifact) {
-                Ok(())
+                Ok(previous.clone())
             } else {
                 Err(match manifest {
                     "expired" => maintenance::SignatureError::Expired,

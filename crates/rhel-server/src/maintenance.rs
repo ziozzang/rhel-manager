@@ -115,10 +115,9 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
 }
 
 /// The adapter must establish publisher trust, signed manifest freshness, and the
-/// binding of its Sec-DB entry to these exact bytes. No production adapter is
-/// installed until the offline import and key-management crates are integrated.
+/// binding of its Sec-DB entry to these exact bytes and advance the durable cursor.
 pub(super) trait SecDbVerifier: Send + Sync {
-    fn verify(&self, artifact: &[u8], signed_manifest: &str) -> Result<(), SignatureError>;
+    fn verify(&self, artifact: &[u8], signed_manifest: &str, previous: &rhel_crypto::BundleHistory) -> Result<rhel_crypto::BundleHistory, SignatureError>;
 }
 
 /// Only these operator-facing reasons may reach the audit log.
