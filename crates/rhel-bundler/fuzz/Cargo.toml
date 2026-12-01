@@ -1,0 +1,24 @@
+[package]
+name = "rhel-bundler-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rhel-bundler = { path = ".." }
+rhel-cas = { path = "../../rhel-cas" }
+tempfile = "3"
+zstd = "0.13"
+
+[[bin]]
+name = "archive"
+path = "fuzz_targets/archive.rs"
+test = false
+doc = false
+bench = false
