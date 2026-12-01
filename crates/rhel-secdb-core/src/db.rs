@@ -98,6 +98,69 @@ CREATE TABLE IF NOT EXISTS sync_meta (
     last_file           TEXT NOT NULL DEFAULT '',
     updated_at          TEXT NOT NULL
 );
+
+-- Layer 4: Multi-Source Vulnerability Intelligence & Vendor Dispute Audit
+-- (Google OSV, GitHub GHSA, CISA KEV, FIRST EPSS, Go VulnDB, RustSec, NVD/Upstream)
+CREATE TABLE IF NOT EXISTS cve_enrichments (
+    cve_id                  TEXT PRIMARY KEY,
+    kev                     INTEGER NOT NULL DEFAULT 0,
+    kev_date_added          TEXT NOT NULL DEFAULT '',
+    kev_due_date            TEXT NOT NULL DEFAULT '',
+    kev_ransomware          TEXT NOT NULL DEFAULT '',
+    epss_score              REAL NOT NULL DEFAULT 0.0,
+    epss_percentile         REAL NOT NULL DEFAULT 0.0,
+    ext_cvss_score          REAL,
+    ext_cvss_vector         TEXT NOT NULL DEFAULT '',
+    ext_severity            TEXT NOT NULL DEFAULT '',
+    cwe_ids                 TEXT NOT NULL DEFAULT '',
+    has_public_poc          INTEGER NOT NULL DEFAULT 0,
+    ai_exploitability_score REAL NOT NULL DEFAULT 0.0,
+    ai_reasons              TEXT NOT NULL DEFAULT '',
+    sources_csv             TEXT NOT NULL DEFAULT '',
+    summary                 TEXT NOT NULL DEFAULT '',
+    references_json         TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS external_advisories (
+    advisory_id       TEXT PRIMARY KEY,
+    source_db         TEXT NOT NULL,
+    cve_id            TEXT NOT NULL DEFAULT '',
+    aliases_csv       TEXT NOT NULL DEFAULT '',
+    severity          TEXT NOT NULL DEFAULT '',
+    cvss_score        REAL,
+    cvss_vector       TEXT NOT NULL DEFAULT '',
+    cwe_ids           TEXT NOT NULL DEFAULT '',
+    has_poc           INTEGER NOT NULL DEFAULT 0,
+    ai_exploitability REAL NOT NULL DEFAULT 0.0,
+    published_date    TEXT NOT NULL DEFAULT '',
+    modified_date     TEXT NOT NULL DEFAULT '',
+    title             TEXT NOT NULL DEFAULT '',
+    url               TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS external_affected_ranges (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    advisory_id       TEXT NOT NULL,
+    ecosystem         TEXT NOT NULL,
+    pkg_name          TEXT NOT NULL,
+    introduced_ver    TEXT NOT NULL DEFAULT '',
+    fixed_ver         TEXT NOT NULL DEFAULT '',
+    last_affected_ver TEXT NOT NULL DEFAULT '',
+    branch_prefix     TEXT NOT NULL DEFAULT '',
+    UNIQUE (advisory_id, ecosystem, pkg_name, introduced_ver, fixed_ver, last_affected_ver),
+    FOREIGN KEY (advisory_id) REFERENCES external_advisories (advisory_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS rhel_vendor_stances (
+    cve_id        TEXT NOT NULL,
+    cpe           TEXT NOT NULL DEFAULT '',
+    pkg_name      TEXT NOT NULL,
+    disposition   TEXT NOT NULL,
+    rh_severity   TEXT NOT NULL DEFAULT '',
+    rh_cvss_score REAL,
+    statement     TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (cve_id, cpe, pkg_name, disposition)
+);
 "#;
 
 pub const INDEX_SQL: &str = r#"
@@ -134,6 +197,22 @@ CREATE INDEX IF NOT EXISTS idx_vuln_status_rhsa_id
 
 CREATE INDEX IF NOT EXISTS idx_repo_cpe_cpe
     ON repo_cpe (cpe);
+
+CREATE INDEX IF NOT EXISTS idx_ext_adv_cve_id
+    ON external_advisories (cve_id)
+    WHERE cve_id != '';
+
+CREATE INDEX IF NOT EXISTS idx_ext_ranges_eco_pkg
+    ON external_affected_ranges (ecosystem, pkg_name);
+
+CREATE INDEX IF NOT EXISTS idx_ext_ranges_adv
+    ON external_affected_ranges (advisory_id);
+
+CREATE INDEX IF NOT EXISTS idx_rhel_stances_pkg
+    ON rhel_vendor_stances (pkg_name, cve_id);
+
+CREATE INDEX IF NOT EXISTS idx_cve_enrich_kev_ai
+    ON cve_enrichments (kev, ai_exploitability_score);
 "#;
 
 /// Open and configure a SQLite connection.
@@ -224,9 +303,9 @@ pub fn get_sync_timestamps(conn: &Connection) -> Result<BTreeMap<String, String>
     Ok(out)
 }
 
-/// Return row counts for all core tables.
+/// Return row counts for all core + multi-source intelligence tables.
 pub fn get_table_counts(conn: &Connection) -> Result<BTreeMap<String, i64>> {
-    let tables = [
+    let core_tables = [
         "packages",
         "capabilities",
         "pkg_provides",
@@ -237,11 +316,34 @@ pub fn get_table_counts(conn: &Connection) -> Result<BTreeMap<String, i64>> {
         "repo_cpe",
         "sync_meta",
     ];
+    let optional_tables = [
+        "cve_enrichments",
+        "external_advisories",
+        "external_affected_ranges",
+        "rhel_vendor_stances",
+    ];
     let mut counts = BTreeMap::new();
-    for table in tables {
+    for table in core_tables {
         let sql = format!("SELECT COUNT(*) FROM {table}");
         let cnt: i64 = conn.query_row(&sql, [], |r| r.get(0))?;
         counts.insert(table.to_string(), cnt);
     }
+    for table in optional_tables {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        if let Ok(cnt) = conn.query_row(&sql, [], |r| r.get::<_, i64>(0)) {
+            counts.insert(table.to_string(), cnt);
+        }
+    }
     Ok(counts)
+}
+
+/// Checks whether a table exists in the given SQLite connection (for legacy v1 DB compatibility).
+pub fn table_exists(conn: &Connection, table_name: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        rusqlite::params![table_name],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|c| c > 0)
+    .unwrap_or(false)
 }

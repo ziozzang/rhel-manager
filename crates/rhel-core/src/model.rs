@@ -317,7 +317,7 @@ pub struct AffectedEntry {
     pub fixed_release: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Finding {
     pub package_name: String,
     pub installed_evr: String,
@@ -335,9 +335,13 @@ pub struct Finding {
     pub location: String,
     pub purl: String,
     pub remediation: String,
+    pub ai_exploitability: f64,
+    pub dispute_status: String,
+    pub rhel_stance: String,
+    pub external_sources: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ScanSummary {
     pub scan_id: String,
     pub hostname: String,
@@ -357,6 +361,8 @@ pub struct ScanSummary {
     pub important_count: usize,
     pub moderate_count: usize,
     pub kev_count: usize,
+    pub disputed_count: usize,
+    pub ai_exploitable_count: usize,
     pub findings: Vec<Finding>,
 }
 
@@ -965,6 +971,10 @@ impl Finding {
             ("location", JsonValue::String(self.location.clone())),
             ("purl", JsonValue::String(self.purl.clone())),
             ("remediation", JsonValue::String(self.remediation.clone())),
+            ("ai_exploitability", JsonValue::Number(self.ai_exploitability)),
+            ("dispute_status", JsonValue::String(self.dispute_status.clone())),
+            ("rhel_stance", JsonValue::String(self.rhel_stance.clone())),
+            ("external_sources", str_array(&self.external_sources)),
         ])
     }
 }
@@ -995,6 +1005,11 @@ impl ScanSummary {
             ("important_count", JsonValue::Number(self.important_count as f64)),
             ("moderate_count", JsonValue::Number(self.moderate_count as f64)),
             ("kev_count", JsonValue::Number(self.kev_count as f64)),
+            ("disputed_count", JsonValue::Number(self.disputed_count as f64)),
+            (
+                "ai_exploitable_count",
+                JsonValue::Number(self.ai_exploitable_count as f64),
+            ),
             ("findings", findings_val),
         ])
     }

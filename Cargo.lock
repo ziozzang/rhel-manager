@@ -1116,6 +1116,7 @@ dependencies = [
  "quick-xml",
  "reqwest",
  "rhel-core",
+ "rhel-secdb",
  "rhel-secdb-core",
  "rusqlite",
  "serde",

@@ -173,6 +173,8 @@ struct Remediation {
     #[serde(default)]
     category: String,
     #[serde(default)]
+    details: String,
+    #[serde(default)]
     url: String,
     #[serde(default)]
     product_ids: Vec<String>,
@@ -758,6 +760,18 @@ fn ingest_csaf_json_in_tx(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
 
+    let has_stances_table = rhel_secdb_core::db::table_exists(tx, "rhel_vendor_stances");
+    let mut stance_stmt = if has_stances_table {
+        tx.prepare_cached(
+            "INSERT OR REPLACE INTO rhel_vendor_stances
+             (cve_id, cpe, pkg_name, disposition, rh_severity, rh_cvss_score, statement)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .ok()
+    } else {
+        None
+    };
+
     let mut cves_seen: HashSet<String> = HashSet::new();
 
     for vuln in &doc.vulnerabilities {
@@ -769,11 +783,33 @@ fn ingest_csaf_json_in_tx(
         };
 
         let mut prod_rhsa: HashMap<&str, String> = HashMap::new();
+        let mut stance_by_pkg: HashMap<(String, String), (String, String)> = HashMap::new();
         for rem in &vuln.remediations {
             if rem.category == "vendor_fix" {
                 if let Some(rhsa) = extract_rhsa_from_url(&rem.url) {
                     for pid in &rem.product_ids {
                         prod_rhsa.insert(pid.as_str(), rhsa.clone());
+                    }
+                }
+            } else if rem.category == "no_fix_planned" || rem.category == "none_available" {
+                let det_lower = rem.details.to_ascii_lowercase();
+                let disp = if det_lower.contains("out of support") {
+                    "out_of_support_scope"
+                } else if det_lower.contains("defer") {
+                    "fix_deferred"
+                } else {
+                    "wont_fix"
+                };
+                for pid in &rem.product_ids {
+                    if let Some(info) = id_to_info.get(pid) {
+                        if is_rhel_cpe_for_versions(&info.cpe, rhel_versions, include_eus)
+                            && !info.pkg_name.is_empty()
+                        {
+                            stance_by_pkg.insert(
+                                (info.cpe.clone(), info.pkg_name.clone()),
+                                (disp.to_string(), rem.details.clone()),
+                            );
+                        }
                     }
                 }
             }
@@ -849,14 +885,23 @@ fn ingest_csaf_json_in_tx(
             .map(|c| (c.base_score, c.vector_string.clone(), c.base_severity.clone()))
             .unwrap_or((None, String::new(), String::new()));
 
+        let rh_impact = vuln
+            .threats
+            .iter()
+            .find(|t| t.category == "impact")
+            .map(|t| t.details.clone())
+            .unwrap_or_default();
+        let rh_statement = vuln
+            .threats
+            .iter()
+            .find(|t| t.category != "impact" && !t.details.is_empty())
+            .map(|t| t.details.clone())
+            .unwrap_or_default();
+
         let severity = if !cvss_sev.is_empty() {
             cvss_sev
         } else {
-            vuln.threats
-                .iter()
-                .find(|t| t.category == "impact")
-                .map(|t| t.details.clone())
-                .unwrap_or_default()
+            rh_impact.clone()
         };
 
         let cwe = vuln.cwe.as_ref().map(|c| c.id.clone()).unwrap_or_default();
@@ -890,6 +935,27 @@ fn ingest_csaf_json_in_tx(
                 fixed_nevr,
                 rhsa_id,
             ])?;
+            if let Some((disp, ref stmt_note)) = stance_by_pkg.get(&(cpe.clone(), pkg_name.clone())).cloned().or_else(|| {
+                if matches!(status_label, "known_not_affected" | "under_investigation")
+                    || matches!(rh_impact.to_ascii_lowercase().as_str(), "low" | "moderate")
+                {
+                    Some((status_label.to_string(), rh_statement.clone()))
+                } else {
+                    None
+                }
+            }) {
+                if let Some(ref mut s_stmt) = stance_stmt {
+                    let _ = s_stmt.execute(params![
+                        vuln.cve,
+                        cpe,
+                        pkg_name,
+                        disp,
+                        rh_impact,
+                        cvss_score,
+                        stmt_note,
+                    ]);
+                }
+            }
         }
     }
 

@@ -364,9 +364,12 @@
       <div class="toolbar-group">
         <button onclick="setFilter('all')">전체</button>
         <button onclick="setFilter('kev')">KEV 악용만</button>
+        <button onclick="setFilter('disputed')" title="Red Hat wont_fix/미영향 판정이나 외부 DB에서 고위험으로 확인된 항목">⚠️ RHEL 보수판정 상충</button>
+        <button onclick="setFilter('ai')" title="네트워크 무인증·CWE·PoC 기반 AI 자동 공격 가능성 65점 이상">🤖 AI 자동공격 고위험</button>
         <button onclick="setFilter('critical')">Critical</button>
         <button onclick="setFilter('important')">Important</button>
-        <input type="text" id="searchInput" placeholder="패키지명 / CVE / RHSA 검색..." oninput="renderFindings()" />
+        <input type="text" id="searchInput" placeholder="패키지명 / CVE / GHSA / 출처 검색..." oninput="renderFindings()" />
+        <button class="sm primary" onclick="enrichCurrentScanViaOsv()" title="감지된 비-RPM 바이너리·아티팩트를 Google OSV API로 즉시 대조">🌐 OSV 실시간 대조</button>
       </div>
       <div class="toolbar-group">
         <button onclick="selectByCriteria('kev')">KEV 선택</button>
@@ -538,10 +541,11 @@
             </select>
           </label>
           <label><input type="checkbox" id="secdbAutoActivate" checked /> 완료 시 즉시 활성화</label>
+          <label><input type="checkbox" id="secdbWithExternal" checked /> 빌드 시 외부 DB(OSV·GHSA·KEV·EPSS) 동시 수집</label>
         </div>
         <div class="form-row">
-          <button onclick="probeSecdbOnlineFeeds()">1) 외부 CSAF 피드 연결 점검</button>
-          <button class="success" onclick="startSecdbBuildJob()">2) 백그라운드 Sec-DB 빌드/동기화 시작</button>
+          <button onclick="probeSecdbOnlineFeeds()">1) Red Hat + 글로벌 DB 연결 점검</button>
+          <button class="success" onclick="startSecdbBuildJob()">2) 백그라운드 통합 Sec-DB 빌드/동기화 시작</button>
           <button onclick="loadSecdbStudio()">상태 새로고침</button>
         </div>
         <div class="progress-track"><div class="progress-fill" id="secdbBuildProgress"></div></div>
@@ -606,6 +610,53 @@
         </thead>
         <tbody id="secdbCatalogBody">
           <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">Sec-DB 카탈로그 로딩 중...</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- Multi-Source External Vulnerability Scraper & Conservative RHEL Verdict Cross-Verification -->
+    <div class="card card-pad">
+      <div class="card-title">
+        <span>🌐 다중 출처 취약점 DB 수집기 (Google OSV · GitHub GHSA · CISA KEV · FIRST EPSS · Go VulnDB · NVD) & RHEL 보수 판정 교차검증</span>
+        <span class="pill pill-kev" id="rhelDisputesCountBadge">교차검증 준비</span>
+      </div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+        Red Hat이 <code>Will not fix</code> · <code>Not affected</code> · <code>Low</code>로 보수 판정했거나 아직 누락한 취약점이라도, 외부 DB에서 <strong>원격 무인증(<code>AV:N/AC:L/PR:N/UI:N</code>)·고위험 CWE·공개 PoC·높은 EPSS/KEV</strong>로 AI 자동 공격 가능성이 확인되면 즉시 상충 항목으로 격상합니다.
+      </div>
+      <div class="form-row">
+        <label><input type="checkbox" class="ext-src-chk" value="kev" checked /> CISA KEV</label>
+        <label><input type="checkbox" class="ext-src-chk" value="epss" checked /> FIRST EPSS</label>
+        <label><input type="checkbox" class="ext-src-chk" value="ghsa" checked /> GitHub GHSA</label>
+        <label><input type="checkbox" class="ext-src-chk" value="govulndb" checked /> Go VulnDB</label>
+        <label><input type="checkbox" class="ext-src-chk" value="osv" checked /> Google OSV (<code>crates.io·Go·Maven·npm·PyPI·Packagist·Linux</code>)</label>
+        <label><input type="checkbox" class="ext-src-chk" value="nvd" /> NVD CVE 2.0</label>
+      </div>
+      <div class="form-row">
+        <input type="text" id="extHarvestLocalDir" placeholder="오프라인 외부 DB 덤프 폴더 경로 (선택: *.zip, *kev*.json, *epss*.csv.gz, *ghsa*.json, *nvd*.json)" style="flex:1;" />
+        <button class="primary" onclick="harvestExternalVulnFeeds()">선택 외부 DB 즉시 수집 → 활성 Sec-DB 병합</button>
+        <button onclick="loadRhelDisputesAudit()">교차검증 새로고침</button>
+      </div>
+      <div id="extMultiSourceSummary" class="code-box" style="margin-bottom:10px;">다중 출처 통계 로딩 중...</div>
+      <div class="form-row">
+        <input type="text" id="disputePkgFilter" placeholder="패키지 필터 (예: curl, openssl, xz)" style="width:220px;" oninput="loadRhelDisputesAudit()" />
+        <label>최소 AI 자동공격 점수:
+          <input type="number" id="disputeMinAi" value="0" min="0" max="100" style="width:68px;" onchange="loadRhelDisputesAudit()" />
+        </label>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>CVE / 외부 출처</th>
+            <th>패키지</th>
+            <th>상충 유형</th>
+            <th>Red Hat 보수 판정 / 사유</th>
+            <th>외부 DB 심각도 · KEV · EPSS</th>
+            <th>AI 자동공격 위험도</th>
+            <th>Upstream 패치 버전</th>
+          </tr>
+        </thead>
+        <tbody id="rhelDisputesBody">
+          <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:14px;">외부 취약점 DB 병합 시 Red Hat 보수 판정과의 상충 목록이 표시됩니다.</td></tr>
         </tbody>
       </table>
     </div>
@@ -1413,9 +1464,9 @@ async function loadScan(scanId, preserveSelection = false) {
   const artCnt = (metaTopology && metaTopology.counts && metaTopology.counts.artifacts) || 0;
   document.getElementById('kpiTotal').textContent = artCnt > 0 ? `${summary.total_packages} + ${artCnt}` : `${summary.total_packages}`;
   document.getElementById('kpiHostMeta').textContent = `${badge} · ${summary.hostname} · ${summary.os_name} ${summary.os_version}`;
-  document.getElementById('kpiVuln').textContent = summary.vulnerable_packages;
+  document.getElementById('kpiVuln').textContent = summary.vulnerable_packages + (summary.vulnerable_artifacts || 0);
   document.getElementById('kpiFindings').textContent =
-    `Crit ${summary.critical_count} / Imp ${summary.important_count} / Mod ${summary.moderate_count}`;
+    `Crit ${summary.critical_count} · Imp ${summary.important_count} · RHEL상충 ${summary.disputed_count || 0} · AI고위험 ${summary.ai_exploitable_count || 0}`;
   document.getElementById('kpiKev').textContent = summary.kev_count;
   document.getElementById('distroHostLabel').textContent = `${summary.hostname} (현재 ${summary.os_version})`;
   updateSelectedKPI();
@@ -1469,10 +1520,12 @@ function renderFindings() {
 
   const filtered = findings.filter(f => {
     if (state.filter === 'kev' && !f.has_kev) return false;
+    if (state.filter === 'disputed' && !f.dispute_status) return false;
+    if (state.filter === 'ai' && (f.ai_exploitability || 0) < 65) return false;
     if (state.filter === 'critical' && f.severity.toLowerCase() !== 'critical') return false;
     if (state.filter === 'important' && f.severity.toLowerCase() !== 'important') return false;
     if (q) {
-      const hay = [f.package_name, f.advisory_id, f.title, ...(f.cves||[]).map(c => c.id)].join(' ').toLowerCase();
+      const hay = [f.package_name, f.advisory_id, f.title, f.dispute_status || '', f.rhel_stance || '', ...(f.external_sources||[]), ...(f.cves||[]).map(c => c.id)].join(' ').toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -1483,19 +1536,37 @@ function renderFindings() {
     return;
   }
 
+  const disputeLabelMap = {
+    rhel_wont_fix_exploitable: '⚠️ RHEL 수정거부(wont_fix) · 외부 고위험',
+    rhel_not_affected_disputed: '⚠️ RHEL 미영향 판정 · 외부 KEV/고위험 상충',
+    rhel_severity_downrated: '⚠️ RHEL 심각도 하향 · 외부 Critical',
+    rhel_under_investigation_active: '⚠️ RHEL 조사중 · 외부 공격성 확인',
+    rhel_untracked_upstream: '🔎 RHEL 미등재 Upstream CVE'
+  };
+
   tbody.innerHTML = filtered.map(f => {
     const checked = state.selectedPkgs.has(f.package_name) ? 'checked' : '';
     const sevClass = 'pill-' + f.severity.toLowerCase();
-    const kevHtml = f.has_kev
+    const aiScore = Math.round(f.ai_exploitability || 0);
+    const aiBadge = aiScore >= 65
+      ? `<div style="margin-top:3px;"><span class="pill pill-kev" title="네트워크 무인증·CWE·PoC 기반 AI 자동 익스플로잇 위험도">🤖 AI 공격성 ${aiScore}점</span></div>`
+      : (aiScore >= 35 ? `<div style="margin-top:3px;"><span class="pill pill-dep">AI ${aiScore}점</span></div>` : '');
+    const disputeBadge = f.dispute_status
+      ? `<div style="margin-top:3px;"><span class="pill pill-blast" title="${(f.rhel_stance || '').replace(/"/g, '&quot;')}">${disputeLabelMap[f.dispute_status] || f.dispute_status}</span></div>`
+      : '';
+    const extSrcHtml = (f.external_sources && f.external_sources.length)
+      ? `<div style="font-size:10.5px;color:var(--accent);margin-top:2px;">출처: ${f.external_sources.join(', ')}</div>`
+      : '';
+    const kevHtml = (f.has_kev
       ? `<span class="pill pill-kev">CISA KEV</span><div style="font-size:11px;color:#fca5a5;margin-top:2px;">EPSS ${(f.max_epss*100).toFixed(1)}%</div>`
-      : `<span style="font-size:11.5px;color:var(--muted);">EPSS ${(f.max_epss*100).toFixed(1)}%</span>`;
-    const cveHtml = (f.cves || []).slice(0, 3).map(c =>
+      : `<span style="font-size:11.5px;color:var(--muted);">EPSS ${(f.max_epss*100).toFixed(1)}%</span>`) + aiBadge;
+    const cveHtml = ((f.cves || []).slice(0, 3).map(c =>
       `<div style="margin-bottom:3px;"><span class="mono" style="color:var(--accent);">${c.id}</span> (${c.cvss_score})</div>`
-    ).join('') || `<span style="color:var(--muted);font-size:11.5px;">${f.title}</span>`;
+    ).join('') || `<span style="color:var(--muted);font-size:11.5px;">${f.title}</span>`) + disputeBadge + extSrcHtml;
 
     return `<tr>
       <td><input type="checkbox" ${checked} onchange="togglePkg('${f.package_name}')" /></td>
-      <td><strong>${f.package_name}</strong><div style="font-size:11px;color:var(--muted);">Risk ${f.risk_score}</div></td>
+      <td><strong>${f.package_name}</strong><div style="font-size:11px;color:var(--muted);">${f.ecosystem || 'rpm'} · Risk ${f.risk_score}</div></td>
       <td class="mono">${f.installed_evr}<br/><span style="color:var(--safe);">→ ${f.fixed_evr}</span></td>
       <td><span class="mono">${f.advisory_id}</span></td>
       <td><span class="pill ${sevClass}">${f.severity}</span> <span class="mono">${f.max_cvss.toFixed(1)}</span></td>
@@ -1980,6 +2051,19 @@ async function loadSecdbStudio() {
   const res = await fetch('/api/v1/secdb/catalog');
   const cat = await res.json();
   renderSecdbBuildJob(cat.build_job || {});
+  const ms = cat.multi_source_stats || {};
+  const msBox = document.getElementById('extMultiSourceSummary');
+  if (msBox) {
+    const tCounts = ms.table_counts || {};
+    const bySrc = Object.entries(ms.external_advisories_by_source || {}).map(([k,v]) => `${k}:${v}`).join(', ') || '없음';
+    const byEco = Object.entries(ms.external_ranges_by_ecosystem || {}).map(([k,v]) => `${k}:${v}`).join(', ') || '없음';
+    msBox.textContent =
+      `[통합 Sec-DB 다중 출처 인텔리전스 현황 — 백엔드: ${ms.backend || cat.active_backend || '-'}]\n` +
+      `  • Red Hat CSAF CVEs: ${tCounts.cves || 0}건 | 상태행: ${tCounts.vuln_status || 0}건 | 보수판정 기록(wont_fix/미영향): ${tCounts.rhel_vendor_stances || 0}건\n` +
+      `  • 외부 권고(OSV·GHSA·Go·RustSec·NVD): ${tCounts.external_advisories || 0}건 (${bySrc}) | 생태계 범위: ${byEco}\n` +
+      `  • CVE 글로벌 보강: ${tCounts.cve_enrichments || 0}건 | CISA KEV: ${ms.kev_enriched_cves || 0}건 | AI 자동공격 고위험(≥65점): ${ms.ai_automatable_cves || 0}건`;
+  }
+  loadRhelDisputesAudit();
   const items = cat.items || [];
   const tbody = document.getElementById('secdbCatalogBody');
   if (items.length === 0) {
@@ -2038,6 +2122,10 @@ function renderSecdbBuildJob(job) {
   }
 }
 
+function getCheckedExtSources() {
+  return Array.from(document.querySelectorAll('.ext-src-chk:checked')).map(el => el.value);
+}
+
 async function probeSecdbOnlineFeeds() {
   const badge = document.getElementById('secdbNetBadge');
   const box = document.getElementById('secdbBuildStatusBox');
@@ -2045,7 +2133,7 @@ async function probeSecdbOnlineFeeds() {
   const res = await fetch('/api/v1/secdb/probe', {
     method: 'POST',
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: '{}'
+    body: JSON.stringify({ include_external: true })
   });
   const data = await res.json();
   if (data.online_reachable) {
@@ -2055,19 +2143,25 @@ async function probeSecdbOnlineFeeds() {
     badge.textContent = '폐쇄망 (반입 모드 권장)';
     badge.className = 'pill pill-important';
   }
+  const extLines = (data.external_checks || []).map(c => `  - [외부DB:${c.source}] reachable=${c.reachable} (${c.latency_ms} ms) :: ${c.detail}`).join('\n');
   box.textContent =
-    `[외부 CSAF/CPE 피드 점검 결과: ${data.environment_hint}]\n` +
-    (data.checks || []).map(c => `  - [${c.source}] reachable=${c.reachable} (${c.latency_ms} ms) :: ${c.detail}`).join('\n');
+    `[Red Hat CSAF/CPE & 글로벌 취약점 DB 점검: ${data.environment_hint}]\n` +
+    (data.checks || []).map(c => `  - [${c.source}] reachable=${c.reachable} (${c.latency_ms} ms) :: ${c.detail}`).join('\n') +
+    (extLines ? `\n` + extLines : '');
 }
 
 async function startSecdbBuildJob() {
+  const extSources = getCheckedExtSources();
+  const withExtEl = document.getElementById('secdbWithExternal');
   const payload = {
     mode: document.getElementById('secdbBuildMode').value,
     rhel_versions_csv: document.getElementById('secdbRhelVers').value.trim() || '9',
     include_eus: document.getElementById('secdbIncludeEus').checked,
     output_filename: document.getElementById('secdbOutFile').value.trim() || 'rhel9-secdb.sqlite.zst',
     repodata_mode: document.getElementById('secdbRepodataMode').value,
-    auto_activate: document.getElementById('secdbAutoActivate').checked
+    auto_activate: document.getElementById('secdbAutoActivate').checked,
+    with_external: withExtEl ? withExtEl.checked : false,
+    external_sources: extSources
   };
   const res = await fetch('/api/v1/secdb/build', {
     method: 'POST',
@@ -2078,6 +2172,78 @@ async function startSecdbBuildJob() {
   if (!res.ok) { alert('Sec-DB 빌드 시작 실패: ' + (data.error || '')); return; }
   notify(`Sec-DB 백그라운드 ${payload.mode} 작업이 시작되었습니다.`);
   renderSecdbBuildJob(data);
+}
+
+async function harvestExternalVulnFeeds() {
+  const sources = getCheckedExtSources();
+  const localDir = (document.getElementById('extHarvestLocalDir').value || '').trim();
+  if (sources.length === 0 && !localDir) {
+    alert('수집할 외부 데이터베이스(OSV, GHSA, KEV, EPSS 등)를 체크하거나 오프라인 덤프 폴더 경로를 입력하세요.');
+    return;
+  }
+  const box = document.getElementById('extMultiSourceSummary');
+  box.textContent = '외부 다중 취약점 DB(Google OSV · GitHub GHSA · CISA KEV · FIRST EPSS · Go VulnDB) 수집 및 통합 인덱싱 중...';
+  const res = await fetch('/api/v1/secdb/external/harvest', {
+    method: 'POST',
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ sources, local_dir: localDir })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    box.textContent = `[수집 오류] ${data.error || ''}`;
+    return;
+  }
+  notify(`외부 취약점 DB 병합 완료: 권고 ${data.advisories_upserted}건, CVE 보강 ${data.cve_enrichments_upserted}건`);
+  await loadSecdbStudio();
+  await refreshAll(state.currentScanId);
+}
+
+async function loadRhelDisputesAudit() {
+  const pkg = (document.getElementById('disputePkgFilter') && document.getElementById('disputePkgFilter').value.trim()) || '';
+  const minAi = (document.getElementById('disputeMinAi') && document.getElementById('disputeMinAi').value) || '0';
+  const qs = `pkg=${encodeURIComponent(pkg)}&min_ai_score=${encodeURIComponent(minAi)}&limit=100`;
+  const res = await fetch(`/api/v1/secdb/disputes?${qs}`);
+  const data = await res.json();
+  const tbody = document.getElementById('rhelDisputesBody');
+  const badge = document.getElementById('rhelDisputesCountBadge');
+  if (!tbody) return;
+  if (!res.ok) {
+    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:14px;">${data.error || 'SQLite Sec-DB 활성화 시 지원됩니다.'}</td></tr>`;
+    return;
+  }
+  const items = data.disputes || data.items || [];
+  if (badge) badge.textContent = `상충/미등재 ${items.length}건 감지`;
+  if (items.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:14px;">현재 조건에서 감지된 RHEL 보수 판정 상충 항목이 없습니다. (상단 외부 DB 수집 후 자동 교차검증됩니다.)</td></tr>';
+    return;
+  }
+  tbody.innerHTML = items.map(d => {
+    const aiCls = d.ai_exploitability_score >= 70 ? 'pill-kev' : (d.ai_exploitability_score >= 45 ? 'pill-critical' : 'pill-dep');
+    return `<tr>
+      <td class="mono"><strong style="color:var(--accent);">${d.cve_id}</strong><div style="font-size:10.5px;color:var(--muted);">${d.external_sources || d.sources_csv || '-'}</div></td>
+      <td><strong>${d.pkg_name || d.package_name}</strong></td>
+      <td><span class="pill pill-kev">${d.dispute_kind}</span></td>
+      <td style="font-size:11.5px;"><span class="mono">${d.rhel_disposition || d.rhel_status}</span> (${d.rhel_severity || '-'})<div style="color:var(--muted);font-size:10.5px;">${(d.rhel_statement || d.rhel_reason || '').slice(0, 80)}</div></td>
+      <td><span class="pill pill-critical">${d.ext_severity || '-'}</span> <span class="mono">CVSS ${(d.ext_cvss || d.ext_cvss_score || 0).toFixed(1)}</span>${d.kev ? ' <span class="pill pill-kev">KEV</span>' : ''}<div class="mono" style="font-size:10.5px;color:var(--muted);">EPSS ${((d.epss_score||0)*100).toFixed(1)}%${d.has_public_poc ? ' · PoC공개' : ''}</div></td>
+      <td><span class="pill ${aiCls}">AI ${Math.round(d.ai_exploitability_score || 0)}점</span><div style="font-size:10.5px;color:var(--muted);margin-top:2px;">${(d.ai_reasons || '').slice(0, 72)}</div></td>
+      <td class="mono" style="font-size:11px;color:var(--safe);">${d.upstream_fixed_ver || '(완화조치 필요)'}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function enrichCurrentScanViaOsv() {
+  if (!state.currentScanId) { alert('먼저 상단에서 스캔 타겟을 선택하세요.'); return; }
+  notify('현재 타겟의 비-RPM 아티팩트·런타임을 Google OSV API(/v1/querybatch)로 실시간 대조 중...');
+  const res = await fetch(`/api/v1/scans/${encodeURIComponent(state.currentScanId)}/osv-enrich`, {
+    method: 'POST',
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
+    body: '{}'
+  });
+  const data = await res.json();
+  if (!res.ok) { alert('OSV 실시간 조회 실패: ' + (data.error || '')); return; }
+  const info = data.osv_enrichment || {};
+  notify(`OSV 대조 완료: 질의 ${info.queries_sent || 0}건 → 신규 권고 ${info.advisories_upserted || 0}건 Sec-DB 적재`);
+  await refreshAll(state.currentScanId);
 }
 
 function exportActiveSecdb(fmt) {

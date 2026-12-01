@@ -2295,6 +2295,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     "active_advisories".to_string(),
                     JsonValue::Number(matcher.advisory_count as f64),
                 );
+                m.insert("multi_source_stats".to_string(), matcher.multi_source_stats());
                 m.insert("build_job".to_string(), state.secdb_builder.snapshot());
             }
             send_json(&mut stream, 200, &cat);
@@ -2650,6 +2651,74 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             match state.matcher.read().unwrap().repo_blast_radius(pkg, cve, max_depth) {
                 Ok(res) => send_json(&mut stream, 200, &res),
                 Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        ("GET", "/api/v1/secdb/multi-source-stats") => {
+            let stats = state.matcher.read().unwrap().multi_source_stats();
+            send_json(&mut stream, 200, &stats);
+        }
+        ("GET", "/api/v1/secdb/disputes") => {
+            let pkg = query.get("pkg").map(|s| s.as_str());
+            let min_ai = query
+                .get("min_ai_score")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(200);
+            match state.matcher.read().unwrap().audit_disputes(pkg, min_ai, limit) {
+                Ok(res) => send_json(&mut stream, 200, &res),
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        ("POST", "/api/v1/secdb/external/harvest") => {
+            if !state.reload_token.is_empty() && bearer_token != state.reload_token {
+                send_json(
+                    &mut stream,
+                    401,
+                    &obj(vec![("error", JsonValue::String("unauthorized reload token".to_string()))]),
+                );
+                return;
+            }
+            let v = json::parse(&body_str).unwrap_or_else(|_| obj(Vec::new()));
+            let secdb_dir = state.secdb_dir();
+            let active_path = PathBuf::from(state.secdb_path.read().unwrap().clone());
+            let settings = state.repo_config.read().unwrap().settings.clone();
+            match secdb_ops::harvest_external_into_secdb(
+                &secdb_dir,
+                &active_path,
+                &v,
+                &settings.proxy_url,
+                settings.verify_tls,
+            ) {
+                Ok((new_path, matcher, summary)) => {
+                    let new_path_str = new_path.to_string_lossy().to_string();
+                    *state.secdb_path.write().unwrap() = new_path_str.clone();
+                    *state.matcher.write().unwrap() = matcher;
+                    state.audit.record(
+                        &admin_actor,
+                        "secdb.external.harvest",
+                        &new_path_str,
+                        "ok",
+                        &format!(
+                            "advisories={}, cve_enrichments={}",
+                            summary.get_f64("advisories_upserted") as usize,
+                            summary.get_f64("cve_enrichments_upserted") as usize
+                        ),
+                    );
+                    send_json(&mut stream, 200, &summary);
+                }
+                Err(e) => {
+                    state.audit.record(
+                        &admin_actor,
+                        "secdb.external.harvest",
+                        "external-feeds",
+                        "failed",
+                        &e,
+                    );
+                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                }
             }
         }
         // --- Configurable External & Local Repo Server Endpoints ---
@@ -5457,6 +5526,81 @@ fn handle_scan_action(
                 Err(e) => {
                     send_json(stream, 500, &obj(vec![("error", JsonValue::String(e))]));
                 }
+            }
+        }
+        ("GET", "disputes") => {
+            let min_ai = query
+                .get("min_ai_score")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0);
+            let summary = state.matcher.read().unwrap().analyze(&scan);
+            let disputed_findings: Vec<JsonValue> = summary
+                .findings
+                .iter()
+                .filter(|f| {
+                    (!f.dispute_status.is_empty() || f.ai_exploitability >= min_ai.max(60.0))
+                        && f.ai_exploitability >= min_ai
+                })
+                .map(|f| f.to_json())
+                .collect();
+            send_json(
+                stream,
+                200,
+                &obj(vec![
+                    ("scan_id", JsonValue::String(scan.scan_id.clone())),
+                    ("hostname", JsonValue::String(scan.hostname.clone())),
+                    ("disputed_count", JsonValue::Number(summary.disputed_count as f64)),
+                    (
+                        "ai_exploitable_count",
+                        JsonValue::Number(summary.ai_exploitable_count as f64),
+                    ),
+                    ("items", JsonValue::Array(disputed_findings)),
+                ]),
+            );
+        }
+        ("POST", "osv-enrich") => {
+            let v = json::parse(body_str).unwrap_or_else(|_| obj(Vec::new()));
+            let api_base = v.get_str("osv_api_base");
+            let secdb_dir = state.secdb_dir();
+            let active_path = PathBuf::from(state.secdb_path.read().unwrap().clone());
+            let settings = state.repo_config.read().unwrap().settings.clone();
+            match secdb_ops::enrich_scan_via_osv_live(
+                &secdb_dir,
+                &active_path,
+                &scan,
+                &api_base,
+                &settings.proxy_url,
+                settings.verify_tls,
+            ) {
+                Ok((new_path, maybe_matcher, enrich_info)) => {
+                    if let Some(m) = maybe_matcher {
+                        *state.secdb_path.write().unwrap() =
+                            new_path.to_string_lossy().to_string();
+                        *state.matcher.write().unwrap() = m;
+                    }
+                    let summary = state.matcher.read().unwrap().analyze(&scan);
+                    state.audit.record(
+                        admin_actor,
+                        "scan.osv_enrich",
+                        &scan.hostname,
+                        "ok",
+                        &format!(
+                            "vulns={}, artifacts={}, disputed={}",
+                            summary.vulnerable_packages,
+                            summary.vulnerable_artifacts,
+                            summary.disputed_count
+                        ),
+                    );
+                    send_json(
+                        stream,
+                        200,
+                        &obj(vec![
+                            ("osv_enrichment", enrich_info),
+                            ("summary", summary.to_json(true)),
+                        ]),
+                    );
+                }
+                Err(e) => send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))])),
             }
         }
         _ => {

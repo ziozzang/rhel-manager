@@ -365,3 +365,460 @@ pub fn find_pkg_ids_by_cve(conn: &Connection, cve_id: &str) -> Result<Vec<i64>> 
     }
     Ok(ids)
 }
+
+// ============================================================================
+// Layer 4: Multi-Source CVE Enrichments, External Ecosystem Advisories &
+// Conservative RHEL Vendor Verdict Cross-Verification (`audit_rhel_disputes`)
+// ============================================================================
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CveEnrichmentRecord {
+    pub cve_id: String,
+    pub kev: bool,
+    pub kev_date_added: String,
+    pub kev_due_date: String,
+    pub kev_ransomware: String,
+    pub epss_score: f64,
+    pub epss_percentile: f64,
+    pub ext_cvss_score: Option<f64>,
+    pub ext_cvss_vector: String,
+    pub ext_severity: String,
+    pub cwe_ids: String,
+    pub has_public_poc: bool,
+    pub ai_exploitability_score: f64,
+    pub ai_reasons: String,
+    pub sources_csv: String,
+    pub summary: String,
+    pub references_json: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalAdvisoryRow {
+    pub advisory_id: String,
+    pub source_db: String,
+    pub cve_id: String,
+    pub aliases_csv: String,
+    pub ecosystem: String,
+    pub pkg_name: String,
+    pub introduced_ver: String,
+    pub fixed_ver: String,
+    pub last_affected_ver: String,
+    pub branch_prefix: String,
+    pub severity: String,
+    pub cvss_score: Option<f64>,
+    pub cvss_vector: String,
+    pub cwe_ids: String,
+    pub has_poc: bool,
+    pub ai_exploitability: f64,
+    pub kev: bool,
+    pub kev_date_added: String,
+    pub epss_score: f64,
+    pub sources_csv: String,
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VendorDisputeRecord {
+    pub cve_id: String,
+    pub pkg_name: String,
+    pub cpe: String,
+    pub dispute_kind: String, // "rhel_wont_fix_exploitable" | "rhel_not_affected_disputed" | "rhel_severity_downrated" | "rhel_under_investigation_active"
+    pub rhel_disposition: String,
+    pub rhel_severity: String,
+    pub rhel_cvss: Option<f64>,
+    pub rhel_statement: String,
+    pub ext_severity: String,
+    pub ext_cvss: Option<f64>,
+    pub ext_cvss_vector: String,
+    pub kev: bool,
+    pub epss_score: f64,
+    pub has_public_poc: bool,
+    pub ai_exploitability_score: f64,
+    pub ai_reasons: String,
+    pub external_sources: String,
+    pub upstream_fixed_ver: String,
+    pub summary: String,
+}
+
+pub fn lookup_cve_enrichment(
+    conn: &Connection,
+    cve_id: &str,
+) -> Result<Option<CveEnrichmentRecord>> {
+    if !crate::db::table_exists(conn, "cve_enrichments") {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT cve_id, kev, kev_date_added, kev_due_date, kev_ransomware,
+                epss_score, epss_percentile, ext_cvss_score, ext_cvss_vector,
+                ext_severity, cwe_ids, has_public_poc, ai_exploitability_score,
+                ai_reasons, sources_csv, summary, references_json
+         FROM cve_enrichments
+         WHERE cve_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![cve_id])?;
+    if let Some(r) = rows.next()? {
+        Ok(Some(CveEnrichmentRecord {
+            cve_id: r.get(0)?,
+            kev: r.get::<_, i64>(1)? != 0,
+            kev_date_added: r.get(2)?,
+            kev_due_date: r.get(3)?,
+            kev_ransomware: r.get(4)?,
+            epss_score: r.get(5)?,
+            epss_percentile: r.get(6)?,
+            ext_cvss_score: r.get(7)?,
+            ext_cvss_vector: r.get(8)?,
+            ext_severity: r.get(9)?,
+            cwe_ids: r.get(10)?,
+            has_public_poc: r.get::<_, i64>(11)? != 0,
+            ai_exploitability_score: r.get(12)?,
+            ai_reasons: r.get(13)?,
+            sources_csv: r.get(14)?,
+            summary: r.get(15)?,
+            references_json: r.get(16)?,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn query_external_advisories_for_pkg(
+    conn: &Connection,
+    ecosystem: &str,
+    pkg_name: &str,
+) -> Result<Vec<ExternalAdvisoryRow>> {
+    if !crate::db::table_exists(conn, "external_affected_ranges") {
+        return Ok(Vec::new());
+    }
+    let eco_lower = ecosystem.to_ascii_lowercase();
+    let pkg_lower = pkg_name.to_ascii_lowercase();
+
+    // Also allow matching bare Maven artifactId (e.g. `spring-beans` against `org.springframework:spring-beans`)
+    let alt_pkg = pkg_lower
+        .split_once(':')
+        .map(|(_, a)| a.to_string())
+        .unwrap_or_else(|| pkg_lower.clone());
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT a.advisory_id, a.source_db, a.cve_id, a.aliases_csv,
+                r.ecosystem, r.pkg_name, r.introduced_ver, r.fixed_ver,
+                r.last_affected_ver, r.branch_prefix,
+                a.severity, a.cvss_score, a.cvss_vector, a.cwe_ids,
+                a.has_poc, a.ai_exploitability, a.title, a.url,
+                COALESCE(e.kev, 0), COALESCE(e.kev_date_added, ''),
+                COALESCE(e.epss_score, 0.0), COALESCE(e.sources_csv, a.source_db),
+                COALESCE(e.ai_exploitability_score, a.ai_exploitability)
+         FROM external_affected_ranges r
+         JOIN external_advisories a ON a.advisory_id = r.advisory_id
+         LEFT JOIN cve_enrichments e ON e.cve_id = a.cve_id AND a.cve_id != ''
+         WHERE r.ecosystem = ?1
+           AND (LOWER(r.pkg_name) = ?2 OR LOWER(r.pkg_name) = ?3)",
+    )?;
+
+    let rows = stmt.query_map(params![eco_lower, pkg_lower, alt_pkg], |r| {
+        Ok(ExternalAdvisoryRow {
+            advisory_id: r.get(0)?,
+            source_db: r.get(1)?,
+            cve_id: r.get(2)?,
+            aliases_csv: r.get(3)?,
+            ecosystem: r.get(4)?,
+            pkg_name: r.get(5)?,
+            introduced_ver: r.get(6)?,
+            fixed_ver: r.get(7)?,
+            last_affected_ver: r.get(8)?,
+            branch_prefix: r.get(9)?,
+            severity: r.get(10)?,
+            cvss_score: r.get(11)?,
+            cvss_vector: r.get(12)?,
+            cwe_ids: r.get(13)?,
+            has_poc: r.get::<_, i64>(14)? != 0,
+            ai_exploitability: r.get::<_, f64>(22)?.max(r.get::<_, f64>(15)?),
+            title: r.get(16)?,
+            url: r.get(17)?,
+            kev: r.get::<_, i64>(18)? != 0,
+            kev_date_added: r.get(19)?,
+            epss_score: r.get(20)?,
+            sources_csv: r.get(21)?,
+        })
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Cross-verifies Red Hat's conservative dispositions (`wont_fix`, `fix_deferred`,
+/// `out_of_support_scope`, `known_not_affected`, `under_investigation`, or downrated `Low`/`Moderate`
+/// severity) against external intelligence (`cve_enrichments` & `external_advisories`).
+pub fn audit_rhel_disputes(
+    conn: &Connection,
+    pkg_filter: Option<&str>,
+    min_ai_score: f64,
+    limit: usize,
+) -> Result<Vec<VendorDisputeRecord>> {
+    if !crate::db::table_exists(conn, "cve_enrichments") {
+        return Ok(Vec::new());
+    }
+
+    let mut out: Vec<VendorDisputeRecord> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    // 1. Check `rhel_vendor_stances` (`wont_fix`, `fix_deferred`, `out_of_support_scope`, `known_not_affected`, `under_investigation`, or severity downrating)
+    if crate::db::table_exists(conn, "rhel_vendor_stances") {
+        let mut sql = String::from(
+            "SELECT s.cve_id, s.pkg_name, s.cpe, s.disposition, s.rh_severity,
+                    s.rh_cvss_score, s.statement,
+                    e.ext_severity, e.ext_cvss_score, e.ext_cvss_vector,
+                    e.kev, e.epss_score, e.has_public_poc,
+                    e.ai_exploitability_score, e.ai_reasons, e.sources_csv, e.summary,
+                    COALESCE((
+                        SELECT r.fixed_ver
+                        FROM external_advisories a
+                        JOIN external_affected_ranges r ON r.advisory_id = a.advisory_id
+                        WHERE a.cve_id = s.cve_id
+                          AND LOWER(r.pkg_name) = LOWER(s.pkg_name)
+                          AND r.fixed_ver != ''
+                        LIMIT 1
+                    ), '')
+             FROM rhel_vendor_stances s
+             JOIN cve_enrichments e ON e.cve_id = s.cve_id
+             WHERE (
+                 e.kev = 1
+                 OR e.ai_exploitability_score >= ?1
+                 OR e.epss_score >= 0.10
+                 OR COALESCE(e.ext_cvss_score, 0.0) >= 7.5
+             )",
+        );
+        if pkg_filter.is_some() {
+            sql.push_str(" AND s.pkg_name = ?2");
+        }
+        sql.push_str(" ORDER BY e.kev DESC, e.ai_exploitability_score DESC, e.epss_score DESC");
+
+        let mut stmt = conn.prepare(&sql)?;
+        let iter_fn = |r: &rusqlite::Row<'_>| -> rusqlite::Result<VendorDisputeRecord> {
+            let cve_id: String = r.get(0)?;
+            let pkg_name: String = r.get(1)?;
+            let cpe: String = r.get(2)?;
+            let disp: String = r.get(3)?;
+            let rh_sev: String = r.get(4)?;
+            let rh_cvss: Option<f64> = r.get(5)?;
+            let stmt_txt: String = r.get(6)?;
+            let ext_sev: String = r.get(7)?;
+            let ext_cvss: Option<f64> = r.get(8)?;
+            let ext_vec: String = r.get(9)?;
+            let kev = r.get::<_, i64>(10)? != 0;
+            let epss: f64 = r.get(11)?;
+            let poc = r.get::<_, i64>(12)? != 0;
+            let ai_sc: f64 = r.get(13)?;
+            let ai_rsn: String = r.get(14)?;
+            let srcs: String = r.get(15)?;
+            let sum: String = r.get(16)?;
+            let up_fix: String = r.get(17)?;
+
+            let kind = classify_dispute_kind(&disp, &rh_sev, rh_cvss, ext_cvss);
+            Ok(VendorDisputeRecord {
+                cve_id,
+                pkg_name,
+                cpe,
+                dispute_kind: kind,
+                rhel_disposition: disp,
+                rhel_severity: rh_sev,
+                rhel_cvss: rh_cvss,
+                rhel_statement: stmt_txt,
+                ext_severity: ext_sev,
+                ext_cvss,
+                ext_cvss_vector: ext_vec,
+                kev,
+                epss_score: epss,
+                has_public_poc: poc,
+                ai_exploitability_score: ai_sc,
+                ai_reasons: ai_rsn,
+                external_sources: srcs,
+                upstream_fixed_ver: up_fix,
+                summary: sum,
+            })
+        };
+
+        let rows = if let Some(pf) = pkg_filter {
+            stmt.query_map(params![min_ai_score, pf], iter_fn)?
+        } else {
+            stmt.query_map(params![min_ai_score], iter_fn)?
+        };
+
+        for row in rows {
+            let rec = row?;
+            if !rec.dispute_kind.is_empty() && seen.insert((rec.cve_id.clone(), rec.pkg_name.clone())) {
+                out.push(rec);
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+
+    // 2. Fallback scan over `vuln_status` (`known_not_affected` / `under_investigation`) or severity downrating in `cves`
+    let mut sql2 = String::from(
+        "SELECT v.cve_id, v.pkg_name, v.cpe, v.status, c.severity, c.cvss_v3_score,
+                e.ext_severity, e.ext_cvss_score, e.ext_cvss_vector,
+                e.kev, e.epss_score, e.has_public_poc,
+                e.ai_exploitability_score, e.ai_reasons, e.sources_csv, e.summary
+         FROM vuln_status v
+         JOIN cves c ON c.cve_id = v.cve_id
+         JOIN cve_enrichments e ON e.cve_id = v.cve_id
+         WHERE (
+             v.status IN ('known_not_affected', 'under_investigation')
+             OR (LOWER(c.severity) IN ('low', 'moderate') AND COALESCE(e.ext_cvss_score, 0.0) >= 8.0)
+         )
+         AND (
+             e.kev = 1
+             OR e.ai_exploitability_score >= ?1
+             OR e.epss_score >= 0.10
+         )",
+    );
+    if pkg_filter.is_some() {
+        sql2.push_str(" AND v.pkg_name = ?2");
+    }
+    sql2.push_str(" ORDER BY e.kev DESC, e.ai_exploitability_score DESC");
+
+    let mut stmt2 = conn.prepare(&sql2)?;
+    let map2 = |r: &rusqlite::Row<'_>| -> rusqlite::Result<VendorDisputeRecord> {
+        let disp: String = r.get(3)?;
+        let rh_sev: String = r.get(4)?;
+        let rh_cvss: Option<f64> = r.get(5)?;
+        let ext_cvss: Option<f64> = r.get(7)?;
+        let kind = classify_dispute_kind(&disp, &rh_sev, rh_cvss, ext_cvss);
+        Ok(VendorDisputeRecord {
+            cve_id: r.get(0)?,
+            pkg_name: r.get(1)?,
+            cpe: r.get(2)?,
+            dispute_kind: kind,
+            rhel_disposition: disp,
+            rhel_severity: rh_sev,
+            rhel_cvss: rh_cvss,
+            rhel_statement: String::new(),
+            ext_severity: r.get(6)?,
+            ext_cvss,
+            ext_cvss_vector: r.get(8)?,
+            kev: r.get::<_, i64>(9)? != 0,
+            epss_score: r.get(10)?,
+            has_public_poc: r.get::<_, i64>(11)? != 0,
+            ai_exploitability_score: r.get(12)?,
+            ai_reasons: r.get(13)?,
+            external_sources: r.get(14)?,
+            upstream_fixed_ver: String::new(),
+            summary: r.get(15)?,
+        })
+    };
+
+    let rows2 = if let Some(pf) = pkg_filter {
+        stmt2.query_map(params![min_ai_score, pf], map2)?
+    } else {
+        stmt2.query_map(params![min_ai_score], map2)?
+    };
+
+    for row in rows2 {
+        let rec = row?;
+        if !rec.dispute_kind.is_empty() && seen.insert((rec.cve_id.clone(), rec.pkg_name.clone())) {
+            out.push(rec);
+            if out.len() >= limit {
+                return Ok(out);
+            }
+        }
+    }
+
+    // 3. Untracked upstream RPM CVEs (`external_affected_ranges.ecosystem = 'rpm-upstream'` absent from `cves`)
+    if crate::db::table_exists(conn, "external_affected_ranges") && out.len() < limit {
+        let mut sql3 = String::from(
+            "SELECT a.cve_id, r.pkg_name, a.severity, a.cvss_score, a.cvss_vector,
+                    a.has_poc, a.ai_exploitability, a.source_db, a.title, r.fixed_ver,
+                    COALESCE(e.kev, 0), COALESCE(e.epss_score, 0.0),
+                    COALESCE(e.ai_exploitability_score, a.ai_exploitability),
+                    COALESCE(e.ai_reasons, ''), COALESCE(e.sources_csv, a.source_db)
+             FROM external_affected_ranges r
+             JOIN external_advisories a ON a.advisory_id = r.advisory_id
+             LEFT JOIN cve_enrichments e ON e.cve_id = a.cve_id AND a.cve_id != ''
+             WHERE r.ecosystem = 'rpm-upstream'
+               AND a.cve_id != ''
+               AND NOT EXISTS (SELECT 1 FROM cves c WHERE c.cve_id = a.cve_id)
+               AND (
+                   COALESCE(e.kev, 0) = 1
+                   OR COALESCE(e.ai_exploitability_score, a.ai_exploitability) >= ?1
+                   OR COALESCE(e.epss_score, 0.0) >= 0.10
+                   OR COALESCE(a.cvss_score, 0.0) >= 7.5
+               )",
+        );
+        if pkg_filter.is_some() {
+            sql3.push_str(" AND r.pkg_name = ?2");
+        }
+        sql3.push_str(" ORDER BY COALESCE(e.kev, 0) DESC, COALESCE(e.ai_exploitability_score, a.ai_exploitability) DESC");
+
+        let mut stmt3 = conn.prepare(&sql3)?;
+        let map3 = |r: &rusqlite::Row<'_>| -> rusqlite::Result<VendorDisputeRecord> {
+            Ok(VendorDisputeRecord {
+                cve_id: r.get(0)?,
+                pkg_name: r.get(1)?,
+                cpe: String::new(),
+                dispute_kind: "rhel_untracked_upstream".to_string(),
+                rhel_disposition: "untracked".to_string(),
+                rhel_severity: String::new(),
+                rhel_cvss: None,
+                rhel_statement: "Red Hat CSAF/VEX 미등재 업스트림 CVE".to_string(),
+                ext_severity: r.get(2)?,
+                ext_cvss: r.get(3)?,
+                ext_cvss_vector: r.get(4)?,
+                kev: r.get::<_, i64>(10)? != 0,
+                epss_score: r.get(11)?,
+                has_public_poc: r.get::<_, i64>(5)? != 0,
+                ai_exploitability_score: r.get::<_, f64>(12)?.max(r.get::<_, f64>(6)?),
+                ai_reasons: r.get(13)?,
+                external_sources: r.get(14)?,
+                upstream_fixed_ver: r.get(9)?,
+                summary: r.get(8)?,
+            })
+        };
+
+        let rows3 = if let Some(pf) = pkg_filter {
+            stmt3.query_map(params![min_ai_score, pf], map3)?
+        } else {
+            stmt3.query_map(params![min_ai_score], map3)?
+        };
+
+        for row in rows3 {
+            let rec = row?;
+            if seen.insert((rec.cve_id.clone(), rec.pkg_name.clone())) {
+                out.push(rec);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn classify_dispute_kind(
+    disp: &str,
+    rh_sev: &str,
+    rh_cvss: Option<f64>,
+    ext_cvss: Option<f64>,
+) -> String {
+    match disp {
+        "wont_fix" | "no_fix_planned" | "fix_deferred" | "out_of_support_scope" => {
+            "rhel_wont_fix_exploitable".to_string()
+        }
+        "known_not_affected" => "rhel_not_affected_disputed".to_string(),
+        "under_investigation" => "rhel_under_investigation_active".to_string(),
+        _ => {
+            let rh_low = matches!(rh_sev.to_ascii_lowercase().as_str(), "low" | "moderate" | "");
+            let gap = ext_cvss.unwrap_or(0.0) - rh_cvss.unwrap_or(4.0);
+            if rh_low && ext_cvss.unwrap_or(0.0) >= 7.5 && gap >= 1.8 {
+                "rhel_severity_downrated".to_string()
+            } else {
+                String::new()
+            }
+        }
+    }
+}

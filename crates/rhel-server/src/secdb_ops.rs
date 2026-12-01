@@ -35,6 +35,11 @@ use rhel_secdb_builder::ingest_csaf::{
     apply_remote_delta_plan, ingest_csaf_feed_remote, plan_remote_delta, sync_csaf_incremental,
     DEFAULT_ADVISORIES_BASE, DEFAULT_VEX_FEED_BASE,
 };
+use rhel_secdb_builder::ingest_external::{
+    harvest_external_feeds, query_and_ingest_osv_batch, ExternalHarvestConfig,
+    DEFAULT_CISA_KEV_URL, DEFAULT_FIRST_EPSS_URL, DEFAULT_GHSA_API_URL, DEFAULT_GO_VULNDB_ZIP_URL,
+    DEFAULT_OSV_API_BASE, DEFAULT_OSV_ECOSYSTEMS, DEFAULT_OSV_GCS_BASE,
+};
 use rhel_secdb_builder::ingest_repodata::{
     default_ubi_repos, ingest_local_repodata_dir, ingest_remote_repo, resolve_dependencies,
 };
@@ -58,6 +63,10 @@ pub struct SecDbBuildRequest {
     pub repo_cpe_url: String,
     pub vex_base_url: String,
     pub advisories_base_url: String,
+    pub with_external: bool,
+    pub external_sources: Vec<String>,
+    pub osv_ecosystems: Vec<String>,
+    pub external_local_dir: String,
 }
 
 impl SecDbBuildRequest {
@@ -184,6 +193,42 @@ impl SecDbBuildRequest {
             }
         };
 
+        let with_external = v.get_bool("with_external");
+        let mut external_sources = v.get_string_vec("external_sources");
+        if external_sources.is_empty() {
+            let csv = v.get_str("external_sources_csv");
+            external_sources = csv
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if external_sources.is_empty() && with_external {
+            external_sources = vec![
+                "kev".to_string(),
+                "epss".to_string(),
+                "ghsa".to_string(),
+                "govulndb".to_string(),
+                "osv".to_string(),
+            ];
+        }
+        let mut osv_ecosystems = v.get_string_vec("osv_ecosystems");
+        if osv_ecosystems.is_empty() {
+            let csv = v.get_str("osv_ecosystems_csv");
+            osv_ecosystems = csv
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if osv_ecosystems.is_empty() {
+            osv_ecosystems = DEFAULT_OSV_ECOSYSTEMS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+        }
+        let external_local_dir = v.get_str("external_local_dir").trim().to_string();
+
         Self {
             mode,
             output_filename,
@@ -199,6 +244,10 @@ impl SecDbBuildRequest {
             repo_cpe_url,
             vex_base_url,
             advisories_base_url,
+            with_external,
+            external_sources,
+            osv_ecosystems,
+            external_local_dir,
         }
     }
 }
@@ -317,12 +366,20 @@ impl SecDbBuildManager {
                     "이미 Sec-DB 빌드/동기화 작업이 진행 중입니다. 진행 상태를 확인하세요.".to_string(),
                 );
             }
+            let has_ext = req.with_external || !req.external_local_dir.trim().is_empty();
+            let steps = if req.mode == "sync" {
+                if has_ext { 4 } else { 3 }
+            } else if has_ext {
+                6
+            } else {
+                5
+            };
             *st = SecDbBuildState {
                 status: "running".to_string(),
                 mode: req.mode.clone(),
                 phase: "initializing".to_string(),
                 step_index: 0,
-                total_steps: if req.mode == "sync" { 3 } else { 5 },
+                total_steps: steps,
                 output_path: secdb_dir
                     .join(&req.output_filename)
                     .to_string_lossy()
@@ -334,12 +391,13 @@ impl SecDbBuildManager {
                 0,
                 "initializing",
                 format!(
-                    "Sec-DB {} 시작 -> {} (RHEL {:?}, EUS={}, repodata={})",
+                    "Sec-DB {} 시작 -> {} (RHEL {:?}, EUS={}, repodata={}, 외부DB={})",
                     req.mode,
                     req.output_filename,
                     req.rhel_versions,
                     req.include_eus,
-                    req.repodata_mode
+                    req.repodata_mode,
+                    has_ext
                 ),
             );
         }
@@ -458,7 +516,11 @@ fn execute_secdb_pipeline(
                         .map_err(|e| format!("VEX changes.csv 조회 실패: {:#}", e))?;
                     let ap = plan_remote_delta(&client, &req.advisories_base_url, adv_ts)
                         .map_err(|e| format!("Advisories changes.csv 조회 실패: {:#}", e))?;
-                    if vp.is_empty() && ap.is_empty() {
+                    if vp.is_empty()
+                        && ap.is_empty()
+                        && !req.with_external
+                        && req.external_local_dir.trim().is_empty()
+                    {
                         let (sz, sha) = compute_file_sha256(&output_path)
                             .map_err(|e| format!("{:#}", e))?;
                         let (_g, sq) =
@@ -534,6 +596,32 @@ fn execute_secdb_pipeline(
             (v, a)
         };
 
+        if req.with_external || !req.external_local_dir.trim().is_empty() {
+            {
+                let mut st = state_arc.lock().unwrap();
+                st.push_log(
+                    3,
+                    "external_feeds",
+                    format!(
+                        "외부 취약점 DB 증분 병합 중 ({:?})...",
+                        req.external_sources
+                    ),
+                );
+            }
+            let ext_cfg = build_ext_harvest_config_from_req(req);
+            let ext_st = harvest_external_feeds(&mut conn, &client, &ext_cfg)
+                .map_err(|e| format!("외부 취약점 DB 수집 실패: {:#}", e))?;
+            let mut st = state_arc.lock().unwrap();
+            st.push_log(
+                3,
+                "external_feeds",
+                format!(
+                    "외부 DB 병합 완료: 권고 {}건, CVE 보강 {}건",
+                    ext_st.advisories_upserted, ext_st.cve_enrichments_upserted
+                ),
+            );
+        }
+
         finalize_incremental(&conn, false).map_err(|e| format!("{:#}", e))?;
         let (cves, vulns, pkgs) = summarize_counts(&conn);
         let sync_ts = get_sync_timestamps(&conn).map_err(|e| format!("{:#}", e))?;
@@ -541,8 +629,9 @@ fn execute_secdb_pipeline(
 
         {
             let mut st = state_arc.lock().unwrap();
+            let comp_step = st.total_steps;
             st.push_log(
-                3,
+                comp_step,
                 "compressing",
                 format!(
                     "증분 반영 완료 (VEX +{}, Adv +{}), .sqlite.zst 압축 및 SHA-256 생성 중...",
@@ -695,11 +784,46 @@ fn execute_secdb_pipeline(
                 adv_stats.files_matched, adv_stats.cves_upserted, adv_stats.vuln_rows_upserted
             ),
         );
+    }
+
+    if req.with_external || !req.external_local_dir.trim().is_empty() {
+        {
+            let mut st = state_arc.lock().unwrap();
+            st.push_log(
+                5,
+                "external_feeds",
+                format!(
+                    "외부 다중 취약점 DB 수집 중 (sources={:?}, local_dir='{}')...",
+                    req.external_sources, req.external_local_dir
+                ),
+            );
+        }
+        let ext_cfg = build_ext_harvest_config_from_req(req);
+        let ext_stats = harvest_external_feeds(&mut conn, &client, &ext_cfg)
+            .map_err(|e| format!("외부 취약점 DB 수집 실패: {:#}", e))?;
+        let mut st = state_arc.lock().unwrap();
         st.push_log(
             5,
+            "external_feeds",
+            format!(
+                "외부 DB 병합 완료: 권고 {}건, 버전범위 {}행, CVE 보강 {}건 (KEV {}, EPSS {})",
+                ext_stats.advisories_upserted,
+                ext_stats.range_rows_upserted,
+                ext_stats.cve_enrichments_upserted,
+                ext_stats.kev_entries,
+                ext_stats.epss_entries
+            ),
+        );
+    }
+
+    {
+        let mut st = state_arc.lock().unwrap();
+        let comp_step = st.total_steps;
+        st.push_log(
+            comp_step,
             "compressing",
             format!(
-                "[5/5] SQLite ANALYZE + VACUUM 및 zstd(레벨 {}) 압축·체크섬 생성 중...",
+                "SQLite ANALYZE + VACUUM 및 zstd(레벨 {}) 압축·체크섬 생성 중...",
                 req.zstd_level
             ),
         );
@@ -917,8 +1041,22 @@ pub fn probe_secdb_feeds(v: &JsonValue) -> JsonValue {
         && vex_chk.get_bool("reachable")
         && adv_chk.get_bool("reachable");
 
+    let mut external_checks = Vec::new();
+    if v.get_bool("include_external") {
+        let osv_url = format!("{}/ecosystems.txt", DEFAULT_OSV_GCS_BASE);
+        let ghsa_url = format!("{}?per_page=1", DEFAULT_GHSA_API_URL);
+        external_checks.push(probe_single_feed(&client, "google_osv_gcs", &osv_url, false));
+        external_checks.push(probe_single_feed(&client, "github_ghsa", &ghsa_url, true));
+        external_checks.push(probe_single_feed(&client, "cisa_kev", DEFAULT_CISA_KEV_URL, true));
+        external_checks.push(probe_single_feed(&client, "first_epss", DEFAULT_FIRST_EPSS_URL, true));
+        external_checks.push(probe_single_feed(&client, "go_vulndb", DEFAULT_GO_VULNDB_ZIP_URL, true));
+    }
+    let ext_ok = !external_checks.is_empty()
+        && external_checks.iter().any(|c| c.get_bool("reachable"));
+
     obj(vec![
         ("online_reachable", JsonValue::Bool(all_ok)),
+        ("external_reachable", JsonValue::Bool(ext_ok)),
         (
             "environment_hint",
             JsonValue::String(if all_ok {
@@ -931,6 +1069,7 @@ pub fn probe_secdb_feeds(v: &JsonValue) -> JsonValue {
             "checks",
             JsonValue::Array(vec![cpe_chk, vex_chk, adv_chk]),
         ),
+        ("external_checks", JsonValue::Array(external_checks)),
     ])
 }
 
@@ -1750,4 +1889,298 @@ fn sanitize_secdb_filename(raw: &str, default_ext: &str) -> String {
 #[allow(dead_code)]
 pub fn empty_meta_map() -> BTreeMap<String, String> {
     BTreeMap::new()
+}
+
+fn build_ext_harvest_config_from_req(req: &SecDbBuildRequest) -> ExternalHarvestConfig {
+    let mut cfg = ExternalHarvestConfig::default();
+    if !req.external_sources.is_empty() {
+        cfg.sources = req.external_sources.clone();
+    } else if !req.with_external {
+        cfg.sources.clear();
+    }
+    if !req.osv_ecosystems.is_empty() {
+        cfg.osv_ecosystems = req.osv_ecosystems.clone();
+    }
+    if !req.external_local_dir.trim().is_empty() {
+        cfg.local_dir = Some(PathBuf::from(req.external_local_dir.trim()));
+    }
+    cfg
+}
+
+fn build_ext_harvest_config_from_json(v: &JsonValue) -> ExternalHarvestConfig {
+    let mut cfg = ExternalHarvestConfig::default();
+    let mut srcs = v.get_string_vec("sources");
+    if srcs.is_empty() {
+        let csv = v.get_str("sources_csv");
+        srcs = csv
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    let local_dir_str = v.get_str("local_dir");
+    if !srcs.is_empty() {
+        cfg.sources = srcs;
+    } else if !local_dir_str.trim().is_empty() {
+        cfg.sources.clear();
+    }
+
+    let mut ecos = v.get_string_vec("osv_ecosystems");
+    if ecos.is_empty() {
+        let csv = v.get_str("osv_ecosystems_csv");
+        ecos = csv
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if !ecos.is_empty() {
+        cfg.osv_ecosystems = ecos;
+    }
+    if !v.get_str("osv_gcs_base").trim().is_empty() {
+        cfg.osv_gcs_base = v.get_str("osv_gcs_base").trim().to_string();
+    }
+    if !v.get_str("ghsa_api_url").trim().is_empty() {
+        cfg.ghsa_api_url = v.get_str("ghsa_api_url").trim().to_string();
+    }
+    if !v.get_str("github_token").trim().is_empty() {
+        cfg.github_token = Some(v.get_str("github_token").trim().to_string());
+    }
+    let max_p = v.get_f64("ghsa_max_pages") as usize;
+    if max_p > 0 {
+        cfg.ghsa_max_pages = max_p;
+    }
+    if !v.get_str("kev_url").trim().is_empty() {
+        cfg.kev_url = v.get_str("kev_url").trim().to_string();
+    }
+    if !v.get_str("epss_url").trim().is_empty() {
+        cfg.epss_url = v.get_str("epss_url").trim().to_string();
+    }
+    if !v.get_str("go_vulndb_url").trim().is_empty() {
+        cfg.go_vulndb_url = v.get_str("go_vulndb_url").trim().to_string();
+    }
+    if !v.get_str("nvd_url").trim().is_empty() {
+        cfg.nvd_url = Some(v.get_str("nvd_url").trim().to_string());
+    }
+    if !local_dir_str.trim().is_empty() {
+        cfg.local_dir = Some(PathBuf::from(local_dir_str.trim()));
+    }
+    cfg
+}
+
+/// Harvests external vulnerability databases (Google OSV, GitHub GHSA, CISA KEV, FIRST EPSS,
+/// Go VulnDB, NVD CVE 2.0, or an air-gapped local directory) directly into an active SQLite/Zst
+/// Sec-DB (or upgrades a legacy JSON Sec-DB into a new `multi-source-secdb.sqlite.zst` inside `secdb_dir`).
+pub fn harvest_external_into_secdb(
+    secdb_dir: &Path,
+    active_secdb_path: &Path,
+    v: &JsonValue,
+    default_proxy: &str,
+    default_verify_tls: bool,
+) -> Result<(PathBuf, Matcher, JsonValue), String> {
+    fs::create_dir_all(secdb_dir)
+        .map_err(|e| format!("Sec-DB 디렉터리 생성 실패: {}", e))?;
+
+    let proxy = {
+        let p = v.get_str("proxy_url");
+        if p.trim().is_empty() {
+            default_proxy.to_string()
+        } else {
+            p.trim().to_string()
+        }
+    };
+    let verify_tls = v
+        .get("verify_tls")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(default_verify_tls);
+    let timeout_secs = {
+        let t = v.get_f64("timeout_secs") as u64;
+        if t == 0 { 180 } else { t.max(5) }
+    };
+
+    let client = build_secdb_http_client(&proxy, verify_tls, timeout_secs)?;
+    let cfg = build_ext_harvest_config_from_json(v);
+
+    // Determine target `.sqlite` or `.sqlite.zst` path (if current active DB is `.json`, create a new SQLite.zst)
+    let kind = detect_secdb_kind_by_name_or_magic(active_secdb_path);
+    let target_path = if (kind == "sqlite.zst" || kind == "sqlite") && active_secdb_path.is_file() {
+        active_secdb_path.to_path_buf()
+    } else {
+        secdb_dir.join("multi-source-secdb.sqlite.zst")
+    };
+
+    let tmp_dir = tempfile::tempdir().map_err(|e| format!("임시 디렉터리 오류: {}", e))?;
+    let work_sqlite = if is_zst_path(&target_path) {
+        if target_path.is_file() {
+            let (_d, dec_p) = decompress_to_temp(&target_path).map_err(|e| format!("{:#}", e))?;
+            let dest = tmp_dir.path().join("ext-work.sqlite");
+            fs::copy(&dec_p, &dest).map_err(|e| format!("임시 DB 복사 실패: {}", e))?;
+            dest
+        } else {
+            tmp_dir.path().join("ext-work.sqlite")
+        }
+    } else {
+        target_path.clone()
+    };
+
+    let mut conn = open_connection(&work_sqlite, false).map_err(|e| format!("{:#}", e))?;
+    init_schema(&conn).map_err(|e| format!("{:#}", e))?;
+
+    let stats = harvest_external_feeds(&mut conn, &client, &cfg)
+        .map_err(|e| format!("외부 취약점 DB 수집 실패: {:#}", e))?;
+    finalize_incremental(&conn, false).map_err(|e| format!("{:#}", e))?;
+    let sync_ts = get_sync_timestamps(&conn).map_err(|e| format!("{:#}", e))?;
+    drop(conn);
+
+    let final_size = if is_zst_path(&target_path) {
+        let stage = secdb_dir.join(".ext-harvest-stage.sqlite.zst");
+        let sz = compress_to_zst_and_remove(&work_sqlite, &stage, DEFAULT_ZSTD_LEVEL)
+            .map_err(|e| format!("zstd 재압축 실패: {:#}", e))?;
+        fs::rename(&stage, &target_path)
+            .map_err(|e| format!("원자적 교체 실패: {}", e))?;
+        sz
+    } else {
+        fs::metadata(&target_path).map(|m| m.len()).unwrap_or(0)
+    };
+
+    let (_, sha) = compute_file_sha256(&target_path).map_err(|e| format!("{:#}", e))?;
+    let _ = write_sha256_sidecar(&target_path, &sha);
+    let _ = write_meta_sidecar(&target_path, final_size, &sha, sync_ts);
+
+    let matcher = Matcher::load_from_file(&target_path)
+        .map_err(|e| format!("갱신된 Sec-DB 로드 실패: {}", e))?;
+    let ms_stats = matcher.multi_source_stats();
+    let summary = obj(vec![
+        ("db_path", JsonValue::String(target_path.to_string_lossy().to_string())),
+        ("sha256", JsonValue::String(sha)),
+        ("size_bytes", JsonValue::Number(final_size as f64)),
+        ("sources_processed", str_array(&stats.sources_processed)),
+        ("advisories_upserted", JsonValue::Number(stats.advisories_upserted as f64)),
+        ("range_rows_upserted", JsonValue::Number(stats.range_rows_upserted as f64)),
+        ("cve_enrichments_upserted", JsonValue::Number(stats.cve_enrichments_upserted as f64)),
+        ("kev_entries", JsonValue::Number(stats.kev_entries as f64)),
+        ("epss_entries", JsonValue::Number(stats.epss_entries as f64)),
+        ("multi_source_stats", ms_stats),
+    ]);
+    Ok((target_path, matcher, summary))
+}
+
+/// Queries Google OSV.dev live batch API (`POST /v1/querybatch`) for all deep-scanned artifacts
+/// and runtimes in `scan`, persists any newly discovered advisories into the active Sec-DB, and
+/// returns the reloaded `Matcher`.
+pub fn enrich_scan_via_osv_live(
+    secdb_dir: &Path,
+    active_secdb_path: &Path,
+    scan: &rhel_core::model::HostScan,
+    osv_api_base: &str,
+    default_proxy: &str,
+    default_verify_tls: bool,
+) -> Result<(PathBuf, Option<Matcher>, JsonValue), String> {
+    let mut queries: Vec<(String, String, String)> = Vec::new();
+    for art in &scan.artifacts {
+        let osv_eco = match art.ecosystem.to_ascii_lowercase().as_str() {
+            "cargo" | "crates.io" | "rust" => "crates.io",
+            "gomod" | "go" | "golang" => "Go",
+            "maven" | "jar" => "Maven",
+            "npm" | "node" => "npm",
+            "pypi" | "pip" | "python" => "PyPI",
+            "composer" | "packagist" | "php" => "Packagist",
+            _ => continue,
+        };
+        let tup = (osv_eco.to_string(), art.name.clone(), art.version.clone());
+        if !queries.contains(&tup) {
+            queries.push(tup);
+        }
+    }
+    for rt in &scan.runtimes {
+        if rt.runtime_type.eq_ignore_ascii_case("go") && !rt.version.is_empty() {
+            let tup = ("Go".to_string(), "stdlib".to_string(), rt.version.clone());
+            if !queries.contains(&tup) {
+                queries.push(tup);
+            }
+        }
+    }
+
+    let api_base = if osv_api_base.trim().is_empty() {
+        DEFAULT_OSV_API_BASE
+    } else {
+        osv_api_base.trim()
+    };
+
+    if queries.is_empty() {
+        return Ok((
+            active_secdb_path.to_path_buf(),
+            None,
+            obj(vec![
+                ("queries_sent", JsonValue::Number(0.0)),
+                ("advisories_upserted", JsonValue::Number(0.0)),
+            ]),
+        ));
+    }
+
+    fs::create_dir_all(secdb_dir).map_err(|e| e.to_string())?;
+    let client = build_secdb_http_client(default_proxy, default_verify_tls, 45)?;
+    let kind = detect_secdb_kind_by_name_or_magic(active_secdb_path);
+    let target_path = if (kind == "sqlite.zst" || kind == "sqlite") && active_secdb_path.is_file() {
+        active_secdb_path.to_path_buf()
+    } else {
+        secdb_dir.join("multi-source-secdb.sqlite.zst")
+    };
+
+    let tmp_dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let work_sqlite = if is_zst_path(&target_path) {
+        if target_path.is_file() {
+            let (_d, dec_p) = decompress_to_temp(&target_path).map_err(|e| format!("{:#}", e))?;
+            let dest = tmp_dir.path().join("osv-live.sqlite");
+            fs::copy(&dec_p, &dest).map_err(|e| e.to_string())?;
+            dest
+        } else {
+            tmp_dir.path().join("osv-live.sqlite")
+        }
+    } else {
+        target_path.clone()
+    };
+
+    let mut conn = open_connection(&work_sqlite, false).map_err(|e| format!("{:#}", e))?;
+    init_schema(&conn).map_err(|e| format!("{:#}", e))?;
+    let stats = query_and_ingest_osv_batch(&mut conn, &client, api_base, &queries)
+        .map_err(|e| format!("OSV 실시간 조회 실패: {:#}", e))?;
+
+    if stats.advisories_upserted == 0 && target_path == active_secdb_path {
+        return Ok((
+            target_path,
+            None,
+            obj(vec![
+                ("queries_sent", JsonValue::Number(queries.len() as f64)),
+                ("advisories_upserted", JsonValue::Number(0.0)),
+                ("range_rows_upserted", JsonValue::Number(0.0)),
+            ]),
+        ));
+    }
+
+    finalize_incremental(&conn, false).map_err(|e| format!("{:#}", e))?;
+    let sync_ts = get_sync_timestamps(&conn).map_err(|e| format!("{:#}", e))?;
+    drop(conn);
+
+    let final_size = if is_zst_path(&target_path) {
+        let stage = secdb_dir.join(".osv-live-stage.sqlite.zst");
+        let sz = compress_to_zst_and_remove(&work_sqlite, &stage, DEFAULT_ZSTD_LEVEL)
+            .map_err(|e| format!("{:#}", e))?;
+        fs::rename(&stage, &target_path).map_err(|e| e.to_string())?;
+        sz
+    } else {
+        fs::metadata(&target_path).map(|m| m.len()).unwrap_or(0)
+    };
+    let (_, sha) = compute_file_sha256(&target_path).map_err(|e| format!("{:#}", e))?;
+    let _ = write_sha256_sidecar(&target_path, &sha);
+    let _ = write_meta_sidecar(&target_path, final_size, &sha, sync_ts);
+
+    let matcher = Matcher::load_from_file(&target_path).map_err(|e| e.to_string())?;
+    let info = obj(vec![
+        ("queries_sent", JsonValue::Number(queries.len() as f64)),
+        ("advisories_upserted", JsonValue::Number(stats.advisories_upserted as f64)),
+        ("range_rows_upserted", JsonValue::Number(stats.range_rows_upserted as f64)),
+        ("cve_enrichments_upserted", JsonValue::Number(stats.cve_enrichments_upserted as f64)),
+    ]);
+    Ok((target_path, Some(matcher), info))
 }

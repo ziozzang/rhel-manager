@@ -12,10 +12,12 @@ use rhel_core::model::{
 use rhel_core::rpmver::compare_evr;
 use rhel_core::vercmp::compare_ecosystem_versions;
 use rhel_secdb_core::archive::resolve_readable_db;
-use rhel_secdb_core::db::open_connection;
+use rhel_secdb_core::cvss::compute_ai_exploitability;
+use rhel_secdb_core::db::{get_sync_timestamps, get_table_counts, open_connection};
 use rhel_secdb_core::query::{
-    blast_radius_by_pkg_ids, check_package_cve, find_pkg_ids_by_cve,
-    find_pkg_ids_by_name_or_nevra, Verdict,
+    audit_rhel_disputes, blast_radius_by_pkg_ids, check_package_cve, find_pkg_ids_by_cve,
+    find_pkg_ids_by_name_or_nevra, lookup_cve_enrichment, query_external_advisories_for_pkg,
+    Verdict,
 };
 use rhel_secdb_core::rpmver::parse_nevra;
 use rusqlite::Connection;
@@ -69,6 +71,9 @@ impl Matcher {
         let cve_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM cves", [], |r| r.get(0))
             .unwrap_or(0);
+        let ext_adv_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM external_advisories", [], |r| r.get(0))
+            .unwrap_or(0);
         let sync_ver: String = conn
             .query_row(
                 "SELECT COALESCE(MAX(last_sync_timestamp), 'sqlite-secdb') FROM sync_meta",
@@ -85,7 +90,7 @@ impl Matcher {
 
         Ok(Self {
             version: format!("{}:{}", kind, sync_ver),
-            advisory_count: cve_count.max(0) as usize,
+            advisory_count: (cve_count.max(0) + ext_adv_count.max(0)) as usize,
             backend_kind: kind.to_string(),
             backend: SecDbBackend::Sqlite {
                 _temp_guard: temp_guard,
@@ -136,7 +141,8 @@ impl Matcher {
         };
 
         // Evaluate non-RPM External Artifacts (`cargo`, `gomod`, `maven`, `npm`, `pypi`, `composer`, `c-lib`)
-        // AND Detected Runtimes (`jdk`, `jre`, `python`, `nodejs`, `npm`, `php`, `go`)!
+        // AND Detected Runtimes (`jdk`, `jre`, `python`, `nodejs`, `npm`, `php`, `go`)
+        // across BOTH SQLite `external_advisories` (OSV / GHSA / Go VulnDB / RustSec) AND curated builtins!
         let mut all_ext_advs: Vec<&Advisory> = self.external_advisories.iter().collect();
         if let SecDbBackend::Json(db) = &self.backend {
             for adv in &db.advisories {
@@ -146,9 +152,138 @@ impl Matcher {
             }
         }
 
-        evaluate_external_and_runtimes(&mut summary, scan, &all_ext_advs);
+        let sqlite_conn = match &self.backend {
+            SecDbBackend::Sqlite { conn, .. } => Some(conn.lock().unwrap()),
+            SecDbBackend::Json(_) => None,
+        };
+        evaluate_external_and_runtimes(&mut summary, scan, &all_ext_advs, sqlite_conn.as_deref());
+
+        recompute_summary_rollups(&mut summary);
         sort_findings(&mut summary.findings);
         summary
+    }
+
+    /// Audits conservative Red Hat vendor verdicts (`wont_fix`, `known_not_affected`,
+    /// `under_investigation`, or downrated `Low`/`Moderate` severity) against external DBs
+    /// (Google OSV, GitHub GHSA, CISA KEV, FIRST EPSS, NVD) and AI Auto-Exploitability metrics.
+    pub fn audit_disputes(
+        &self,
+        pkg_filter: Option<&str>,
+        min_ai_score: f64,
+        limit: usize,
+    ) -> Result<JsonValue, String> {
+        let SecDbBackend::Sqlite { conn, .. } = &self.backend else {
+            return Ok(obj(vec![
+                ("backend", JsonValue::String(self.backend_kind.clone())),
+                ("total_disputes", JsonValue::Number(0.0)),
+                ("disputes", JsonValue::Array(Vec::new())),
+            ]));
+        };
+        let guard = conn.lock().unwrap();
+        let records = audit_rhel_disputes(&guard, pkg_filter, min_ai_score, limit)
+            .map_err(|e| format!("audit_rhel_disputes failed: {}", e))?;
+
+        let arr: Vec<JsonValue> = records
+            .iter()
+            .map(|r| {
+                obj(vec![
+                    ("cve_id", JsonValue::String(r.cve_id.clone())),
+                    ("pkg_name", JsonValue::String(r.pkg_name.clone())),
+                    ("cpe", JsonValue::String(r.cpe.clone())),
+                    ("dispute_kind", JsonValue::String(r.dispute_kind.clone())),
+                    (
+                        "rhel_disposition",
+                        JsonValue::String(r.rhel_disposition.clone()),
+                    ),
+                    ("rhel_severity", JsonValue::String(r.rhel_severity.clone())),
+                    (
+                        "rhel_cvss",
+                        r.rhel_cvss
+                            .map(JsonValue::Number)
+                            .unwrap_or(JsonValue::Null),
+                    ),
+                    (
+                        "rhel_statement",
+                        JsonValue::String(r.rhel_statement.clone()),
+                    ),
+                    ("ext_severity", JsonValue::String(r.ext_severity.clone())),
+                    (
+                        "ext_cvss",
+                        r.ext_cvss
+                            .map(JsonValue::Number)
+                            .unwrap_or(JsonValue::Null),
+                    ),
+                    (
+                        "ext_cvss_vector",
+                        JsonValue::String(r.ext_cvss_vector.clone()),
+                    ),
+                    ("kev", JsonValue::Bool(r.kev)),
+                    ("epss_score", JsonValue::Number(r.epss_score)),
+                    ("has_public_poc", JsonValue::Bool(r.has_public_poc)),
+                    (
+                        "ai_exploitability_score",
+                        JsonValue::Number(r.ai_exploitability_score),
+                    ),
+                    ("ai_reasons", JsonValue::String(r.ai_reasons.clone())),
+                    (
+                        "external_sources",
+                        JsonValue::String(r.external_sources.clone()),
+                    ),
+                    (
+                        "upstream_fixed_ver",
+                        JsonValue::String(r.upstream_fixed_ver.clone()),
+                    ),
+                    ("summary", JsonValue::String(r.summary.clone())),
+                ])
+            })
+            .collect();
+
+        Ok(obj(vec![
+            ("backend", JsonValue::String(self.backend_kind.clone())),
+            ("total_disputes", JsonValue::Number(arr.len() as f64)),
+            ("disputes", JsonValue::Array(arr)),
+        ]))
+    }
+
+    /// Returns multi-source Sec-DB table counts and per-feed synchronization timestamps.
+    pub fn multi_source_stats(&self) -> JsonValue {
+        match &self.backend {
+            SecDbBackend::Json(db) => obj(vec![
+                ("backend", JsonValue::String("json".to_string())),
+                ("version", JsonValue::String(db.version.clone())),
+                (
+                    "advisories",
+                    JsonValue::Number(db.advisories.len() as f64),
+                ),
+                (
+                    "builtin_external_rules",
+                    JsonValue::Number(self.external_advisories.len() as f64),
+                ),
+            ]),
+            SecDbBackend::Sqlite { conn, .. } => {
+                let guard = conn.lock().unwrap();
+                let counts = get_table_counts(&guard).unwrap_or_default();
+                let syncs = get_sync_timestamps(&guard).unwrap_or_default();
+                let counts_obj = obj(counts
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), JsonValue::Number(*v as f64)))
+                    .collect());
+                let syncs_obj = obj(syncs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), JsonValue::String(v.clone())))
+                    .collect());
+                obj(vec![
+                    ("backend", JsonValue::String(self.backend_kind.clone())),
+                    ("version", JsonValue::String(self.version.clone())),
+                    ("table_counts", counts_obj),
+                    ("sync_sources", syncs_obj),
+                    (
+                        "builtin_external_rules",
+                        JsonValue::Number(self.external_advisories.len() as f64),
+                    ),
+                ])
+            }
+        }
     }
 
     /// Queries repository-wide reverse dependency Blast Radius from `rhel-secdb-core` SQLite Layer 1.
@@ -223,6 +358,7 @@ fn analyze_sqlite(conn: &Connection, scan: &HostScan) -> ScanSummary {
 
     let mut grouped: BTreeMap<(String, String), Vec<rhel_secdb_core::query::CveCheckResult>> =
         BTreeMap::new();
+    let mut fixed_or_reported_cves_by_pkg: HashMap<String, HashSet<String>> = HashMap::new();
     let mut pkg_lookup: HashMap<&str, &InstalledPackage> = HashMap::new();
 
     for pkg in &scan.packages {
@@ -244,15 +380,27 @@ fn analyze_sqlite(conn: &Connection, scan: &HostScan) -> ScanSummary {
         };
 
         for chk in checks {
-            if chk.verdict != Verdict::Vulnerable {
-                continue;
-            }
             if !cpe_major_marker.is_empty()
                 && !chk.cpe.is_empty()
                 && !chk.cpe.contains(&cpe_major_marker)
             {
                 continue;
             }
+            if chk.verdict == Verdict::Fixed {
+                fixed_or_reported_cves_by_pkg
+                    .entry(pkg.name.clone())
+                    .or_default()
+                    .insert(chk.cve_id.clone());
+                continue;
+            }
+            if chk.verdict != Verdict::Vulnerable {
+                continue;
+            }
+            fixed_or_reported_cves_by_pkg
+                .entry(pkg.name.clone())
+                .or_default()
+                .insert(chk.cve_id.clone());
+
             let adv_key = if !chk.rhsa_id.is_empty() {
                 chk.rhsa_id.clone()
             } else {
@@ -267,26 +415,92 @@ fn analyze_sqlite(conn: &Connection, scan: &HostScan) -> ScanSummary {
 
     let mut findings = Vec::new();
     let mut vuln_pkgs = HashSet::new();
-    let (mut crit, mut imp, mut mod_c) = (0usize, 0usize, 0usize);
 
     for ((pkg_name, adv_id), items) in grouped {
         let Some(pkg) = pkg_lookup.get(pkg_name.as_str()) else {
             continue;
         };
         let mut max_cvss = 0.0f64;
+        let mut max_epss = 0.0f64;
+        let mut has_kev = false;
+        let mut max_ai_score = 0.0f64;
         let mut chosen_sev = "Moderate".to_string();
         let mut fixed_evr = String::new();
         let mut cves = Vec::new();
         let mut seen_cves = HashSet::new();
+        let mut ext_sources: Vec<String> = vec!["RedHat-CSAF".to_string()];
+        let mut dispute_status = String::new();
+        let mut rhel_stance = String::new();
 
         for it in &items {
-            let sc = it.cvss_v3_score.unwrap_or(0.0);
-            if sc > max_cvss {
-                max_cvss = sc;
+            let rh_sc = it.cvss_v3_score.unwrap_or(0.0);
+            let enrich = lookup_cve_enrichment(conn, &it.cve_id).ok().flatten();
+
+            let ext_sc = enrich
+                .as_ref()
+                .and_then(|e| e.ext_cvss_score)
+                .unwrap_or(0.0);
+            let effective_sc = rh_sc.max(ext_sc);
+            if effective_sc > max_cvss {
+                max_cvss = effective_sc;
             }
-            if sev_rank(&it.severity) > sev_rank(&chosen_sev) {
-                chosen_sev = normalize_sev(&it.severity);
+
+            let rh_sev_norm = normalize_sev(&it.severity);
+            if sev_rank(&rh_sev_norm) > sev_rank(&chosen_sev) {
+                chosen_sev = rh_sev_norm.clone();
             }
+
+            let mut cve_vec = String::new();
+            let mut cve_kev = false;
+            let mut cve_kev_date = String::new();
+            let mut cve_epss = 0.0f64;
+            let mut note = format!("CPE: {}", it.cpe);
+            let mut sum_txt = format!("{} ({})", it.cve_id, it.rhsa_id);
+
+            if let Some(enr) = enrich {
+                cve_kev = enr.kev;
+                cve_kev_date = enr.kev_date_added.clone();
+                cve_epss = enr.epss_score;
+                cve_vec = enr.ext_cvss_vector.clone();
+                if enr.kev {
+                    has_kev = true;
+                }
+                if enr.epss_score > max_epss {
+                    max_epss = enr.epss_score;
+                }
+                if enr.ai_exploitability_score > max_ai_score {
+                    max_ai_score = enr.ai_exploitability_score;
+                }
+                if !enr.ext_severity.is_empty()
+                    && sev_rank(&enr.ext_severity) > sev_rank(&chosen_sev)
+                {
+                    chosen_sev = normalize_sev(&enr.ext_severity);
+                }
+                if matches!(it.severity.to_ascii_lowercase().as_str(), "low" | "moderate")
+                    && ext_sc >= 7.5
+                    && (ext_sc - rh_sc) >= 1.8
+                {
+                    dispute_status = "rhel_severity_downrated".to_string();
+                    rhel_stance = format!("RHEL {} (CVSS {:.1})", it.severity, rh_sc);
+                }
+                for s in enr.sources_csv.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+                    if !ext_sources.iter().any(|ex| ex == s) {
+                        ext_sources.push(s.to_string());
+                    }
+                }
+                if !enr.ai_reasons.is_empty() {
+                    note = format!("{} | AI분석: {}", note, enr.ai_reasons);
+                }
+                if !enr.summary.is_empty() {
+                    sum_txt = enr.summary;
+                }
+            } else {
+                let (ai_est, _) = compute_ai_exploitability(Some(rh_sc), "", "", false, 0.0, false);
+                if ai_est > max_ai_score {
+                    max_ai_score = ai_est;
+                }
+            }
+
             if fixed_evr.is_empty() && !it.fixed_nevra.is_empty() {
                 fixed_evr = parse_nevra(&it.fixed_nevra)
                     .map(|n| format!("{}:{}-{}", n.epoch, n.version, n.release))
@@ -295,13 +509,13 @@ fn analyze_sqlite(conn: &Connection, scan: &HostScan) -> ScanSummary {
             if seen_cves.insert(it.cve_id.clone()) {
                 cves.push(CVEInfo {
                     id: it.cve_id.clone(),
-                    cvss_score: sc,
-                    cvss_vector: String::new(),
-                    kev: false,
-                    kev_date_added: String::new(),
-                    exploit_note: format!("CPE: {}", it.cpe),
-                    epss: 0.0,
-                    summary: format!("{} ({})", it.cve_id, it.rhsa_id),
+                    cvss_score: effective_sc,
+                    cvss_vector: cve_vec,
+                    kev: cve_kev,
+                    kev_date_added: cve_kev_date,
+                    exploit_note: note,
+                    epss: cve_epss,
+                    summary: sum_txt,
                 });
             }
         }
@@ -315,33 +529,246 @@ fn analyze_sqlite(conn: &Connection, scan: &HostScan) -> ScanSummary {
         }
         .to_string();
 
-        let risk = compute_risk_score(max_cvss, 0.0, false, &chosen_sev);
-        match chosen_sev.to_ascii_lowercase().as_str() {
-            "critical" => crit += 1,
-            "important" => imp += 1,
-            "moderate" => mod_c += 1,
-            _ => {}
-        }
+        let risk = compute_risk_score_ext(max_cvss, max_epss, has_kev, max_ai_score, &chosen_sev);
         vuln_pkgs.insert(pkg_name.clone());
+
+        let rem = if !fixed_evr.is_empty() {
+            format!("dnf upgrade -y {}", pkg_name)
+        } else {
+            rhel_stance = if rhel_stance.is_empty() {
+                "RHEL 패치 미제공(known_affected / wont_fix)".to_string()
+            } else {
+                format!("{} / 패치 미제공(wont_fix)", rhel_stance)
+            };
+            if has_kev || max_ai_score >= 65.0 {
+                dispute_status = "rhel_wont_fix_exploitable".to_string();
+            }
+            format!(
+                "RHEL 공식 패치 미발행 — 상위 업스트림 완화 설정 적용 또는 컨테이너/외부 최신 빌드 교체 검토 ({})",
+                pkg_name
+            )
+        };
 
         findings.push(Finding {
             package_name: pkg_name.clone(),
             installed_evr: pkg.evr(),
-            fixed_evr: fixed_evr.clone(),
-            advisory_id: adv_id.clone(),
+            fixed_evr,
+            advisory_id: adv_id,
             advisory_type: adv_type,
             severity: chosen_sev.clone(),
             title: format!("{}: {} security update", chosen_sev, pkg_name),
             max_cvss,
-            max_epss: 0.0,
-            has_kev: false,
+            max_epss,
+            has_kev,
             cves,
             risk_score: risk,
             ecosystem: "rpm".to_string(),
             location: "/var/lib/rpm/rpmdb.sqlite".to_string(),
             purl: format!("pkg:rpm/redhat/{}@{}", pkg_name, pkg.evr()),
-            remediation: format!("dnf upgrade -y {}", pkg_name),
+            remediation: rem,
+            ai_exploitability: max_ai_score,
+            dispute_status,
+            rhel_stance,
+            external_sources: ext_sources,
         });
+    }
+
+    // Cross-Verification Pass: Surface Conservative RHEL `wont_fix` / `known_not_affected` /
+    // `under_investigation` AND Untracked Upstream RPM Advisories when external DBs show real risk!
+    for pkg in &scan.packages {
+        // 1) Check `audit_rhel_disputes` for this installed package (`min_ai_score = 55.0` or KEV or EPSS >= 10%)
+        if let Ok(disputes) = audit_rhel_disputes(conn, Some(&pkg.name), 55.0, 50) {
+            for d in disputes {
+                if !cpe_major_marker.is_empty()
+                    && !d.cpe.is_empty()
+                    && !d.cpe.contains(&cpe_major_marker)
+                {
+                    continue;
+                }
+                let already = fixed_or_reported_cves_by_pkg
+                    .get(&pkg.name)
+                    .map(|s| s.contains(&d.cve_id))
+                    .unwrap_or(false);
+                if already {
+                    continue;
+                }
+                // If an upstream fixed version is known and installed upstream version is already >= fixed, skip!
+                if !d.upstream_fixed_ver.is_empty()
+                    && compare_ecosystem_versions(&pkg.version, &d.upstream_fixed_ver)
+                        != Ordering::Less
+                {
+                    continue;
+                }
+
+                fixed_or_reported_cves_by_pkg
+                    .entry(pkg.name.clone())
+                    .or_default()
+                    .insert(d.cve_id.clone());
+                vuln_pkgs.insert(pkg.name.clone());
+
+                let cvss = d.ext_cvss.or(d.rhel_cvss).unwrap_or(7.5);
+                let sev = if !d.ext_severity.is_empty() {
+                    normalize_sev(&d.ext_severity)
+                } else {
+                    "Important".to_string()
+                };
+                let risk = compute_risk_score_ext(
+                    cvss,
+                    d.epss_score,
+                    d.kev,
+                    d.ai_exploitability_score,
+                    &sev,
+                );
+                let srcs: Vec<String> = d
+                    .external_sources
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let rhel_note = format!(
+                    "RHEL 판정: {} (심각도: {}) {}",
+                    d.rhel_disposition,
+                    if d.rhel_severity.is_empty() {
+                        "미지정"
+                    } else {
+                        &d.rhel_severity
+                    },
+                    d.rhel_statement
+                )
+                .trim()
+                .to_string();
+
+                findings.push(Finding {
+                    package_name: pkg.name.clone(),
+                    installed_evr: pkg.evr(),
+                    fixed_evr: if d.upstream_fixed_ver.is_empty() {
+                        "upstream-mitigation".to_string()
+                    } else {
+                        format!("upstream>={}", d.upstream_fixed_ver)
+                    },
+                    advisory_id: d.cve_id.clone(),
+                    advisory_type: "DISPUTED-EXT".to_string(),
+                    severity: sev.clone(),
+                    title: format!(
+                        "[교차검증 경고] {}: {} (RHEL '{}' vs 외부 고위험)",
+                        d.cve_id, pkg.name, d.rhel_disposition
+                    ),
+                    max_cvss: cvss,
+                    max_epss: d.epss_score,
+                    has_kev: d.kev,
+                    cves: vec![CVEInfo {
+                        id: d.cve_id.clone(),
+                        cvss_score: cvss,
+                        cvss_vector: d.ext_cvss_vector,
+                        kev: d.kev,
+                        kev_date_added: String::new(),
+                        exploit_note: format!("{} | {}", rhel_note, d.ai_reasons),
+                        epss: d.epss_score,
+                        summary: d.summary,
+                    }],
+                    risk_score: risk,
+                    ecosystem: "rpm".to_string(),
+                    location: "/var/lib/rpm/rpmdb.sqlite".to_string(),
+                    purl: format!("pkg:rpm/redhat/{}@{}", pkg.name, pkg.evr()),
+                    remediation: format!(
+                        "RHEL 보수 판정({})으로 공식 RPM 패치가 생략됨 — 외부 DB({}) 및 AI 공격성({:.0}점) 기준 방화벽/설정 완화 또는 상위 버전 적용 권고",
+                        d.rhel_disposition, d.external_sources, d.ai_exploitability_score
+                    ),
+                    ai_exploitability: d.ai_exploitability_score,
+                    dispute_status: d.dispute_kind,
+                    rhel_stance: rhel_note,
+                    external_sources: srcs,
+                });
+            }
+        }
+
+        // 2) Check `rpm-upstream` ranges (NVD / OSV Linux / GHSA upstream advisories completely missing from Red Hat CSAF!)
+        if let Ok(up_rows) = query_external_advisories_for_pkg(conn, "rpm-upstream", &pkg.name) {
+            for row in up_rows {
+                let cid = if !row.cve_id.is_empty() {
+                    row.cve_id.clone()
+                } else {
+                    row.advisory_id.clone()
+                };
+                let already = fixed_or_reported_cves_by_pkg
+                    .get(&pkg.name)
+                    .map(|s| s.contains(&cid))
+                    .unwrap_or(false);
+                if already {
+                    continue;
+                }
+                if !version_in_range(
+                    &pkg.version,
+                    &row.introduced_ver,
+                    &row.fixed_ver,
+                    &row.last_affected_ver,
+                    &row.branch_prefix,
+                ) {
+                    continue;
+                }
+
+                fixed_or_reported_cves_by_pkg
+                    .entry(pkg.name.clone())
+                    .or_default()
+                    .insert(cid.clone());
+                vuln_pkgs.insert(pkg.name.clone());
+
+                let cvss = row.cvss_score.unwrap_or(7.5);
+                let sev = normalize_sev(&row.severity);
+                let risk = compute_risk_score_ext(
+                    cvss,
+                    row.epss_score,
+                    row.kev,
+                    row.ai_exploitability,
+                    &sev,
+                );
+                let srcs: Vec<String> = row
+                    .sources_csv
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+
+                findings.push(Finding {
+                    package_name: pkg.name.clone(),
+                    installed_evr: pkg.evr(),
+                    fixed_evr: if row.fixed_ver.is_empty() {
+                        "upstream-unpatched".to_string()
+                    } else {
+                        format!("upstream>={}", row.fixed_ver)
+                    },
+                    advisory_id: row.advisory_id,
+                    advisory_type: "UPSTREAM-CVE".to_string(),
+                    severity: sev,
+                    title: format!("[RHEL 미등재 업스트림] {}: {}", cid, row.title),
+                    max_cvss: cvss,
+                    max_epss: row.epss_score,
+                    has_kev: row.kev,
+                    cves: vec![CVEInfo {
+                        id: cid,
+                        cvss_score: cvss,
+                        cvss_vector: row.cvss_vector,
+                        kev: row.kev,
+                        kev_date_added: row.kev_date_added,
+                        exploit_note: format!("출처: {} ({})", row.sources_csv, row.url),
+                        epss: row.epss_score,
+                        summary: row.title,
+                    }],
+                    risk_score: risk,
+                    ecosystem: "rpm".to_string(),
+                    location: "/var/lib/rpm/rpmdb.sqlite".to_string(),
+                    purl: format!("pkg:rpm/redhat/{}@{}", pkg.name, pkg.evr()),
+                    remediation: format!(
+                        "RHEL Sec-DB 미등재 업스트림 취약점 — 백포트 패치 여부 확인 또는 상위 버전({}) 검토",
+                        row.fixed_ver
+                    ),
+                    ai_exploitability: row.ai_exploitability,
+                    dispute_status: "rhel_untracked_upstream".to_string(),
+                    rhel_stance: "RHEL CSAF 미등재".to_string(),
+                    external_sources: srcs,
+                });
+            }
+        }
     }
 
     ScanSummary {
@@ -359,11 +786,8 @@ fn analyze_sqlite(conn: &Connection, scan: &HostScan) -> ScanSummary {
         total_runtimes: scan.runtimes.len(),
         vulnerable_runtimes: 0,
         total_findings: findings.len(),
-        critical_count: crit,
-        important_count: imp,
-        moderate_count: mod_c,
-        kev_count: 0,
         findings,
+        ..Default::default()
     }
 }
 
@@ -376,7 +800,6 @@ fn analyze_json(db: &SecDB, scan: &HostScan) -> ScanSummary {
 
     let mut findings = Vec::new();
     let mut vuln_pkgs = HashSet::new();
-    let (mut crit, mut imp, mut mod_c, mut kev_c) = (0usize, 0usize, 0usize, 0usize);
 
     for adv in &db.advisories {
         for aff in &adv.affected {
@@ -399,7 +822,21 @@ fn analyze_json(db: &SecDB, scan: &HostScan) -> ScanSummary {
             ) == Ordering::Less
             {
                 let (max_cvss, max_epss, has_kev) = summarize_cves(&adv.cves);
-                let risk = compute_risk_score(max_cvss, max_epss, has_kev, &adv.severity);
+                let first_vec = adv
+                    .cves
+                    .first()
+                    .map(|c| c.cvss_vector.as_str())
+                    .unwrap_or("");
+                let (ai_sc, _) = compute_ai_exploitability(
+                    Some(max_cvss),
+                    first_vec,
+                    "",
+                    has_kev,
+                    max_epss,
+                    has_kev,
+                );
+                let risk =
+                    compute_risk_score_ext(max_cvss, max_epss, has_kev, ai_sc, &adv.severity);
                 let fixed_ep = if aff.fixed_epoch.is_empty() {
                     "0"
                 } else {
@@ -422,18 +859,12 @@ fn analyze_json(db: &SecDB, scan: &HostScan) -> ScanSummary {
                     location: "/var/lib/rpm/rpmdb.sqlite".to_string(),
                     purl: format!("pkg:rpm/redhat/{}@{}", pkg.name, pkg.evr()),
                     remediation: format!("dnf upgrade -y {}", pkg.name),
+                    ai_exploitability: ai_sc,
+                    dispute_status: String::new(),
+                    rhel_stance: String::new(),
+                    external_sources: vec!["SecDB-JSON".to_string()],
                 });
                 vuln_pkgs.insert(pkg.name.clone());
-
-                match adv.severity.to_lowercase().as_str() {
-                    "critical" => crit += 1,
-                    "important" => imp += 1,
-                    "moderate" => mod_c += 1,
-                    _ => {}
-                }
-                if has_kev {
-                    kev_c += 1;
-                }
             }
         }
     }
@@ -449,15 +880,10 @@ fn analyze_json(db: &SecDB, scan: &HostScan) -> ScanSummary {
         total_packages: scan.packages.len(),
         vulnerable_packages: vuln_pkgs.len(),
         total_artifacts: scan.artifacts.len(),
-        vulnerable_artifacts: 0,
         total_runtimes: scan.runtimes.len(),
-        vulnerable_runtimes: 0,
         total_findings: findings.len(),
-        critical_count: crit,
-        important_count: imp,
-        moderate_count: mod_c,
-        kev_count: kev_c,
         findings,
+        ..Default::default()
     }
 }
 
@@ -465,11 +891,104 @@ fn evaluate_external_and_runtimes(
     summary: &mut ScanSummary,
     scan: &HostScan,
     advisories: &[&Advisory],
+    sqlite_conn: Option<&Connection>,
 ) {
     let mut vuln_art_ids = HashSet::new();
     let mut vuln_rt_keys = HashSet::new();
     let mut seen_finding_keys = HashSet::new();
 
+    // 1. Evaluate SQLite `external_affected_ranges` (harvested from Google OSV, GitHub GHSA, Go VulnDB, RustSec)
+    if let Some(conn) = sqlite_conn {
+        for art in &scan.artifacts {
+            let Ok(rows) = query_external_advisories_for_pkg(conn, &art.ecosystem, &art.name) else {
+                continue;
+            };
+            for row in rows {
+                if (row.cve_id == "CVE-2021-44228" || row.aliases_csv.contains("CVE-2021-44228"))
+                    && art.metadata.get("jndi_lookup_class").map(|s| s.as_str()) == Some("removed")
+                {
+                    continue;
+                }
+                if !version_in_range(
+                    &art.version,
+                    &row.introduced_ver,
+                    &row.fixed_ver,
+                    &row.last_affected_ver,
+                    &row.branch_prefix,
+                ) {
+                    continue;
+                }
+
+                let canonical_vuln = if !row.cve_id.is_empty() {
+                    row.cve_id.clone()
+                } else {
+                    row.advisory_id.clone()
+                };
+                let dedup_k = format!("{}|{}", canonical_vuln, art.artifact_id);
+                if !seen_finding_keys.insert(dedup_k) {
+                    continue;
+                }
+                vuln_art_ids.insert(art.artifact_id.clone());
+
+                let cvss = row.cvss_score.unwrap_or(7.0);
+                let sev = normalize_sev(&row.severity);
+                let risk = compute_risk_score_ext(
+                    cvss,
+                    row.epss_score,
+                    row.kev,
+                    row.ai_exploitability,
+                    &sev,
+                );
+                let srcs: Vec<String> = row
+                    .sources_csv
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let fix_disp = if !row.fixed_ver.is_empty() {
+                    row.fixed_ver.clone()
+                } else if !row.last_affected_ver.is_empty() {
+                    format!(">{}", row.last_affected_ver)
+                } else {
+                    "unpatched".to_string()
+                };
+
+                summary.findings.push(Finding {
+                    package_name: format!("{}:{}", art.ecosystem, art.name),
+                    installed_evr: art.version.clone(),
+                    fixed_evr: fix_disp.clone(),
+                    advisory_id: row.advisory_id.clone(),
+                    advisory_type: row.source_db.to_ascii_uppercase(),
+                    severity: sev,
+                    title: row.title.clone(),
+                    max_cvss: cvss,
+                    max_epss: row.epss_score,
+                    has_kev: row.kev,
+                    cves: vec![CVEInfo {
+                        id: canonical_vuln,
+                        cvss_score: cvss,
+                        cvss_vector: row.cvss_vector,
+                        kev: row.kev,
+                        kev_date_added: row.kev_date_added,
+                        exploit_note: row.url,
+                        epss: row.epss_score,
+                        summary: row.title,
+                    }],
+                    risk_score: risk,
+                    ecosystem: art.ecosystem.clone(),
+                    location: art.location.clone(),
+                    purl: art.purl.clone(),
+                    remediation: build_artifact_remediation(art, &fix_disp, &scan.runtimes),
+                    ai_exploitability: row.ai_exploitability,
+                    dispute_status: String::new(),
+                    rhel_stance: String::new(),
+                    external_sources: srcs,
+                });
+            }
+        }
+    }
+
+    // 2. Evaluate in-memory / builtin external advisories (deduplicated against SQLite matches via `seen_finding_keys`)
     for art in &scan.artifacts {
         for adv in advisories {
             for aff in &adv.affected {
@@ -479,11 +998,11 @@ fn evaluate_external_and_runtimes(
                 if !artifact_name_matches(&art.name, &aff.package_name) {
                     continue;
                 }
-                // Respect major/branch scoping (`os_major` reused as optional branch prefix like `2.` or `1.1.`)
-                if !aff.os_major.is_empty() && !art.version.trim_start_matches('v').starts_with(&aff.os_major) {
+                if !aff.os_major.is_empty()
+                    && !art.version.trim_start_matches('v').starts_with(&aff.os_major)
+                {
                     continue;
                 }
-                // Log4Shell (`CVE-2021-44228`) special verification: if `JndiLookup.class` was mitigated/removed, skip!
                 if adv.cves.iter().any(|c| c.id == "CVE-2021-44228")
                     && art.metadata.get("jndi_lookup_class").map(|s| s.as_str()) == Some("removed")
                 {
@@ -491,14 +1010,32 @@ fn evaluate_external_and_runtimes(
                 }
 
                 if compare_ecosystem_versions(&art.version, &aff.fixed_version) == Ordering::Less {
-                    let dedup_k = format!("{}|{}|{}", adv.id, art.artifact_id, aff.fixed_version);
+                    let canonical_vuln = adv
+                        .cves
+                        .first()
+                        .map(|c| c.id.clone())
+                        .unwrap_or_else(|| adv.id.clone());
+                    let dedup_k = format!("{}|{}", canonical_vuln, art.artifact_id);
                     if !seen_finding_keys.insert(dedup_k) {
                         continue;
                     }
                     vuln_art_ids.insert(art.artifact_id.clone());
                     let (max_cvss, max_epss, has_kev) = summarize_cves(&adv.cves);
-                    let risk = compute_risk_score(max_cvss, max_epss, has_kev, &adv.severity);
-                    bump_severity_counters(summary, &adv.severity, has_kev);
+                    let vec_str = adv
+                        .cves
+                        .first()
+                        .map(|c| c.cvss_vector.as_str())
+                        .unwrap_or("");
+                    let (ai_sc, _) = compute_ai_exploitability(
+                        Some(max_cvss),
+                        vec_str,
+                        "",
+                        has_kev,
+                        max_epss,
+                        has_kev,
+                    );
+                    let risk =
+                        compute_risk_score_ext(max_cvss, max_epss, has_kev, ai_sc, &adv.severity);
                     summary.findings.push(Finding {
                         package_name: format!("{}:{}", art.ecosystem, art.name),
                         installed_evr: art.version.clone(),
@@ -515,7 +1052,15 @@ fn evaluate_external_and_runtimes(
                         ecosystem: art.ecosystem.clone(),
                         location: art.location.clone(),
                         purl: art.purl.clone(),
-                        remediation: build_artifact_remediation(art, &aff.fixed_version, &scan.runtimes),
+                        remediation: build_artifact_remediation(
+                            art,
+                            &aff.fixed_version,
+                            &scan.runtimes,
+                        ),
+                        ai_exploitability: ai_sc,
+                        dispute_status: String::new(),
+                        rhel_stance: String::new(),
+                        external_sources: vec![adv.adv_type.clone()],
                     });
                 }
             }
@@ -524,6 +1069,84 @@ fn evaluate_external_and_runtimes(
 
     for rt in &scan.runtimes {
         let rt_eco = format!("runtime:{}", rt.runtime_type.to_ascii_lowercase());
+        let rt_key = format!("{}:{}@{}", rt.runtime_type, rt.version, rt.install_path);
+
+        // SQLite `runtime:*` advisories (e.g. `runtime:go` from Go VulnDB `stdlib`)
+        if let Some(conn) = sqlite_conn {
+            let query_eco = if matches!(rt.runtime_type.as_str(), "jdk" | "jre" | "java") {
+                "runtime:java"
+            } else {
+                rt_eco.as_str()
+            };
+            if let Ok(rows) = query_external_advisories_for_pkg(conn, query_eco, &rt.runtime_type) {
+                for row in rows {
+                    if !version_in_range(
+                        &rt.version,
+                        &row.introduced_ver,
+                        &row.fixed_ver,
+                        &row.last_affected_ver,
+                        &row.branch_prefix,
+                    ) {
+                        continue;
+                    }
+                    let cid = if !row.cve_id.is_empty() {
+                        row.cve_id.clone()
+                    } else {
+                        row.advisory_id.clone()
+                    };
+                    let dedup_k = format!("{}|{}", cid, rt_key);
+                    if !seen_finding_keys.insert(dedup_k) {
+                        continue;
+                    }
+                    vuln_rt_keys.insert(rt_key.clone());
+                    let cvss = row.cvss_score.unwrap_or(7.5);
+                    let sev = normalize_sev(&row.severity);
+                    let risk = compute_risk_score_ext(
+                        cvss,
+                        row.epss_score,
+                        row.kev,
+                        row.ai_exploitability,
+                        &sev,
+                    );
+                    summary.findings.push(Finding {
+                        package_name: format!("runtime:{}:{}", rt.runtime_type, rt.manager),
+                        installed_evr: rt.version.clone(),
+                        fixed_evr: row.fixed_ver.clone(),
+                        advisory_id: row.advisory_id,
+                        advisory_type: row.source_db.to_ascii_uppercase(),
+                        severity: sev,
+                        title: row.title.clone(),
+                        max_cvss: cvss,
+                        max_epss: row.epss_score,
+                        has_kev: row.kev,
+                        cves: vec![CVEInfo {
+                            id: cid,
+                            cvss_score: cvss,
+                            cvss_vector: row.cvss_vector,
+                            kev: row.kev,
+                            kev_date_added: row.kev_date_added,
+                            exploit_note: row.url,
+                            epss: row.epss_score,
+                            summary: row.title,
+                        }],
+                        risk_score: risk,
+                        ecosystem: rt_eco.clone(),
+                        location: if !rt.install_path.is_empty() {
+                            rt.install_path.clone()
+                        } else {
+                            rt.config_source.clone()
+                        },
+                        purl: format!("pkg:generic/{}@{}", rt.runtime_type, rt.version),
+                        remediation: build_runtime_remediation(rt, &row.fixed_ver),
+                        ai_exploitability: row.ai_exploitability,
+                        dispute_status: String::new(),
+                        rhel_stance: String::new(),
+                        external_sources: vec![row.sources_csv],
+                    });
+                }
+            }
+        }
+
         for adv in advisories {
             for aff in &adv.affected {
                 let eco_match = aff.ecosystem.eq_ignore_ascii_case(&rt_eco)
@@ -532,20 +1155,36 @@ fn evaluate_external_and_runtimes(
                 if !eco_match {
                     continue;
                 }
-                // Branch match (`os_major` = `"17."`, `"20."`, `"3.11."`, `"8.2."`)
                 if !aff.os_major.is_empty() && !rt.version.starts_with(&aff.os_major) {
                     continue;
                 }
                 if compare_ecosystem_versions(&rt.version, &aff.fixed_version) == Ordering::Less {
-                    let rt_key = format!("{}:{}@{}", rt.runtime_type, rt.version, rt.install_path);
-                    let dedup_k = format!("{}|{}", adv.id, rt_key);
+                    let cid = adv
+                        .cves
+                        .first()
+                        .map(|c| c.id.clone())
+                        .unwrap_or_else(|| adv.id.clone());
+                    let dedup_k = format!("{}|{}", cid, rt_key);
                     if !seen_finding_keys.insert(dedup_k) {
                         continue;
                     }
-                    vuln_rt_keys.insert(rt_key);
+                    vuln_rt_keys.insert(rt_key.clone());
                     let (max_cvss, max_epss, has_kev) = summarize_cves(&adv.cves);
-                    let risk = compute_risk_score(max_cvss, max_epss, has_kev, &adv.severity);
-                    bump_severity_counters(summary, &adv.severity, has_kev);
+                    let vec_str = adv
+                        .cves
+                        .first()
+                        .map(|c| c.cvss_vector.as_str())
+                        .unwrap_or("");
+                    let (ai_sc, _) = compute_ai_exploitability(
+                        Some(max_cvss),
+                        vec_str,
+                        "",
+                        has_kev,
+                        max_epss,
+                        has_kev,
+                    );
+                    let risk =
+                        compute_risk_score_ext(max_cvss, max_epss, has_kev, ai_sc, &adv.severity);
                     summary.findings.push(Finding {
                         package_name: format!("runtime:{}:{}", rt.runtime_type, rt.manager),
                         installed_evr: rt.version.clone(),
@@ -567,6 +1206,10 @@ fn evaluate_external_and_runtimes(
                         },
                         purl: format!("pkg:generic/{}@{}", rt.runtime_type, rt.version),
                         remediation: build_runtime_remediation(rt, &aff.fixed_version),
+                        ai_exploitability: ai_sc,
+                        dispute_status: String::new(),
+                        rhel_stance: String::new(),
+                        external_sources: vec![adv.adv_type.clone()],
                     });
                 }
             }
@@ -575,14 +1218,69 @@ fn evaluate_external_and_runtimes(
 
     summary.vulnerable_artifacts = vuln_art_ids.len();
     summary.vulnerable_runtimes = vuln_rt_keys.len();
+}
+
+fn version_in_range(
+    installed: &str,
+    introduced: &str,
+    fixed: &str,
+    last_affected: &str,
+    branch_prefix: &str,
+) -> bool {
+    let inst_clean = installed.trim().trim_start_matches('v');
+    if inst_clean.is_empty() {
+        return false;
+    }
+    if !branch_prefix.is_empty() && !inst_clean.starts_with(branch_prefix) {
+        return false;
+    }
+    if !introduced.is_empty()
+        && introduced != "0"
+        && compare_ecosystem_versions(installed, introduced) == Ordering::Less
+    {
+        return false;
+    }
+    if !fixed.is_empty() {
+        return compare_ecosystem_versions(installed, fixed) == Ordering::Less;
+    }
+    if !last_affected.is_empty() {
+        return compare_ecosystem_versions(installed, last_affected) != Ordering::Greater;
+    }
+    false
+}
+
+fn recompute_summary_rollups(summary: &mut ScanSummary) {
     summary.total_findings = summary.findings.len();
+    summary.critical_count = 0;
+    summary.important_count = 0;
+    summary.moderate_count = 0;
+    summary.kev_count = 0;
+    summary.disputed_count = 0;
+    summary.ai_exploitable_count = 0;
+
+    for f in &summary.findings {
+        match f.severity.to_ascii_lowercase().as_str() {
+            "critical" => summary.critical_count += 1,
+            "important" | "high" => summary.important_count += 1,
+            "moderate" | "medium" => summary.moderate_count += 1,
+            _ => {}
+        }
+        if f.has_kev {
+            summary.kev_count += 1;
+        }
+        if !f.dispute_status.is_empty() {
+            summary.disputed_count += 1;
+        }
+        if f.ai_exploitability >= 65.0 {
+            summary.ai_exploitable_count += 1;
+        }
+    }
 }
 
 fn artifact_name_matches(art_name: &str, adv_pkg: &str) -> bool {
     if art_name.eq_ignore_ascii_case(adv_pkg) {
         return true;
     }
-    // Support matching bare Maven artifactId (`log4j-core`) against `org.apache.logging.log4j:log4j-core`
     if let Some((_, aid)) = art_name.split_once(':') {
         if aid.eq_ignore_ascii_case(adv_pkg) {
             return true;
@@ -630,7 +1328,10 @@ fn build_artifact_remediation(
                     art.name, fixed_ver, npm_bin, art.location
                 )
             } else {
-                format!("{} install {}@{} --save-exact (at {})", npm_bin, art.name, fixed_ver, art.location)
+                format!(
+                    "{} install {}@{} --save-exact (at {})",
+                    npm_bin, art.name, fixed_ver, art.location
+                )
             }
         }
         "pypi" => {
@@ -639,10 +1340,19 @@ fn build_artifact_remediation(
                 .find(|r| r.runtime_type == "python" && !r.binary_path.is_empty())
                 .map(|r| r.binary_path.as_str())
                 .unwrap_or("python3");
-            format!("{} -m pip install --upgrade '{}>={}'", py_bin, art.name, fixed_ver)
+            format!(
+                "{} -m pip install --upgrade '{}>={}'",
+                py_bin, art.name, fixed_ver
+            )
         }
-        "composer" => format!("composer require '{}:>={}' (at {})", art.name, fixed_ver, art.location),
-        _ => format!("Upgrade {} to >= {} and replace {}", art.name, fixed_ver, art.location),
+        "composer" => format!(
+            "composer require '{}:>={}' (at {})",
+            art.name, fixed_ver, art.location
+        ),
+        _ => format!(
+            "Upgrade {} to >= {} and replace {}",
+            art.name, fixed_ver, art.location
+        ),
     }
 }
 
@@ -657,7 +1367,10 @@ fn build_runtime_remediation(rt: &DetectedRuntime, fixed_ver: &str) -> String {
         "volta" | "volta-pin" => format!("volta install {}@{}", rt.runtime_type, fixed_ver),
         "sdkman" => format!("sdk install java {}-tem", fixed_ver),
         "phpenv" => format!("phpenv install {} && phpenv global {}", fixed_ver, fixed_ver),
-        _ => format!("Upgrade {} runtime at {} to >= {}", rt.runtime_type, rt.install_path, fixed_ver),
+        _ => format!(
+            "Upgrade {} runtime at {} to >= {}",
+            rt.runtime_type, rt.install_path, fixed_ver
+        ),
     }
 }
 
@@ -679,24 +1392,25 @@ fn summarize_cves(cves: &[CVEInfo]) -> (f64, f64, bool) {
     (max_cvss, max_epss, has_kev)
 }
 
-fn bump_severity_counters(summary: &mut ScanSummary, severity: &str, has_kev: bool) {
-    match severity.to_ascii_lowercase().as_str() {
-        "critical" => summary.critical_count += 1,
-        "important" | "high" => summary.important_count += 1,
-        "moderate" | "medium" => summary.moderate_count += 1,
-        _ => {}
-    }
-    if has_kev {
-        summary.kev_count += 1;
-    }
-}
-
 fn sort_findings(findings: &mut [Finding]) {
     findings.sort_by(|a, b| {
         b.has_kev
             .cmp(&a.has_kev)
-            .then_with(|| b.risk_score.partial_cmp(&a.risk_score).unwrap_or(Ordering::Equal))
-            .then_with(|| b.max_cvss.partial_cmp(&a.max_cvss).unwrap_or(Ordering::Equal))
+            .then_with(|| {
+                b.risk_score
+                    .partial_cmp(&a.risk_score)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| {
+                b.ai_exploitability
+                    .partial_cmp(&a.ai_exploitability)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| {
+                b.max_cvss
+                    .partial_cmp(&a.max_cvss)
+                    .unwrap_or(Ordering::Equal)
+            })
             .then_with(|| a.package_name.cmp(&b.package_name))
     });
 }
@@ -721,12 +1435,19 @@ fn normalize_sev(s: &str) -> String {
     }
 }
 
-fn compute_risk_score(cvss: f64, epss: f64, kev: bool, severity: &str) -> f64 {
-    let mut score = cvss * 7.0;
+fn compute_risk_score_ext(
+    cvss: f64,
+    epss: f64,
+    kev: bool,
+    ai_exploitability: f64,
+    severity: &str,
+) -> f64 {
+    let mut score = cvss * 6.5;
     if kev {
-        score += 22.0;
+        score += 20.0;
     }
     score += epss * 8.0;
+    score += (ai_exploitability * 0.12).min(12.0);
     if cvss == 0.0 {
         score = if severity.eq_ignore_ascii_case("moderate") {
             35.0
@@ -929,7 +1650,6 @@ fn builtin_external_advisories() -> Vec<Advisory> {
                 fixed_release: String::new(),
             }],
         },
-        // Runtime Advisories (JDK, Node.js, Python, PHP)
         Advisory {
             id: "CPU-2024-JDK17".to_string(),
             adv_type: "RUNTIME-SEC".to_string(),
