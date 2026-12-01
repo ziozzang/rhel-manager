@@ -1,0 +1,18 @@
+[Unit]
+Description=Verify and execute one signed RHEL patch plan
+
+[Service]
+Type=exec
+User=root
+ExecStart=/usr/libexec/rhel-agent-exec
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+StateDirectory=rhel-agent-exec
+StateDirectoryMode=0700
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes
+RuntimeMaxSec=30min
+TimeoutStopSec=10s
+KillMode=control-group

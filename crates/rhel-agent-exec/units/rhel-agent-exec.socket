@@ -1,0 +1,13 @@
+[Unit]
+Description=Receive signed RHEL patch plans
+
+[Socket]
+ListenStream=/run/rhel-agent-exec.sock
+SocketUser=root
+SocketGroup=rhel-agent
+SocketMode=0660
+Accept=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target
