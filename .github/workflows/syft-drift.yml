@@ -1,0 +1,52 @@
+name: Check monthly Syft RPM identifier changes
+on:
+  schedule:
+    - cron: '17 4 1 * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan the original six image digests with the latest Syft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(gh api repos/anchore/syft/releases/latest --jq .tag_name)
+          docker pull "anchore/syft:$version"
+          syft=$(docker image inspect "anchore/syft:$version" --format '{{index .RepoDigests 0}}')
+          echo "$version ($syft)" > "$RUNNER_TEMP/syft-version"
+          while read -r name image; do
+            if [[ $name == syft ]]; then continue; fi
+            docker pull --platform linux/amd64 "$image"
+            docker save "$image" > "$RUNNER_TEMP/image.tar"
+            docker run --rm --network none -e SYFT_CHECK_FOR_APP_UPDATE=false \
+              -v "$RUNNER_TEMP/image.tar:/image.tar:ro" "$syft" \
+              docker-archive:/image.tar -o spdx-json > "$RUNNER_TEMP/$name.latest.json"
+            python3 tests/oracle/syft_drift.py "tests/golden/$name.spdx.json" \
+              "$RUNNER_TEMP/$name.latest.json" >> "$RUNNER_TEMP/drift.diff"
+          done < tests/oracle/images.lock
+      - uses: actions/upload-artifact@v4
+        with:
+          name: syft-rpm-drift
+          path: |
+            ${{ runner.temp }}/drift.diff
+            ${{ runner.temp }}/syft-version
+      - name: Report changed RPM coordinates for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ -s $RUNNER_TEMP/drift.diff ]]; then
+            title="Review RPM coordinates changed by $(cat "$RUNNER_TEMP/syft-version" | cut -d' ' -f1)"
+            url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            body="The monthly scan found differences from Syft 1.38.0. The full six-image diff and image digest are in $url."
+            number=$(gh issue list --state open --search "$title in:title" --json number,title \
+              --jq ".[] | select(.title == \"$title\") | .number" | head -1)
+            if [[ -n $number ]]; then gh issue comment "$number" --body "$body"
+            else gh issue create --title "$title" --body "$body"; fi
+          fi

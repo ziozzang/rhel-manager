@@ -4,6 +4,7 @@ members = [
     "crates/rhel-core",
     "crates/rhel-rpmdb",
     "crates/rhel-proc",
+    "crates/rhel-sbom",
     "crates/rhel-repocache",
     "crates/rhel-secdb",
     "crates/rhel-graph",
