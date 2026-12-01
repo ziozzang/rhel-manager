@@ -118,8 +118,9 @@ pub fn ingest_repo_cpe_bytes(
     let tx = conn.transaction()?;
     let mut inserted = 0usize;
     {
-        let mut stmt =
-            tx.prepare_cached("INSERT OR IGNORE INTO repo_cpe (repo_id, cpe) VALUES (?1, ?2)")?;
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO repo_cpe (repo_id, cpe) VALUES (?1, ?2)",
+        )?;
         for (repo_id, entry) in &payload.data {
             for cpe in &entry.cpes {
                 if !rhel_versions.is_empty()

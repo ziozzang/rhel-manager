@@ -9,7 +9,7 @@ enum Key {
     Beginning,
     Sem(semver::Version),
     Pep(pep440_rs::Version),
-    Maven(mvn_version::ComparableVersion),
+    Maven(super::maven::Version),
 }
 
 fn key(eco: &str, s: &str) -> Result<Key> {
@@ -19,7 +19,7 @@ fn key(eco: &str, s: &str) -> Result<Key> {
     );
     Ok(match eco {
         "PyPI" => Key::Pep(pep440_rs::Version::from_str(s)?),
-        "Maven" => Key::Maven(mvn_version::ComparableVersion::new(s)),
+        "Maven" => Key::Maven(super::maven::Version::parse(s)?),
         "Go" | "npm" | "crates.io" => {
             let s = if eco != "crates.io" {
                 s.strip_prefix('v').unwrap_or(s)
@@ -27,9 +27,22 @@ fn key(eco: &str, s: &str) -> Result<Key> {
                 s
             };
             let mut s = s.to_owned();
-            if eco == "Go" && s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-                for _ in s.matches('.').count()..2 {
-                    s.push_str(".0")
+            if eco == "Go" {
+                let toolchain = s.strip_prefix("go").unwrap_or(&s);
+                if let Some((base, tag, number)) = ["beta", "rc"].iter().find_map(|tag| {
+                    let (base, n) = toolchain.split_once(tag)?;
+                    (base.matches('.').count() == 1
+                        && base.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                        && !n.is_empty()
+                        && n.bytes().all(|b| b.is_ascii_digit()))
+                    .then_some((base, tag, n))
+                }) {
+                    s = format!("{base}.0-{tag}.{number}");
+                } else if toolchain.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                    s = toolchain.to_string();
+                    for _ in s.matches('.').count()..2 {
+                        s.push_str(".0");
+                    }
                 }
             }
             let mut parsed = semver::Version::parse(&s)?;
@@ -64,7 +77,12 @@ impl<'a> Bound<'a> {
         })
     }
     fn wire(&self) -> Value {
-        json!({"version":self.version,"inclusive":self.inclusive})
+        let version = match &self.key {
+            Key::Sem(v) => v.to_string(),
+            Key::Pep(v) => v.to_string(),
+            _ => self.version.to_owned(),
+        };
+        json!({"version":version,"inclusive":self.inclusive})
     }
 }
 fn interval(lo: Option<&Bound>, hi: Option<&Bound>) -> Option<Value> {
@@ -124,7 +142,12 @@ pub(crate) fn osv(eco: &str, r: &Value) -> Result<Vec<Value>> {
     if unlimited {
         cap = None
     }
-    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+    ordered.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| (a.1 != "introduced").cmp(&(b.1 != "introduced")))
+            .then_with(|| b.1.cmp(a.1))
+            .then_with(|| a.2.cmp(b.2))
+    });
     let mut active = false;
     let mut lower = None;
     let mut result = Vec::new();
@@ -194,4 +217,62 @@ pub(crate) fn ghsa(eco: &str, s: &str) -> Result<Vec<Value>> {
         result.extend(interval(lo.as_ref(), hi.as_ref()))
     }
     Ok(result)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn native_comparison_oracles() {
+        for line in include_str!("../../tests/fixtures/ecosystem.tsv").lines() {
+            let cols: Vec<_> = line.split('\t').collect();
+            let eco = if cols[0] == "Cargo" {
+                "crates.io"
+            } else {
+                cols[0]
+            };
+            let actual = key(eco, cols[1]).unwrap().cmp(&key(eco, cols[2]).unwrap());
+            assert_eq!(actual as i32, cols[3].parse::<i32>().unwrap(), "{line}");
+        }
+    }
+
+    #[test]
+    fn equivalent_events_close_in_either_order() {
+        for (eco, a, b) in [
+            ("Go", "v1.0.0+a", "1.0.0+b"),
+            ("PyPI", "1.0", "1.0.0"),
+            ("Maven", "1.0-20240101120000", "1-20240101120000"),
+        ] {
+            for events in [
+                json!([{"fixed":a},{"introduced":b}]),
+                json!([{"introduced":b},{"fixed":a}]),
+            ] {
+                assert!(osv(eco, &json!({"type":"ECOSYSTEM","events":events}))
+                    .unwrap()
+                    .is_empty());
+            }
+            assert!(ghsa(eco, &format!("> {a}, <= {b}")).unwrap().is_empty());
+        }
+        assert_eq!(
+            ghsa("Go", ">= go1.20beta1, < 1.21rc1").unwrap(),
+            [
+                json!({"Interval":{"lower":{"version":"1.20.0-beta.1","inclusive":true},"upper":{"version":"1.21.0-rc.1","inclusive":false}}})
+            ]
+        );
+        assert!(key("Maven", "${project.version}").is_err());
+        assert!(key("Maven", "1.rc-1").is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn maven_total_order(a in "[0-9]{1,30}([.-](alpha|rc|sp|[0-9]{1,30}))?",b in "[0-9]{1,30}([.-](beta|rc|sp|[0-9]{1,30}))?",c in "[0-9]{1,30}([.-](alpha|beta|sp|[0-9]{1,30}))?") {
+            let (a,b,c)=(key("Maven",&a).unwrap(),key("Maven",&b).unwrap(),key("Maven",&c).unwrap());
+            prop_assert!(a.cmp(&b)==b.cmp(&a).reverse());
+            prop_assert!((a==b)==a.cmp(&b).is_eq());
+            prop_assert!(!(a<=b && b<=c) || a<=c);
+        }
+    }
 }

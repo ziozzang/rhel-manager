@@ -2,6 +2,8 @@
 //! server hot-reload trigger, CVE checking, and reverse dependency Blast Radius analysis
 //! with `.sqlite.zst` compressed output.
 
+mod collect_cli;
+
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use rhel_secdb_builder::archive::{
@@ -43,6 +45,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Collect public advisory revisions into a new JSON Lines file.
+    Collect(collect_cli::Collect),
     /// Full automated download and build of RHEL Sec-DB + dependency graph (.sqlite.zst)
     BuildAll {
         /// Output database path (ends with .sqlite.zst; raw .sqlite is deleted after compression)
@@ -237,6 +241,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Collect(args) => return args.run(),
         Commands::BuildAll {
             output,
             rhel_versions,
@@ -272,7 +277,8 @@ fn main() -> Result<()> {
                 "[1/4] Ingesting repository-to-cpe.json (RHEL versions: {:?}, include_eus: {})...",
                 rhel_versions, include_eus
             );
-            let cpe_count = ingest_repo_cpe(&mut conn, &repo_cpe_url, &rhel_versions, include_eus)?;
+            let cpe_count =
+                ingest_repo_cpe(&mut conn, &repo_cpe_url, &rhel_versions, include_eus)?;
             eprintln!("      -> {cpe_count} repo-to-CPE mappings loaded.");
 
             if !skip_repodata {
@@ -302,7 +308,9 @@ fn main() -> Result<()> {
                                     "      -> {rid}: {} packages, {} caps, {} module maps",
                                     s.packages, s.capabilities, s.module_mappings
                                 ),
-                                Err(e) => eprintln!("      -> [WARN] skipped {rid} ({url}): {e}"),
+                                Err(e) => eprintln!(
+                                    "      -> [WARN] skipped {rid} ({url}): {e}"
+                                ),
                             }
                         }
                     }

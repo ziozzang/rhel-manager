@@ -25,20 +25,32 @@ pub fn parse_osv(publisher: Source, bytes: &[u8]) -> Result<Document> {
     let d = decode(bytes)?;
     let id = field(&d, "id")?;
     let mut rows = Vec::new();
+    let mut git_ranges = Vec::new();
     let mut unprojected = 0;
     let mut budget = 32 * super::MIB;
     let (modified, retired) = revision_time(&d, "modified", "withdrawn")?;
     if !retired {
         for a in list(&d, "affected")? {
-            let Some(pkg) = a.get("package") else {
-                unprojected += 1;
+            let pkg = a.get("package");
+            let supported = pkg
+                .and_then(|p| p.get("ecosystem")?.as_str())
+                .and_then(ranges::ecosystem);
+            let Some(eco) = supported else {
+                let ranges = list(a, "ranges")?;
+                unprojected += list(a, "versions")?.len() + ranges.len();
+                for r in ranges
+                    .iter()
+                    .filter(|r| r.get("type").and_then(Value::as_str) == Some("GIT"))
+                {
+                    super::push_fact(
+                        &mut git_ranges,
+                        &mut budget,
+                        json!({"package":pkg,"range":r}),
+                    )?;
+                }
                 continue;
             };
-            let Some(eco) = ranges::ecosystem(field(pkg, "ecosystem")?) else {
-                unprojected += 1;
-                continue;
-            };
-            let name = field(pkg, "name")?;
+            let name = field(pkg.context("missing package")?, "name")?;
             let mut add = |constraint: Value| {
                 super::push_fact(
                     &mut rows,
@@ -71,7 +83,7 @@ pub fn parse_osv(publisher: Source, bytes: &[u8]) -> Result<Document> {
         modified,
         retired,
         bytes,
-        json!({"aliases":list(&d,"aliases")?,"ranges":rows,"unprojected":unprojected,"severity":list(&d,"severity")?}),
+        json!({"aliases":list(&d,"aliases")?,"ranges":rows,"unprojected":unprojected,"git_ranges":git_ranges,"severity":list(&d,"severity")?}),
     )
 }
 

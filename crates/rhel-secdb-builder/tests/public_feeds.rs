@@ -137,6 +137,7 @@ fn withdrawals_and_unsupported_ranges_clear_actionable_facts() {
         }
         .unwrap();
         assert!(d.withdrawn);
+        assert_eq!(d.facts[0]["metrics"], json!([]));
         assert_eq!(d.facts[0]["ranges"], json!([]));
         assert_eq!(d.raw.as_bytes(), raw);
     }
@@ -232,4 +233,158 @@ fn go_bulk_streaming_member_uses_actual_decoded_byte_count() {
     )
     .unwrap();
     assert_eq!(ids, ["GO-2022-0191"]);
+}
+
+#[test]
+fn published_ranges_preserve_every_endpoint_and_inclusion() {
+    type Case = (
+        &'static [u8],
+        Source,
+        &'static str,
+        &'static [(&'static str, &'static str)],
+    );
+    let cases: &[Case] = &[
+        (
+            include_bytes!("fixtures/pypi.json"),
+            Source::Osv,
+            "requests",
+            &[("2.3.0", "2.31.0")],
+        ),
+        (
+            include_bytes!("fixtures/maven.json"),
+            Source::Osv,
+            "org.apache.logging.log4j:log4j-core",
+            &[
+                ("2.13.0", "2.15.0"),
+                ("2.0-beta9", "2.3.1"),
+                ("2.4", "2.12.2"),
+            ],
+        ),
+        (
+            include_bytes!("fixtures/go.json"),
+            Source::GoVulnDb,
+            "stdlib",
+            &[("", "1.10.6"), ("1.11.0-0", "1.11.3")],
+        ),
+        (
+            include_bytes!("fixtures/rustsec.json"),
+            Source::RustSec,
+            "time",
+            &[
+                ("0.0.0-0", "0.2.0"),
+                ("0.2.1-0", "0.2.1"),
+                ("0.2.2-0", "0.2.2"),
+                ("0.2.3-0", "0.2.3"),
+                ("0.2.4-0", "0.2.4"),
+                ("0.2.5-0", "0.2.5"),
+                ("0.2.6-0", "0.2.6"),
+                ("0.2.7-0", "0.2.23"),
+            ],
+        ),
+    ];
+    for (input, src, name, pairs) in cases {
+        let d = parse_osv(*src, input).unwrap();
+        let actual: Vec<_> = d.facts[0]["ranges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["package"] == *name)
+            .filter_map(|v| v["constraint"].get("Interval").cloned())
+            .collect();
+        let expected:Vec<_>=pairs.iter().map(|(a,b)|json!({"lower":if a.is_empty(){Value::Null}else{json!({"version":a,"inclusive":true})},"upper":{"version":b,"inclusive":false}})).collect();
+        assert_eq!(actual, expected, "{name}");
+    }
+}
+
+#[test]
+fn missing_vector_and_withdrawal_do_not_emit_active_scores() {
+    let d = parse_ghsa(GHSA).unwrap();
+    let m = d.facts[0]["metrics"].as_array().unwrap();
+    assert_eq!(m.len(), 1);
+    assert_eq!(m[0]["kind"], "cvss_v3");
+    assert_eq!(m[0]["value"], "7.2");
+    let page: Value = serde_json::from_slice(include_bytes!("fixtures/nvd.json")).unwrap();
+    let mut row = page["vulnerabilities"][0].clone();
+    row["cve"]["vulnStatus"] = json!("Rejected");
+    assert_eq!(
+        parse_nvd(&bytes(&row)).unwrap().facts[0]["metrics"],
+        json!([])
+    );
+}
+
+#[test]
+fn unknown_package_ranges_remain_counted_and_git_evidence_is_retained() {
+    assert_eq!(
+        parse_osv(Source::Osv, OSV).unwrap().source_facts["unprojected"],
+        56
+    );
+    let mut d: Value = serde_json::from_slice(OSV).unwrap();
+    d["affected"] = json!([{"ranges":[{"type":"GIT","repo":"https://example.org/repo","events":[{"introduced":"0"}]}]}]);
+    let f = parse_osv(Source::Osv, &bytes(&d)).unwrap().source_facts;
+    assert_eq!(f["unprojected"], 1);
+    assert_eq!(f["git_ranges"][0]["range"], d["affected"][0]["ranges"][0]);
+}
+
+#[test]
+fn csaf_optional_tree_relationship_and_direct_product_reference() {
+    let mut v = json!({"document":{"tracking":{"id":"RHSA-2026:1234","current_release_date":"2026-11-30T00:00:00Z"}},"vulnerabilities":[{"cve":"CVE-2026-1234"}]});
+    assert_eq!(
+        parse_csaf(&bytes(&v)).unwrap().facts[0]["products"],
+        json!([])
+    );
+    let cpe = "cpe:/a:redhat:enterprise_linux:9";
+    v["product_tree"] = json!({"branches":[{"product":{"product_id":"rpm","product_identification_helper":{"purl":"pkg:rpm/redhat/openssl@1%3A3.0.1-43.el9_0?arch=x86_64&rpmmod=tool+kit%3A1#usr/bin","cpe":cpe}}},{"product":{"product_id":"rhel","product_identification_helper":{"cpe":cpe}}}],"relationships":[{"category":"optional_component_of","product_reference":"rpm","relates_to_product_reference":"rhel","full_product_name":{"product_id":"optional"}}]});
+    v["vulnerabilities"][0]["product_status"] = json!({"fixed":["rpm","optional"]});
+    let d = parse_csaf(&bytes(&v)).unwrap();
+    let rows = d.facts[0]["products"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for r in rows {
+        let rpm = rhel_secdb_core::rpmver::parse_nevra(r["fixed_nevra"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            (
+                rpm.name.as_str(),
+                rpm.epoch.as_str(),
+                rpm.version.as_str(),
+                rpm.release.as_str(),
+                rpm.arch.as_str()
+            ),
+            ("openssl", "1", "3.0.1", "43.el9_0", "x86_64")
+        );
+        assert_eq!(r["module_stream"], "tool+kit:1");
+        assert_eq!(r["erratum"], "RHSA-2026:1234");
+    }
+}
+
+#[test]
+fn maven_long_numeric_repeated_events_and_opaque_qualifiers() {
+    let mut d: Value = serde_json::from_slice(include_bytes!("fixtures/maven.json")).unwrap();
+    let mut events = Vec::new();
+    for _ in 0..32 {
+        for v in ["1-1", "1.0.alpha", "1", "1.0-20240101120000"] {
+            events.push(json!({"fixed":v}));
+            events.push(json!({"introduced":v}));
+        }
+    }
+    d["affected"] = json!([{"package":{"ecosystem":"Maven","name":"org.example:lib"},"ranges":[{"type":"ECOSYSTEM","events":events},{"type":"ECOSYSTEM","events":[{"introduced":"${version}"}]}]}]);
+    let doc = parse_osv(Source::Osv, &bytes(&d)).unwrap();
+    assert_eq!(doc.facts[0]["ranges"], json!([]));
+    assert_eq!(doc.source_facts["unprojected"], 1);
+}
+
+proptest! {
+    #[test]
+    fn compound_bounds_intersect_and_keep_alternatives(a in 0u16..300,b in 0u16..300,c in 0u16..300) {
+        let mut d:Value=serde_json::from_slice(GHSA).unwrap();
+        d["vulnerabilities"]=json!([{"package":{"ecosystem":"npm","name":"library"},"vulnerable_version_range":format!(">= 1.{a}.0, > 1.{b}.0, < 1.{c}.0 || = 2.0.0")}]);
+        let doc=parse_ghsa(&bytes(&d)).unwrap();
+        let intervals=doc.facts[0]["ranges"].as_array().unwrap();
+        let lo=a.max(b);
+        prop_assert_eq!(intervals.len(),if lo<c {2}else{1});
+        if lo<c {
+            prop_assert_eq!(&intervals[0]["constraint"]["Interval"],&json!({"lower":{"version":format!("1.{lo}.0"),"inclusive":a>b},"upper":{"version":format!("1.{c}.0"),"inclusive":false}}));
+        }
+        let last=&intervals.last().unwrap()["constraint"]["Interval"];
+        prop_assert_eq!(&last["lower"],&last["upper"]);
+        prop_assert_eq!(&last["lower"],&json!({"version":"2.0.0","inclusive":true}));
+    }
 }

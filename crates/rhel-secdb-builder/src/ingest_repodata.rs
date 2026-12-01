@@ -1,11 +1,11 @@
 //! RHEL 8/9/10+ & UBI repodata (`repomd.xml`, `primary.xml.gz`, `modules.yaml.gz`)
 //! streaming ingestion and pre-resolved dependency edge computation.
 
+use rhel_secdb_core::rpmver::{check_evr_match, normalize_evr, parse_nevra};
 use anyhow::{anyhow, Context, Result};
 use flate2::read::GzDecoder;
 use quick_xml::events::Event;
 use quick_xml::Reader;
-use rhel_secdb_core::rpmver::{check_evr_match, normalize_evr, parse_nevra};
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -307,8 +307,7 @@ pub fn ingest_primary_xml<R: Read>(
 
     let mut cap_cache: HashMap<(String, String, String), i64> = HashMap::new();
     {
-        let mut stmt =
-            conn.prepare("SELECT cap_id, name, COALESCE(flag, ''), evr FROM capabilities")?;
+        let mut stmt = conn.prepare("SELECT cap_id, name, COALESCE(flag, ''), evr FROM capabilities")?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -333,8 +332,9 @@ pub fn ingest_primary_xml<R: Read>(
                module_stream = CASE WHEN excluded.module_stream != '' THEN excluded.module_stream ELSE packages.module_stream END
              RETURNING pkg_id",
         )?;
-        let mut cap_stmt =
-            tx.prepare_cached("INSERT INTO capabilities (name, flag, evr) VALUES (?1, ?2, ?3)")?;
+        let mut cap_stmt = tx.prepare_cached(
+            "INSERT INTO capabilities (name, flag, evr) VALUES (?1, ?2, ?3)",
+        )?;
         let mut prov_stmt = tx.prepare_cached(
             "INSERT OR IGNORE INTO pkg_provides (pkg_id, cap_id) VALUES (?1, ?2)",
         )?;
@@ -413,8 +413,9 @@ pub fn ingest_primary_xml<R: Read>(
                                 "arch" => cur.arch = text.into_owned(),
                                 "sourcerpm" => {
                                     let srpm = text.into_owned();
-                                    cur.srpm_name =
-                                        parse_nevra(&srpm).map(|n| n.name).unwrap_or(srpm);
+                                    cur.srpm_name = parse_nevra(&srpm)
+                                        .map(|n| n.name)
+                                        .unwrap_or(srpm);
                                 }
                                 _ => {}
                             }
@@ -438,8 +439,10 @@ pub fn ingest_primary_xml<R: Read>(
                                     "{}-{}:{}-{}.{}",
                                     cur.name, epoch, cur.version, cur.release, cur.arch
                                 );
-                                let module_stream =
-                                    module_map.get(&nevra).cloned().unwrap_or_default();
+                                let module_stream = module_map
+                                    .get(&nevra)
+                                    .cloned()
+                                    .unwrap_or_default();
 
                                 let pkg_id: i64 = pkg_stmt.query_row(
                                     params![

@@ -23,12 +23,15 @@ impl Replay {
     }
 }
 impl Get for Replay {
-    fn get(&self, url: &Url, _: usize) -> Result<Page> {
+    fn get(&self, url: &Url, limit: usize) -> Result<Page> {
         self.requests.borrow_mut().push(url.clone());
-        self.pages
+        let page = self
+            .pages
             .borrow_mut()
             .pop_front()
-            .context("fixture transport interrupted")
+            .context("fixture transport interrupted")?;
+        ensure!(page.body.len() <= limit, "fixture exceeds limit");
+        Ok(page)
     }
 }
 const T: &str = "2026-12-01T00:00:00Z";
@@ -161,14 +164,26 @@ fn epss_keeps_lower_daily_probability_and_exact_decimals() {
         serde_json::from_slice(include_bytes!("../../tests/fixtures/first.json")).unwrap();
     for r in oracle["data"].as_array().unwrap() {
         let row = records.iter().find(|x| x["advisory"] == r["cve"]).unwrap();
+        let csv = EPSS
+            .lines()
+            .find(|line| line.starts_with(r["cve"].as_str().unwrap()))
+            .unwrap();
+        assert_eq!(
+            format!(
+                "{},{},{}",
+                r["cve"].as_str().unwrap(),
+                row["source_facts"]["epss"].as_str().unwrap(),
+                row["source_facts"]["percentile"].as_str().unwrap()
+            ),
+            csv
+        );
         for k in ["epss", "percentile"] {
             assert_eq!(
                 row["source_facts"][k]
                     .as_str()
                     .unwrap()
-                    .parse::<f64>()
-                    .unwrap(),
-                r[k].as_str().unwrap().parse::<f64>().unwrap()
+                    .trim_end_matches('0'),
+                r[k].as_str().unwrap().trim_end_matches('0')
             );
         }
     }
@@ -229,6 +244,10 @@ fn csaf_delta_deletion_wins_over_older_change_and_paths_are_scoped() {
     )
     .unwrap();
     assert_eq!(read(&dest)[1]["withdrawn"], true);
+    assert_eq!(
+        read(&dest)[1]["facts"][0]["vulnerabilities"],
+        json!(["CVE-2024-3094"])
+    );
     assert_eq!(p.requests.borrow().len(), 2);
     let p = Replay::new(vec![
         b"//example.test/a.json,2025-01-01T00:00:00Z\n".to_vec()
@@ -328,10 +347,193 @@ fn transient_http_failure_retries_and_length_limit_rejects() {
             .timeout(Duration::from_secs(3))
             .build()
             .unwrap(),
+        Instant::now() + Duration::from_secs(5),
     );
     assert_eq!(http.get(&url, 3).unwrap().body, b"ok");
     assert!(http.get(&url, 3).is_err());
     server.join().unwrap();
-    let tls = Https(Client::builder().https_only(true).build().unwrap());
+    let tls = Https(
+        Client::builder().https_only(true).build().unwrap(),
+        Instant::now() + Duration::from_secs(3),
+    );
     assert!(tls.get(&url, 3).is_err());
+}
+
+#[test]
+fn retry_headers_respect_quota_for_both_responses_and_run_deadline() {
+    let url = Url::parse("https://api.github.com/advisories").unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+    headers.insert(
+        "x-ratelimit-reset",
+        (ts().timestamp() + 3600).to_string().parse().unwrap(),
+    );
+    headers.insert(RETRY_AFTER, "90".parse().unwrap());
+    let http = Https(Client::new(), Instant::now() + Duration::from_secs(5));
+    for status in [403, 429] {
+        let wait = retry_delay(
+            &url,
+            reqwest::StatusCode::from_u16(status).unwrap(),
+            &headers,
+            Duration::from_secs(1),
+            ts(),
+        )
+        .unwrap();
+        assert_eq!(wait, Duration::from_secs(3601));
+        assert!(http.wait(wait).is_err());
+    }
+    let expired = Https(Client::new(), Instant::now());
+    assert!(expired.get(&url, 1).is_err());
+    assert!(Replay::new(vec![vec![0; 2]]).get(&url, 1).is_err());
+}
+
+#[test]
+fn link_grammar_and_ghsa_daily_enrichment() {
+    let base = Url::parse("https://api.github.com/advisories").unwrap();
+    let header = r#"<?after=a,b>; title="p, q; \"hi\""; REL="prev NEXT", <?after=c>; rel=last"#;
+    assert_eq!(
+        next_link(header, &base).unwrap().unwrap().query(),
+        Some("after=a,b")
+    );
+    assert!(next_link("<?after=2>; rel=next", &base).unwrap().is_some());
+    assert!(next_link("<?after=2>; rel=\"next", &base).is_err());
+    let first: Value =
+        serde_json::from_slice(include_bytes!("../../tests/fixtures/ghsa.json")).unwrap();
+    let mut second = first.clone();
+    second["epss"] = json!({"percentage":0.42});
+    let dir = tempfile::tempdir().unwrap();
+    let pages = Replay::new(vec![b(&json!([first])), b(&json!([second]))]);
+    pages.pages.borrow_mut()[0].link = Some("<?after=2>; rel=next".into());
+    assert_eq!(
+        run(&pages, Feed::Ghsa, ts(), &dir.path().join("rows")).unwrap(),
+        1
+    );
+}
+
+#[test]
+fn interrupted_nvd_reuses_first_page_and_accepts_a_growing_catalog() {
+    let page: Value =
+        serde_json::from_slice(include_bytes!("../../tests/fixtures/nvd.json")).unwrap();
+    let mut first = page.clone();
+    first["totalResults"] = json!(2);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("bundle");
+    let window = || Feed::NvdChanges {
+        since: ts() - chrono::Duration::hours(1),
+        until: ts(),
+    };
+    assert!(
+        super::super::resume::collect(Replay::new(vec![b(&first)]), window(), ts(), &dest).is_err()
+    );
+    assert!(dest.with_added_extension("resume.sqlite").exists());
+    assert!(!dest.exists());
+    let page_at = |offset: usize, id: &str| {
+        let mut p = page.clone();
+        p["startIndex"] = json!(offset);
+        p["totalResults"] = json!(3);
+        p["vulnerabilities"][0]["cve"]["id"] = json!(id);
+        b(&p)
+    };
+    let pages = Replay::new(vec![
+        page_at(1, "CVE-2024-1000"),
+        page_at(2, "CVE-2024-1001"),
+    ]);
+    assert_eq!(
+        super::super::resume::collect(pages, window(), ts(), &dest).unwrap(),
+        3
+    );
+    assert!(!dest.with_added_extension("resume.sqlite").exists());
+    assert_eq!(read(&dest)[0]["mode"], "revisions");
+    assert_eq!(read(&dest)[0]["publisher"], read(&dest)[1]["source"]);
+}
+
+#[test]
+fn csaf_skips_nonsecurity_and_quarantines_one_bad_document_in_a_small_batch() {
+    let good = include_bytes!("../../tests/fixtures/cve-2024-3094.json");
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("delta");
+    let changes=b"2024/cve-2024-3094.json,2026-12-01T00:00:00Z\n2024/cve-2024-3095.json,2026-12-01T00:00:00Z\n";
+    let pages = Replay::new(vec![changes.to_vec(), vec![], good.to_vec(), good.to_vec()]);
+    let since = ts() - chrono::Duration::hours(1);
+    assert_eq!(
+        run(
+            &pages,
+            Feed::CsafChanges {
+                advisories: false,
+                since
+            },
+            ts(),
+            &dest
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(read(&dest)[0]["rejected"][0][0], "2024/cve-2024-3095.json");
+    assert_eq!(read(&dest)[1]["modified_us"], ts().timestamp_micros());
+    let pages = Replay::new(vec![
+        b"2024/rhba-2024_1234.json,2026-12-01T00:00:00Z\n".to_vec(),
+        b"2024/rhsa-2024_1234.json,2026-12-01T00:00:00Z\n".to_vec(),
+    ]);
+    let out = dir.path().join("advisories");
+    run(
+        &pages,
+        Feed::CsafChanges {
+            advisories: true,
+            since,
+        },
+        ts(),
+        &out,
+    )
+    .unwrap();
+    assert_eq!(pages.requests.borrow().len(), 2);
+    let rows = read(&out);
+    assert_eq!(rows[1]["advisory"], "RHSA-2024:1234");
+    assert_eq!(rows[1]["facts"], json!([]));
+    assert!(rows[1]["source_facts"].is_null());
+}
+
+#[test]
+fn resume_recovers_after_a_publisher_replaces_an_invalid_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out");
+    let fetch =
+        |body| super::super::resume::collect(Replay::new(vec![body]), Feed::Nvd, ts(), &dest);
+    assert!(fetch(b"invalid JSON".to_vec()).is_err());
+    assert_eq!(
+        fetch(include_bytes!("../../tests/fixtures/nvd.json").to_vec()).unwrap(),
+        1
+    );
+}
+
+#[test]
+fn a_completed_spool_uses_the_output_filesystem_and_respects_umask() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let stage = Stage::new(Source::Kev, ts(), dir.path()).unwrap();
+    let dest = dir.path().join("out");
+    stage
+        .finish(&dest, "catalog", "snapshot", || Ok(()))
+        .unwrap();
+    let meta = fs::metadata(&dest).unwrap();
+    assert_eq!(meta.dev(), fs::metadata(dir.path()).unwrap().dev());
+    assert_eq!(meta.permissions().mode() & 0o707, 0o600);
+    assert_eq!(read(&dest)[0]["publisher"], "KEV");
+}
+
+#[test]
+fn redirects_accept_official_https_delivery_and_reject_unrelated_origins() {
+    let origin = Url::parse("https://vuln.go.dev/vulndb.zip").unwrap();
+    for (s, expected) in [
+        ("https://vuln.go.dev/archive", true),
+        ("https://storage.googleapis.com/go-vulndb/archive", true),
+        ("http://vuln.go.dev/archive", false),
+        ("https://example.org/archive", false),
+        ("https://user@storage.googleapis.com/archive", false),
+    ] {
+        assert_eq!(
+            redirect_allowed(&origin, &Url::parse(s).unwrap(), 1),
+            expected
+        );
+    }
+    assert!(!redirect_allowed(&origin, &origin, 6));
 }

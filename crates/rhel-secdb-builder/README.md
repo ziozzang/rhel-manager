@@ -15,7 +15,7 @@ cargo test -p rhel-secdb-builder
 
 ## 외부 피드의 서명 반입용 입력
 
-외부망 작업자는 라이브러리 함수 `sources::collect(feed, collected_at, new_path)`를 호출합니다. 성공하면 UTF-8 JSON Lines 파일 하나를 게시하고 공지 개정 수를 돌려줍니다. 수집기는 공개 HTTPS 주소만 사용합니다. 서명, 내부 DB 게시, 설치 계획 작성은 후속 단계의 책임입니다.
+외부망 작업자는 CLI의 collect 하위 명령 또는 라이브러리 함수 `sources::collect(feed, collected_at, new_path)`를 호출합니다. 성공하면 UTF-8 JSON Lines 파일 하나를 게시하고 공지 개정 수를 돌려줍니다. 수집기는 공개 HTTPS 주소만 사용합니다. 서명, 내부 DB 게시, 설치 계획 작성은 후속 단계의 책임입니다.
 
 ```rust,no_run
 use rhel_secdb_builder::sources::{collect, Feed, SourceError};
@@ -32,7 +32,7 @@ fn collect_vex() -> Result<usize, SourceError> {
 
 | 입력 | 수집 단위 |
 |---|---|
-| `CsafVex`, `CsafChanges` | 단일 VEX 또는 기준 UTC 시각 이후 Red Hat VEX·권고 변경 및 삭제 목록. 기준 시각은 미포함입니다. 손상 문서가 0.1% 이하이면 경로와 사유를 헤더에 남기고, 초과하면 게시 전에 실패합니다. |
+| `CsafVex`, `CsafChanges` | 단일 VEX 또는 기준 UTC 시각 이후 Red Hat VEX·권고 변경 및 삭제 목록. 기준 시각은 미포함입니다. 손상 문서는 1,000건당 한 건까지 허용하며 소량 변경에는 한 건까지 허용합니다. 모두 손상됐으면 실패합니다. 제외 경로와 사유는 헤더에 남습니다. |
 | `Kev { previous }` | CISA 전체 목록. 이전에 검증한 CISA JSON이나 이 수집기가 만든 직전 KEV 파일을 주면 등재 해제된 CVE의 철회 행도 생성합니다. |
 | `Epss { date }` | FIRST가 안내하는 공식 보관소에서 지정 날짜의 전체 CSV 압축 파일을 받습니다. 점수와 백분위를 원래 십진 문자열로 보존합니다. |
 | `Osv { ecosystem }`, `RustSec`, `GoVulnDb` | OSV의 생태계 ZIP, crates.io ZIP의 RUSTSEC 공지, Go 공식 ZIP. 철회 시각과 원문을 보존합니다. |
@@ -44,13 +44,21 @@ fn collect_vex() -> Result<usize, SourceError> {
 - 반입기는 서명 확인 뒤 각 `facts[]`의 `vulnerabilities[]`에 대해 같은 그룹의 `metrics/products/ranges`를 전달합니다. PR #19의 `evidence::Revision`과 `Facts`에 대응하며, 수집 시각은 헤더에서 가져옵니다. 출처 식별자는 `CSAF/KEV/EPSS/OSV/GHSA/RustSec/GoVulnDB/NVD`입니다. 제품 상태·생태계 문자열은 core의 `as_str()` 철자를 사용합니다.
 - 개정 한 건은 그 출처와 공지의 **전체** 입장입니다. 새 개정에서 사라진 제품·조치와 이전 CVE 별칭을 남기지 않아야 합니다. 삭제 공지가 CVE를 열거하지 않을 때는 기존 공지의 CVE 연결 전체에 철회를 반영합니다. 더 늦게 수집한 과거 개정이 최신 입장을 대체하지 않도록 발행 시각을 비교합니다.
 - `Exact`는 열거된 버전 하나, `Interval`은 양 끝의 포함 여부와 무한 경계를 나타냅니다. `Git`은 저장소와 커밋 이벤트 원문을 담습니다. 자동 변환이 지원되지 않는 조건은 원문과 `unprojected` 개수로 남습니다. 패치 가능한 RPM의 출처는 Red Hat 제품 진술입니다.
-- 일반 응답 64 MiB, 개별 문서 16 MiB, ZIP 256 MiB, ZIP 전체 해제 2 GiB, 생성 파일 본문 16 GiB가 상한입니다. 공개 피드가 한도를 넘으면 그 실행은 실패합니다. 임시 저장 공간은 출력 크기의 약 두 배가 필요할 수 있습니다.
+- 일반 응답 64 MiB, 개별 문서 16 MiB, ZIP 256 MiB, ZIP 전체 해제 2 GiB, 생성 파일 본문 16 GiB가 상한입니다. 공개 피드가 한도를 넘으면 그 실행은 실패합니다. 출력 디렉터리에는 정렬용 파일과 게시용 파일, 재개용 응답 저장소(최대 16 GiB)가 함께 생깁니다.
 
-크레이트 전용 잠금 파일로 재현하려면 저장소 루트에서 다음 명령을 컨테이너 안에서 실행합니다. Cargo 1.97 이상에서 잠금 파일 경로를 선택할 수 있습니다.
+### 기간을 지정한 수집과 재개
 
-```bash
-export CARGO_RESOLVER_LOCKFILE_PATH="$PWD/crates/rhel-secdb-builder/Cargo.lock"
-cargo test --locked -p rhel-secdb-builder
-cargo clippy --locked -p rhel-secdb-builder --all-targets --all-features --no-deps -- -D warnings
-cargo fmt -p rhel-secdb-builder --check
+```sh
+rhel-secdb collect --timeout-seconds 80 --output nvd.jsonl nvd --since 2026-11-23T14:17:20Z --until 2026-11-23T14:17:22Z
+rhel-secdb collect --timeout-seconds 80 --output ghsa.jsonl ghsa --since 2025-08-12T21:44:24Z --until 2025-08-12T21:44:26Z
+```
+
+NVD와 GHSA는 양 끝을 포함한 UTC 수정 시각 범위(최대 120일)를 받을 수 있습니다. 다음 수집의 시작 시각에 직전 종료 시각을 사용하면 경계의 개정도 다시 확인합니다. 전체 수집과 CSAF 변경 수집도 기본 시간 예산 10분을 적용합니다. HTTP 요청 하나는 최대 60초입니다. 대기 시간이 남은 예산이나 60초를 넘으면 종료합니다. 할당량이 회복된 뒤 같은 명령과 출력 이름으로 실행하면 이전에 받은 페이지를 재사용합니다. 완성된 출력은 덮어쓰지 않습니다. 출력 경로는 수집 계정이 관리하는 디렉터리를 사용합니다. 새로 수집하려면 새 출력 이름을 지정합니다. 재개 파일은 해당 작업의 전체 게시 후 정리합니다.
+
+Maven 구간은 점으로 나눈 숫자 버전과 단일 한정자·숫자 빌드를 비교합니다. 지원하지 않는 복합 표기는 원문과 누락 개수에 남습니다. 패키지를 특정할 수 없는 Git 구간은 출처 자료의 `git_ranges`에 따로 보존합니다.
+
+워크스페이스 기본 잠금 파일은 통합 시 갱신해야 합니다. 버전을 고정한 뒤 `cargo test --locked -p rhel-secdb-builder`를 실행합니다. PR #19의 반입 라이브러리와 실제 개정 대체를 검증하려면 별도 체크아웃을 지정합니다.
+
+```sh
+crates/rhel-secdb-builder/tests/interop/check.sh /path/to/pr19/crates/rhel-secdb-core
 ```

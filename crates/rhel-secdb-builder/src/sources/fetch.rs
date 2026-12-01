@@ -12,7 +12,7 @@ use serde_json::{json, value::RawValue, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 
 /// KEV accepts a previously verified complete catalog to emit explicit removals.
@@ -37,27 +37,109 @@ pub enum Feed<'a> {
     GoVulnDb,
     Ghsa,
     Nvd,
+    NvdChanges {
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+    },
+    GhsaChanges {
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+    },
 }
 
-struct Page {
-    body: Vec<u8>,
-    link: Option<String>,
+pub(super) struct Page {
+    pub(super) body: Vec<u8>,
+    pub(super) link: Option<String>,
 }
-trait Get {
+pub(super) trait Get {
     fn get(&self, url: &Url, limit: usize) -> Result<Page>;
-    fn pause(&self) {}
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
+    fn pause(&self) -> Result<()> {
+        Ok(())
+    }
 }
 fn download(get: &impl Get, url: &Url, limit: usize) -> Result<Page> {
     get.get(url, limit)
         .map_err(|e| super::SourceError::Transport(e).into())
 }
 
-struct Https(Client);
+struct Https(Client, Instant);
+impl Https {
+    fn remaining(&self) -> Result<Duration> {
+        self.1
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .context("collection deadline exceeded")
+    }
+    fn wait(&self, delay: Duration) -> Result<()> {
+        ensure!(
+            delay < self.remaining()? && delay <= Duration::from_secs(60),
+            "backoff of {} seconds exceeds run budget; resume later",
+            delay.as_secs()
+        );
+        sleep(delay);
+        Ok(())
+    }
+}
+fn retry_delay(
+    url: &Url,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    base: Duration,
+    now: DateTime<Utc>,
+) -> Result<Duration> {
+    let quota = url.host_str() == Some("api.github.com")
+        && matches!(status.as_u16(), 403 | 429)
+        && headers
+            .get("x-ratelimit-remaining")
+            .is_some_and(|v| v == "0");
+    ensure!(
+        quota
+            || status.as_u16() == 429
+            || status.is_server_error()
+            || (status.as_u16() == 403
+                && url.host_str() == Some("api.github.com")
+                && headers.contains_key(RETRY_AFTER)),
+        "feed returned HTTP {status}"
+    );
+    let mut delay = base;
+    if quota {
+        if let Some(reset) = headers.get("x-ratelimit-reset") {
+            let seconds = reset
+                .to_str()?
+                .parse::<i64>()?
+                .saturating_sub(now.timestamp())
+                .saturating_add(1)
+                .max(1);
+            delay = delay.max(Duration::from_secs(seconds as u64));
+        }
+    }
+    if let Some(value) = headers.get(RETRY_AFTER) {
+        let v = value.to_str()?;
+        let secs = match v.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => DateTime::parse_from_rfc2822(v)?
+                .timestamp()
+                .saturating_sub(now.timestamp())
+                .max(0) as u64,
+        };
+        delay = delay.max(Duration::from_secs(secs));
+    }
+    Ok(delay)
+}
+
 impl Get for Https {
     fn get(&self, url: &Url, limit: usize) -> Result<Page> {
         for attempt in 0..4 {
             let mut delay = Duration::from_secs(1 << attempt);
-            match self.0.get(url.clone()).send() {
+            match self
+                .0
+                .get(url.clone())
+                .timeout(self.remaining()?.min(Duration::from_secs(60)))
+                .send()
+            {
                 Ok(response) => {
                     let status = response.status();
                     if status == reqwest::StatusCode::OK {
@@ -72,61 +154,54 @@ impl Get for Https {
                                 .is_none_or(|x| x == "identity"),
                             "unexpected HTTP content encoding"
                         );
-                        let link = response
+                        let links = response
                             .headers()
-                            .get(LINK)
-                            .map(|h| h.to_str().map(str::to_owned))
-                            .transpose()?;
+                            .get_all(LINK)
+                            .iter()
+                            .map(|v| v.to_str())
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let link = (!links.is_empty()).then(|| links.join(","));
                         match bounded(response, limit) {
                             Ok(body) => return Ok(Page { body, link }),
                             Err(e) if e.is::<std::io::Error>() && attempt < 3 => (),
                             Err(e) => return Err(e),
                         }
-                    } else if status.as_u16() == 403
-                        && url.host_str() == Some("api.github.com")
-                        && response
-                            .headers()
-                            .get("x-ratelimit-remaining")
-                            .is_some_and(|v| v == "0")
-                    {
-                        let reset = response
-                            .headers()
-                            .get("x-ratelimit-reset")
-                            .context("missing GitHub quota reset")?
-                            .to_str()?
-                            .parse::<i64>()?;
-                        let seconds = reset
-                            .saturating_sub(Utc::now().timestamp())
-                            .saturating_add(1)
-                            .max(1);
-                        ensure!(seconds <= 3602, "unexpected GitHub quota reset");
-                        delay = Duration::from_secs(seconds as u64);
-                    } else if status.as_u16() == 429 || status.is_server_error() {
-                        if let Some(s) = response
-                            .headers()
-                            .get(RETRY_AFTER)
-                            .and_then(|s| s.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                        {
-                            ensure!(s <= 60, "upstream retry delay exceeds run budget");
-                            delay = delay.max(Duration::from_secs(s));
-                        }
                     } else {
-                        bail!("feed returned HTTP {status}")
+                        delay = retry_delay(url, status, response.headers(), delay, Utc::now())?;
                     }
                 }
                 Err(e) if e.is_connect() || e.is_timeout() => (),
                 Err(e) => return Err(e.without_url().into()),
             }
             if attempt < 3 {
-                sleep(delay)
+                self.wait(delay)?
             }
         }
         bail!("upstream unavailable after four attempts")
     }
-    fn pause(&self) {
-        sleep(Duration::from_millis(6100))
+    fn check(&self) -> Result<()> {
+        self.remaining().map(|_| ())
     }
+    fn pause(&self) -> Result<()> {
+        self.wait(Duration::from_millis(6100))
+    }
+}
+
+fn redirect_allowed(origin: &Url, target: &Url, hops: usize) -> bool {
+    target.scheme() == "https"
+        && target.username().is_empty()
+        && target.password().is_none()
+        && hops < 6
+        && (origin.origin() == target.origin()
+            || (target.port().is_none()
+                && matches!(
+                    target.host_str(),
+                    Some(
+                        "storage.googleapis.com"
+                            | "raw.githubusercontent.com"
+                            | "epss.empiricalsecurity.com"
+                    )
+                )))
 }
 
 pub fn collect(
@@ -134,23 +209,57 @@ pub fn collect(
     collected: DateTime<Utc>,
     destination: &Path,
 ) -> std::result::Result<usize, super::SourceError> {
+    collect_with_budget(feed, collected, destination, Duration::from_secs(600))
+}
+
+pub fn collect_with_budget(
+    feed: Feed<'_>,
+    collected: DateTime<Utc>,
+    destination: &Path,
+    budget: Duration,
+) -> std::result::Result<usize, super::SourceError> {
+    let deadline = Instant::now()
+        .checked_add(budget)
+        .context("invalid time budget")
+        .map_err(super::SourceError::Input)?;
     let client = Client::builder()
         .https_only(true)
         .no_gzip()
         .no_brotli()
         .no_deflate()
         .no_zstd()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::custom(|a| {
+            if a.previous()
+                .first()
+                .is_some_and(|origin| redirect_allowed(origin, a.url(), a.previous().len()))
+            {
+                a.follow()
+            } else {
+                a.error("unsafe redirect or redirect limit")
+            }
+        }))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
         .user_agent("rhel-manager-secdb-builder/1")
         .build()
         .map_err(|e| super::SourceError::Transport(e.into()))?;
-    run(&Https(client), feed, collected, destination).map_err(super::SourceError::classify)
+    let http = Https(client, deadline);
+    if matches!(
+        feed,
+        Feed::Nvd
+            | Feed::Ghsa
+            | Feed::NvdChanges { .. }
+            | Feed::GhsaChanges { .. }
+            | Feed::CsafChanges { .. }
+    ) {
+        super::resume::collect(http, feed, collected, destination)
+            .map_err(super::SourceError::classify)
+    } else {
+        run(&http, feed, collected, destination).map_err(super::SourceError::classify)
+    }
 }
 
-fn valid_cve(s: &str) -> bool {
+pub(super) fn valid_cve(s: &str) -> bool {
     s.strip_prefix("CVE-")
         .and_then(|s| s.split_once('-'))
         .is_some_and(|(y, n)| {
@@ -160,9 +269,17 @@ fn valid_cve(s: &str) -> bool {
         })
 }
 
-fn run(get: &impl Get, feed: Feed<'_>, collected: DateTime<Utc>, dest: &Path) -> Result<usize> {
+pub(super) fn run(
+    get: &impl Get,
+    feed: Feed<'_>,
+    collected: DateTime<Utc>,
+    dest: &Path,
+) -> Result<usize> {
     let mode = match feed {
-        Feed::CsafChanges { .. } | Feed::CsafVex { .. } => "revisions",
+        Feed::NvdChanges { .. }
+        | Feed::GhsaChanges { .. }
+        | Feed::CsafChanges { .. }
+        | Feed::CsafVex { .. } => "revisions",
         _ => "snapshot",
     };
     let (source, scope) = match feed {
@@ -179,6 +296,20 @@ fn run(get: &impl Get, feed: Feed<'_>, collected: DateTime<Utc>, dest: &Path) ->
         ),
         Feed::Kev { .. } => (Source::Kev, "catalog".into()),
         Feed::Epss { date } => (Source::Epss, date.to_string()),
+        Feed::NvdChanges { since, until } | Feed::GhsaChanges { since, until } => {
+            ensure!(
+                since < until && until - since <= chrono::Duration::days(120),
+                "invalid modification window"
+            );
+            (
+                if matches!(feed, Feed::NvdChanges { .. }) {
+                    Source::Nvd
+                } else {
+                    Source::Ghsa
+                },
+                format!("{since} through {until}"),
+            )
+        }
         Feed::Ghsa => (Source::Ghsa, "reviewed".into()),
         Feed::Nvd => (Source::Nvd, "catalog".into()),
         Feed::Osv { ecosystem } => {
@@ -197,7 +328,13 @@ fn run(get: &impl Get, feed: Feed<'_>, collected: DateTime<Utc>, dest: &Path) ->
         Feed::RustSec => (Source::RustSec, "crates.io".into()),
         Feed::GoVulnDb => (Source::GoVulnDb, "Go".into()),
     };
-    let mut stage = Stage::new(source, collected)?;
+    let mut stage = Stage::new(
+        source,
+        collected,
+        dest.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
     match feed {
         Feed::CsafVex { cve } => {
             let year = cve.split('-').nth(1).context("missing CVE year")?;
@@ -219,15 +356,19 @@ fn run(get: &impl Get, feed: Feed<'_>, collected: DateTime<Utc>, dest: &Path) ->
             let url=Url::parse("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json")?;
             kev(&download(get, &url, RESPONSE)?.body, previous, &mut stage)?;
         }
-        Feed::Nvd => nvd_pages(get, &mut stage)?,
+        Feed::Nvd => nvd_pages(get, &mut stage, None)?,
+        Feed::NvdChanges { since, until } => nvd_pages(get, &mut stage, Some((since, until)))?,
         Feed::Epss { date } => {
-            let year = date.format("%Y");
-            let url=Url::parse(&format!("https://raw.githubusercontent.com/empiricalsec/epss_scores/main/{year}/epss_scores-{date}.csv.gz"))?;
+            let url = Url::parse(&format!(
+                "https://epss.empiricalsecurity.com/epss_scores-{date}.csv.gz"
+            ))?;
             epss_day(&download(get, &url, RESPONSE)?.body, date, |d| {
+                get.check()?;
                 stage.push(d)
             })?;
         }
-        Feed::Ghsa => github(get, &mut stage)?,
+        Feed::Ghsa => github(get, &mut stage, None)?,
+        Feed::GhsaChanges { since, until } => github(get, &mut stage, Some((since, until)))?,
         Feed::Osv { .. } | Feed::RustSec | Feed::GoVulnDb => {
             let url = if source == Source::GoVulnDb {
                 Url::parse("https://vuln.go.dev/vulndb.zip")?
@@ -240,12 +381,14 @@ fn run(get: &impl Get, feed: Feed<'_>, collected: DateTime<Utc>, dest: &Path) ->
                 url
             };
             read_osv_zip(source, &download(get, &url, ARCHIVE)?.body, |d| {
+                get.check()?;
                 stage.push(d)
             })?;
         }
     }
+    get.check()?;
     stage
-        .finish(dest, &scope, mode)
+        .finish(dest, &scope, mode, || get.check())
         .map_err(|e| super::SourceError::Output(e).into())
 }
 
@@ -280,7 +423,7 @@ fn kev_baseline(bytes: &[u8]) -> Result<(DateTime<Utc>, BTreeSet<String>)> {
         ensure!(
             field(&h, "schema")? == "rhel-manager/source-revisions/v1"
                 && h.get("schema_version").and_then(Value::as_u64) == Some(1)
-                && field(&h, "publisher")? == "Kev"
+                && matches!(field(&h, "publisher")?, "Kev" | "KEV")
                 && field(&h, "mode")? == "snapshot"
                 && field(&h, "scope")? == "catalog",
             "unexpected baseline format"
@@ -385,42 +528,55 @@ struct Numbered<'a> {
     data: Vec<&'a RawValue>,
 }
 
-fn nvd_pages(get: &impl Get, stage: &mut Stage) -> Result<()> {
+type Window = Option<(DateTime<Utc>, DateTime<Utc>)>;
+fn nvd_pages(get: &impl Get, stage: &mut Stage, window: Window) -> Result<()> {
     let mut start = 0;
-    let mut expected = None;
     let mut ids = BTreeSet::new();
     loop {
         let mut url = Url::parse("https://services.nvd.nist.gov/rest/json/cves/2.0")?;
         url.query_pairs_mut()
             .append_pair("startIndex", &start.to_string())
             .append_pair("resultsPerPage", "2000");
+        if let Some((since, until)) = window {
+            url.query_pairs_mut()
+                .append_pair(
+                    "lastModStartDate",
+                    &since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                )
+                .append_pair(
+                    "lastModEndDate",
+                    &until.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                );
+        }
         let response = download(get, &url, RESPONSE)?;
         let p: Numbered = serde_json::from_slice(&response.body)?;
         ensure!(
-            p.offset == start
-                && (1..=1_000_000).contains(&p.total)
-                && *expected.get_or_insert(p.total) == p.total,
+            p.offset == start && p.total <= 1_000_000,
             "inconsistent pagination"
         );
         ensure!(p.page_size == Some(p.data.len()), "NVD page size mismatch");
+        if p.total == 0 && start == 0 && p.data.is_empty() && window.is_some() {
+            break;
+        }
         start = start.checked_add(p.data.len()).context("page overflow")?;
         ensure!(
             start <= p.total && !p.data.is_empty(),
             "invalid page length"
         );
         for row in p.data {
+            get.check()?;
             let raw = row.get().as_bytes();
             let d = parse_nvd(raw)?;
             ensure!(
                 ids.insert(d.advisory.clone()),
-                "duplicate identity across pages"
+                "duplicate NVD identity across pages"
             );
             stage.push(d)?;
         }
         if start == p.total {
             break;
         }
-        get.pause()
+        get.pause()?
     }
     Ok(())
 }
@@ -499,18 +655,58 @@ fn epss_day(
 
 fn next_link(header: &str, base: &Url) -> Result<Option<Url>> {
     let mut next = None;
-    for part in header.split(',') {
-        let mut segments = part.trim().split(';');
-        let target = segments.next().context("missing link target")?.trim();
-        if !segments.any(|s| s.trim() == "rel=\"next\"") {
+    // Delimiters inside URI references and quoted parameter values are data.
+    fn split(s: &str, delimiter: char) -> Result<Vec<&str>> {
+        let (mut quoted, mut angle, mut escaped) = (false, false, false);
+        let mut parts = Vec::new();
+        let mut start = 0;
+        for (i, c) in s.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match c {
+                '\\' if quoted => escaped = true,
+                '"' if !angle => quoted = !quoted,
+                '<' if !quoted && !angle => angle = true,
+                '>' if !quoted && angle => angle = false,
+                c if c == delimiter && !quoted && !angle => {
+                    parts.push(s.get(start..i).context("invalid link")?.trim());
+                    start = i + 1;
+                }
+                _ => (),
+            }
+        }
+        ensure!(!quoted && !angle && !escaped, "unterminated Link header");
+        parts.push(s.get(start..).context("invalid link")?.trim());
+        Ok(parts)
+    }
+    for part in split(header, ',')? {
+        let mut fields = split(part, ';')?.into_iter();
+        let target = fields
+            .next()
+            .and_then(|v| v.strip_prefix('<')?.strip_suffix('>'))
+            .context("invalid Link target")?;
+        let mut is_next = false;
+        for field in fields {
+            let (key, value) = field.split_once('=').unwrap_or((field, ""));
+            ensure!(!key.trim().is_empty(), "empty Link parameter");
+            if key.trim().eq_ignore_ascii_case("rel") {
+                ensure!(
+                    !value.trim().trim_matches('"').is_empty(),
+                    "empty Link relation"
+                );
+                is_next |= value
+                    .trim()
+                    .trim_matches('"')
+                    .split_ascii_whitespace()
+                    .any(|v| v.eq_ignore_ascii_case("next"));
+            }
+        }
+        if !is_next {
             continue;
         }
-        let url = base.join(
-            target
-                .strip_prefix('<')
-                .and_then(|s| s.strip_suffix('>'))
-                .context("invalid next link")?,
-        )?;
+        let url = base.join(target)?;
         ensure!(
             url.origin() == base.origin()
                 && url.path() == base.path()
@@ -524,10 +720,20 @@ fn next_link(header: &str, base: &Url) -> Result<Option<Url>> {
     Ok(next)
 }
 
-fn github(get: &impl Get, stage: &mut Stage) -> Result<()> {
+fn github(get: &impl Get, stage: &mut Stage, window: Window) -> Result<()> {
     let mut url = Url::parse(
         "https://api.github.com/advisories?type=reviewed&sort=published&direction=asc&per_page=100",
     )?;
+    if let Some((since, until)) = window {
+        url.query_pairs_mut().append_pair(
+            "updated",
+            &format!(
+                "{}..{}",
+                since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            ),
+        );
+    }
     let mut visited = BTreeSet::new();
     loop {
         ensure!(
@@ -536,8 +742,12 @@ fn github(get: &impl Get, stage: &mut Stage) -> Result<()> {
         );
         let p = download(get, &url, RESPONSE)?;
         let rows: Vec<&RawValue> = serde_json::from_slice(&p.body)?;
-        ensure!(visited.len() > 1 || !rows.is_empty(), "empty GHSA catalog");
+        ensure!(
+            window.is_some() || visited.len() > 1 || !rows.is_empty(),
+            "empty GHSA catalog"
+        );
         for row in rows {
+            get.check()?;
             stage.push(parse_ghsa(row.get().as_bytes())?)?
         }
         match p.link.map(|l| next_link(&l, &url)).transpose()?.flatten() {
@@ -599,7 +809,22 @@ fn csaf_changes(
             if modified <= since {
                 continue;
             }
-            let id = csaf_identity(&path, advisories)?;
+            let id = match csaf_identity(&path, advisories) {
+                Ok(id) => id,
+                Err(e) => {
+                    ensure!(
+                        stage.rejected.len() < 250,
+                        "CSAF index exceeds invalid document budget"
+                    );
+                    stage
+                        .rejected
+                        .push((path.chars().take(200).collect(), e.to_string()));
+                    continue;
+                }
+            };
+            if advisories && !id.starts_with("RHSA-") {
+                continue;
+            }
             let last = changes.entry(path).or_insert((modified, deleted, id));
             if modified > last.0 {
                 last.0 = modified;
@@ -613,8 +838,9 @@ fn csaf_changes(
             );
         }
     }
-    let total = changes.len();
+    let total = changes.len() + stage.rejected.len();
     for (path, (modified, deleted, id)) in changes {
+        get.check()?;
         if deleted {
             let tomb = json!({"id":id,"path":path,"deleted_at":modified});
             stage.push(Document::new(
@@ -628,13 +854,11 @@ fn csaf_changes(
         } else {
             let body = download(get, &base.join(&path)?, DOCUMENT)?.body;
             match parse_csaf(&body) {
-                Ok(d) => {
-                    ensure!(
-                        d.advisory.eq_ignore_ascii_case(&id),
-                        "CSAF identity mismatch"
-                    );
+                Ok(mut d) if d.advisory.eq_ignore_ascii_case(&id) => {
+                    d.modified_us = modified.timestamp_micros();
                     stage.push(d)?
                 }
+                Ok(_) => stage.rejected.push((path, "CSAF identity mismatch".into())),
                 Err(e) => stage
                     .rejected
                     .push((path, e.to_string().chars().take(200).collect())),
@@ -642,7 +866,8 @@ fn csaf_changes(
         }
     }
     ensure!(
-        stage.rejected.len() * 1000 <= total,
+        stage.rejected.is_empty()
+            || (stage.rejected.len() < total && stage.rejected.len() <= (total / 1000).max(1)),
         "more than 0.1% invalid CSAF documents: {:?}",
         stage.rejected.first()
     );
