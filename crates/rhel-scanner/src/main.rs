@@ -1,3 +1,5 @@
+mod artifact;
+
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -18,6 +20,18 @@ const SCANNER_VERSION: &str = "0.4.0-agent-patch-exec";
 const DEFAULT_RPMDB_SQLITE: &str = "/var/lib/rpm/rpmdb.sqlite";
 
 fn main() {
+    let mut os_args = env::args_os().skip(1);
+    if os_args.next().as_deref() == Some(std::ffi::OsStr::new("--rust-artifact")) {
+        let Some(path) = os_args.next().filter(|_| os_args.next().is_none()) else {
+            eprintln!("Usage: rhel-sec-scanner --rust-artifact <ELF>");
+            process::exit(2);
+        };
+        if let Err(error) = artifact::report(Path::new(&path), std::io::stdout().lock()) {
+            eprintln!("[scanner] {path:?}: {error}");
+            process::exit(1);
+        }
+        return;
+    }
     let args: Vec<String> = env::args().collect();
     let mut server_url = String::new();
     let mut out_path = String::new();
@@ -592,6 +606,7 @@ fn collect_current_host_scan(
 fn print_usage() {
     println!(
         "rhel-sec-scanner {}\nUsage:\n  \
+        rhel-sec-scanner --rust-artifact <ELF>\n  \
         rhel-sec-scanner --server http://host:8080 --enroll <enrollment_token> [--assigned-admin ziozzang] [--simulate-root]\n  \
         rhel-sec-scanner --server http://host:8080 --agent-id <agent_id> [--token <agent_token>] --run-once [--mock-file host.json] [--simulate-root]\n  \
         rhel-sec-scanner --server http://host:8080 --agent-id <agent_id> [--token <agent_token>] --daemon 10\n  \

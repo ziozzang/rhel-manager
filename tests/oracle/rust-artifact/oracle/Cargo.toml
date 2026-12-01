@@ -1,0 +1,11 @@
+[package]
+name = "rust-artifact-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+# The binary-scanning backend of cargo-audit 0.22.2. Test tool only.
+rustsec = { version = "=0.33.0", default-features = false, features = ["binary-scanning"] }
