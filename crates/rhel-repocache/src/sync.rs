@@ -19,7 +19,7 @@ use rhel_core::sha256::sha256_hex;
 use rhel_secdb_core::rpmver::{check_evr_match, normalize_evr, parse_nevra};
 use rusqlite::{params, Connection};
 
-use crate::config::{normalize_repo_base_url, RepoConnectionSettings};
+use crate::config::RepoConnectionSettings;
 use crate::schema::optimize_repocache_db;
 
 #[derive(Debug, Clone)]
@@ -57,34 +57,13 @@ pub fn build_http_client(settings: &RepoConnectionSettings) -> Result<reqwest::b
     Ok(builder.build()?)
 }
 
-/// Loads a `.repo` configuration file from a local path, `file://` URI, or HTTP(S) URL.
-pub fn fetch_yum_repo_text(source: &str, settings: &RepoConnectionSettings) -> Result<String> {
-    let trimmed = source.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let client = build_http_client(settings)?;
-        let resp = client
-            .get(trimmed)
-            .send()
-            .with_context(|| format!("GET {trimmed}"))?
-            .error_for_status()
-            .with_context(|| format!("HTTP status error from {trimmed}"))?;
-        Ok(resp.text()?)
-    } else {
-        let clean = trimmed.strip_prefix("file://").unwrap_or(trimmed);
-        fs::read_to_string(clean).with_context(|| format!("read .repo file {clean}"))
-    }
-}
-
 /// Live-queries `<resolved_url>/repodata/repomd.xml` (external HTTP/HTTPS or local directory)
-/// without downloading the full `primary.xml.gz/.zst` payload, returning upstream metadata health & checksums.
-/// Automatically strips trailing `/repodata/`, `/repodata/repomd.xml`, or `/Packages/`.
+/// without downloading the full `primary.xml.gz` payload, returning upstream metadata health & checksums.
 pub fn probe_repo_source(
     resolved_url: &str,
     settings: &RepoConnectionSettings,
 ) -> Result<JsonValue> {
     let started = Instant::now();
-    let normalized = normalize_repo_base_url(resolved_url);
-    let resolved_url = normalized.as_str();
     let is_http = resolved_url.starts_with("http://") || resolved_url.starts_with("https://");
     if !is_http {
         let clean = resolved_url.strip_prefix("file://").unwrap_or(resolved_url);
@@ -103,8 +82,6 @@ pub fn probe_repo_source(
                         if fname.ends_with("primary.xml")
                             || fname.ends_with("primary.xml.gz")
                             || fname.ends_with("primary.xml.zst")
-                            || fname.ends_with("primary.xml.xz")
-                            || fname.ends_with("primary.xml.bz2")
                         {
                             if let Ok(raw) = fs::read(e.path()) {
                                 primary_size = raw.len() as u64;
@@ -296,10 +273,6 @@ pub fn sync_repo_source_with_settings(
     settings: &RepoConnectionSettings,
     force: bool,
 ) -> Result<SyncOutcome> {
-    let mut norm_spec = spec.clone();
-    norm_spec.source_url = normalize_repo_base_url(&spec.source_url);
-    let spec = &norm_spec;
-
     let is_http = spec.source_url.starts_with("http://") || spec.source_url.starts_with("https://");
     let kind = if is_http { "http" } else { "local" };
 
@@ -373,12 +346,6 @@ pub fn sync_repo_source_with_settings(
             } else if fname.ends_with(".zst") {
                 let dec = zstd::stream::Decoder::new(BufReader::with_capacity(128 * 1024, file))?;
                 Box::new(dec)
-            } else if fname.ends_with(".xz") {
-                let raw = decompress_via_cli("xz", &path)?;
-                Box::new(std::io::Cursor::new(raw))
-            } else if fname.ends_with(".bz2") {
-                let raw = decompress_via_cli("bzip2", &path)?;
-                Box::new(std::io::Cursor::new(raw))
             } else {
                 Box::new(BufReader::with_capacity(128 * 1024, file))
             };
@@ -405,22 +372,6 @@ pub fn sync_repo_source_with_settings(
     })
 }
 
-fn decompress_via_cli(tool: &str, path: &Path) -> Result<Vec<u8>> {
-    let out = std::process::Command::new(tool)
-        .arg("-dc")
-        .arg(path)
-        .output()
-        .with_context(|| format!("spawn {tool} -dc {}", path.display()))?;
-    if !out.status.success() {
-        return Err(anyhow!(
-            "{tool} -dc failed for {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    Ok(out.stdout)
-}
-
 fn fetch_http_repodata(
     base_url: &str,
     raw_repo_dir: &Path,
@@ -429,8 +380,7 @@ fn fetch_http_repodata(
     force: bool,
 ) -> Result<(PathBuf, String)> {
     let client = build_http_client(settings)?;
-    let norm = normalize_repo_base_url(base_url);
-    let base = norm.trim_end_matches('/');
+    let base = base_url.trim_end_matches('/');
     let repomd_url = format!("{base}/repodata/repomd.xml");
     let repomd_bytes = client
         .get(&repomd_url)
@@ -479,8 +429,7 @@ fn fetch_http_repodata(
 }
 
 fn resolve_local_repodata(source_url: &str, raw_repo_dir: &Path) -> Result<ResolvedRepoInput> {
-    let norm = normalize_repo_base_url(source_url);
-    let clean = norm.strip_prefix("file://").unwrap_or(&norm);
+    let clean = source_url.strip_prefix("file://").unwrap_or(source_url);
     let root = Path::new(clean);
     if !root.exists() {
         return Err(anyhow!("local repo directory does not exist: {}", root.display()));

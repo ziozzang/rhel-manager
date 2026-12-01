@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>RHEL Manager — Sec-DB 빌드·반출입 · 자동 번들러 · 미러링 · 동적 IP 리포 · Distro Upgrade 콘솔</title>
+<title>RHEL Manager — 통합 보안 패치 · 외부 Sec-DB/리포 · 호스트/관리자 · 데몬/자동업그레이드 콘솔</title>
 <style>
   :root {
     --bg: #0b1120;
@@ -81,7 +81,7 @@
   button.danger { background: #b91c1c; border-color: #991b1b; color: #fff; }
   button.danger:hover { background: #991b1b; }
   button.sm { padding: 4px 8px; font-size: 11.5px; }
-  main { padding: 18px 22px; max-width: 1560px; margin: 0 auto; }
+  main { padding: 18px 22px; max-width: 1540px; margin: 0 auto; }
   .kpi-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
@@ -105,9 +105,9 @@
     overflow-x: auto;
   }
   .tab {
-    padding: 10px 13px;
+    padding: 10px 14px;
     cursor: pointer;
-    font-size: 12.5px;
+    font-size: 13px;
     font-weight: 600;
     color: var(--muted);
     border-bottom: 2px solid transparent;
@@ -133,7 +133,7 @@
     margin-bottom: 14px;
   }
   .card-pad { padding: 16px; }
-  .card-title { font-size: 14px; font-weight: 700; margin: 0 0 10px 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .card-title { font-size: 14px; font-weight: 700; margin: 0 0 10px 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
   .grid-sidebar { display: grid; grid-template-columns: 1fr 410px; gap: 14px; }
   @media (max-width: 1100px) {
@@ -235,22 +235,6 @@
     border: 1px solid var(--border);
     margin-bottom: 6px;
     font-size: 12px;
-    gap: 8px;
-  }
-  .progress-track {
-    width: 100%;
-    height: 8px;
-    background: #070c17;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    overflow: hidden;
-    margin: 6px 0;
-  }
-  .progress-fill {
-    height: 100%;
-    background: linear-gradient(90deg, #0284c7, #22c55e);
-    width: 0%;
-    transition: width 0.25s ease;
   }
   .toast {
     position: fixed;
@@ -265,7 +249,7 @@
     box-shadow: 0 8px 24px rgba(0,0,0,0.45);
     display: none;
     z-index: 999;
-    max-width: 460px;
+    max-width: 440px;
   }
   svg text { user-select: none; }
 </style>
@@ -274,24 +258,19 @@
 <header>
   <div class="brand">
     <span class="brand-badge">RHEL MANAGER</span>
-    <span>Host·Container 통합 · 메타데이터 토폴로지 · SPDX-2.3 · Sec-DB · 동적 리포 콘솔</span>
+    <span>외부 Sec-DB · 리포 · 호스트 패치/검증 · 관리자 · Audit · 자동 업그레이드 콘솔</span>
   </div>
   <div class="controls">
     <span id="daemonBadge" class="pill pill-dep" onclick="switchTab('system')" style="cursor:pointer;" title="데몬 및 자동 업그레이드 상태 보기">서버 확인중</span>
     <span id="repoStatus" class="status-banner">상태 로딩 중...</span>
     <span id="auditBadge" class="pill pill-safe">Audit 체인 확인중</span>
+    <label style="font-size:12px;color:var(--muted);">작업 관리자:</label>
     <select id="activeAdminSelect" title="현재 작업 관리자 (Audit 기록 주체)"></select>
-    <select id="targetTypeFilter" onchange="setTargetTypeFilter(this.value)" title="Host / Container 필터">
-      <option value="all">전체 (Host + Container)</option>
-      <option value="host">🖥️ Host 전용</option>
-      <option value="container">📦 Container 전용</option>
-    </select>
-    <select id="hostSelect" title="분석 대상 Host / Container 선택"></select>
+    <select id="hostSelect" title="분석 대상 호스트 선택"></select>
     <label style="cursor:pointer;">
       <input type="file" id="scanFileInput" accept=".json,.sqlite" style="display:none;" />
-      <span style="display:inline-block;background:var(--panel);border:1px solid var(--border);padding:6px 10px;border-radius:6px;font-size:12px;">+ 스캔 / SPDX 업로드</span>
+      <span style="display:inline-block;background:var(--panel);border:1px solid var(--border);padding:6px 10px;border-radius:6px;font-size:12px;">+ 호스트 스캔 업로드</span>
     </label>
-    <button onclick="downloadCurrentSpdxSbom()" title="현재 타겟을 Syft 호환 SPDX 2.3 JSON SBOM으로 내보내기">SPDX-2.3 다운로드</button>
     <button onclick="refreshAll()">새로고침</button>
   </div>
 </header>
@@ -299,7 +278,7 @@
 <main>
   <div class="kpi-grid">
     <div class="kpi">
-      <div class="kpi-label">현재 타겟 패키지 / 아티팩트</div>
+      <div class="kpi-label">현재 호스트 패키지</div>
       <div class="kpi-val" id="kpiTotal">-</div>
       <div class="kpi-sub" id="kpiHostMeta">-</div>
     </div>
@@ -314,9 +293,9 @@
       <div class="kpi-sub">최우선 보안 패치 권고</div>
     </div>
     <div class="kpi">
-      <div class="kpi-label">통합 Host · Container 인벤토리</div>
+      <div class="kpi-label">등록 호스트 / 에이전트</div>
       <div class="kpi-val" id="kpiAgents" style="color:var(--safe);">0</div>
-      <div class="kpi-sub" id="kpiAgentsSub">Host 0 · Container 0</div>
+      <div class="kpi-sub" id="kpiAgentsSub">루트 패치 가능 / 재부팅 필요</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">패치 잡 / 롤아웃 캠페인</div>
@@ -332,14 +311,12 @@
 
   <div class="tabs">
     <div class="tab active" data-tab="vuln">1. 취약점 매칭 & 단건 패치</div>
-    <div class="tab" data-tab="graph">2. 메타데이터 토폴로지 · Host/Container · 그래프</div>
-    <div class="tab" data-tab="secdb">3. Sec-DB 빌드 · Export · Import</div>
-    <div class="tab" data-tab="repos">4. 리포 미러링 & 미설치 자동 번들러</div>
-    <div class="tab" data-tab="dynrepo">5. 동적 IP/호스트 리포 & Distro Upgrade</div>
-    <div class="tab" data-tab="hosts">6. 호스트 등록·제거 & 관리자</div>
-    <div class="tab" data-tab="rollout">7. 패치 실행 · 사후검증 · 벌크 배포</div>
-    <div class="tab" data-tab="audit">8. Audit 감사 로그</div>
-    <div class="tab" data-tab="system">9. 데몬 · 자동 업그레이드</div>
+    <div class="tab" data-tab="graph">2. 의존성 그래프 & 영향도</div>
+    <div class="tab" data-tab="secdb">3. 외부 Sec-DB · 리포 · 번들러</div>
+    <div class="tab" data-tab="hosts">4. 호스트 등록·제거 & 관리자 할당</div>
+    <div class="tab" data-tab="rollout">5. 패치 실행 · 사후검증 · 벌크 배포</div>
+    <div class="tab" data-tab="audit">6. Audit 해시체인 감사 로그</div>
+    <div class="tab" data-tab="system">7. 데몬 상태 · 자동 업그레이드</div>
   </div>
 
   <!-- TAB 1: Vulnerabilities & Single-Host Patch Trigger -->
@@ -387,56 +364,21 @@
     </div>
   </section>
 
-  <!-- TAB 2: System Metadata 5-Layer Topology + Unified Host & Container View + Dependency Graph -->
+  <!-- TAB 2: Dependency Graph & Repo-wide Blast Radius -->
   <section id="tab-graph" class="tab-panel">
-    <div class="card" style="margin-bottom:14px;">
-      <div class="card-pad" style="padding-bottom:6px;">
-        <div class="card-title">
-          <span>통합 Host 🖥️ & Container 📦 시스템 메타데이터 비교 매트릭스 (Syft 호환 SPDX-2.3 지원)</span>
-          <span class="pill pill-dep" id="fleetSummaryBadge">로딩 중...</span>
-        </div>
-      </div>
-      <table>
-        <thead>
-          <tr>
-            <th>유형 / 타겟명</th>
-            <th>OS · 커널 / 컨테이너 이미지(ImageRef)</th>
-            <th>네트워크 IP · 태그</th>
-            <th>서비스 · 런타임 · 앱 아티팩트</th>
-            <th>패키지 · 취약점 · KEV</th>
-            <th>토폴로지 / SPDX SBOM</th>
-          </tr>
-        </thead>
-        <tbody id="fleetMatrixBody"></tbody>
-      </table>
-    </div>
-
     <div class="toolbar">
       <div class="toolbar-group">
-        <button class="primary" id="btnVizTopology" onclick="setGraphVizMode('topology')">5계층 시스템 메타데이터 토폴로지 맵</button>
-        <button id="btnVizDepGraph" onclick="setGraphVizMode('depgraph')">RPM 의존성 & Blast Radius 그래프</button>
-        <input type="text" id="secdbBlastPkg" placeholder="Sec-DB 리포 역의존 조회 (예: openssl-libs)" style="width:240px;" />
-        <button onclick="queryRepoBlastRadius()">Sec-DB 역의존 조회</button>
-        <button onclick="runImpactForSelected()">업그레이드 영향도</button>
-        <button onclick="runRemovalImpactForSelected()">제거 안전성 검사</button>
+        <input type="text" id="secdbBlastPkg" placeholder="Sec-DB 전체 리포 역의존 조회 (예: openssl-libs)" style="width:280px;" />
+        <button onclick="queryRepoBlastRadius()">Sec-DB 전체 역의존 조회</button>
+        <button onclick="runImpactForSelected()">호스트 업그레이드 영향도</button>
+        <button onclick="runRemovalImpactForSelected()">패키지 제거 안전성 검사</button>
       </div>
       <div class="toolbar-group">
-        <button onclick="downloadCurrentSpdxSbom()">현재 타겟 SPDX-2.3(.spdx.json) 내보내기</button>
+        <button class="primary" onclick="switchTab('secdb')">오프라인 번들 / 리포 탭으로 →</button>
       </div>
     </div>
-
     <div class="grid-sidebar">
-      <div class="graph-canvas-wrap" id="metaTopoWrap">
-        <div class="graph-legend">
-          <span><i class="legend-dot" style="background:#38bdf8;"></i>L1: Host/Container Identity</span>
-          <span><i class="legend-dot" style="background:#22c55e;"></i>L2: 활성 서비스 / 엔트리포인트</span>
-          <span><i class="legend-dot" style="background:#f59e0b;"></i>L3: 언어 런타임 (JDK·Python·Node·Go)</span>
-          <span><i class="legend-dot" style="background:#a855f7;"></i>L4: OS RPM 서브시스템 계층</span>
-          <span><i class="legend-dot" style="background:#fb7185;"></i>L5: 외부/내장 앱 아티팩트 (JAR·NPM·Go·Cargo)</span>
-        </div>
-        <svg id="metaTopoSvg" width="960" height="520"></svg>
-      </div>
-      <div class="graph-canvas-wrap" id="depGraphWrap" style="display:none;">
+      <div class="graph-canvas-wrap">
         <div class="graph-legend">
           <span><i class="legend-dot" style="background:var(--kev);"></i>KEV 악용</span>
           <span><i class="legend-dot" style="background:var(--crit);"></i>Critical</span>
@@ -446,256 +388,86 @@
           <span><i class="legend-dot" style="background:var(--accent);border:2px solid #fff;"></i>선택 대상</span>
           <span><i class="legend-dot" style="background:var(--blast);"></i>상위 역의존(Blast Radius)</span>
         </div>
-        <svg id="depSvg" width="960" height="520"></svg>
+        <svg id="depSvg" width="960" height="500"></svg>
       </div>
       <div class="card card-pad" id="impactPanel" style="margin-bottom:0;">
-        <h3 class="card-title">메타데이터 · 영향도 인스펙터</h3>
-        <div style="font-size:12.5px;color:var(--muted);">토폴로지 블록이나 의존성 노드를 클릭하면 세부 패키지, 런타임 경로, 앱 아티팩트 PURL 및 패치 영향도가 표시됩니다.</div>
+        <h3 class="card-title">영향도 및 제거 안전성 인스펙터</h3>
+        <div style="font-size:12.5px;color:var(--muted);">그래프 노드를 클릭하거나 Tab 1에서 패키지를 선택하면 업그레이드 영향 서비스 및 역의존 패키지가 표시됩니다.</div>
       </div>
     </div>
   </section>
 
-  <!-- TAB 3: Sec-DB Lifecycle Studio (Online Build + Export + Air-Gapped Import + Catalog) -->
+  <!-- TAB 3: External Sec-DB Push, Configurable External Repo Server & Offline Bundler -->
   <section id="tab-secdb" class="tab-panel">
     <div class="grid-2">
-      <!-- Left: Online CSAF Build & Incremental Sync -->
       <div class="card card-pad">
         <div class="card-title">
-          <span>온라인 구간: Sec-DB 직접 빌드 & 증분 동기화 (`.sqlite.zst`)</span>
-          <span class="pill pill-dep" id="secdbNetBadge">네트워크 미확인</span>
+          <span>외부 Repo 서버 연결 설정 (`data/config/repos.json`)</span>
+          <span class="mono" id="repoCfgPathBadge" style="color:var(--muted);">data/config/repos.json</span>
         </div>
         <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
-          외부 인터넷(또는 사내 DMZ 보안 미러) 연결 시 Red Hat CSAF 2.0 VEX · RHSA Advisories · CPE 매핑을 백그라운드로 수집하여 최적화된 <code>.sqlite.zst</code> 데이터베이스를 생성합니다.
+          사내 미러 서버(Nexus / Pulp / Satellite) 또는 외부 CDN 기본 주소를 변경하면 <code>{default_base_url}</code> 변수를 사용하는 모든 리포지토리에 즉시 적용되며 설정 파일에 영구 저장됩니다.
         </div>
         <div class="form-row">
-          <label>작업 모드:
-            <select id="secdbBuildMode">
-              <option value="sync">증분 동기화 (changes.csv 델타 우선, 파일 없으면 전체 빌드)</option>
-              <option value="build">전체 클린 빌드 (Full CSAF Archive 스트리밍)</option>
-            </select>
-          </label>
-          <label>대상 RHEL 메이저:
-            <input type="text" id="secdbRhelVers" value="9" placeholder="예: 8,9" style="width:72px;" />
-          </label>
-          <label><input type="checkbox" id="secdbIncludeEus" /> EUS 포함</label>
+          <label style="width:95px;">기본 서버 URL:</label>
+          <input type="text" id="cfgBaseUrl" placeholder="기본 리포지토리 서버 URL 입력" style="flex:1;" />
         </div>
         <div class="form-row">
-          <label>출력 파일명:
-            <input type="text" id="secdbOutFile" value="rhel9-secdb.sqlite.zst" style="width:200px;" />
-          </label>
-          <label>의존성 그래프 소스:
-            <select id="secdbRepodataMode">
-              <option value="local_cache">서버 로컬 리포 캐시 병합 (권장·고속)</option>
-              <option value="skip">건너뛰기 (CVE/VEX 매칭 전용 초고속)</option>
-              <option value="remote_ubi">원격 UBI 리포 직접 수집</option>
-            </select>
-          </label>
-          <label><input type="checkbox" id="secdbAutoActivate" checked /> 완료 시 즉시 활성화</label>
-        </div>
-        <div class="form-row">
-          <button onclick="probeSecdbOnlineFeeds()">1) 외부 CSAF 피드 연결 점검</button>
-          <button class="success" onclick="startSecdbBuildJob()">2) 백그라운드 Sec-DB 빌드/동기화 시작</button>
-          <button onclick="loadSecdbStudio()">상태 새로고침</button>
-        </div>
-        <div class="progress-track"><div class="progress-fill" id="secdbBuildProgress"></div></div>
-        <div id="secdbBuildStatusBox" class="code-box" style="max-height:175px;overflow-y:auto;">대기 중 (온라인 환경에서는 빌드를 실행하고, 폐쇄망에서는 우측 반입 기능을 사용하세요.)</div>
-      </div>
-
-      <!-- Right: Air-Gapped Export & Import -->
-      <div class="card card-pad">
-        <div class="card-title">
-          <span>반출(Export) & 폐쇄망 반입(Air-Gapped Import)</span>
-          <span class="pill pill-safe" id="secdbBackendBadge">-</span>
-        </div>
-        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
-          <strong>외부망 반출(Export):</strong> 빌드된 Sec-DB와 <code>.sha256</code>, <code>.meta.json</code>, <code>sec-db-manifest.json</code>을 단일 검증 번들(<code>.tar.gz</code>)로 내려받습니다.
-        </div>
-        <div class="form-row">
-          <button class="primary" onclick="exportActiveSecdb('bundle')">현재 활성 Sec-DB 반출 번들 (.tar.gz) 다운로드</button>
-          <button onclick="exportActiveSecdb('raw')">원본 DB 파일만 다운로드</button>
-          <button onclick="exportActiveSecdb('sha256')">.sha256 체크섬 다운로드</button>
+          <label>타임아웃(초): <input type="number" id="cfgTimeout" value="30" min="3" max="300" style="width:65px;" /></label>
+          <input type="text" id="cfgProxyUrl" placeholder="프록시 서버 주소 (선택)" style="flex:1;" />
+          <label><input type="checkbox" id="cfgVerifyTls" checked /> TLS 인증서 검증</label>
+          <label><input type="checkbox" id="cfgAutoSync" /> 기동 시 원격 자동동기화</label>
+          <button class="primary" onclick="saveRepoServerSettings()">서버 설정 저장</button>
         </div>
 
-        <div style="border-top:1px solid var(--border);margin-top:12px;padding-top:12px;">
-          <div style="font-size:12px;font-weight:700;margin-bottom:6px;">폐쇄망(내부망) 반입(Import) & 무중단 검증 교체</div>
-          <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px;">
-            반출된 <code>secdb-export-*.tar.gz</code> 번들 또는 단일 <code>.sqlite.zst</code> · <code>.sqlite</code> · <code>.json</code> 파일을 업로드하면 SHA-256 해시 및 SQLite 스키마 무결성을 선검증한 뒤 무중단 교체합니다.
+        <div style="border-top:1px solid var(--border);margin-top:10px;padding-top:10px;">
+          <div style="font-size:12px;font-weight:700;margin-bottom:6px;">외부 / 사내 RPM 리포지토리 추가 등록 & 실시간 서버 조회(Probe)</div>
+          <div class="chip-list" style="margin-bottom:8px;">
+            <button class="sm" onclick="fillRepoPreset('ubi9-codeready','UBI 9 CRB','{default_base_url}/codeready-builder/os',35)">프리셋: UBI 9 CRB</button>
+            <button class="sm" onclick="fillRepoPreset('ubi9-baseos','UBI 9 BaseOS','{default_base_url}/baseos/os',40)">프리셋: UBI 9 BaseOS</button>
+            <button class="sm" onclick="fillRepoPreset('ubi9-appstream','UBI 9 AppStream','{default_base_url}/appstream/os',45)">프리셋: UBI 9 AppStream</button>
           </div>
           <div class="form-row">
-            <input type="file" id="secdbImportInput" accept=".gz,.tar,.zst,.sqlite,.db,.json" />
-            <input type="text" id="secdbImportSha" placeholder="기대 SHA-256 해시 (선택, 번들은 내장 자동검증)" style="flex:1;" />
+            <input type="text" id="repoSyncId" placeholder="Repo ID (예: ubi9-baseos)" style="width:140px;" />
+            <input type="text" id="repoSyncName" placeholder="표시 이름" style="width:140px;" />
+            <input type="number" id="repoSyncPrio" value="40" title="우선순위(낮을수록 우선)" style="width:62px;" />
+            <input type="text" id="repoSyncUrl" placeholder="URL 또는 경로 (예: {default_base_url}/baseos/os)" style="flex:1;" />
           </div>
           <div class="form-row">
-            <label><input type="checkbox" id="secdbImportActivate" checked /> 검증 통과 즉시 활성 엔진으로 전환</label>
-            <button class="success" onclick="importAirgappedSecdb()">폐쇄망 Sec-DB 반입 & 반영</button>
+            <button onclick="probeExternalRepo()">1) 원격 repomd.xml 연결 조회 (Probe)</button>
+            <button class="success" onclick="syncExternalRepo()">2) 리포 등록 & 패키지 동기화 (Sync)</button>
+            <button onclick="syncAllEnabledRepos()">활성 리포 일괄 동기화</button>
           </div>
-          <div class="form-row" style="margin-top:6px;">
-            <input type="text" id="secdbPathInput" placeholder="서버 로컬 파일 경로 직접 지정 핫리로드 (선택)" style="flex:1;" />
-            <button onclick="reloadSecdbByPath()">경로 핫리로드</button>
-          </div>
+          <div id="repoProbeBox" class="code-box" style="display:none;margin-top:6px;"></div>
         </div>
       </div>
-    </div>
 
-    <!-- Sec-DB Version Catalog -->
-    <div class="card">
-      <div class="card-pad" style="padding-bottom:6px;">
-        <div class="card-title">
-          <span>서버 보유 Sec-DB 아티팩트 카탈로그 (즉시 전환 · 개별 반출 · 정리)</span>
-          <button class="sm" onclick="loadSecdbStudio()">카탈로그 새로고침</button>
-        </div>
-      </div>
-      <table>
-        <thead>
-          <tr>
-            <th>파일명 / 경로</th>
-            <th>포맷</th>
-            <th>상태</th>
-            <th>크기</th>
-            <th>SHA-256 무결성 해시</th>
-            <th>최종 갱신 / CSAF 동기화 시각</th>
-            <th>제어 (전환 / 반출 / 삭제)</th>
-          </tr>
-        </thead>
-        <tbody id="secdbCatalogBody">
-          <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">Sec-DB 카탈로그 로딩 중...</td></tr>
-        </tbody>
-      </table>
-    </div>
-  </section>
-
-  <!-- TAB 4: External Repo Mirroring & Uninstalled Arbitrary Package Auto-Bundler -->
-  <section id="tab-repos" class="tab-panel">
-    <div class="grid-2">
-      <!-- Uninstalled Package Auto-Bundler (`foo` -> transitive RPM closure `.tar.gz`) -->
       <div class="card card-pad">
         <div class="card-title">
-          <span>미설치 패키지(`foo`) 자동 의존성 풀 번들러 (`repocache.sqlite` 기반)</span>
-          <span class="pill pill-blast">Auto-Bundler</span>
+          <span>외부 빌드 Sec-DB 반입 & 무중단 핫리로드 (`.sqlite.zst` / `.json`)</span>
+          <span class="pill pill-dep" id="secdbBackendBadge">-</span>
         </div>
-        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
-          대상 서버에 아직 설치되어 있지 않은 임의의 패키지(예: <code>nginx</code>, <code>docker-ce</code>, <code>openssh-server</code>)를 지정하면 활성 리포지터리 전체에서 <strong>전이 의존성(Transitive Closure) RPM들을 빠짐없이 추적·수집</strong>하여 오프라인 설치 번들(<code>.tar.gz</code> + <code>install.sh</code>)로 묶어줍니다.
-        </div>
-        <div class="form-row">
-          <input type="text" id="autoBundlePkgs" placeholder="수집할 패키지명 입력 (쉼표 구분, 예: nginx, openssl-libs)" style="flex:1;" onkeydown="if(event.key==='Enter')planAutoBundle()" />
-          <select id="autoBundleArch">
-            <option value="x86_64">x86_64 (+noarch)</option>
-            <option value="aarch64">aarch64 (+noarch)</option>
-          </select>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
+          외부 인터넷 구간에서 <code>rhel-secdb build / sync</code>로 증분 빌드한 <code>.sqlite.zst</code> 파일을 업로드하거나 서버 경로를 지정해 무중단 교체합니다.
         </div>
         <div class="form-row">
-          <select id="autoBundleMode" style="flex:1;" onchange="if(document.getElementById('autoBundlePkgs').value.trim()) planAutoBundle()">
-            <option value="addon_only" selected>⚡ 고속 애드온 번들 (권장 · 표준 RHEL 기본 OS 코어 제외 · 8스레드 병렬 수집)</option>
-            <option value="host_delta">호스트 스캔 델타 번들 (현재 선택 호스트 기준 미설치/구버전 RPM만 추출)</option>
-            <option value="direct_only">단일 대상 패키지만 (하위 의존성 제외 · 최단 시간)</option>
-            <option value="full_closure">베어메탈 전체 풀 클로저 (glibc/systemd 등 모든 하위 BaseOS RPM 포함)</option>
-          </select>
-          <button onclick="planAutoBundle()">1) 필요 RPM 의존성 계산</button>
-          <button class="success" onclick="downloadAutoBundle()">2) 설치 번들 (.tar.gz) 고속 빌드</button>
-        </div>
-        <div id="autoBundleSummary" class="code-box" style="max-height:220px;overflow-y:auto;">패키지명을 입력하고 [필요 RPM 의존성 계산]을 클릭하세요. (기본 '고속 애드온 번들' 모드는 불필요한 BaseOS 코어 150여 개를 생략하고 8스레드 병렬 스트리밍으로 즉시 패키징합니다.)</div>
-      </div>
-
-      <!-- External-to-Local Directory Mirroring Tool -->
-      <div class="card card-pad">
-        <div class="card-title">
-          <span>외부 미러 → 내부 로컬 디렉터리 미러링 도구 (내부 YUM/DNF 미러 구축)</span>
-          <span class="pill pill-dep">Repo Mirror</span>
-        </div>
-        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
-          외부 HTTP/HTTPS 리포지터리의 <code>repodata/*</code> 원본 메타데이터와 지정 아키텍처/패키지의 <code>.rpm</code> 파일들을 로컬 디렉터리(기본 <code>data/mirrors/&lt;repo_id&gt;</code>)에 동일한 상대 경로로 미러링합니다 (SHA-256 검증 증분 스킵 지원).
+          <input type="file" id="secdbUploadInput" accept=".zst,.sqlite,.json" />
+          <button class="primary" onclick="uploadExternalSecdb()">Sec-DB 파일 푸시 & 즉시 반영</button>
         </div>
         <div class="form-row">
-          <select id="mirrorRepoSelect" onchange="onMirrorRepoSelect(this.value)" style="width:190px;">
-            <option value="">등록 리포 선택 또는 직접입력</option>
-          </select>
-          <input type="text" id="mirrorRepoId" placeholder="미러 ID (예: ubi9-baseos)" style="width:140px;" />
-          <input type="text" id="mirrorSourceUrl" placeholder="외부 리포 URL 또는 상위 경로" style="flex:1;" />
+          <input type="text" id="secdbPathInput" placeholder="서버 내 Sec-DB 경로 (비우면 현재 경로 재검증 리로드)" style="flex:1;" />
+          <button onclick="reloadSecdbByPath()">경로 핫리로드</button>
         </div>
-        <div class="form-row">
-          <input type="text" id="mirrorDestDir" placeholder="저장 디렉터리 (비우면 data/mirrors/<ID>)" style="width:230px;" />
-          <select id="mirrorArch">
-            <option value="x86_64">x86_64 (+noarch)</option>
-            <option value="aarch64">aarch64 (+noarch)</option>
-            <option value="all">전체 아키텍처</option>
-          </select>
-          <input type="text" id="mirrorPkgFilter" placeholder="특정 패키지+의존성만 미러링 시 입력 (비우면 전체)" style="flex:1;" />
-        </div>
-        <div class="form-row">
-          <label><input type="checkbox" id="mirrorMetaOnly" /> repodata 메타데이터만 미러링</label>
-          <label><input type="checkbox" id="mirrorRegisterLocal" checked /> 완료 후 내부 로컬 리포(`local-*`)로 자동 등록</label>
-          <button class="primary" onclick="startRepoMirrorJob()">내부 디렉터리 미러링 시작</button>
-          <button onclick="loadMirrorsList()">목록 새로고침</button>
-        </div>
-        <div class="progress-track"><div class="progress-fill" id="mirrorProgressFill"></div></div>
-        <div id="mirrorStatusBox" class="code-box" style="max-height:135px;overflow-y:auto;">대기 중 (CLI: rhel-sec-server --repo-mirror BaseOS --mirror-dest data/mirrors/BaseOS --mirror-register)</div>
+        <div style="font-size:11.5px;color:var(--muted);margin-top:8px;">외부 빌더 → 내부 서버 자동 푸시 CLI 예시:</div>
+        <div class="code-box">rhel-secdb sync --db rhel9-secdb.sqlite.zst
+curl -X POST --data-binary @rhel9-secdb.sqlite.zst -H "X-Filename: rhel9-secdb.sqlite.zst" $SERVER_URL/api/v1/secdb/upload</div>
       </div>
-    </div>
-
-    <!-- Mirrored Directories List -->
-    <div class="card">
-      <div class="card-pad" style="padding-bottom:6px;">
-        <div class="card-title">
-          <span>구축된 내부 로컬 미러 디렉터리 현황 (`data/mirrors`)</span>
-          <span class="mono" id="mirrorsDirBadge" style="color:var(--muted);">data/mirrors</span>
-        </div>
-      </div>
-      <table>
-        <thead>
-          <tr>
-            <th>미러 ID / 로컬 경로</th>
-            <th>원본 리포지터리</th>
-            <th>아키텍처</th>
-            <th>보유 RPM / 메타파일</th>
-            <th>디스크 용량</th>
-            <th>최종 미러링 시각</th>
-          </tr>
-        </thead>
-        <tbody id="mirrorsListBody">
-          <tr><td colspan="6" style="text-align:center;color:var(--muted);padding:14px;">구축된 로컬 미러가 없습니다.</td></tr>
-        </tbody>
-      </table>
-    </div>
-
-    <!-- Repo Server Settings & Registered Sources -->
-    <div class="card card-pad">
-      <div class="card-title">
-        <span>외부 Repo 서버 연결 설정 & 등록 리포지터리 (`data/config/repos.json`)</span>
-        <span class="mono" id="repoCfgPathBadge" style="color:var(--muted);">data/config/repos.json</span>
-      </div>
-      <div class="form-row">
-        <label style="width:95px;">기본 서버 URL:</label>
-        <input type="text" id="cfgBaseUrl" placeholder="UBI / 사내 표준 미러 루트 URL" style="flex:1;" />
-        <label>타임아웃(초): <input type="number" id="cfgTimeout" value="30" min="3" max="300" style="width:62px;" /></label>
-        <input type="text" id="cfgProxyUrl" placeholder="프록시 주소 (선택)" style="width:190px;" />
-        <label><input type="checkbox" id="cfgVerifyTls" checked /> TLS 검증</label>
-        <label><input type="checkbox" id="cfgAutoSync" /> 기동 시 자동동기화</label>
-        <button class="primary" onclick="saveRepoServerSettings()">설정 저장</button>
-      </div>
-      <div class="chip-list" style="margin-bottom:8px;">
-        <button class="sm" onclick="fillRepoPreset('docker-ce-stable','Docker CE Stable (CentOS/RHEL 9)','{docker_centos_url}/$releasever/$basearch/stable',40)">프리셋: Docker CE</button>
-        <button class="sm" onclick="fillRepoPreset('nvidia-cuda','NVIDIA CUDA & Drivers (RHEL 9)','{cuda_repo_url}',40)">프리셋: NVIDIA CUDA</button>
-        <button class="sm" onclick="fillRepoPreset('epel','Fedora EPEL 9 Everything','{epel_base_url}/$basearch',50)">프리셋: EPEL 9</button>
-        <button class="sm" onclick="fillRepoPreset('ubi9-baseos','UBI 9 BaseOS','{default_base_url}/baseos/os',45)">프리셋: UBI 9 BaseOS</button>
-        <button class="sm" onclick="fillRepoPreset('ubi9-appstream','UBI 9 AppStream','{default_base_url}/appstream/os',46)">프리셋: UBI 9 AppStream</button>
-      </div>
-      <div class="form-row">
-        <input type="text" id="repoSyncId" placeholder="Repo ID (비우면 자동추론)" style="width:150px;" />
-        <input type="text" id="repoSyncName" placeholder="표시 이름" style="width:150px;" />
-        <input type="number" id="repoSyncPrio" value="40" style="width:62px;" />
-        <input type="text" id="repoSyncUrl" placeholder="리포 URL, .../repodata/ 주소, 또는 .repo 파일 URL" style="flex:1;" oninput="onRepoUrlInput(this.value)" onblur="normalizeRepoUrlField()" />
-        <button onclick="probeExternalRepo()">Probe</button>
-        <button class="success" onclick="syncExternalRepo()">등록 & Sync</button>
-        <button onclick="syncAllEnabledRepos()">전체 Sync</button>
-        <button onclick="importRepoFilePrompt()">.repo 가져오기</button>
-      </div>
-      <div id="repoProbeBox" class="code-box" style="display:none;margin-top:6px;"></div>
     </div>
 
     <div class="card">
       <div class="card-pad" style="padding-bottom:6px;">
         <div class="card-title">
-          <span>등록된 외부 / 로컬 리포지토리 카탈로그 (`repocache.sqlite`)</span>
+          <span>등록된 외부 / 로컬 리포지토리 목록 (설정 저장 · 개별 조회/동기화 · 활성 토글 · 삭제)</span>
           <button class="sm" onclick="reloadLocalRepos()">통합 RepoIndex 재빌드</button>
         </div>
       </div>
@@ -704,177 +476,80 @@
           <tr>
             <th>Repo ID / 이름</th>
             <th>구분</th>
-            <th>실제 조회 경로</th>
+            <th>실제 조회 URL / 경로 (설정 변수 치환됨)</th>
             <th>우선순위</th>
             <th>패키지 수 / SHA-256</th>
             <th>활성</th>
             <th>제어</th>
           </tr>
         </thead>
-        <tbody id="repoSourcesBody"></tbody>
-      </table>
-    </div>
-
-    <div class="grid-2">
-      <div class="card card-pad">
-        <div class="card-title"><span>통합 리포지토리 패키지 실시간 검색 (`repocache.sqlite`)</span></div>
-        <div class="form-row">
-          <input type="text" id="repoPkgQuery" placeholder="패키지명 / NEVRA 검색 (예: openssl, nginx, glibc)" style="flex:1;" onkeydown="if(event.key==='Enter')searchRepoPackages()" />
-          <select id="repoPkgRepoFilter"><option value="">전체 활성 리포</option></select>
-          <select id="repoPkgArchFilter">
-            <option value="">전체 아키텍처</option>
-            <option value="x86_64">x86_64</option>
-            <option value="aarch64">aarch64</option>
-          </select>
-          <button class="primary" onclick="searchRepoPackages()">검색</button>
-        </div>
-        <div id="repoPlanBox" class="code-box" style="display:none;margin-bottom:8px;"></div>
-        <table>
-          <thead>
-            <tr>
-              <th>패키지 (NEVRA)</th>
-              <th>리포</th>
-              <th>크기</th>
-              <th>작업</th>
-            </tr>
-          </thead>
-          <tbody id="repoPkgBody">
-            <tr><td colspan="4" style="text-align:center;color:var(--muted);padding:14px;">검색어를 입력하고 [검색]을 클릭하세요.</td></tr>
-          </tbody>
-        </table>
-      </div>
-
-      <div class="card card-pad">
-        <div class="card-title">
-          <span>Tab 1 선택 취약 패키지 호스트 패치 번들러</span>
-          <div class="toolbar-group">
-            <button class="sm" onclick="planBundle()">재계산</button>
-            <button class="sm primary" onclick="downloadBundle()">패치 번들 (.tar.gz) 다운로드</button>
-          </div>
-        </div>
-        <div id="bundleSummaryText" style="font-size:12px;color:var(--muted);margin-bottom:8px;">Tab 1에서 체크한 취약 패키지의 호스트 맞춤 패치 번들입니다.</div>
-        <table>
-          <thead>
-            <tr>
-              <th>패키지</th>
-              <th>구분</th>
-              <th>리포</th>
-              <th>설치 → 타겟 EVR</th>
-            </tr>
-          </thead>
-          <tbody id="bundleBody"></tbody>
-        </table>
-      </div>
-    </div>
-  </section>
-
-  <!-- TAB 5: Dynamic Per-IP / Per-Hostname Virtual Repo Gateway & Distro Upgrade Readiness -->
-  <section id="tab-dynrepo" class="tab-panel">
-    <div class="grid-2">
-      <!-- Dynamic Virtual Repo Rule Builder -->
-      <div class="card card-pad">
-        <div class="card-title">
-          <span>클라이언트 IP(CIDR) · 호스트명 · 태그 기반 동적 `repodata.xml` 게이트웨이</span>
-          <span class="pill pill-blast">/repo/dynamic/$basearch</span>
-        </div>
-        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
-          모든 RHEL 호스트는 동일한 단일 URL(<code>/repo/dynamic/$basearch</code>)만 바라보며, 서버가 요청 출발지 IP(CIDR)·등록 호스트 역조회·호스트명 와일드카드 정책에 따라 <strong>실시간 합성된 <code>repomd.xml</code> + <code>primary.xml.gz</code></strong>를 내려줍니다.
-        </div>
-        <div class="form-row">
-          <input type="text" id="dynRuleId" placeholder="규칙 ID (예: gpu-cluster)" style="width:135px;" />
-          <input type="text" id="dynRuleName" placeholder="규칙 설명 이름" style="flex:1;" />
-          <label>우선순위: <input type="number" id="dynRulePrio" value="20" min="1" max="999" style="width:60px;" /></label>
-          <input type="text" id="dynRuleRel" placeholder="릴리스(예: 9.4)" style="width:85px;" />
-        </div>
-        <div class="form-row">
-          <input type="text" id="dynRuleCidrs" placeholder="매칭 IP/CIDR (쉼표: 10.50.0.0/16, 192.168.10.5/32)" style="flex:1;" />
-          <input type="text" id="dynRuleHosts" placeholder="호스트명 패턴 (예: gpu-*, *db*)" style="width:185px;" />
-          <input type="text" id="dynRuleTags" placeholder="태그 (예: gpu,dmz)" style="width:130px;" />
-        </div>
-        <div class="form-row">
-          <input type="text" id="dynRuleRepos" placeholder="노출할 Repo ID 목록 (쉼표: BaseOS, AppStream, nvidia-cuda)" style="flex:1;" />
-        </div>
-        <div class="form-row">
-          <input type="text" id="dynRuleAllow" placeholder="패키지 Allowlist (선택, 의존성 자동포함)" style="flex:1;" />
-          <input type="text" id="dynRuleBlock" placeholder="차단 Blocklist (예: kernel* 동결)" style="flex:1;" />
-          <button class="primary" onclick="saveDynRepoRule()">+ 동적 규칙 저장</button>
-        </div>
-        <div class="form-row" style="margin-top:4px;">
-          <label><input type="checkbox" id="dynFallbackChk" checked onchange="toggleDynFallback(this.checked)" /> 규칙 미매칭 호스트에 기본 활성 리포(Fallback) 허용</label>
-        </div>
-      </div>
-
-      <!-- Live Client IP / Hostname Simulator -->
-      <div class="card card-pad">
-        <div class="card-title">
-          <span>동적 리포지터리 응답 시뮬레이터 (`repomd.xml` 실시간 프리뷰)</span>
-          <button class="sm" onclick="previewDynamicRepo()">시뮬레이션 실행</button>
-        </div>
-        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
-          특정 클라이언트 IP 또는 호스트명으로 <code>dnf makecache</code> 요청이 들어왔을 때 어떤 정책이 매칭되고 몇 개의 패키지가 담긴 <code>repomd.xml</code>이 합성되는지 즉시 검증합니다.
-        </div>
-        <div class="form-row">
-          <input type="text" id="simClientIp" value="10.20.1.10" placeholder="시뮬레이션 Client IP" style="width:155px;" />
-          <input type="text" id="simHostname" placeholder="호스트명 힌트 (비우면 IP로 등록 에이전트 자동역조회)" style="flex:1;" />
-          <select id="simArch">
-            <option value="x86_64">x86_64</option>
-            <option value="aarch64">aarch64</option>
-          </select>
-          <button class="success" onclick="previewDynamicRepo()">동적 repodata 검증</button>
-        </div>
-        <div id="dynPreviewBox" class="code-box" style="max-height:225px;overflow-y:auto;">시뮬레이션할 IP 또는 호스트명을 입력하고 [동적 repodata 검증]을 클릭하세요.</div>
-      </div>
-    </div>
-
-    <!-- Active Dynamic Rules Table -->
-    <div class="card">
-      <div class="card-pad" style="padding-bottom:6px;">
-        <div class="card-title">
-          <span>등록된 동적 가상 리포지터리 라우팅 규칙 (우선순위 오름차순 평가)</span>
-          <button class="sm" onclick="loadDynRepoConfig()">규칙 새로고침</button>
-        </div>
-      </div>
-      <table>
-        <thead>
-          <tr>
-            <th>우선순위 / 규칙 ID</th>
-            <th>매칭 조건 (CIDR / Hostname / Tag)</th>
-            <th>바인딩 리포지터리</th>
-            <th>패키지 필터 (Allow / Block)</th>
-            <th>타겟 릴리스</th>
-            <th>제어</th>
-          </tr>
-        </thead>
-        <tbody id="dynRulesBody">
-          <tr><td colspan="6" style="text-align:center;color:var(--muted);padding:14px;">등록된 동적 라우팅 규칙이 없습니다 (기본 활성 리포 Fallback 동작중).</td></tr>
+        <tbody id="repoSourcesBody">
+          <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:16px;">리포 설정 로딩 중...</td></tr>
         </tbody>
       </table>
     </div>
 
-    <!-- Distro Upgrade Readiness & 1-Click Dynamic Channel Binding -->
     <div class="card card-pad">
       <div class="card-title">
-        <span>Distro Upgrade 사전 호환성 · 차단 요인(Inhibitor) 분석 & 전용 채널 바인딩</span>
-        <span class="pill pill-important" id="distroVerdictBadge">분석 전</span>
-      </div>
-      <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
-        선택된 호스트를 타겟 배포판 릴리스(Minor <code>9.2 → 9.5 distro-sync</code> 또는 Major <code>8 → 9 / 9 → 10 leapp</code>)로 업그레이드할 때 발생하는 <strong>커널 <code>installonly</code> 분리 설치, 서드파티 <code>kmod-*</code> 드라이버 누락, 공유 라이브러리 ABI 단절(Inhibitor)</strong>을 사전 진단하고, 통과 시 해당 호스트 IP/호스트명에만 타겟 릴리스 리포를 동적으로 물려줍니다.
+        <span>외부 / 통합 리포지토리 패키지 실시간 검색 & 의존성 플랜 조회 (`repocache.sqlite`)</span>
       </div>
       <div class="form-row">
-        <label>분석 대상 호스트: <strong id="distroHostLabel">-</strong></label>
-        <label>타겟 릴리스 버전:
-          <input type="text" id="distroTargetRel" value="9.5" placeholder="예: 9.5 또는 10.0" style="width:95px;" />
-        </label>
-        <input type="text" id="distroTargetRepos" placeholder="타겟 배포판 Repo ID 목록 (비우면 현재 활성 리포 전체 기준)" style="flex:1;" />
-        <button class="primary" onclick="runDistroUpgradeAnalysis()">1) Distro Upgrade 호환성 정밀 진단</button>
-        <button class="success" onclick="bindHostDistroUpgradeChannel()">2) 이 호스트에 업그레이드 동적 리포 채널 바인딩</button>
+        <input type="text" id="repoPkgQuery" placeholder="패키지명 / SRPM / NEVRA 검색 (예: openssl, curl, bash, zlib)" style="flex:1;" onkeydown="if(event.key==='Enter')searchRepoPackages()" />
+        <select id="repoPkgRepoFilter"><option value="">전체 활성 리포</option></select>
+        <select id="repoPkgArchFilter">
+          <option value="">전체 아키텍처</option>
+          <option value="x86_64">x86_64 (+noarch)</option>
+          <option value="aarch64">aarch64 (+noarch)</option>
+        </select>
+        <button class="primary" onclick="searchRepoPackages()">패키지 조회</button>
       </div>
-      <div id="distroSummaryBox" class="code-box" style="display:none;margin-bottom:10px;"></div>
-      <div id="distroInhibitorsWrap"></div>
+      <div id="repoPlanBox" class="code-box" style="display:none;margin-bottom:8px;"></div>
+      <table>
+        <thead>
+          <tr>
+            <th>패키지 (NEVRA)</th>
+            <th>리포지토리</th>
+            <th>크기</th>
+            <th>SHA-256</th>
+            <th>요약 / 다운로드 경로</th>
+            <th>의존성 분석</th>
+          </tr>
+        </thead>
+        <tbody id="repoPkgBody">
+          <tr><td colspan="6" style="text-align:center;color:var(--muted);padding:16px;">검색어를 입력하고 [패키지 조회]를 클릭하세요.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card card-pad">
+      <div class="card-title">
+        <span>선택 패키지 오프라인 패치 번들 (`.tar.gz` + `SHA256SUMS` + `install.sh`)</span>
+        <div class="toolbar-group">
+          <button onclick="planBundle()">의존성 번들 재계산</button>
+          <button class="primary" onclick="downloadBundle()">오프라인 패치 번들 (.tar.gz) 다운로드</button>
+        </div>
+      </div>
+      <div id="bundleSummaryText" style="font-size:12px;color:var(--muted);margin-bottom:8px;">선택된 패키지와 하위 의존성 RPM을 추출합니다.</div>
+      <table>
+        <thead>
+          <tr>
+            <th>패키지명</th>
+            <th>구분</th>
+            <th>작업</th>
+            <th>리포지토리</th>
+            <th>버전 전환 (설치 → 타겟)</th>
+            <th>RPM 파일명</th>
+            <th>SHA-256 앞 16자리</th>
+          </tr>
+        </thead>
+        <tbody id="bundleBody">
+          <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">Tab 1에서 패치할 패키지를 선택하세요.</td></tr>
+        </tbody>
+      </table>
     </div>
   </section>
 
-  <!-- TAB 6: Host Lifecycle (Register, Enroll, Remove) & Admin Assignment -->
+  <!-- TAB 4: Host Lifecycle (Register, Enroll, Remove) & Admin Assignment -->
   <section id="tab-hosts" class="tab-panel">
     <div class="grid-2">
       <div class="card card-pad">
@@ -889,8 +564,8 @@
           <select id="regAdminSelect" title="담당 관리자 할당"></select>
         </div>
         <div class="form-row">
-          <input type="text" id="regIp" placeholder="IP 주소 (예: 10.20.1.15 — 동적 리포 자동매칭)" style="width:220px;" />
-          <input type="text" id="regTags" placeholder="태그 (쉼표: prod,was,gpu)" style="flex:1;" />
+          <input type="text" id="regIp" placeholder="IP 주소 (예: 10.20.1.15)" style="width:170px;" />
+          <input type="text" id="regTags" placeholder="태그 (쉼표 구분: prod,was)" style="flex:1;" />
           <label><input type="checkbox" id="regRootCapable" checked /> root 패치 에이전트</label>
           <button class="primary" onclick="registerHostDirect()">+ 호스트 등록</button>
         </div>
@@ -941,7 +616,7 @@
       <table>
         <thead>
           <tr>
-            <th>호스트명 / Agent ID / IP</th>
+            <th>호스트명 / Agent ID</th>
             <th>OS / 아키텍처</th>
             <th>에이전트 권한 & 상태</th>
             <th>시스템 핸들링 상태 (재부팅 / 서비스)</th>
@@ -956,15 +631,15 @@
     </div>
   </section>
 
-  <!-- TAB 7: Patch Execution, 5-Step Verification & Canary -> Bulk Wave Rollout -->
+  <!-- TAB 5: Patch Execution, 5-Step Verification & Canary -> Bulk Wave Rollout -->
   <section id="tab-rollout" class="tab-panel">
     <div class="card card-pad">
       <div class="card-title">Canary (1대 선검증) → Bulk Wave 점진적 패치 배포 생성</div>
       <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
-        선택된 호스트 중 <strong>첫 번째 호스트(Wave 0 Canary)</strong>에 먼저 패치를 적용하고 사후검증(`SHA256` · `rpm --test` · 서비스 Active · `rpmdb` EVR · 취약점 감소)이 통과된 뒤에만 나머지 호스트들을 Bulk Wave로 배포합니다.
+        선택된 호스트 중 <strong>첫 번째 호스트(Wave 0 Canary)</strong>에 먼저 패치를 적용하고 사후검증(`SHA256` · `rpm --test` · 서비스 Active · `rpmdb` EVR · 취약점 감소)이 통과된 뒤에만 나머지 호스트들을 Bulk Wave로 배포합니다. 실패 발생 시 캠페인이 즉시 <code>paused_on_failure</code>로 자동 정지됩니다.
       </div>
       <div class="form-row">
-        <input type="text" id="campName" placeholder="캠페인 이름 (예: 정기 KEV 긴급 패치)" style="width:260px;" />
+        <input type="text" id="campName" placeholder="캠페인 이름 (예: 11월 정기 KEV 긴급 패치)" style="width:260px;" />
         <input type="text" id="campPackages" placeholder="패치 패키지명 (쉼표 구분: openssl-libs, openssh-server)" style="flex:1;" />
         <select id="campPolicy">
           <option value="affected-services">영향 서비스 자동 재시작</option>
@@ -1012,7 +687,7 @@
     </div>
   </section>
 
-  <!-- TAB 8: Tamper-Evident Hash-Chained Audit Log -->
+  <!-- TAB 6: Tamper-Evident Hash-Chained Audit Log -->
   <section id="tab-audit" class="tab-panel">
     <div class="toolbar">
       <div class="toolbar-group">
@@ -1042,7 +717,7 @@
     </div>
   </section>
 
-  <!-- TAB 9: Native Non-Root Daemon Lifecycle & GitHub / Intranet Auto-Upgrade -->
+  <!-- TAB 7: Native Non-Root Daemon Lifecycle & GitHub / Intranet Auto-Upgrade -->
   <section id="tab-system" class="tab-panel">
     <div class="grid-2">
       <div class="card card-pad">
@@ -1052,9 +727,9 @@
         </div>
         <div id="sysStatusSteps">로딩 중...</div>
         <div style="font-size:11.5px;color:var(--muted);margin:10px 0 4px;">서버 교체 기동 · 데모나이즈 · 종료 CLI 명령:</div>
-        <div class="code-box" id="sysLifecycleCli">./target/release/rhel-sec-server --daemon --addr 0.0.0.0:8080
-./target/release/rhel-sec-server --status
-./target/release/rhel-sec-server --stop</div>
+        <div class="code-box" id="sysLifecycleCli">make restart   # 기존 서버 감지(SIGTERM) 후 setsid non-root 데몬 기동
+make status    # 실행 중 PID / UID / TTY 분리 상태 확인
+make stop      # 실행 중 서버 안전 종료</div>
       </div>
 
       <div class="card card-pad">
@@ -1063,24 +738,24 @@
           <span class="mono" id="updCfgPathBadge" style="color:var(--muted);">data/config/updater.json</span>
         </div>
         <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
-          외부 인터넷 환경에서는 <strong>GitHub Releases</strong>를, 폐쇄망/내부망에서는 <strong>사내 릴리스 매니페스트</strong>를 검사하여 SHA-256 및 ELF/Mach-O 검증 후 바이너리를 원자적으로 교체합니다.
+          외부 인터넷 환경에서는 <strong>GitHub Releases</strong>를, 폐쇄망/내부망에서는 <strong>사내 릴리스 매니페스트(URL 또는 로컬/NFS 경로)</strong>를 검사하여 SHA-256 및 ELF/Mach-O 검증 후 바이너리를 원자적으로 교체합니다.
         </div>
         <div class="form-row">
           <label style="width:95px;">검사 모드:</label>
           <select id="updMode" style="flex:1;">
-            <option value="github">github — GitHub Releases 최신 릴리스 검사</option>
-            <option value="internal">internal — 사내 내부망 미러 매니페스트 검사</option>
+            <option value="github">github — GitHub Releases API 최신 릴리스 검사</option>
+            <option value="internal">internal — 사내 내부망 미러 URL / 로컬 매니페스트 검사</option>
             <option value="disabled">disabled — 버전 검사 완전 건너뛰기 (Skip)</option>
           </select>
         </div>
         <div class="form-row">
           <label style="width:95px;">GitHub 리포:</label>
           <input type="text" id="updGithubRepo" placeholder="owner/repo (예: ziozzang/rhel-manager)" style="flex:1;" />
-          <input type="password" id="updGithubToken" placeholder="GitHub Token (선택)" style="width:190px;" />
+          <input type="password" id="updGithubToken" placeholder="GitHub Token (선택, 비공개 리포용)" style="width:210px;" />
         </div>
         <div class="form-row">
           <label style="width:95px;">내부망 경로:</label>
-          <input type="text" id="updInternalUrl" placeholder="내부망 릴리스 JSON 경로" style="flex:1;" />
+          <input type="text" id="updInternalUrl" placeholder="내부망 릴리스 JSON URL 또는 /mnt/mirror/latest.json" style="flex:1;" />
         </div>
         <div class="form-row">
           <label>타임아웃(초): <input type="number" id="updTimeout" value="15" min="3" max="300" style="width:62px;" /></label>
@@ -1088,8 +763,8 @@
           <label><input type="checkbox" id="updVerifyTls" checked /> TLS 검증</label>
         </div>
         <div class="form-row">
-          <label><input type="checkbox" id="updCheckStartup" /> 기동 시 자동 버전 확인</label>
-          <label><input type="checkbox" id="updAutoApplyStartup" /> 기동 시 자동 교체</label>
+          <label><input type="checkbox" id="updCheckStartup" /> 서버 기동 시 자동 버전 확인</label>
+          <label><input type="checkbox" id="updAutoApplyStartup" /> 기동 시 신규 버전 자동 바이너리 교체</label>
           <label><input type="checkbox" id="updPrerelease" /> Pre-release 포함</label>
           <button class="primary" onclick="saveUpdaterConfig()">업그레이드 설정 저장</button>
         </div>
@@ -1113,7 +788,6 @@
 <script>
 const state = {
   health: null,
-  fleetOverview: null,
   scans: [],
   admins: [],
   agents: [],
@@ -1123,14 +797,11 @@ const state = {
   currentScanId: null,
   summary: null,
   graph: null,
-  metaTopology: null,
   impact: null,
   bundlePlan: null,
   selectedPkgs: new Set(),
   selectedJobId: null,
-  filter: 'all',
-  targetTypeFilter: 'all',
-  vizMode: 'topology'
+  filter: 'all'
 };
 
 function notify(msg) {
@@ -1149,17 +820,8 @@ function adminHeaders(extra = {}) {
 function switchTab(name) {
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
-  if (name === 'graph') {
-    renderFleetMatrix();
-    if (state.vizMode === 'topology') renderMetadataTopology();
-    else if (state.graph) renderGraph();
-  }
-  if (name === 'secdb') { loadSecdbStudio(); }
-  if (name === 'repos') { planBundle(); loadRepoSources(); loadMirrorsList(); }
-  if (name === 'dynrepo') {
-    loadDynRepoConfig();
-    if (state.summary) document.getElementById('distroHostLabel').textContent = `${state.summary.hostname} (현재 RHEL ${state.summary.os_version})`;
-  }
+  if (name === 'graph' && state.graph) renderGraph();
+  if (name === 'secdb') { planBundle(); loadRepoSources(); }
   if (name === 'hosts') { loadHostsAndAdmins(); }
   if (name === 'rollout') { renderRolloutHostChecks(); loadJobsAndCampaigns(); }
   if (name === 'audit') { loadAudit(); }
@@ -1207,9 +869,8 @@ document.getElementById('scanFileInput').addEventListener('change', async (e) =>
 });
 
 async function refreshAll(preferredScanId) {
-  const [health, fleetOverview, scans, admins, agents, jobs, campaigns] = await Promise.all([
+  const [health, scans, admins, agents, jobs, campaigns] = await Promise.all([
     fetch('/api/v1/health').then(r => r.json()),
-    fetch('/api/v1/fleet/overview').then(r => r.json()),
     fetch('/api/v1/scans').then(r => r.json()),
     fetch('/api/v1/admins').then(r => r.json()),
     fetch('/api/v1/agents').then(r => r.json()),
@@ -1218,7 +879,6 @@ async function refreshAll(preferredScanId) {
   ]);
 
   state.health = health;
-  state.fleetOverview = fleetOverview;
   state.scans = scans || [];
   state.admins = admins || [];
   state.agents = agents || [];
@@ -1230,7 +890,7 @@ async function refreshAll(preferredScanId) {
   dbBadge.className = 'pill ' + (health.is_non_root ? 'pill-safe' : 'pill-kev');
 
   document.getElementById('repoStatus').textContent =
-    `Sec-DB ${health.secdb_version} [${health.secdb_backend}] (${health.advisory_count}건) · SQLite Repos: ${(health.repos||[]).join(', ') || '없음'} (${health.repo_packages} RPMs)`;
+    `Sec-DB ${health.secdb_version} [${health.secdb_backend}] (${health.advisory_count}건) · Repos: ${(health.repos||[]).join(', ') || '없음'} (${health.repo_packages} RPMs)`;
   document.getElementById('secdbBackendBadge').textContent = `${health.secdb_backend} · ${(health.secdb_sha256||'').slice(0,12)}`;
 
   const ab = document.getElementById('auditBadge');
@@ -1250,43 +910,36 @@ async function refreshAll(preferredScanId) {
     document.getElementById('activeAdminSelect').value = prevActor;
   }
 
-  const hCnt = (fleetOverview && fleetOverview.hosts_count) || 0;
-  const cCnt = (fleetOverview && fleetOverview.containers_count) || 0;
   const activeAgts = state.agents.filter(a => !a.revoked);
+  const rootAgts = activeAgts.filter(a => a.root_capable).length;
   const rebootAgts = activeAgts.filter(a => a.reboot_required).length;
-  document.getElementById('kpiAgents').textContent = `${hCnt + cCnt}`;
-  document.getElementById('kpiAgentsSub').textContent = `🖥️ Host ${hCnt} · 📦 Container ${cCnt} (재부팅대기 ${rebootAgts})`;
+  document.getElementById('kpiAgents').textContent = activeAgts.length;
+  document.getElementById('kpiAgentsSub').textContent = `root 가능 ${rootAgts}대 · 재부팅 필요 ${rebootAgts}대`;
   document.getElementById('kpiJobs').textContent = state.jobs.length;
   document.getElementById('kpiCampaignsSub').textContent = `롤아웃 캠페인 ${state.campaigns.length}건`;
 
-  const visibleScans = state.scans.filter(s => {
-    const ttype = (s.meta && s.meta.target_type) || 'host';
-    return state.targetTypeFilter === 'all' || ttype === state.targetTypeFilter;
-  });
   const sel = document.getElementById('hostSelect');
   const keepId = preferredScanId || state.currentScanId;
   sel.innerHTML = '';
-  visibleScans.forEach(s => {
+  state.scans.forEach(s => {
     const opt = document.createElement('option');
     opt.value = s.scan_id;
-    const ttype = (s.meta && s.meta.target_type) === 'container' ? '[CONTAINER]' : '[HOST]';
     const owner = (s.meta && s.meta.assigned_admin) ? ` · 담당:${s.meta.assigned_admin}` : '';
-    opt.textContent = `${ttype} ${s.hostname} (취약 ${s.vulnerable_packages}건${owner})`;
+    opt.textContent = `${s.hostname} (취약 ${s.vulnerable_packages}건${owner})`;
     sel.appendChild(opt);
   });
 
-  if (visibleScans.length > 0) {
-    const targetId = visibleScans.some(s => s.scan_id === keepId) ? keepId : visibleScans[0].scan_id;
+  if (state.scans.length > 0) {
+    const targetId = state.scans.some(s => s.scan_id === keepId) ? keepId : state.scans[0].scan_id;
     sel.value = targetId;
     await loadScan(targetId, true);
   } else {
     state.currentScanId = null;
     state.summary = null;
     document.getElementById('findingsBody').innerHTML =
-      '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">해당 필터 조건의 스캔 타겟이 없습니다.</td></tr>';
+      '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">등록된 스캔이 없습니다.</td></tr>';
   }
 
-  renderFleetMatrix();
   renderAdminsTable();
   renderAgentsTable();
   renderRolloutHostChecks();
@@ -1302,30 +955,23 @@ async function loadScan(scanId, preserveSelection = false) {
     state.bundlePlan = null;
   }
 
-  const [summary, graph, metaTopology] = await Promise.all([
+  const [summary, graph] = await Promise.all([
     fetch(`/api/v1/scans/${scanId}/summary`).then(r => r.json()),
-    fetch(`/api/v1/scans/${scanId}/graph`).then(r => r.json()),
-    fetch(`/api/v1/scans/${scanId}/metadata-topology`).then(r => r.json())
+    fetch(`/api/v1/scans/${scanId}/graph`).then(r => r.json())
   ]);
   state.summary = summary;
   state.graph = graph;
-  state.metaTopology = metaTopology;
 
-  const isCont = (summary.meta && summary.meta.target_type) === 'container';
-  const badge = isCont ? '📦 Container' : '🖥️ Host';
-  const artCnt = (metaTopology && metaTopology.counts && metaTopology.counts.artifacts) || 0;
-  document.getElementById('kpiTotal').textContent = artCnt > 0 ? `${summary.total_packages} + ${artCnt}` : `${summary.total_packages}`;
-  document.getElementById('kpiHostMeta').textContent = `${badge} · ${summary.hostname} · ${summary.os_name} ${summary.os_version}`;
+  const owner = (summary.meta && summary.meta.assigned_admin) ? summary.meta.assigned_admin : '미할당';
+  document.getElementById('kpiTotal').textContent = summary.total_packages;
+  document.getElementById('kpiHostMeta').textContent = `${summary.hostname} · 담당: ${owner}`;
   document.getElementById('kpiVuln').textContent = summary.vulnerable_packages;
   document.getElementById('kpiFindings').textContent =
     `Crit ${summary.critical_count} / Imp ${summary.important_count} / Mod ${summary.moderate_count}`;
   document.getElementById('kpiKev').textContent = summary.kev_count;
-  document.getElementById('distroHostLabel').textContent = `${summary.hostname} (현재 ${summary.os_version})`;
   updateSelectedKPI();
 
   renderFindings();
-  renderFleetMatrix();
-  renderMetadataTopology();
   renderGraph();
 }
 
@@ -1382,7 +1028,7 @@ function renderFindings() {
   });
 
   if (filtered.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">해당 조건의 취약 패키지가 없습니다.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">해당 조건의 취약 패키지가 없습니다 (모두 최신 패치 완료 또는 필터 제외).</td></tr>';
     return;
   }
 
@@ -1414,7 +1060,10 @@ function renderFindings() {
 async function dispatchSinglePatch(dryRun) {
   if (!state.summary) return;
   const pkgs = Array.from(state.selectedPkgs);
-  if (pkgs.length === 0) { alert('먼저 패치할 패키지를 하나 이상 체크하세요.'); return; }
+  if (pkgs.length === 0) {
+    alert('먼저 패치할 패키지를 하나 이상 체크하세요.');
+    return;
+  }
   const policy = document.getElementById('singleRestartPolicy').value;
   const res = await fetch('/api/v1/jobs', {
     method: 'POST',
@@ -1429,9 +1078,12 @@ async function dispatchSinglePatch(dryRun) {
     })
   });
   const data = await res.json();
-  if (!res.ok) { alert('단건 패치 잡 생성 실패: ' + (data.error || JSON.stringify(data))); return; }
+  if (!res.ok) {
+    alert('단건 패치 잡 생성 실패: ' + (data.error || JSON.stringify(data)));
+    return;
+  }
   state.selectedJobId = data.job_id;
-  notify(`단건 패치 작업(${data.job_id})이 큐에 등록되었습니다.`);
+  notify(`단건 패치 작업(${data.job_id})이 큐에 등록되었습니다. [시뮬레이션 실행] 또는 호스트 에이전트 폴링으로 수행하세요.`);
   await refreshAll(state.currentScanId);
   switchTab('rollout');
 }
@@ -1449,7 +1101,6 @@ async function inspectSingleInGraph(pkgName) {
   state.selectedPkgs.add(pkgName);
   document.getElementById('secdbBlastPkg').value = pkgName;
   updateSelectedKPI();
-  setGraphVizMode('depgraph');
   switchTab('graph');
   await runImpactForSelected();
 }
@@ -1486,7 +1137,10 @@ async function runImpactForSelected() {
 
 async function runRemovalImpactForSelected() {
   const pkgs = Array.from(state.selectedPkgs);
-  if (pkgs.length === 0 || !state.currentScanId) { alert('제거 안전성을 검사할 패키지를 먼저 선택하세요.'); return; }
+  if (pkgs.length === 0 || !state.currentScanId) {
+    alert('제거 안전성을 검사할 패키지를 먼저 선택하세요.');
+    return;
+  }
   const res = await fetch(`/api/v1/scans/${state.currentScanId}/removal-impact`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -1595,129 +1249,13 @@ async function onGraphNodeClick(pkgName) {
   await runImpactForSelected();
 }
 
-// --- TAB 3: Sec-DB Studio (Probe, Build, Export, Air-Gapped Import, Catalog) ---
-async function loadSecdbStudio() {
-  const res = await fetch('/api/v1/secdb/catalog');
-  const cat = await res.json();
-  renderSecdbBuildJob(cat.build_job || {});
-  const items = cat.items || [];
-  const tbody = document.getElementById('secdbCatalogBody');
-  if (items.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:16px;">보유 중인 Sec-DB 파일이 없습니다.</td></tr>';
-    return;
-  }
-  tbody.innerHTML = items.map(it => {
-    const actBadge = it.active
-      ? '<span class="pill pill-safe">ACTIVE (사용중)</span>'
-      : '<span class="pill pill-muted">보관중</span>';
-    const syncTs = it.sync_timestamps
-      ? Object.entries(it.sync_timestamps).map(([k, v]) => `${k}: ${v}`).join(' | ')
-      : '';
-    return `<tr>
-      <td><strong>${it.filename}</strong><div class="mono" style="color:var(--muted);font-size:10.5px;">${it.path}</div></td>
-      <td><span class="pill pill-dep">${it.backend_kind}</span></td>
-      <td>${actBadge}</td>
-      <td class="mono">${((it.size_bytes||0)/1024).toFixed(1)} KB</td>
-      <td class="mono">${(it.sha256||'').slice(0,20)}…</td>
-      <td style="font-size:11.5px;">${it.updated_at || '-'}<div class="mono" style="font-size:10.5px;color:var(--muted);">${syncTs}</div></td>
-      <td>
-        <div class="toolbar-group">
-          ${!it.active ? `<button class="sm success" onclick="activateCatalogSecdb('${it.filename}')">활성화</button>` : ''}
-          <button class="sm primary" onclick="exportCatalogSecdb('${it.filename}', 'bundle')">반출(.tar.gz)</button>
-          <button class="sm" onclick="exportCatalogSecdb('${it.filename}', 'raw')">원본</button>
-          ${!it.active ? `<button class="sm danger" onclick="deleteCatalogSecdb('${it.filename}')">삭제</button>` : ''}
-        </div>
-      </td>
-    </tr>`;
-  }).join('');
-}
-
-function renderSecdbBuildJob(job) {
-  const bar = document.getElementById('secdbBuildProgress');
-  const box = document.getElementById('secdbBuildStatusBox');
-  if (!job || !job.status || job.status === 'idle') return;
-  const total = Math.max(1, job.total_steps || 5);
-  const pct = job.status === 'succeeded' ? 100 : Math.min(95, Math.round(((job.step_index || 0) / total) * 100));
-  bar.style.width = pct + '%';
-  const logs = (job.logs || []).join('\n');
-  box.textContent =
-    `[상태: ${job.status.toUpperCase()} | 단계: ${job.step_index || 0}/${total} (${job.phase || '-'})]\n` +
-    (job.error ? `[오류] ${job.error}\n` : '') +
-    logs;
-  if (job.status === 'running') {
-    clearTimeout(window._secdbPollTimer);
-    window._secdbPollTimer = setTimeout(async () => {
-      const r = await fetch('/api/v1/secdb/build/status');
-      const st = await r.json();
-      renderSecdbBuildJob(st);
-      if (st.status !== 'running') {
-        await loadSecdbStudio();
-        await refreshAll(state.currentScanId);
-      }
-    }, 1500);
-  }
-}
-
-async function probeSecdbOnlineFeeds() {
-  const badge = document.getElementById('secdbNetBadge');
-  const box = document.getElementById('secdbBuildStatusBox');
-  badge.textContent = '피드 연결 점검중...';
-  const res = await fetch('/api/v1/secdb/probe', {
-    method: 'POST',
-    headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: '{}'
-  });
-  const data = await res.json();
-  if (data.online_reachable) {
-    badge.textContent = '온라인 빌드 가능 ✓';
-    badge.className = 'pill pill-safe';
-  } else {
-    badge.textContent = '폐쇄망 (반입 모드 권장)';
-    badge.className = 'pill pill-important';
-  }
-  box.textContent =
-    `[외부 CSAF/CPE 피드 점검 결과: ${data.environment_hint}]\n` +
-    (data.checks || []).map(c => `  - [${c.source}] reachable=${c.reachable} (${c.latency_ms} ms) :: ${c.detail}`).join('\n');
-}
-
-async function startSecdbBuildJob() {
-  const payload = {
-    mode: document.getElementById('secdbBuildMode').value,
-    rhel_versions_csv: document.getElementById('secdbRhelVers').value.trim() || '9',
-    include_eus: document.getElementById('secdbIncludeEus').checked,
-    output_filename: document.getElementById('secdbOutFile').value.trim() || 'rhel9-secdb.sqlite.zst',
-    repodata_mode: document.getElementById('secdbRepodataMode').value,
-    auto_activate: document.getElementById('secdbAutoActivate').checked
-  };
-  const res = await fetch('/api/v1/secdb/build', {
-    method: 'POST',
-    headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(payload)
-  });
-  const data = await res.json();
-  if (!res.ok) { alert('Sec-DB 빌드 시작 실패: ' + (data.error || '')); return; }
-  notify(`Sec-DB 백그라운드 ${payload.mode} 작업이 시작되었습니다.`);
-  renderSecdbBuildJob(data);
-}
-
-function exportActiveSecdb(fmt) {
-  window.location.href = `/api/v1/secdb/export?format=${encodeURIComponent(fmt)}`;
-}
-
-function exportCatalogSecdb(filename, fmt) {
-  window.location.href = `/api/v1/secdb/export?file=${encodeURIComponent(filename)}&format=${encodeURIComponent(fmt)}`;
-}
-
-async function importAirgappedSecdb() {
-  const fileInput = document.getElementById('secdbImportInput');
+// --- TAB 3: External Sec-DB, External Repo Sync & Bundler ---
+async function uploadExternalSecdb() {
+  const fileInput = document.getElementById('secdbUploadInput');
   const file = fileInput.files[0];
-  if (!file) { alert('반입할 .tar.gz 번들 또는 .sqlite.zst / .json 파일을 선택하세요.'); return; }
-  const expSha = document.getElementById('secdbImportSha').value.trim();
-  const activate = document.getElementById('secdbImportActivate').checked;
+  if (!file) { alert('업로드할 .sqlite.zst 또는 .json Sec-DB 파일을 선택하세요.'); return; }
   const buf = await file.arrayBuffer();
-  const qs = `filename=${encodeURIComponent(file.name)}&activate=${activate ? '1' : '0'}` +
-    (expSha ? `&sha256=${encodeURIComponent(expSha)}` : '');
-  const res = await fetch(`/api/v1/secdb/import?${qs}`, {
+  const res = await fetch('/api/v1/secdb/upload', {
     method: 'POST',
     headers: adminHeaders({
       'Content-Type': 'application/octet-stream',
@@ -1726,36 +1264,9 @@ async function importAirgappedSecdb() {
     body: buf
   });
   const data = await res.json();
-  if (!res.ok) { alert('폐쇄망 Sec-DB 반입 실패: ' + (data.error || '')); return; }
-  notify(`Sec-DB 반입 성공: ${data.filename} (${data.secdb_backend}, ${data.advisory_count}건, 활성화=${data.activated})`);
-  fileInput.value = '';
-  await loadSecdbStudio();
+  if (!res.ok) { alert('Sec-DB 푸시 실패: ' + (data.error || '')); return; }
+  notify(`Sec-DB 교체 완료: ${data.secdb_version} (${data.secdb_backend}, ${data.advisory_count}건)`);
   await refreshAll(state.currentScanId);
-}
-
-async function activateCatalogSecdb(filename) {
-  const res = await fetch('/api/v1/secdb/activate', {
-    method: 'POST',
-    headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ filename })
-  });
-  const data = await res.json();
-  if (!res.ok) { alert('Sec-DB 활성화 실패: ' + (data.error || '')); return; }
-  notify(`활성 Sec-DB 전환 완료: ${filename} (${data.secdb_backend}, ${data.advisory_count}건)`);
-  await loadSecdbStudio();
-  await refreshAll(state.currentScanId);
-}
-
-async function deleteCatalogSecdb(filename) {
-  if (!confirm(`보관 중인 Sec-DB '${filename}' 파일을 삭제할까요?`)) return;
-  const res = await fetch(`/api/v1/secdb/catalog/${encodeURIComponent(filename)}`, {
-    method: 'DELETE',
-    headers: adminHeaders()
-  });
-  const data = await res.json();
-  if (!res.ok) { alert('삭제 실패: ' + (data.error || '')); return; }
-  notify(`${filename} 삭제 완료`);
-  await loadSecdbStudio();
 }
 
 async function reloadSecdbByPath() {
@@ -1768,253 +1279,14 @@ async function reloadSecdbByPath() {
   const data = await res.json();
   if (!res.ok) { alert('리로드 실패: ' + (data.error || '')); return; }
   notify(`Sec-DB 핫리로드 완료: ${data.secdb_version} (${data.advisory_count}건)`);
-  await loadSecdbStudio();
   await refreshAll(state.currentScanId);
 }
 
-// --- TAB 4: Auto-Bundler (`foo`), Directory Mirroring & Repo Management ---
-async function planAutoBundle() {
-  const csv = document.getElementById('autoBundlePkgs').value.trim();
-  if (!csv) { alert('수집할 패키지명(예: docker-ce, nginx)을 입력하세요.'); return; }
-  const arch = document.getElementById('autoBundleArch').value;
-  const mode = document.getElementById('autoBundleMode').value;
-  const box = document.getElementById('autoBundleSummary');
-  box.textContent = 'SQLite 인덱스 기반 전이 의존성 고속 해석 중...';
-  const res = await fetch('/api/v1/bundler/plan', {
-    method: 'POST',
-    headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
-      packages_csv: csv,
-      arch,
-      mode,
-      scan_id: mode === 'host_delta' ? (state.currentScanId || '') : '',
-      materialize: false
-    })
-  });
-  const data = await res.json();
-  if (!res.ok) { box.textContent = `[계산 실패] ${data.error || ''}`; return; }
-  const items = data.resolved_items || (data.plan && data.plan.resolved_items) || [];
-  const missing = data.missing_dependencies || data.missing_deps || [];
-  const sizeMb = ((data.total_size_bytes || 0) / 1024 / 1024).toFixed(2);
-  const skippedNote = data.skipped_base_os_count > 0
-    ? ` | 기본 OS 코어 생략: ${data.skipped_base_os_count}개`
-    : '';
-  box.textContent =
-    `[모드: ${data.mode} | 해석시간: ${data.resolve_ms || 0} ms | 수집 RPM: ${items.length}개 (${sizeMb} MB) | 로컬캐시: ${data.cached_count || 0}개 · 원격다운로드 필요: ${data.remote_fetch_count || 0}개${skippedNote}]\n` +
-    (missing.length ? `[참고 — 미해결 capability] ${missing.join(', ')}\n` : '') +
-    items.map(it => {
-      const cacheTag = it.cached_locally ? '캐시됨✓' : '8스레드 병렬수집';
-      return `  - [${it.repo_name}] ${it.filename} (${it.reason}, ${(it.size_bytes/1024/1024).toFixed(2)} MB, ${cacheTag})`;
-    }).join('\n');
-}
-
-async function downloadAutoBundle() {
-  const csv = document.getElementById('autoBundlePkgs').value.trim();
-  if (!csv) { alert('번들로 묶을 패키지명(예: docker-ce, nginx)을 입력하세요.'); return; }
-  const arch = document.getElementById('autoBundleArch').value;
-  const mode = document.getElementById('autoBundleMode').value;
-  const t0 = performance.now();
-  notify(`'${csv}' RPM 병렬 다운로드(8 workers) 및 무재압축 스트리밍 패키징 중...`);
-  const res = await fetch('/api/v1/bundler/download', {
-    method: 'POST',
-    headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
-      packages_csv: csv,
-      arch,
-      mode,
-      scan_id: mode === 'host_delta' ? (state.currentScanId || '') : ''
-    })
-  });
-  if (!res.ok) {
-    const errTxt = await res.text();
-    alert('자동 번들 생성 실패: ' + errTxt);
-    return;
-  }
-  const cd = res.headers.get('Content-Disposition') || '';
-  const m = cd.match(/filename="([^"]+)"/);
-  const fname = m ? m[1] : `pkg-bundle-${arch}.tar.gz`;
-  const blob = await res.blob();
-  const elapsedSec = ((performance.now() - t0) / 1000).toFixed(2);
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = fname;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
-  notify(`설치 번들 빌드 완료: ${fname} (${(blob.size/1024/1024).toFixed(2)} MB, ${elapsedSec}초 소요)`);
-  planAutoBundle();
-}
-
-function onMirrorRepoSelect(repoId) {
-  if (!repoId) return;
-  const found = (window._lastRepoList || []).find(r => r.repo_id === repoId);
-  if (found) {
-    document.getElementById('mirrorRepoId').value = found.repo_id;
-    document.getElementById('mirrorSourceUrl').value = found.resolved_url || found.source_url || '';
-  }
-}
-
-async function startRepoMirrorJob() {
-  const repo_id = document.getElementById('mirrorRepoId').value.trim() || document.getElementById('mirrorRepoSelect').value;
-  const source_url = document.getElementById('mirrorSourceUrl').value.trim();
-  if (!repo_id && !source_url) { alert('미러링할 리포를 선택하거나 외부 URL을 입력하세요.'); return; }
-  const payload = {
-    repo_id,
-    source_url,
-    dest_dir: document.getElementById('mirrorDestDir').value.trim(),
-    arch_filter: document.getElementById('mirrorArch').value,
-    package_filter_csv: document.getElementById('mirrorPkgFilter').value.trim(),
-    include_dependencies: true,
-    metadata_only: document.getElementById('mirrorMetaOnly').checked,
-    skip_existing: true,
-    register_local_repo: document.getElementById('mirrorRegisterLocal').checked
-  };
-  const res = await fetch('/api/v1/repocache/mirror', {
-    method: 'POST',
-    headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(payload)
-  });
-  const data = await res.json();
-  if (!res.ok) { alert('미러링 시작 실패: ' + (data.error || '')); return; }
-  notify(`리포지터리 로컬 디렉터리 미러링 작업이 시작되었습니다.`);
-  renderMirrorJob(data);
-}
-
-function renderMirrorJob(job) {
-  if (!job || !job.status || job.status === 'idle') return;
-  const bar = document.getElementById('mirrorProgressFill');
-  const box = document.getElementById('mirrorStatusBox');
-  const tot = Math.max(1, job.total_rpms || 1);
-  const pct = job.status === 'succeeded' ? 100 : Math.min(96, Math.round(((job.processed_rpms || 0) / tot) * 100));
-  bar.style.width = pct + '%';
-  box.textContent =
-    `[미러 상태: ${job.status.toUpperCase()} | 단계: ${job.phase || '-'} | 경로: ${job.dest_dir || '-'}]\n` +
-    `진행: ${job.processed_rpms || 0}/${job.total_rpms || 0} RPMs (신규다운로드 ${job.downloaded_rpms || 0}, 기존스킵 ${job.skipped_existing_rpms || 0}, 기록 ${((job.bytes_written||0)/1024).toFixed(1)} KB)` +
-    (job.registered_local_repo ? ` | 등록리포: ${job.registered_local_repo}` : '') +
-    (job.current_item ? `\n현재 파일: ${job.current_item}` : '') +
-    (job.error ? `\n[오류] ${job.error}` : '');
-
-  if (job.status === 'running') {
-    clearTimeout(window._mirrorPollTimer);
-    window._mirrorPollTimer = setTimeout(async () => {
-      const r = await fetch('/api/v1/repocache/mirror/status');
-      const st = await r.json();
-      renderMirrorJob(st);
-      if (st.status !== 'running') {
-        await loadMirrorsList();
-        await loadRepoSources();
-        await refreshAll(state.currentScanId);
-      }
-    }, 1200);
-  }
-}
-
-async function loadMirrorsList() {
-  const res = await fetch('/api/v1/repocache/mirrors');
-  const data = await res.json();
-  document.getElementById('mirrorsDirBadge').textContent = data.mirrors_dir || 'data/mirrors';
-  if (data.job) renderMirrorJob(data.job);
-  const items = data.items || [];
-  const tbody = document.getElementById('mirrorsListBody');
-  if (items.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:14px;">구축된 로컬 디렉터리 미러가 없습니다.</td></tr>';
-    return;
-  }
-  tbody.innerHTML = items.map(m => `<tr>
-    <td><strong>${m.repo_id}</strong><div class="mono" style="color:var(--accent);font-size:11px;">${m.dest_dir}</div></td>
-    <td class="mono" style="font-size:11px;">${m.source_url || '-'}</td>
-    <td><span class="pill pill-dep">${m.arch_filter || 'all'}</span></td>
-    <td class="mono"><strong>${m.total_rpms || 0}</strong> RPMs (신규 ${m.downloaded_rpms||0} / 스킵 ${m.skipped_existing_rpms||0})</td>
-    <td class="mono">${(((m.total_bytes || m.bytes_written || 0))/1024).toFixed(1)} KB</td>
-    <td class="mono" style="font-size:11px;">${m.mirrored_at || '-'}</td>
-  </tr>`).join('');
-}
-
-function normalizeRepoUrlJs(raw) {
-  let s = (raw || '').trim();
-  if (!s) return '';
-  if (s.includes('://')) s = s.split('?')[0].split('#')[0];
-  if (s.toLowerCase().endsWith('.repo')) return s;
-  while (true) {
-    while (s.length > 1 && s.endsWith('/') && !s.endsWith('://')) s = s.slice(0, -1);
-    const low = s.toLowerCase();
-    let cut = 0;
-    if (low.endsWith('/repodata/repomd.xml')) cut = '/repodata/repomd.xml'.length;
-    else if (low.endsWith('/repomd.xml')) cut = '/repomd.xml'.length;
-    else if (low.endsWith('/repodata')) cut = '/repodata'.length;
-    else if (low.endsWith('/packages')) cut = '/packages'.length;
-    if (cut > 0) {
-      const next = s.slice(0, s.length - cut);
-      if (next && !next.endsWith('://')) { s = next; continue; }
-    }
-    break;
-  }
-  return s;
-}
-
-function inferRepoIdJs(rawUrl) {
-  const norm = normalizeRepoUrlJs(rawUrl).toLowerCase();
-  if (!norm) return null;
-  if (norm.includes('docker') && norm.includes('centos')) return { id: 'docker-ce-centos', name: 'Docker CE Stable (CentOS/RHEL)' };
-  if (norm.includes('docker')) return { id: 'docker-ce-rhel', name: 'Docker CE Stable (RHEL)' };
-  if (norm.includes('cuda') || norm.includes('nvidia')) return { id: 'nvidia-cuda', name: 'NVIDIA CUDA Repository' };
-  if (norm.includes('epel')) return { id: 'epel', name: 'Fedora EPEL Repository' };
-  const noScheme = norm.includes('://') ? norm.split('://')[1] : norm;
-  const parts = noScheme.split('/').filter(p => p && !p.startsWith('{') && !p.startsWith('$'));
-  if (parts.length >= 2) {
-    const host = (parts[0].split('.')[0] || 'repo').replace(/[^a-z0-9_-]/g, '');
-    const tail = parts[parts.length - 1].replace(/[^a-z0-9_-]/g, '-');
-    const id = `${host}-${tail}`.replace(/-+/g, '-').replace(/^-|-$/g, '') || 'custom-repo';
-    return { id, name: `Custom Repo (${id})` };
-  }
-  return { id: 'custom-repo', name: 'Custom Repository' };
-}
-
-function onRepoUrlInput(val) {
-  const idEl = document.getElementById('repoSyncId');
-  const nameEl = document.getElementById('repoSyncName');
-  if (!idEl.value.trim() || idEl.dataset.autoFilled === '1') {
-    const inf = inferRepoIdJs(val);
-    if (inf) {
-      idEl.value = inf.id;
-      idEl.dataset.autoFilled = '1';
-      if (!nameEl.value.trim() || nameEl.dataset.autoFilled === '1') {
-        nameEl.value = inf.name;
-        nameEl.dataset.autoFilled = '1';
-      }
-    }
-  }
-}
-
-function normalizeRepoUrlField() {
-  const urlEl = document.getElementById('repoSyncUrl');
-  const raw = urlEl.value.trim();
-  if (!raw) return;
-  const norm = normalizeRepoUrlJs(raw);
-  if (norm && norm !== raw) {
-    urlEl.value = norm;
-    notify(`리포 URL 하위 경로를 정규화했습니다: ${norm}`);
-  }
-}
-
 function fillRepoPreset(id, name, url, prio) {
-  const idEl = document.getElementById('repoSyncId');
-  const nameEl = document.getElementById('repoSyncName');
-  idEl.value = id;
-  idEl.dataset.autoFilled = '0';
-  nameEl.value = name;
-  nameEl.dataset.autoFilled = '0';
+  document.getElementById('repoSyncId').value = id;
+  document.getElementById('repoSyncName').value = name;
   document.getElementById('repoSyncUrl').value = url;
   document.getElementById('repoSyncPrio').value = prio;
-}
-
-function editRepoSource(repoId) {
-  const item = (window._lastRepoList || []).find(r => r.repo_id === repoId);
-  if (!item) return;
-  fillRepoPreset(item.repo_id, item.name || item.repo_id, item.source_url || item.resolved_url || '', item.priority || 40);
-  document.getElementById('repoSyncUrl').focus();
 }
 
 async function loadRepoSources() {
@@ -2029,17 +1301,11 @@ async function loadRepoSources() {
   document.getElementById('cfgAutoSync').checked = !!st.auto_sync_on_startup;
 
   const repos = data.repositories || [];
-  window._lastRepoList = repos;
-
   const filterSel = document.getElementById('repoPkgRepoFilter');
   const prevFilter = filterSel.value;
   filterSel.innerHTML = `<option value="">전체 활성 리포</option>` +
     repos.filter(r => r.enabled).map(r => `<option value="${r.repo_id}">${r.repo_id} (${r.pkg_count || 0})</option>`).join('');
   if (prevFilter) filterSel.value = prevFilter;
-
-  const mirrorSel = document.getElementById('mirrorRepoSelect');
-  mirrorSel.innerHTML = `<option value="">등록 리포 선택 또는 직접입력</option>` +
-    repos.map(r => `<option value="${r.repo_id}">${r.repo_id} — ${r.name || ''}</option>`).join('');
 
   const tbody = document.getElementById('repoSourcesBody');
   if (repos.length === 0) {
@@ -2053,14 +1319,13 @@ async function loadRepoSources() {
     return `<tr>
       <td><strong>${r.repo_id}</strong><div style="font-size:11px;color:var(--muted);">${r.name || ''}</div></td>
       <td><span class="pill ${kindCls}">${r.kind || 'repo'}</span></td>
-      <td class="mono">${r.resolved_url || r.source_url}</td>
+      <td class="mono">${r.resolved_url || r.source_url}<div style="font-size:10.5px;color:var(--muted);">원본 설정: ${r.source_url}</div></td>
       <td class="mono">${r.priority}</td>
       <td class="mono"><strong>${r.pkg_count || 0}</strong> pkgs<div style="font-size:10.5px;color:var(--muted);">${shaInfo}</div></td>
       <td><input type="checkbox" ${r.enabled ? 'checked' : ''} onchange="toggleRepoSource('${r.repo_id}', this.checked)" /></td>
       <td>
         <div class="toolbar-group">
-          <button class="sm" onclick="editRepoSource('${r.repo_id}')">편집</button>
-          <button class="sm" onclick="probeSingleRepo('${r.repo_id}')">Probe</button>
+          <button class="sm" onclick="probeSingleRepo('${r.repo_id}')">연결조회</button>
           <button class="sm primary" onclick="syncSingleRepo('${r.repo_id}')">동기화</button>
           <button class="sm danger" onclick="removeRepoSource('${r.repo_id}')">삭제</button>
         </div>
@@ -2084,69 +1349,56 @@ async function saveRepoServerSettings() {
   });
   const data = await res.json();
   if (!res.ok) { alert('서버 설정 저장 실패: ' + (data.error || '')); return; }
-  notify(`외부 Repo 서버 설정 저장 완료`);
+  notify(`외부 Repo 서버 설정이 저장되었습니다 (${data.config_path})`);
   await loadRepoSources();
 }
 
-function renderFailedReposNotice(failedList) {
-  const box = document.getElementById('repoProbeBox');
-  if (!Array.isArray(failedList) || failedList.length === 0) return;
-  box.style.display = 'block';
-  box.textContent =
-    `[일부 리포지토리 동기화 실패 (${failedList.length}건) — 정상 리포는 반영됨]\n` +
-    failedList.map(f => `  - [${f.repo_id}] ${f.source_url} => ${f.error}`).join('\n');
-}
-
 async function probeExternalRepo() {
-  normalizeRepoUrlField();
   const url = document.getElementById('repoSyncUrl').value.trim();
   const id = document.getElementById('repoSyncId').value.trim();
   if (!url && !id) { alert('조회할 리포 URL 또는 Repo ID를 입력하세요.'); return; }
   const box = document.getElementById('repoProbeBox');
   box.style.display = 'block';
-  box.textContent = '원격 repomd.xml 조회 중...';
+  box.textContent = '원격 리포지토리 서버(repomd.xml) 연결 조회 중...';
+
   const res = await fetch('/api/v1/repocache/probe', {
     method: 'POST',
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ source_url: url, repo_id: id })
   });
   const data = await res.json();
-  if (!res.ok) { box.textContent = `[연결 실패] ${data.error || ''}`; return; }
-  if (!id && data.suggested_repo_id) document.getElementById('repoSyncId').value = data.suggested_repo_id;
+  if (!res.ok) {
+    box.textContent = `[연결 실패] ${data.error || JSON.stringify(data)}`;
+    return;
+  }
   box.textContent =
-    `[원격 Repo 정상 ✓] ${data.latency_ms} ms | ${data.repomd_endpoint}\n` +
-    `Primary XML: ${data.primary_href} (${(data.primary_size_bytes/1024).toFixed(1)} KB, SHA256=${(data.primary_sha256||'').slice(0,20)}…)`;
+    `[원격 Repo 연결 정상 ✓] 응답속도: ${data.latency_ms} ms | 엔드포인트: ${data.repomd_endpoint}\n` +
+    `Revision: ${data.revision || '-'} | 메타데이터 타입: ${(data.metadata_types||[]).join(', ')}\n` +
+    `Primary XML: ${data.primary_href} (${(data.primary_size_bytes/1024).toFixed(1)} KB, SHA256=${(data.primary_sha256||'').slice(0,24)}…)`;
 }
 
 async function probeSingleRepo(repoId) {
   const box = document.getElementById('repoProbeBox');
   box.style.display = 'block';
-  box.textContent = `[${repoId}] 조회 중...`;
+  box.textContent = `[${repoId}] 원격 repomd.xml 조회 중...`;
   const res = await fetch('/api/v1/repocache/probe', {
     method: 'POST',
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ repo_id: repoId })
   });
   const data = await res.json();
-  if (!res.ok) { box.textContent = `[${repoId} 실패] ${data.error || ''}`; return; }
-  box.textContent = `[${repoId} 정상 ✓] ${data.latency_ms} ms | ${data.repomd_endpoint}`;
+  if (!res.ok) { box.textContent = `[${repoId} 연결 실패] ${data.error || ''}`; return; }
+  box.textContent =
+    `[${repoId} 정상 ✓] ${data.latency_ms} ms | ${data.repomd_endpoint} | Primary ${(data.primary_size_bytes/1024).toFixed(1)} KB | SHA256=${(data.primary_sha256||'').slice(0,20)}…`;
 }
 
 async function syncExternalRepo() {
-  normalizeRepoUrlField();
-  const url = document.getElementById('repoSyncUrl').value.trim();
-  if (!url) { alert('리포 URL 또는 경로를 입력하세요.'); return; }
-  let id = document.getElementById('repoSyncId').value.trim();
-  let name = document.getElementById('repoSyncName').value.trim();
-  if (!id) {
-    const inf = inferRepoIdJs(url) || { id: 'custom-repo', name: 'Custom Repository' };
-    id = inf.id;
-    document.getElementById('repoSyncId').value = id;
-    if (!name) name = inf.name;
-  }
-  if (!name) name = id;
+  const id = document.getElementById('repoSyncId').value.trim();
+  const name = document.getElementById('repoSyncName').value.trim() || id;
   const prio = Number(document.getElementById('repoSyncPrio').value) || 40;
-  notify(`${id} 메타데이터 동기화 중...`);
+  const url = document.getElementById('repoSyncUrl').value.trim();
+  if (!id || !url) { alert('Repo ID와 경로/URL을 모두 입력하세요.'); return; }
+  notify(`${id} 원격 메타데이터 다운로드 및 인덱싱 중...`);
   const res = await fetch('/api/v1/repocache/sync', {
     method: 'POST',
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
@@ -2157,33 +1409,15 @@ async function syncExternalRepo() {
     })
   });
   const data = await res.json();
-  if (!res.ok) { alert('동기화 실패: ' + (data.error || '')); return; }
-  renderFailedReposNotice(data.failed_repos);
-  notify(`리포 등록 & 동기화 완료`);
-  await loadRepoSources();
-  await refreshAll(state.currentScanId);
-}
-
-async function importRepoFilePrompt() {
-  const input = prompt('.repo 파일 URL 또는 INI 텍스트를 붙여넣으세요:', document.getElementById('repoSyncUrl').value.trim());
-  if (!input || !input.trim()) return;
-  const trimmed = input.trim();
-  const payload = trimmed.includes('[') && trimmed.includes('baseurl')
-    ? { repo_text: trimmed, sync: true }
-    : { repo_url: trimmed, sync: true };
-  const res = await fetch('/api/v1/repocache/import-repo', {
-    method: 'POST',
-    headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(payload)
-  });
-  const data = await res.json();
-  if (!res.ok) { alert('.repo 가져오기 실패: ' + (data.error || '')); return; }
-  notify(`.repo 등록 완료: ${(data.imported_repo_ids || []).join(', ')}`);
+  if (!res.ok) { alert('리포 동기화 실패: ' + (data.error || '')); return; }
+  const synced = (data.synced_repos || [])[0] || {};
+  notify(`리포 등록 & 동기화 완료: ${id} (${synced.pkg_count || 0}개 패키지 인덱싱, cache_hit=${synced.cache_hit})`);
   await loadRepoSources();
   await refreshAll(state.currentScanId);
 }
 
 async function syncSingleRepo(repoId) {
+  notify(`${repoId} 동기화 진행 중...`);
   const res = await fetch('/api/v1/repocache/sync', {
     method: 'POST',
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
@@ -2191,12 +1425,14 @@ async function syncSingleRepo(repoId) {
   });
   const data = await res.json();
   if (!res.ok) { alert('동기화 실패: ' + (data.error || '')); return; }
-  notify(`${repoId} 동기화 완료`);
+  const synced = (data.synced_repos || [])[0] || {};
+  notify(`${repoId} 동기화 완료 (${synced.pkg_count || 0} pkgs, cache_hit=${synced.cache_hit})`);
   await loadRepoSources();
   await refreshAll(state.currentScanId);
 }
 
 async function syncAllEnabledRepos() {
+  notify('모든 활성 리포지토리 증분 동기화 진행 중...');
   const res = await fetch('/api/v1/repocache/sync', {
     method: 'POST',
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
@@ -2204,28 +1440,31 @@ async function syncAllEnabledRepos() {
   });
   const data = await res.json();
   if (!res.ok) { alert('일괄 동기화 실패: ' + (data.error || '')); return; }
-  renderFailedReposNotice(data.failed_repos);
   notify(`활성 리포 ${(data.synced_repos||[]).length}개 동기화 완료`);
   await loadRepoSources();
   await refreshAll(state.currentScanId);
 }
 
 async function toggleRepoSource(repoId, enabled) {
-  await fetch(`/api/v1/repocache/sources/${encodeURIComponent(repoId)}/toggle`, {
+  const res = await fetch(`/api/v1/repocache/sources/${encodeURIComponent(repoId)}/toggle`, {
     method: 'POST',
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ enabled })
   });
+  if (!res.ok) { alert('토글 실패'); return; }
+  notify(`${repoId} 활성 상태: ${enabled}`);
   await loadRepoSources();
   await refreshAll(state.currentScanId);
 }
 
 async function removeRepoSource(repoId) {
-  if (!confirm(`리포지토리 '${repoId}'를 삭제할까요?`)) return;
-  await fetch(`/api/v1/repocache/sources/${encodeURIComponent(repoId)}`, {
+  if (!confirm(`리포지토리 '${repoId}' 설정과 로컬 메타데이터 캐시를 삭제할까요?`)) return;
+  const res = await fetch(`/api/v1/repocache/sources/${encodeURIComponent(repoId)}`, {
     method: 'DELETE',
     headers: adminHeaders()
   });
+  if (!res.ok) { alert('리포 삭제 실패'); return; }
+  notify(`리포지토리 ${repoId} 삭제 완료`);
   await loadRepoSources();
   await refreshAll(state.currentScanId);
 }
@@ -2234,33 +1473,22 @@ async function searchRepoPackages() {
   const q = document.getElementById('repoPkgQuery').value.trim();
   const repo = document.getElementById('repoPkgRepoFilter').value;
   const arch = document.getElementById('repoPkgArchFilter').value;
-  const qs = `q=${encodeURIComponent(q)}&repo=${encodeURIComponent(repo)}&arch=${encodeURIComponent(arch)}&limit=50`;
+  const qs = `q=${encodeURIComponent(q)}&repo=${encodeURIComponent(repo)}&arch=${encodeURIComponent(arch)}&limit=60`;
   const res = await fetch(`/api/v1/repocache/packages?${qs}`);
   const items = await res.json();
   const tbody = document.getElementById('repoPkgBody');
   if (!Array.isArray(items) || items.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:14px;">조회된 패키지가 없습니다.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:16px;">조회된 패키지가 없습니다. 먼저 상단 리포지토리를 [동기화]하세요.</td></tr>';
     return;
   }
   tbody.innerHTML = items.map(p => `<tr>
     <td><strong>${p.name}</strong><div class="mono" style="color:var(--accent);">${p.nevra}</div></td>
     <td><span class="pill pill-dep">${p.repo_id}</span></td>
     <td class="mono">${((p.size_bytes||0)/1024).toFixed(1)} KB</td>
-    <td>
-      <div class="toolbar-group">
-        <button class="sm" onclick="inspectRepoPkgPlan('${p.name}','${p.arch === 'noarch' ? 'x86_64' : p.arch}')">의존성</button>
-        <button class="sm success" onclick="fillAutoBundlerWith('${p.name}')">번들담기</button>
-      </div>
-    </td>
+    <td class="mono">${(p.pkg_sha256||'').slice(0,14)}…</td>
+    <td style="font-size:11.5px;">${p.summary || '-'}<div class="mono" style="color:var(--muted);font-size:10.5px;">${p.download_url || p.location_href}</div></td>
+    <td><button class="sm" onclick="inspectRepoPkgPlan('${p.name}','${p.arch === 'noarch' ? 'x86_64' : p.arch}')">의존성 플랜</button></td>
   </tr>`).join('');
-}
-
-function fillAutoBundlerWith(pkgName) {
-  const el = document.getElementById('autoBundlePkgs');
-  const cur = el.value.split(',').map(s => s.trim()).filter(Boolean);
-  if (!cur.includes(pkgName)) cur.push(pkgName);
-  el.value = cur.join(', ');
-  planAutoBundle();
 }
 
 async function inspectRepoPkgPlan(pkgName, arch) {
@@ -2273,9 +1501,11 @@ async function inspectRepoPkgPlan(pkgName, arch) {
   const box = document.getElementById('repoPlanBox');
   box.style.display = 'block';
   const dl = plan.download_manifest || [];
+  const rev = plan.reverse_blast_radius || [];
+  const mis = plan.missing_dependencies || [];
   box.textContent =
-    `[${pkgName} 전이 의존성: 총 ${dl.length}개 패키지]\n` +
-    dl.slice(0, 10).map(x => `  - [${x.repo_id}] ${x.nevra} (${x.reason})`).join('\n');
+    `[${pkgName} 통합 리포 의존성 해석 결과] 총 필요 패키지: ${dl.length}개 (${((plan.total_download_bytes||0)/1024/1024).toFixed(2)} MB) | 역의존 영향: ${rev.length}개 | 미해결 의존성: ${mis.length}개\n` +
+    dl.slice(0, 12).map(x => `  - [${x.repo_id}] ${x.nevra} (${x.reason})`).join('\n');
 }
 
 async function reloadLocalRepos() {
@@ -2286,8 +1516,7 @@ async function reloadLocalRepos() {
   });
   const data = await res.json();
   if (!res.ok) { alert('통합 리포 리로드 실패: ' + (data.error || '')); return; }
-  notify(`통합 RepoIndex 재빌드 완료 (${data.repo_packages} RPMs)`);
-  await loadRepoSources();
+  notify(`통합 RepoIndex 재빌드 완료: ${(data.repos||[]).join(', ')} (${data.repo_packages} RPMs)`);
   await refreshAll(state.currentScanId);
 }
 
@@ -2295,7 +1524,7 @@ async function planBundle() {
   const pkgs = Array.from(state.selectedPkgs);
   const tbody = document.getElementById('bundleBody');
   if (pkgs.length === 0 || !state.currentScanId) {
-    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:14px;">Tab 1에서 패치할 패키지를 선택하세요.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">Tab 1에서 패치할 패키지를 먼저 선택하세요.</td></tr>';
     return;
   }
   const res = await fetch(`/api/v1/scans/${state.currentScanId}/bundle/plan`, {
@@ -2308,12 +1537,17 @@ async function planBundle() {
   const items = plan.resolved_items || [];
   document.getElementById('bundleSummaryText').textContent =
     `요청 ${plan.requested_packages.length}개 → 의존성 포함 ${items.length}개 RPM (${(plan.total_size_bytes/1024).toFixed(1)} KB)`;
-  tbody.innerHTML = items.map(it => `<tr>
-    <td><strong>${it.name}</strong></td>
-    <td><span class="pill ${it.reason === 'target' ? 'pill-critical' : 'pill-dep'}">${it.reason === 'target' ? '대상' : '의존성'}</span></td>
-    <td class="mono">${it.repo_name}</td>
-    <td class="mono">${it.installed_evr || '(신규)'} → <span style="color:var(--safe);">${it.target_evr}</span></td>
-  </tr>`).join('');
+  tbody.innerHTML = items.length === 0
+    ? '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">업그레이드 필요한 RPM이 없거나 로컬 리포에 없습니다.</td></tr>'
+    : items.map(it => `<tr>
+        <td><strong>${it.name}</strong></td>
+        <td><span class="pill ${it.reason === 'target' ? 'pill-critical' : 'pill-dep'}">${it.reason === 'target' ? '대상' : '의존성'}</span></td>
+        <td>${it.action}</td>
+        <td class="mono">${it.repo_name}</td>
+        <td class="mono">${it.installed_evr || '(신규)'} → <span style="color:var(--safe);">${it.target_evr}</span></td>
+        <td class="mono">${it.filename}</td>
+        <td class="mono">${(it.sha256||'').slice(0,16)}...</td>
+      </tr>`).join('');
 }
 
 async function downloadBundle() {
@@ -2336,172 +1570,7 @@ async function downloadBundle() {
   URL.revokeObjectURL(url);
 }
 
-// --- TAB 5: Dynamic Per-IP / Hostname Repo Gateway & Distro Upgrade Analyzer ---
-async function loadDynRepoConfig() {
-  const res = await fetch('/api/v1/dynrepo/config');
-  const data = await res.json();
-  document.getElementById('dynFallbackChk').checked = data.fallback_to_enabled_repos !== false;
-  const rules = data.rules || [];
-  const tbody = document.getElementById('dynRulesBody');
-  if (rules.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:14px;">등록된 동적 라우팅 규칙이 없습니다 (모든 호스트에 기본 활성 리포 제공 중).</td></tr>';
-    return;
-  }
-  tbody.innerHTML = rules.map(r => `<tr>
-    <td><strong>P${r.priority}</strong> · <span class="mono">${r.rule_id}</span><div style="font-size:11px;color:var(--muted);">${r.name || ''}</div></td>
-    <td class="mono" style="font-size:11px;">
-      ${(r.cidrs||[]).length ? `CIDR: ${r.cidrs.join(', ')}<br/>` : ''}
-      ${(r.host_globs||[]).length ? `Host: ${r.host_globs.join(', ')}<br/>` : ''}
-      ${(r.tags||[]).length ? `Tag: ${r.tags.join(', ')}` : ''}
-    </td>
-    <td>${(r.repo_ids||[]).map(x => `<span class="chip">${x}</span>`).join(' ')}</td>
-    <td class="mono" style="font-size:11px;">
-      ${(r.package_allowlist||[]).length ? `Allow: ${r.package_allowlist.join(', ')}<br/>` : ''}
-      ${(r.package_blocklist||[]).length ? `<span style="color:#fca5a5;">Block: ${r.package_blocklist.join(', ')}</span>` : '-'}
-    </td>
-    <td class="mono">${r.target_releasever || '-'}</td>
-    <td><button class="sm danger" onclick="deleteDynRepoRule('${r.rule_id}')">삭제</button></td>
-  </tr>`).join('');
-}
-
-async function saveDynRepoRule() {
-  const rule_id = document.getElementById('dynRuleId').value.trim();
-  const repos = document.getElementById('dynRuleRepos').value.split(',').map(s => s.trim()).filter(Boolean);
-  if (!rule_id || repos.length === 0) {
-    alert('규칙 ID와 노출할 Repo ID 목록(예: BaseOS, AppStream)을 입력하세요.');
-    return;
-  }
-  const rule = {
-    rule_id,
-    name: document.getElementById('dynRuleName').value.trim() || rule_id,
-    priority: Number(document.getElementById('dynRulePrio').value) || 20,
-    enabled: true,
-    cidrs: document.getElementById('dynRuleCidrs').value.split(',').map(s => s.trim()).filter(Boolean),
-    host_globs: document.getElementById('dynRuleHosts').value.split(',').map(s => s.trim()).filter(Boolean),
-    tags: document.getElementById('dynRuleTags').value.split(',').map(s => s.trim()).filter(Boolean),
-    repo_ids: repos,
-    package_allowlist: document.getElementById('dynRuleAllow').value.split(',').map(s => s.trim()).filter(Boolean),
-    package_blocklist: document.getElementById('dynRuleBlock').value.split(',').map(s => s.trim()).filter(Boolean),
-    target_releasever: document.getElementById('dynRuleRel').value.trim()
-  };
-  const res = await fetch('/api/v1/dynrepo/rules', {
-    method: 'POST',
-    headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ rule })
-  });
-  const data = await res.json();
-  if (!res.ok) { alert('규칙 저장 실패: ' + (data.error || '')); return; }
-  notify(`동적 리포 라우팅 규칙 '${rule_id}' 저장 완료`);
-  await loadDynRepoConfig();
-}
-
-async function toggleDynFallback(val) {
-  await fetch('/api/v1/dynrepo/rules', {
-    method: 'POST',
-    headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ fallback_to_enabled_repos: val })
-  });
-  notify(`미매칭 호스트 기본 리포 Fallback: ${val}`);
-}
-
-async function deleteDynRepoRule(ruleId) {
-  const res = await fetch(`/api/v1/dynrepo/rules/${encodeURIComponent(ruleId)}`, {
-    method: 'DELETE',
-    headers: adminHeaders()
-  });
-  if (!res.ok) { alert('규칙 삭제 실패'); return; }
-  notify(`규칙 ${ruleId} 삭제 완료`);
-  await loadDynRepoConfig();
-}
-
-async function previewDynamicRepo() {
-  const client_ip = document.getElementById('simClientIp').value.trim();
-  const hostname = document.getElementById('simHostname').value.trim();
-  const arch = document.getElementById('simArch').value;
-  const box = document.getElementById('dynPreviewBox');
-  box.textContent = '클라이언트 컨텍스트 해석 및 동적 repomd.xml 합성 중...';
-  const res = await fetch('/api/v1/dynrepo/preview', {
-    method: 'POST',
-    headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ client_ip, hostname, arch })
-  });
-  const data = await res.json();
-  if (!res.ok) { box.textContent = `[차단/오류] ${data.error || ''}`; return; }
-  const pol = data.policy || {};
-  const ctx = data.client_context || {};
-  box.textContent =
-    `[매칭 규칙: ${pol.matched_rule_id} (${pol.matched_rule_name}) | 사유: ${pol.match_reason}]\n` +
-    `클라이언트 인식: IP=${ctx.client_ip} | 역조회 호스트=${ctx.hostname || ctx.resolved_hostname || '(미등록)'} | 태그=${(ctx.tags||[]).join(',') || '-'}\n` +
-    `합성된 repodata: 총 ${data.package_count}개 RPM 노출 | 리포=${(pol.repo_ids||[]).join(', ')} | primary SHA256=${(data.primary_sha256||'').slice(0,18)}…\n\n` +
-    `[클라이언트 /etc/yum.repos.d/rhel-dynamic.repo 설정]\n${data.dnf_repo_snippet}\n` +
-    `[실시간 생성된 repomd.xml]\n${data.repomd_xml_preview}`;
-}
-
-async function runDistroUpgradeAnalysis() {
-  if (!state.currentScanId) { alert('상단에서 분석할 호스트를 먼저 선택하세요.'); return; }
-  const target_release = document.getElementById('distroTargetRel').value.trim() || '9.5';
-  const target_repos_csv = document.getElementById('distroTargetRepos').value.trim();
-  const res = await fetch('/api/v1/distro-upgrade/analyze', {
-    method: 'POST',
-    headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ scan_id: state.currentScanId, target_release, target_repos_csv })
-  });
-  const data = await res.json();
-  if (!res.ok) { alert('Distro Upgrade 분석 실패: ' + (data.error || '')); return; }
-
-  const badge = document.getElementById('distroVerdictBadge');
-  badge.textContent = data.ready_to_proceed
-    ? `진행 가능 ✓ (${data.upgrade_kind})`
-    : `차단 요인 ${data.inhibitors_count}건 감지!`;
-  badge.className = 'pill ' + (data.ready_to_proceed ? 'pill-safe' : 'pill-kev');
-
-  const sbox = document.getElementById('distroSummaryBox');
-  sbox.style.display = 'block';
-  const curRel = data.current_release || data.current_os_version || '-';
-  const kPlan = data.kernel_installonly_plan || data.installonly_kernels || [];
-  const cTrans = data.core_transitions || data.core_abi_transitions || [];
-  const recCmd = data.recommended_command || (data.recommended_commands || []).join('\n  ') || '-';
-  sbox.textContent =
-    `[${data.hostname}: RHEL ${curRel} → ${data.target_release} (${data.upgrade_kind})]\n` +
-    `판정: ${data.ready_to_proceed ? '진행 가능 (차단 요인 없음)' : '차단 요인 해소 필요'} | 재부팅 필요: ${data.reboot_required ? '예' : '아니오'}\n` +
-    `업그레이드 패키지: ${data.upgrades_count || 0}개 | installonly 신규 커널: ${kPlan.length}개 | 동일버전 유지: ${data.unchanged_count || 0}개 | 타겟리포 미존재(서드파티/고아): ${data.orphaned_packages_count || 0}개\n` +
-    `핵심 코어 ABI 전환: ${cTrans.map(c => `${c.name}(${c.installed_evr || c.from_evr}→${c.target_evr || c.to_evr})`).join(', ') || '변동 없음'}\n` +
-    `권장 실행 절차:\n  ${recCmd}`;
-
-  const inhibitors = data.inhibitors || [];
-  const wrap = document.getElementById('distroInhibitorsWrap');
-  if (inhibitors.length === 0) {
-    wrap.innerHTML = `<div class="check-step"><span>차단 요인(Inhibitor) 없음 — 안전하게 타겟 릴리스 채널을 바인딩할 수 있습니다.</span><span class="pill pill-safe">READY ✓</span></div>`;
-  } else {
-    wrap.innerHTML = inhibitors.map(inh => `
-      <div class="check-step">
-        <div>
-          <span class="pill pill-kev">${(inh.severity || 'INHIBITOR').toUpperCase()}</span>
-          <strong class="mono" style="margin-left:6px;">[${inh.code}] ${inh.package}</strong> — ${inh.detail}
-        </div>
-      </div>
-    `).join('');
-  }
-}
-
-async function bindHostDistroUpgradeChannel() {
-  if (!state.currentScanId) { alert('호스트를 먼저 선택하세요.'); return; }
-  const target_release = document.getElementById('distroTargetRel').value.trim() || '9.5';
-  const target_repos_csv = document.getElementById('distroTargetRepos').value.trim();
-  const res = await fetch('/api/v1/distro-upgrade/bind-channel', {
-    method: 'POST',
-    headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ scan_id: state.currentScanId, target_release, target_repos_csv })
-  });
-  const data = await res.json();
-  if (!res.ok) { alert('채널 바인딩 실패: ' + (data.error || '')); return; }
-  notify(`호스트 '${data.hostname}' 전용 Distro Upgrade 동적 리포 규칙(${data.rule_id})이 최우선순위(P5)로 바인딩되었습니다!`);
-  document.getElementById('simHostname').value = data.hostname;
-  await loadDynRepoConfig();
-  await previewDynamicRepo();
-}
-
-// --- TAB 6: Hosts, Agents & Admins ---
+// --- TAB 4: Hosts, Agents & Admins ---
 async function loadHostsAndAdmins() {
   await refreshAll(state.currentScanId);
 }
@@ -2536,9 +1605,9 @@ async function registerHostDirect() {
   const box = document.getElementById('issuedTokenBox');
   box.style.display = 'block';
   box.textContent =
-    `[호스트 등록 완료] Agent ID: ${data.agent.agent_id} | IP: ${(data.agent.meta && (data.agent.meta.ip_addrs||[]).join(',')) || '-'}\n` +
+    `[호스트 등록 완료] Agent ID: ${data.agent.agent_id} | 담당 관리자: ${data.agent.assigned_admin || '-'}\n` +
     `Agent Bearer Token: ${data.agent_token}\n` +
-    `호스트 데몬 실행 명령: sudo rhel-sec-scanner --server ${location.origin} --agent-id ${data.agent.agent_id} --token ${data.agent_token} --daemon 10`;
+    `호스트 데몬 실행 명령 (root): sudo rhel-sec-scanner --server ${location.origin} --agent-id ${data.agent.agent_id} --token ${data.agent_token} --daemon 10`;
   document.getElementById('regHostname').value = '';
   notify(`호스트 ${hostname} 등록 완료`);
   await refreshAll(state.currentScanId);
@@ -2556,7 +1625,7 @@ async function issueEnrollmentToken() {
   const box = document.getElementById('issuedTokenBox');
   box.style.display = 'block';
   box.textContent =
-    `[Enrollment 토큰 발급] ${data.enrollment_token}\n` +
+    `[Enrollment 토큰 발급] ${data.enrollment_token} (기본 담당자: ${data.default_admin || '-'})\n` +
     `호스트 등록 명령: sudo rhel-sec-scanner --server ${location.origin} --enroll ${data.enrollment_token}`;
   notify('부트스트랩 Enrollment 토큰 발급 완료');
 }
@@ -2567,6 +1636,7 @@ async function createAdminUser() {
   const email = document.getElementById('admEmail').value.trim();
   const role = document.getElementById('admRole').value;
   if (!username) { alert('관리자 아이디를 입력하세요.'); return; }
+
   const res = await fetch('/api/v1/admins', {
     method: 'POST',
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
@@ -2574,16 +1644,24 @@ async function createAdminUser() {
   });
   const data = await res.json();
   if (!res.ok) { alert('관리자 추가 실패: ' + (data.error || '')); return; }
+
   const box = document.getElementById('admIssuedKey');
   box.style.display = 'block';
   box.textContent = `[관리자 생성 완료] ${data.admin.username} (${data.admin.role}) API Key: ${data.api_key}`;
   document.getElementById('admUsername').value = '';
+  document.getElementById('admDisplay').value = '';
+  document.getElementById('admEmail').value = '';
   notify(`관리자 ${username} 추가 완료`);
   await refreshAll(state.currentScanId);
 }
 
 async function deactivateAdmin(adminId) {
-  await fetch(`/api/v1/admins/${adminId}/deactivate`, { method: 'POST', headers: adminHeaders() });
+  const res = await fetch(`/api/v1/admins/${adminId}/deactivate`, {
+    method: 'POST',
+    headers: adminHeaders()
+  });
+  if (!res.ok) { alert('비활성화 실패'); return; }
+  notify('관리자 계정이 비활성화되었습니다.');
   await refreshAll(state.currentScanId);
 }
 
@@ -2606,25 +1684,39 @@ function renderAgentsTable() {
   }
   const activeAdmins = state.admins.filter(a => a.active);
   tbody.innerHTML = state.agents.map(agt => {
-    const statusBadge = agt.revoked ? '<span class="pill pill-kev">회수됨</span>' : '<span class="pill pill-safe">정상</span>';
-    const rootBadge = agt.root_capable ? '<span class="pill pill-dep">root 가능</span>' : '<span class="pill pill-muted">스캔전용</span>';
-    const rebootBadge = agt.reboot_required ? '<span class="pill pill-kev">재부팅 필요!</span>' : '<span class="pill pill-safe">정상</span>';
-    const ips = (agt.meta && agt.meta.ip_addrs && agt.meta.ip_addrs.length) ? agt.meta.ip_addrs.join(', ') : '-';
+    const statusBadge = agt.revoked
+      ? '<span class="pill pill-kev">토큰 회수됨</span>'
+      : '<span class="pill pill-safe">정상 연결</span>';
+    const rootBadge = agt.root_capable
+      ? '<span class="pill pill-dep">root 패치 가능</span>'
+      : '<span class="pill pill-muted">비루트(스캔 전용)</span>';
+    const rebootBadge = agt.reboot_required
+      ? '<span class="pill pill-kev">재부팅 필요!</span>'
+      : '<span class="pill pill-safe">재부팅 불필요</span>';
+    const pendingSvcs = (agt.pending_services || []).length > 0
+      ? `<div style="font-size:11px;color:var(--imp);margin-top:3px;">재시작 대기: ${agt.pending_services.join(', ')}</div>`
+      : '';
+
     const opts = [`<option value="">(미할당)</option>`].concat(
-      activeAdmins.map(adm => `<option value="${adm.username}" ${agt.assigned_admin === adm.username ? 'selected' : ''}>${adm.username}</option>`)
+      activeAdmins.map(adm =>
+        `<option value="${adm.username}" ${agt.assigned_admin === adm.username ? 'selected' : ''}>${adm.username} (${adm.role})</option>`
+      )
     ).join('');
 
     return `<tr>
-      <td><strong>${agt.hostname}</strong><div class="mono" style="color:var(--muted);">${agt.agent_id} · IP: ${ips}</div></td>
+      <td><strong>${agt.hostname}</strong><div class="mono" style="color:var(--muted);">${agt.agent_id}</div></td>
       <td>${agt.os_name} ${agt.os_version}<div class="mono" style="color:var(--muted);">${agt.arch}</div></td>
       <td>${statusBadge} ${rootBadge}</td>
-      <td>${rebootBadge}</td>
-      <td><select onchange="assignHostAdmin('${agt.agent_id}', this.value)">${opts}</select></td>
+      <td>${rebootBadge}${pendingSvcs}</td>
+      <td>
+        <select onchange="assignHostAdmin('${agt.agent_id}', this.value)">${opts}</select>
+      </td>
       <td>
         <div class="toolbar-group">
-          ${agt.reboot_required ? `<button class="sm warn" onclick="enqueueSystemJob('${agt.agent_id}','${agt.hostname}','reboot',[])">재부팅</button>` : ''}
-          ${!agt.revoked ? `<button class="sm" onclick="revokeAgent('${agt.agent_id}')">토큰회수</button>` : ''}
-          <button class="sm danger" onclick="removeAgent('${agt.agent_id}')">제거</button>
+          ${agt.reboot_required ? `<button class="sm warn" onclick="enqueueSystemJob('${agt.agent_id}','${agt.hostname}','reboot',[])">재부팅 잡 발송</button>` : ''}
+          ${(agt.pending_services||[]).length > 0 ? `<button class="sm" onclick='enqueueSystemJob("${agt.agent_id}","${agt.hostname}","restart-services",${JSON.stringify(agt.pending_services)})'>서비스 재시작</button>` : ''}
+          ${!agt.revoked ? `<button class="sm" onclick="revokeAgent('${agt.agent_id}')">토큰 회수</button>` : ''}
+          <button class="sm danger" onclick="removeAgent('${agt.agent_id}')">영구 제거</button>
         </div>
       </td>
     </tr>`;
@@ -2632,28 +1724,46 @@ function renderAgentsTable() {
 }
 
 async function assignHostAdmin(agentId, adminUsername) {
-  await fetch(`/api/v1/agents/${agentId}/assign-admin`, {
+  const res = await fetch(`/api/v1/agents/${agentId}/assign-admin`, {
     method: 'POST',
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ admin_username: adminUsername })
   });
+  if (!res.ok) { alert('담당 관리자 변경 실패: ' + await res.text()); return; }
+  notify(`담당 관리자가 '${adminUsername || '미할당'}'(으)로 변경되었습니다.`);
   await refreshAll(state.currentScanId);
 }
 
 async function revokeAgent(agentId) {
-  await fetch(`/api/v1/agents/${agentId}/revoke`, { method: 'POST', headers: adminHeaders() });
+  const res = await fetch(`/api/v1/agents/${agentId}/revoke`, {
+    method: 'POST',
+    headers: adminHeaders()
+  });
+  if (!res.ok) { alert('토큰 회수 실패'); return; }
+  notify(`에이전트 ${agentId} 토큰 회수 완료`);
   await refreshAll(state.currentScanId);
 }
 
 async function removeAgent(agentId) {
-  if (!confirm(`호스트 에이전트(${agentId})를 영구 제거할까요?`)) return;
-  await fetch(`/api/v1/agents/${agentId}?remove_scans=true`, { method: 'DELETE', headers: adminHeaders() });
+  if (!confirm(`호스트 에이전트(${agentId})와 연결된 스캔을 제어판에서 영구 제거할까요?`)) return;
+  const res = await fetch(`/api/v1/agents/${agentId}?remove_scans=true`, {
+    method: 'DELETE',
+    headers: adminHeaders()
+  });
+  if (!res.ok) { alert('호스트 제거 실패: ' + await res.text()); return; }
+  notify(`호스트 에이전트 ${agentId} 영구 제거 완료`);
   await refreshAll();
 }
 
 async function removeCurrentScanOnly() {
-  if (!state.currentScanId || !confirm(`현재 스캔(${state.currentScanId})을 삭제할까요?`)) return;
-  await fetch(`/api/v1/scans/${state.currentScanId}`, { method: 'DELETE', headers: adminHeaders() });
+  if (!state.currentScanId) return;
+  if (!confirm(`현재 스캔(${state.currentScanId})을 삭제할까요?`)) return;
+  const res = await fetch(`/api/v1/scans/${state.currentScanId}`, {
+    method: 'DELETE',
+    headers: adminHeaders()
+  });
+  if (!res.ok) { alert('스캔 삭제 실패'); return; }
+  notify('스캔 삭제 완료');
   await refreshAll();
 }
 
@@ -2664,25 +1774,28 @@ async function enqueueSystemJob(agentId, hostname, action, pkgs) {
     body: JSON.stringify({ agent_id: agentId, hostname, action, packages: pkgs, dry_run: false })
   });
   const data = await res.json();
-  if (!res.ok) { alert('잡 생성 실패: ' + (data.error || '')); return; }
+  if (!res.ok) { alert('시스템 제어 잡 생성 실패: ' + (data.error || '')); return; }
   state.selectedJobId = data.job_id;
+  notify(`시스템 제어 잡(${action}) 생성 완료`);
   await refreshAll(state.currentScanId);
   switchTab('rollout');
 }
 
-// --- TAB 7: Rollout & Verification ---
+// --- TAB 5: Canary -> Bulk Wave Rollout & 5-Stage Verification Inspector ---
 function renderRolloutHostChecks() {
   const wrap = document.getElementById('campHostCheckboxes');
   if (!wrap) return;
   wrap.innerHTML = state.scans.map((s, idx) => `
     <label class="chip" style="cursor:pointer;">
       <input type="checkbox" class="camp-host-chk" value="${s.scan_id}" ${idx < 3 ? 'checked' : ''} />
-      ${s.hostname} (취약 ${s.vulnerable_packages}건)
+      ${s.hostname} (취약 ${s.vulnerable_packages}건 · 담당:${(s.meta&&s.meta.assigned_admin)||'-'})
     </label>
   `).join('');
 }
 
-async function loadJobsAndCampaigns() { await refreshAll(state.currentScanId); }
+async function loadJobsAndCampaigns() {
+  await refreshAll(state.currentScanId);
+}
 
 async function createCampaign() {
   const name = document.getElementById('campName').value.trim();
@@ -2693,6 +1806,7 @@ async function createCampaign() {
   const bulk_wave_size = Number(document.getElementById('campWaveSize').value) || 2;
   const dry_run = document.getElementById('campDryRun').checked;
   const auto_advance = document.getElementById('campAutoAdvance').checked;
+
   const res = await fetch('/api/v1/campaigns', {
     method: 'POST',
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
@@ -2700,7 +1814,7 @@ async function createCampaign() {
   });
   const data = await res.json();
   if (!res.ok) { alert('캠페인 생성 실패: ' + (data.error || '')); return; }
-  notify(`Canary(Wave 0) 패치 배포가 시작되었습니다.`);
+  notify(`Canary(Wave 0) 패치 배포가 시작되었습니다! 첫 호스트 검증 통과 후 Bulk Wave를 진행할 수 있습니다.`);
   await refreshAll(state.currentScanId);
 }
 
@@ -2712,26 +1826,62 @@ function renderCampaigns() {
     return;
   }
   box.innerHTML = state.campaigns.map(c => {
+    const statusMap = {
+      canary_running: ['Canary(1대) 검증 실행중', 'pill-dep'],
+      canary_verified: ['Canary 검증 통과 ✓ (Bulk 승인 대기)', 'pill-important'],
+      wave_running: [`Bulk Wave ${c.current_wave} 실행중`, 'pill-dep'],
+      paused_on_failure: ['검증 실패 자동 정지 (Paused on Failure)', 'pill-kev'],
+      paused: ['수동 일시정지', 'pill-muted'],
+      completed: ['전체 호스트 패치·검증 완료 ✓', 'pill-safe']
+    };
+    const [label, cls] = statusMap[c.status] || [c.status, 'pill-muted'];
+
     const targetsHtml = (c.targets || []).map(t => {
       const waveTag = t.wave_index === 0 ? 'Canary(W0)' : `Wave ${t.wave_index}`;
-      const stCls = t.status === 'succeeded' ? 'pill-safe' : (t.status === 'dispatched' ? 'pill-dep' : 'pill-muted');
+      const stCls = t.status === 'succeeded' ? 'pill-safe'
+        : (t.status === 'dispatched') ? 'pill-dep'
+        : (t.status.includes('fail') || t.status === 'blocked') ? 'pill-kev' : 'pill-muted';
       return `<span class="chip"><strong>${t.hostname}</strong> [${waveTag}] <span class="pill ${stCls}">${t.status}</span></span>`;
     }).join('');
+
     return `<div style="border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:10px;background:var(--panel-alt);">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-        <div><strong>${c.name}</strong> <span class="pill pill-dep">${c.status}</span></div>
+        <div>
+          <strong>${c.name}</strong> <span class="mono" style="color:var(--muted);">(${c.campaign_id})</span>
+          <span class="pill ${cls}" style="margin-left:6px;">${label}</span>
+        </div>
         <div class="toolbar-group">
-          ${c.status === 'canary_verified' || c.status === 'wave_running' ? `<button class="sm success" onclick="advanceCampaign('${c.campaign_id}')">다음 Bulk Wave 승인 →</button>` : ''}
+          ${c.status === 'canary_verified' || c.status === 'wave_running' ? `<button class="sm success" onclick="advanceCampaign('${c.campaign_id}')">다음 Bulk Wave 배포 승인 →</button>` : ''}
+          ${c.status !== 'completed' && !c.status.startsWith('paused') ? `<button class="sm warn" onclick="pauseCampaign('${c.campaign_id}', true)">일시정지</button>` : ''}
+          ${c.status.startsWith('paused') ? `<button class="sm" onclick="pauseCampaign('${c.campaign_id}', false)">재개</button>` : ''}
         </div>
       </div>
-      <div class="chip-list" style="margin-top:6px;">${targetsHtml}</div>
+      <div style="font-size:11.5px;color:var(--muted);margin:6px 0;">
+        패키지: <code>${(c.packages||[]).join(', ')}</code> · 정책: <code>${c.restart_policy}</code> · 진행: Wave ${c.current_wave + 1}/${c.total_waves} (성공 ${c.succeeded_targets}/${c.total_targets})
+      </div>
+      <div class="chip-list">${targetsHtml}</div>
     </div>`;
   }).join('');
 }
 
 async function advanceCampaign(cid) {
-  const res = await fetch(`/api/v1/campaigns/${cid}/advance`, { method: 'POST', headers: adminHeaders() });
-  if (!res.ok) { alert('다음 Wave 진행 불가'); return; }
+  const res = await fetch(`/api/v1/campaigns/${cid}/advance`, {
+    method: 'POST',
+    headers: adminHeaders()
+  });
+  const data = await res.json();
+  if (!res.ok) { alert('다음 Wave 진행 불가: ' + (data.error || '')); return; }
+  notify(`다음 Bulk Wave 배포가 시작되었습니다 (${(data.dispatched_jobs||[]).length}대 디스패치).`);
+  await refreshAll(state.currentScanId);
+}
+
+async function pauseCampaign(cid, pause) {
+  const action = pause ? 'pause' : 'resume';
+  const res = await fetch(`/api/v1/campaigns/${cid}/${action}`, {
+    method: 'POST',
+    headers: adminHeaders()
+  });
+  if (!res.ok) { alert('상태 변경 실패'); return; }
   await refreshAll(state.currentScanId);
 }
 
@@ -2743,22 +1893,28 @@ function renderJobsTable() {
     return;
   }
   tbody.innerHTML = state.jobs.map(j => {
-    const stCls = j.status === 'succeeded' ? 'pill-safe' : (j.status === 'pending' ? 'pill-dep' : 'pill-kev');
+    const stCls = j.status === 'succeeded' ? 'pill-safe'
+      : (j.status === 'pending' || j.status === 'running') ? 'pill-dep'
+      : 'pill-kev';
+    const waveLabel = j.campaign_id ? (j.wave_index === 0 ? 'Canary(W0)' : `Wave ${j.wave_index}`) : '단건';
+    const verSummary = j.verification ? j.verification.summary : '에이전트 실행 대기중';
     const canSim = j.status === 'pending' || j.status === 'running';
+
     return `<tr>
       <td><strong>${j.hostname}</strong><div class="mono" style="color:var(--muted);">${j.job_id}</div></td>
-      <td>${j.action}</td>
-      <td class="mono">${(j.packages||[]).join(', ') || '-'}</td>
+      <td>${j.action}${j.dry_run ? ' (dry)' : ''}<div style="font-size:11px;color:var(--muted);">${waveLabel}</div></td>
+      <td class="mono">${(j.packages||[]).join(', ') || '-'}<div style="font-size:10.5px;color:var(--muted);">${j.restart_policy}</div></td>
       <td><span class="pill ${stCls}">${j.status}</span></td>
-      <td style="font-size:11.5px;">${j.verification ? j.verification.summary : '대기중'}</td>
+      <td style="font-size:11.5px;max-width:240px;">${verSummary}</td>
       <td>
         <div class="toolbar-group">
-          ${canSim ? `<button class="sm primary" onclick="simulateAgentJob('${j.job_id}')">시뮬레이션</button>` : ''}
-          <button class="sm" onclick="inspectJob('${j.job_id}')">상세</button>
+          ${canSim ? `<button class="sm primary" onclick="simulateAgentJob('${j.job_id}')">시뮬레이션 실행</button>` : ''}
+          <button class="sm" onclick="inspectJob('${j.job_id}')">검증 상세</button>
         </div>
       </td>
     </tr>`;
   }).join('');
+
   if (state.selectedJobId) {
     const found = state.jobs.find(x => x.job_id === state.selectedJobId);
     if (found) renderJobVerificationPanel(found);
@@ -2772,9 +1928,9 @@ async function simulateAgentJob(jobId) {
     body: JSON.stringify({ simulate_root: true })
   });
   const data = await res.json();
-  if (!res.ok) { alert('실행 실패: ' + (data.error || '')); return; }
+  if (!res.ok) { alert('에이전트 실행 실패: ' + (data.error || '')); return; }
   state.selectedJobId = jobId;
-  notify(`사후검증 완료 (${data.job.hostname} → ${data.job.status})`);
+  notify(`호스트 패치 및 5단계 사후검증 완료 (${data.job.hostname} → ${data.job.status})`);
   await refreshAll(state.currentScanId);
 }
 
@@ -2787,24 +1943,43 @@ function inspectJob(jobId) {
 function renderJobVerificationPanel(job) {
   const panel = document.getElementById('jobVerifyPanel');
   const v = job.verification;
-  const badge = ok => ok ? '<span class="pill pill-safe">PASS ✓</span>' : '<span class="pill pill-kev">FAIL ✗</span>';
+  const badge = ok => ok
+    ? '<span class="pill pill-safe">PASS ✓</span>'
+    : '<span class="pill pill-kev">FAIL ✗</span>';
+
   if (!v) {
-    panel.innerHTML = `<div class="card-title"><span>검증 대기중 (${job.job_id})</span></div>
-      <button class="primary" onclick="simulateAgentJob('${job.job_id}')">시뮬레이션 실행</button>`;
+    panel.innerHTML = `
+      <div class="card-title"><span>검증 대기중 (${job.job_id})</span><span class="pill pill-dep">${job.status}</span></div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">대상 호스트(<code>${job.hostname}</code>) 에이전트가 폴링하거나 우측 버튼으로 즉시 시뮬레이션할 수 있습니다.</div>
+      <button class="primary" onclick="simulateAgentJob('${job.job_id}')">에이전트 패치 + 사후검증 시뮬레이션 실행</button>
+    `;
     return;
   }
+
   panel.innerHTML = `
-    <div class="card-title"><span>사후검증 리포트 (${job.hostname})</span><span class="pill ${job.status === 'succeeded' ? 'pill-safe' : 'pill-kev'}">${job.status}</span></div>
-    <div class="check-step"><span>1. 호스트 root 권한</span>${badge(v.is_root)}</div>
-    <div class="check-step"><span>2. 번들 SHA256 검증</span>${badge(v.bundle_sha256_ok)}</div>
-    <div class="check-step"><span>3. rpm --test 트랜잭션</span>${badge(v.dry_run_ok)}</div>
-    <div class="check-step"><span>4. 서비스 Active 검증</span>${badge(v.services_healthy)}</div>
-    <div class="check-step"><span>5. 사후 rpmdb EVR 검증</span>${badge(v.rpmdb_verified)}</div>
-    <div class="code-box" style="max-height:190px;overflow-y:auto;margin-top:8px;">${job.result_log || ''}</div>
+    <div class="card-title">
+      <span>사후검증 리포트 (${job.hostname})</span>
+      <span class="pill ${job.status === 'succeeded' ? 'pill-safe' : 'pill-kev'}">${job.status}</span>
+    </div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">${v.summary}</div>
+    <div class="check-step"><span>1. 호스트 에이전트 root 권한 (<code>euid == 0</code>)</span>${badge(v.is_root)}</div>
+    <div class="check-step"><span>2. 패치 번들 <code>SHA256SUMS</code> & 매니페스트 검증</span>${badge(v.bundle_sha256_ok)}</div>
+    <div class="check-step"><span>3. 사전 트랜잭션 테스트 (<code>rpm --test</code>) 및 본적용</span>${badge(v.dry_run_ok && (job.dry_run || v.applied_ok))}</div>
+    <div class="check-step"><span>4. 영향 서비스 재기동 & Active 상태 (${(v.restarted_services||[]).join(', ') || '해당없음'})</span>${badge(v.services_healthy)}</div>
+    <div class="check-step"><span>5. 사후 <code>rpmdb</code> 타겟 EVR 도달 검증 (${(v.verified_packages||[]).length}개)</span>${badge(v.rpmdb_verified)}</div>
+    <div class="check-step">
+      <span>시스템 재부팅 필요 여부 / 패치 후 잔여 취약 패키지</span>
+      <span>
+        <span class="pill ${v.reboot_required ? 'pill-important' : 'pill-safe'}">${v.reboot_required ? '재부팅 필요' : '재부팅 불필요'}</span>
+        ${v.post_vuln_count >= 0 ? `<span class="pill pill-dep">잔여 취약: ${v.post_vuln_count}건</span>` : ''}
+      </span>
+    </div>
+    <div style="font-size:11.5px;font-weight:600;margin:10px 0 4px;">에이전트 실행 로그 전문:</div>
+    <div class="code-box" style="max-height:210px;overflow-y:auto;">${job.result_log || '(로그 없음)'}</div>
   `;
 }
 
-// --- TAB 8: Audit Log ---
+// --- TAB 6: Audit Log ---
 async function loadAudit() {
   const res = await fetch('/api/v1/audit');
   state.audit = await res.json();
@@ -2812,32 +1987,42 @@ async function loadAudit() {
 }
 
 function renderAudit() {
-  document.getElementById('auditSummaryBanner').textContent = state.audit.chain_valid
-    ? `SHA-256 해시체인 무결성 통과 ✓ (총 ${state.audit.total_entries}건)`
-    : `감사 로그 해시체인 불일치 감지!`;
+  const banner = document.getElementById('auditSummaryBanner');
+  const valid = state.audit.chain_valid;
+  banner.textContent = valid
+    ? `SHA-256 해시체인 무결성 검증 통과 ✓ (총 ${state.audit.total_entries}건 기록)`
+    : `경고: 감사 로그 해시체인 불일치 감지!`;
+
   const q = (document.getElementById('auditFilterInput').value || '').trim().toLowerCase();
-  const entries = (state.audit.entries || []).filter(e => !q || [e.actor, e.action, e.target, e.detail].join(' ').toLowerCase().includes(q));
+  const entries = (state.audit.entries || []).filter(e => {
+    if (!q) return true;
+    return [e.actor, e.action, e.target, e.detail, e.status].join(' ').toLowerCase().includes(q);
+  });
+
   document.getElementById('auditBody').innerHTML = entries.map(e => {
     const dt = new Date(e.timestamp * 1000).toISOString().replace('T', ' ').slice(0, 19);
+    const cls = (e.status === 'ok' || e.status === 'succeeded') ? 'pill-safe'
+      : (e.status === 'denied' || e.status.includes('fail') || e.status === 'blocked') ? 'pill-kev' : 'pill-dep';
     return `<tr>
       <td class="mono">#${e.seq}</td>
       <td class="mono">${dt}</td>
       <td class="mono"><strong>${e.actor}</strong></td>
       <td class="mono" style="color:var(--accent);">${e.action}</td>
       <td class="mono">${e.target}</td>
-      <td><span class="pill pill-safe">${e.status}</span></td>
+      <td><span class="pill ${cls}">${e.status}</span></td>
       <td style="font-size:11.5px;">${e.detail}</td>
-      <td class="mono" style="color:var(--muted);">${(e.prev_hash||'').slice(0,10)}… → ${(e.entry_hash||'').slice(0,12)}…</td>
+      <td class="mono" style="color:var(--muted);">${(e.prev_hash||'').slice(0,10)}… → <span style="color:var(--text);">${(e.entry_hash||'').slice(0,12)}…</span></td>
     </tr>`;
   }).join('');
 }
 
-// --- TAB 9: System Daemon Status & Self-Upgrade ---
+// --- TAB 7: System Daemon Status & Self-Upgrade ---
 async function loadSystemStatus() {
   const res = await fetch('/api/v1/system/status');
   const sys = await res.json();
   const p = sys.privilege || {};
   const u = sys.updater || {};
+
   document.getElementById('updCfgPathBadge').textContent = sys.updater_config_path || 'data/config/updater.json';
   document.getElementById('updMode').value = u.mode || 'github';
   document.getElementById('updGithubRepo').value = u.github_repo || '';
@@ -2854,9 +2039,10 @@ async function loadSystemStatus() {
   document.getElementById('sysStatusSteps').innerHTML = `
     <div class="check-step"><span>실행 바이너리 버전 / 플랫폼</span><span class="mono"><strong>v${sys.version}</strong> (${sys.os}/${sys.arch})</span></div>
     <div class="check-step"><span>활성 서버 PID & 바인드 주소</span><span class="mono">PID <strong>${sys.pid}</strong> · ${sys.addr}</span></div>
-    <div class="check-step"><span>Non-Root 최소 권한 검증</span><span class="pill ${p.is_non_root ? 'pill-safe' : 'pill-kev'}">${p.is_non_root ? `PASS ✓ (uid=${p.uid})` : `ROOT`}</span></div>
-    <div class="check-step"><span>세션 독립 유지 (setsid / SIGHUP 면역)</span><span class="pill pill-safe">${p.session_detached ? 'Detached Daemon' : 'Foreground'}</span></div>
-    <div class="check-step"><span>PID / 로그 경로</span><span class="mono">${sys.pid_file} · ${sys.log_file}</span></div>
+    <div class="check-step"><span>Non-Root 최소 권한 검증 (<code>euid != 0</code>)</span><span class="pill ${p.is_non_root ? 'pill-safe' : 'pill-kev'}">${p.is_non_root ? `PASS ✓ (uid=${p.uid}, gid=${p.gid})` : `ROOT (uid=0)`}</span></div>
+    <div class="check-step"><span>콘솔/SSH 종료 후 세션 독립 유지 (<code>setsid</code> / <code>SIGHUP</code> 면역)</span><span class="pill ${p.session_detached ? 'pill-safe' : 'pill-dep'}">${p.session_detached ? 'Detached Daemon (TTY 분리됨)' : 'Foreground Console (SIGHUP 면역 활성)'}</span></div>
+    <div class="check-step"><span>PID 파일 / 데몬 로그 경로</span><span class="mono">${sys.pid_file} · ${sys.log_file}</span></div>
+    <div class="check-step"><span>롤백 백업 바이너리 (<code>.prev</code>) 보유</span><span class="pill ${sys.has_rollback_backup ? 'pill-safe' : 'pill-muted'}">${sys.has_rollback_backup ? '롤백 가능' : '백업 없음'}</span></div>
   `;
 }
 
@@ -2873,265 +2059,79 @@ async function saveUpdaterConfig() {
     auto_apply_on_startup: document.getElementById('updAutoApplyStartup').checked,
     allow_prerelease: document.getElementById('updPrerelease').checked
   };
-  await fetch('/api/v1/system/update/config', {
+  const res = await fetch('/api/v1/system/update/config', {
     method: 'POST',
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ config: payload })
   });
-  notify('업그레이드 설정 저장 완료');
+  const data = await res.json();
+  if (!res.ok) { alert('업그레이드 설정 저장 실패: ' + (data.error || '')); return; }
+  notify(`자동 업그레이드 설정 저장 완료 (모드: ${payload.mode})`);
   await loadSystemStatus();
+  await refreshAll(state.currentScanId);
 }
 
 async function runUpdateCheck(skipFlag) {
   const box = document.getElementById('updResultBox');
   box.style.display = 'block';
-  box.textContent = '버전 조회 중...';
+  box.textContent = '릴리스 버전 정보 조회 중...';
   const res = await fetch('/api/v1/system/update/check', {
     method: 'POST',
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ skip: !!skipFlag, mode: document.getElementById('updMode').value })
+    body: JSON.stringify({
+      skip: !!skipFlag,
+      mode: document.getElementById('updMode').value,
+      internal_manifest_url: document.getElementById('updInternalUrl').value.trim()
+    })
   });
   const data = await res.json();
-  box.textContent = JSON.stringify(data, null, 2);
+  if (!res.ok) {
+    box.textContent = `[릴리스 조회 실패] ${data.error || JSON.stringify(data)}`;
+    return;
+  }
+  if (data.skipped) {
+    box.textContent = `[Skip 완료] 모드=${data.mode} | ${data.release_notes}`;
+    return;
+  }
+  const assetInfo = data.asset
+    ? `\n매칭 바이너리 에셋: ${data.asset.name} (${((data.asset.size_bytes||0)/1024).toFixed(1)} KB, SHA256=${(data.asset.sha256||'미지정').slice(0,20)}…)`
+    : `\n(${data.target_os}/${data.target_arch} 플랫폼 에셋 없음)`;
+  box.textContent =
+    `[버전 비교 결과] 현재: v${data.current_version} → 최신 릴리스: ${data.latest_version} | 업그레이드 필요: ${data.update_available ? 'YES (신규 버전 존재)' : 'NO (최신 버전)'}\n` +
+    `조회 소스(${data.mode}): ${data.endpoint}${assetInfo}`;
 }
 
 async function applySelfUpdate() {
   const restart = document.getElementById('updRestartAfter').checked;
-  if (!confirm('최신 바이너리로 교체할까요?')) return;
+  if (!confirm(`최신 릴리스 바이너리를 다운로드·SHA256 검증 후 원자적으로 교체할까요? (교체 후 데몬 재기동: ${restart})`)) return;
   const box = document.getElementById('updResultBox');
   box.style.display = 'block';
+  box.textContent = '바이너리 다운로드 · SHA-256 및 ELF/Mach-O 헤더 검증 · 원자적 교체 중...';
   const res = await fetch('/api/v1/system/update/apply', {
     method: 'POST',
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ restart_daemon: restart })
   });
-  box.textContent = JSON.stringify(await res.json(), null, 2);
+  const data = await res.json();
+  if (!res.ok) {
+    box.textContent = `[업그레이드 실패] ${data.error || JSON.stringify(data)}`;
+    return;
+  }
+  box.textContent = JSON.stringify(data, null, 2);
+  notify('바이너리 업그레이드 완료!');
+  setTimeout(() => { loadSystemStatus(); refreshAll(state.currentScanId); }, 1000);
 }
 
 async function rollbackSelfUpdate() {
-  if (!confirm('이전 버전(.prev)으로 롤백할까요?')) return;
-  await fetch('/api/v1/system/update/rollback', { method: 'POST', headers: adminHeaders() });
+  if (!confirm('백업된 이전 버전(.prev)으로 바이너리를 즉시 롤백할까요?')) return;
+  const res = await fetch('/api/v1/system/update/rollback', {
+    method: 'POST',
+    headers: adminHeaders()
+  });
+  const data = await res.json();
+  if (!res.ok) { alert('롤백 실패: ' + (data.error || '')); return; }
+  notify(`이전 버전 롤백 완료 (${data.restored_from})`);
   await loadSystemStatus();
-}
-
-function setTargetTypeFilter(val) {
-  state.targetTypeFilter = val || 'all';
-  refreshAll();
-}
-
-function setGraphVizMode(mode) {
-  state.vizMode = mode;
-  const topoWrap = document.getElementById('metaTopoWrap');
-  const depWrap = document.getElementById('depGraphWrap');
-  const bTopo = document.getElementById('btnVizTopology');
-  const bDep = document.getElementById('btnVizDepGraph');
-  if (mode === 'topology') {
-    topoWrap.style.display = 'block';
-    depWrap.style.display = 'none';
-    bTopo.classList.add('primary');
-    bDep.classList.remove('primary');
-    renderMetadataTopology();
-  } else {
-    topoWrap.style.display = 'none';
-    depWrap.style.display = 'block';
-    bDep.classList.add('primary');
-    bTopo.classList.remove('primary');
-    renderGraph();
-  }
-}
-
-function downloadSpdxForScan(scanId) {
-  if (!scanId) return;
-  window.location.href = `/api/v1/scans/${encodeURIComponent(scanId)}/sbom`;
-}
-
-function downloadCurrentSpdxSbom() {
-  if (!state.currentScanId) { alert('먼저 내보낼 타겟을 선택하세요.'); return; }
-  downloadSpdxForScan(state.currentScanId);
-}
-
-function renderFleetMatrix() {
-  const tbody = document.getElementById('fleetMatrixBody');
-  const badge = document.getElementById('fleetSummaryBadge');
-  if (!tbody || !state.fleetOverview) return;
-  const fo = state.fleetOverview;
-  const sharedCnt = (fo.shared_vulnerable_packages || []).length;
-  badge.textContent = `🖥️ Host ${fo.hosts_count || 0}대 · 📦 Container ${fo.containers_count || 0}개 · 런타임 ${fo.total_runtimes || 0}개 · 아티팩트 ${fo.total_artifacts || 0}개 · 공통 취약 패키지 ${sharedCnt}종`;
-
-  const targets = (fo.targets || []).filter(t => state.targetTypeFilter === 'all' || t.target_type === state.targetTypeFilter);
-  if (targets.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:16px;">표시할 스캔 타겟이 없습니다.</td></tr>';
-    return;
-  }
-  tbody.innerHTML = targets.map(t => {
-    const isCont = t.target_type === 'container';
-    const activeRow = t.scan_id === state.currentScanId ? 'background:rgba(56,189,248,0.09);' : '';
-    const typePill = isCont
-      ? '<span class="pill pill-blast">📦 CONTAINER</span>'
-      : '<span class="pill pill-dep">🖥️ HOST</span>';
-    const osDetail = isCont
-      ? `<div><strong>${t.os_name} ${t.os_version}</strong> (${t.arch})</div><div class="mono" style="color:var(--accent);font-size:11px;">${t.image_ref || '-'} ${t.container_id ? '· #' + t.container_id.slice(0,12) : ''}</div>`
-      : `<div><strong>${t.os_name} ${t.os_version}</strong> (${t.arch})</div><div class="mono" style="color:var(--muted);font-size:11px;">Kernel: ${t.kernel || '-'}</div>`;
-    const ips = (t.ip_addrs || []).join(', ') || '-';
-    const tags = (t.tags || []).map(x => `<span class="chip">${x}</span>`).join(' ');
-    const rtText = (t.runtimes || []).join(', ') || '없음';
-    return `<tr style="${activeRow}">
-      <td>${typePill} <strong style="margin-left:6px;">${t.hostname}</strong></td>
-      <td>${osDetail}</td>
-      <td><div class="mono">${ips}</div><div class="chip-list">${tags}</div></td>
-      <td style="font-size:12px;">서비스 <strong>${t.services_count}</strong> · 런타임 <strong>${t.runtimes_count}</strong> (${rtText}) · 앱 아티팩트 <strong>${t.artifacts_count}</strong></td>
-      <td>
-        <span class="mono">RPM ${t.total_packages}</span> ·
-        <span class="pill ${t.vulnerable_packages > 0 ? 'pill-critical' : 'pill-safe'}">취약 ${t.vulnerable_packages}</span>
-        ${t.kev_count > 0 ? `<span class="pill pill-kev">KEV ${t.kev_count}</span>` : ''}
-      </td>
-      <td>
-        <div class="toolbar-group">
-          <button class="sm primary" onclick="document.getElementById('hostSelect').value='${t.scan_id}';loadScan('${t.scan_id}')">토폴로지 보기</button>
-          <button class="sm" onclick="downloadSpdxForScan('${t.scan_id}')">SPDX-2.3</button>
-        </div>
-      </td>
-    </tr>`;
-  }).join('');
-}
-
-function renderMetadataTopology() {
-  const svg = document.getElementById('metaTopoSvg');
-  if (!svg || !state.metaTopology) return;
-  const topo = state.metaTopology;
-  const meta = topo.meta || {};
-  const svcs = topo.services || [];
-  const rts = topo.runtimes || [];
-  const subs = topo.rpm_subsystems || topo.subsystems || [];
-  const arts = topo.artifact_ecosystems || topo.artifacts || [];
-
-  const width = 960;
-  const height = 520;
-  svg.setAttribute('width', width);
-  svg.setAttribute('height', height);
-  window._metaInspectMap = {};
-
-  let lines = '';
-  let boxes = '';
-
-  function drawBox(key, x, y, w, h, borderCol, badgeBg, title, sub1, sub2, payload) {
-    window._metaInspectMap[key] = payload;
-    boxes += `<g style="cursor:pointer;" onclick="inspectMetaNode('${key}')">
-      <rect x="${x}" y="${y}" width="${w}" height="${h}" rx="8" fill="#0f172a" stroke="${borderCol}" stroke-width="1.6" />
-      <rect x="${x}" y="${y}" width="6" height="${h}" rx="3" fill="${badgeBg}" />
-      <text x="${x + 14}" y="${y + 20}" fill="#e2e8f0" font-size="12" font-weight="700">${title.slice(0, 32)}</text>
-      <text x="${x + 14}" y="${y + 37}" fill="#94a3b8" font-size="10.5" font-family="monospace">${(sub1 || '').slice(0, 36)}</text>
-      ${sub2 ? `<text x="${x + 14}" y="${y + 52}" fill="#38bdf8" font-size="10" font-family="monospace">${sub2.slice(0, 38)}</text>` : ''}
-    </g>`;
-  }
-
-  const isCont = topo.target_type === 'container';
-  const idW = 340, idH = 66, idX = Math.round((width - idW) / 2), idY = 18;
-  const idSub1 = isCont
-    ? `${topo.os_name || 'RHEL'} ${topo.os_version || ''} · ${meta.image_ref || 'OCI image'}`
-    : `${topo.os_name || 'RHEL'} ${topo.os_version || ''} · Kernel ${topo.kernel || '-'}`;
-  const idSub2 = `IP: ${(meta.ip_addrs || []).join(', ') || '-'} · Tags: ${(meta.tags || []).join(',') || '-'}`;
-  drawBox('identity', idX, idY, idW, idH, '#38bdf8', '#38bdf8', `${isCont ? '[CONTAINER]' : '[HOST]'} ${topo.hostname || ''}`, idSub1, idSub2, {
-    kind: 'L1 시스템 아이덴티티',
-    title: topo.hostname,
-    detail: { hostname: topo.hostname, target_type: topo.target_type, os_name: topo.os_name, os_version: topo.os_version, arch: topo.arch, kernel: topo.kernel, meta, counts: topo.counts }
-  });
-
-  // Layer 2 & 3 row (Services on left, Runtimes on right)
-  const midY = 128;
-  const midItems = [
-    ...svcs.slice(0, 3).map((s, i) => ({ kind: 'svc', idx: i, data: s })),
-    ...rts.slice(0, 3).map((r, i) => ({ kind: 'rt', idx: i, data: r }))
-  ];
-  if (midItems.length === 0) {
-    midItems.push({ kind: 'svc', idx: 0, data: { unit: 'userspace-entrypoint', state: 'active', bound_packages: ['glibc'] } });
-  }
-  const midGap = Math.floor((width - 40) / midItems.length);
-  const midCenters = [];
-  midItems.forEach((item, idx) => {
-    const bw = Math.min(185, midGap - 12);
-    const bx = 24 + idx * midGap + Math.floor((midGap - bw) / 2);
-    const cx = bx + Math.floor(bw / 2);
-    midCenters.push(cx);
-    lines += `<path d="M ${idX + idW / 2} ${idY + idH} C ${idX + idW / 2} ${midY - 22}, ${cx} ${idY + idH + 22}, ${cx} ${midY}" stroke="#334155" stroke-width="1.4" fill="none" />`;
-    if (item.kind === 'svc') {
-      const s = item.data;
-      const bPkgs = (s.bound_packages || []).join(', ') || '-';
-      const sCol = (s.kev_bound_count || 0) > 0 ? '#ef4444' : '#22c55e';
-      drawBox(`svc_${idx}`, bx, midY, bw, 58, sCol, sCol, `⚙️ ${s.unit}`, `state: ${s.state || 'running'}`, `pkgs: ${bPkgs}`, {
-        kind: 'L2 활성 서비스 / 엔트리포인트',
-        title: s.unit,
-        detail: s
-      });
-    } else {
-      const r = item.data;
-      const rtName = r.runtime_type || r.runtime || 'runtime';
-      drawBox(`rt_${idx}`, bx, midY, bw, 58, '#f59e0b', '#f59e0b', `🧩 ${rtName} ${r.version || ''}`, r.install_path || r.binary_path || '-', `mgr: ${r.manager || 'system'}`, {
-        kind: 'L3 감지된 언어 런타임',
-        title: `${rtName} ${r.version || ''}`,
-        detail: r
-      });
-    }
-  });
-
-  // Layer 4: OS RPM Subsystems
-  const subY = 246;
-  const subList = subs.slice(0, 5);
-  const subGap = Math.floor((width - 40) / Math.max(1, subList.length));
-  subList.forEach((sub, idx) => {
-    const bw = Math.min(176, subGap - 10);
-    const bx = 24 + idx * subGap + Math.floor((subGap - bw) / 2);
-    const cx = bx + Math.floor(bw / 2);
-    const srcCx = midCenters[idx % midCenters.length] || (width / 2);
-    lines += `<path d="M ${srcCx} ${midY + 58} C ${srcCx} ${subY - 24}, ${cx} ${midY + 82}, ${cx} ${subY}" stroke="#475569" stroke-width="1.3" stroke-dasharray="3 3" fill="none" />`;
-    const pCnt = sub.total_count || sub.package_count || 0;
-    const vCnt = sub.vulnerable_count || 0;
-    const kCnt = sub.kev_count || 0;
-    const bCol = kCnt > 0 ? '#ef4444' : (vCnt > 0 ? '#f97316' : '#a855f7');
-    drawBox(`sub_${idx}`, bx, subY, bw, 64, bCol, bCol, sub.label || sub.group_id, `RPM ${pCnt}개 · 취약 ${vCnt}개`, kCnt > 0 ? `CISA KEV ${kCnt}건 포함!` : (sub.sample_packages || []).slice(0, 2).join(', '), {
-      kind: 'L4 OS RPM 서브시스템 계층',
-      title: sub.label,
-      detail: sub
-    });
-  });
-
-  // Layer 5: Embedded / External App Artifacts (Maven JAR, NPM, Go, Cargo, PyPI)
-  const artY = 378;
-  const artList = arts.slice(0, 5);
-  if (artList.length > 0) {
-    const artGap = Math.floor((width - 40) / artList.length);
-    artList.forEach((a, idx) => {
-      const bw = Math.min(180, artGap - 10);
-      const bx = 24 + idx * artGap + Math.floor((artGap - bw) / 2);
-      const cx = bx + Math.floor(bw / 2);
-      const parentCx = midCenters[(midCenters.length - 1) - (idx % midCenters.length)] || (width / 2);
-      lines += `<path d="M ${parentCx} ${midY + 58} C ${parentCx} ${artY - 35}, ${cx} ${subY + 80}, ${cx} ${artY}" stroke="#fb7185" stroke-opacity="0.65" stroke-width="1.3" fill="none" />`;
-      const samples = (a.samples || []).join(', ');
-      drawBox(`art_${idx}`, bx, artY, bw, 64, '#fb7185', '#fb7185', `📦 ${a.ecosystem} 생태계`, `아티팩트 ${a.count || 1}개 감지됨`, samples, {
-        kind: 'L5 애플리케이션 아티팩트 생태계 (SPDX 포함)',
-        title: `${a.ecosystem} (${a.count || 1}개)`,
-        detail: a
-      });
-    });
-  } else {
-    boxes += `<rect x="230" y="${artY}" width="500" height="52" rx="8" fill="#0f172a" stroke="#334155" stroke-dasharray="4 4" />
-      <text x="480" y="${artY + 30}" text-anchor="middle" fill="#94a3b8" font-size="12">감지된 비-RPM 애플리케이션 아티팩트 없음 (스캐너 --deep-scan /opt,/app 옵션으로 수집 가능)</text>`;
-  }
-
-  svg.innerHTML = lines + boxes;
-}
-
-function inspectMetaNode(key) {
-  const item = (window._metaInspectMap || {})[key];
-  if (!item) return;
-  document.getElementById('impactPanel').innerHTML = `
-    <div class="card-title">
-      <span>${item.kind}</span>
-      <span class="pill pill-dep">SPDX 2.3 매핑됨</span>
-    </div>
-    <div style="font-size:13px;font-weight:700;margin-bottom:8px;">${item.title || ''}</div>
-    <div class="code-box" style="max-height:380px;overflow-y:auto;">${JSON.stringify(item.detail, null, 2)}</div>
-  `;
 }
 
 refreshAll();

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use rhel_core::model::{
-    DependencyGraph, Finding, GraphEdge, GraphNode, HostScan, ImpactAnalysis,
+    DependencyGraph, Finding, GraphEdge, GraphNode, HostScan, ImpactAnalysis, InstalledPackage,
     RemovalImpact, ScanSummary, UnusedPackageCandidate,
 };
 
@@ -15,41 +15,15 @@ const PROTECTED_PACKAGES: &[&str] = &[
     "openssl-libs",
 ];
 
-/// Builds a unified directed dependency graph across BOTH RPM packages (`scan.packages`)
-/// AND extracted non-RPM binaries/JARs/lockfile artifacts (`scan.artifacts`), where edge `(from -> to)`
-/// means `from` embeds or requires `to`.
+/// Builds a directed dependency graph where edge (from -> to) means `from` requires `to`.
 pub fn build_dependency_graph(scan: &HostScan, summary: &ScanSummary) -> DependencyGraph {
     let mut providers: HashMap<String, String> = HashMap::new();
-    let mut node_evr: HashMap<String, String> = HashMap::new();
-    let mut all_ids: Vec<String> = Vec::new();
-
     for p in &scan.packages {
         providers.insert(p.name.clone(), p.name.clone());
-        node_evr.insert(p.name.clone(), p.evr());
-        all_ids.push(p.name.clone());
         for prov in &p.provides {
             let cap = normalize_cap(prov);
             if !cap.is_empty() {
                 providers.entry(cap).or_insert_with(|| p.name.clone());
-            }
-        }
-    }
-
-    // Add external artifacts and enclosing parent binaries/JARs into the dependency graph!
-    for art in &scan.artifacts {
-        let art_node_id = format!("{}:{}", art.ecosystem, art.name);
-        if !node_evr.contains_key(&art_node_id) {
-            node_evr.insert(art_node_id.clone(), art.version.clone());
-            all_ids.push(art_node_id.clone());
-            providers.insert(art_node_id.clone(), art_node_id.clone());
-            providers.entry(art.name.clone()).or_insert_with(|| art_node_id.clone());
-        }
-        if !art.parent_binary.is_empty() {
-            let bin_id = format!("bin:{}", art.parent_binary);
-            if !node_evr.contains_key(&bin_id) {
-                node_evr.insert(bin_id.clone(), art.compiler_or_runtime.clone());
-                all_ids.push(bin_id.clone());
-                providers.insert(art.parent_binary.clone(), bin_id.clone());
             }
         }
     }
@@ -97,51 +71,11 @@ pub fn build_dependency_graph(scan: &HostScan, summary: &ScanSummary) -> Depende
         }
     }
 
-    for art in &scan.artifacts {
-        let art_node_id = format!("{}:{}", art.ecosystem, art.name);
-        if !art.parent_binary.is_empty() {
-            let bin_id = format!("bin:{}", art.parent_binary);
-            let entry = direct_deps.entry(bin_id.clone()).or_default();
-            if bin_id != art_node_id && !entry.contains_key(&art_node_id) {
-                entry.insert(art_node_id.clone(), art.source_kind.clone());
-                reverse_deps
-                    .entry(art_node_id.clone())
-                    .or_default()
-                    .insert(bin_id.clone());
-                edges.push(GraphEdge {
-                    from: bin_id,
-                    to: art_node_id.clone(),
-                    capability: art.source_kind.clone(),
-                });
-            }
-        }
+    let layers = compute_layers(&scan.packages, &direct_deps);
 
-        let art_entry = direct_deps.entry(art_node_id.clone()).or_default();
-        for dep in &art.dependencies {
-            let dep_name = dep.split('@').next().unwrap_or(dep).trim();
-            let cand_key = format!("{}:{}", art.ecosystem, dep_name);
-            if let Some(target) = providers.get(&cand_key).or_else(|| providers.get(dep_name)) {
-                if target != &art_node_id && !art_entry.contains_key(target) {
-                    art_entry.insert(target.clone(), dep.clone());
-                    reverse_deps
-                        .entry(target.clone())
-                        .or_default()
-                        .insert(art_node_id.clone());
-                    edges.push(GraphEdge {
-                        from: art_node_id.clone(),
-                        to: target.clone(),
-                        capability: dep.clone(),
-                    });
-                }
-            }
-        }
-    }
-
-    let layers = compute_layers(&all_ids, &direct_deps);
-
-    let mut nodes = Vec::with_capacity(all_ids.len());
-    for id in &all_ids {
-        let findings = pkg_findings.get(id.as_str());
+    let mut nodes = Vec::with_capacity(scan.packages.len());
+    for p in &scan.packages {
+        let findings = pkg_findings.get(p.name.as_str());
         let mut sev = "Safe".to_string();
         let mut has_kev = false;
         let mut max_cvss = 0.0f64;
@@ -165,22 +99,22 @@ pub fn build_dependency_graph(scan: &HostScan, summary: &ScanSummary) -> Depende
         }
 
         let d_list: Vec<String> = direct_deps
-            .get(id)
+            .get(&p.name)
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default();
         let r_list: Vec<String> = reverse_deps
-            .get(id)
+            .get(&p.name)
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default();
         let svcs: Vec<String> = pkg_services
-            .get(id.as_str())
+            .get(p.name.as_str())
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default();
 
         nodes.push(GraphNode {
-            id: id.clone(),
-            name: id.clone(),
-            evr: node_evr.get(id).cloned().unwrap_or_default(),
+            id: p.name.clone(),
+            name: p.name.clone(),
+            evr: p.evr(),
             fixed_evr,
             severity: sev,
             has_kev,
@@ -189,7 +123,7 @@ pub fn build_dependency_graph(scan: &HostScan, summary: &ScanSummary) -> Depende
             direct_deps: d_list,
             reverse_deps: r_list,
             impacted_services: svcs,
-            layer: *layers.get(id).unwrap_or(&0),
+            layer: *layers.get(&p.name).unwrap_or(&0),
         });
     }
 
@@ -243,11 +177,11 @@ pub fn analyze_impact(
 
     let mut svc_set = BTreeSet::new();
     for svc in &scan.services {
-        if svc.packages.iter().any(|p| {
-            target_set.contains(p)
-                || rev_set.contains(p)
-                || rev_set.contains(&format!("bin:{}", p))
-        }) {
+        if svc
+            .packages
+            .iter()
+            .any(|p| target_set.contains(p) || rev_set.contains(p))
+        {
             svc_set.insert(svc.unit.clone());
         }
     }
@@ -276,7 +210,7 @@ pub fn analyze_impact(
     .to_string();
 
     let summary = format!(
-        "대상 {}개 패키지/아티팩트 패치 시 하위 의존 {}개 검토, 상위 역의존(바이너리·패키지) {}개, 재시작 검토 대상 서비스 {}개",
+        "대상 {}개 패키지 업그레이드 시 하위 의존 패키지 {}개 검토, 상위 역의존(영향) 패키지 {}개, 재시작 검토 대상 서비스 {}개",
         target_packages.len(),
         required_upgrades.len(),
         reverse_dependents.len(),
@@ -302,13 +236,9 @@ pub fn find_unused_leaf_packages(g: &DependencyGraph, scan: &HostScan) -> Vec<Un
             service_pkgs.insert(p.as_str());
         }
     }
-    let rpm_names: BTreeSet<&str> = scan.packages.iter().map(|p| p.name.as_str()).collect();
 
     let mut out = Vec::new();
     for n in &g.nodes {
-        if !rpm_names.contains(n.name.as_str()) {
-            continue;
-        }
         if !n.reverse_deps.is_empty() {
             continue;
         }
@@ -427,7 +357,7 @@ pub fn analyze_removal_impact(
 }
 
 fn compute_layers(
-    ids: &[String],
+    pkgs: &[InstalledPackage],
     direct_deps: &HashMap<String, BTreeMap<String, String>>,
 ) -> HashMap<String, usize> {
     let mut layers = HashMap::new();
@@ -462,8 +392,8 @@ fn compute_layers(
         layer
     }
 
-    for id in ids {
-        dfs(id, direct_deps, &mut layers, &mut visiting, &mut visited);
+    for p in pkgs {
+        dfs(&p.name, direct_deps, &mut layers, &mut visiting, &mut visited);
     }
     layers
 }

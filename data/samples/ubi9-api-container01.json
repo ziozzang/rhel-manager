@@ -6,7 +6,7 @@
   "arch": "x86_64",
   "kernel": "5.14.0-362.24.1.el9_3.x86_64",
   "scanned_at": "2026-11-30T05:30:00Z",
-  "scanner_version": "0.5.0-spdx-container",
+  "scanner_version": "0.1.0-rust",
   "meta": {
     "target_type": "container",
     "machine_id": "",
@@ -16,54 +16,7 @@
     "tags": ["prod", "k8s-container", "api-gateway"]
   },
   "services": [
-    { "unit": "nginx.service", "state": "running", "packages": ["nginx", "openssl-libs", "pcre2", "zlib"] },
-    { "unit": "gateway-worker.service", "state": "running", "packages": ["openssl-libs", "libcurl", "glibc"] }
-  ],
-  "runtimes": [
-    {
-      "runtime_type": "nodejs",
-      "version": "20.12.2",
-      "vendor": "Node.js Foundation",
-      "manager": "nvm",
-      "install_path": "/opt/app/.nvm/versions/node/v20.12.2",
-      "binary_path": "/opt/app/.nvm/versions/node/v20.12.2/bin/node",
-      "config_source": "container-layer",
-      "active": true
-    },
-    {
-      "runtime_type": "go",
-      "version": "1.22.4",
-      "vendor": "Go Toolchain",
-      "manager": "embedded-binary",
-      "install_path": "/usr/local/bin/envoy-authz",
-      "binary_path": "/usr/local/bin/envoy-authz",
-      "config_source": "go-buildinfo",
-      "active": true
-    }
-  ],
-  "artifacts": [
-    {
-      "artifact_id": "npm:express@4.19.2",
-      "ecosystem": "npm",
-      "name": "express",
-      "version": "4.19.2",
-      "purl": "pkg:npm/express@4.19.2",
-      "source_kind": "npm-lock",
-      "location": "/opt/app/package-lock.json",
-      "parent_binary": "",
-      "compiler_or_runtime": "node-v20.12.2"
-    },
-    {
-      "artifact_id": "gomod:golang.org/x/net@v0.23.0",
-      "ecosystem": "gomod",
-      "name": "golang.org/x/net",
-      "version": "v0.23.0",
-      "purl": "pkg:golang/golang.org/x/net@v0.23.0",
-      "source_kind": "go-buildinfo",
-      "location": "/usr/local/bin/envoy-authz",
-      "parent_binary": "/usr/local/bin/envoy-authz",
-      "compiler_or_runtime": "go1.22.4"
-    }
+    { "unit": "nginx.service", "state": "running", "packages": ["nginx", "openssl-libs", "pcre2", "zlib"] }
   ],
   "packages": [
     {

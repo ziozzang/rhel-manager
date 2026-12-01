@@ -13,7 +13,6 @@ members = [
     "crates/rhel-server",
     "crates/rhel-secdb-core",
     "crates/rhel-secdb-builder",
-    "crates/rhel-deepscan",
 ]
 
 [workspace.package]

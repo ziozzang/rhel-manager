@@ -3,7 +3,6 @@
 //! SQLite 3 catalog (`repocache.sqlite`).
 
 pub mod config;
-pub mod mirror;
 pub mod query;
 pub mod schema;
 pub mod sync;
@@ -16,7 +15,6 @@ use rhel_core::model::{BundlePlan, HostScan};
 use rusqlite::{params, Connection};
 
 use crate::config::RepoConnectionSettings;
-use crate::mirror::{MirrorOptions, MirrorProgress, MirrorSummary};
 use crate::query::RepoCatalogStats;
 use crate::schema::open_repocache_db;
 use crate::sync::{
@@ -81,40 +79,20 @@ impl RepoCacheStore {
         let raw_root = self.cache_dir.join("raw");
 
         let mut outcomes = Vec::new();
-        let mut failed_repos = Vec::new();
         let mut any_updated = force;
 
         for spec in specs {
-            match sync_repo_source_with_settings(&mut guard, &raw_root, spec, settings, force) {
-                Ok(out) => {
-                    if !out.cache_hit {
-                        any_updated = true;
-                    }
-                    outcomes.push(obj(vec![
-                        ("repo_id", JsonValue::String(out.repo_id)),
-                        ("cache_hit", JsonValue::Bool(out.cache_hit)),
-                        ("primary_sha256", JsonValue::String(out.primary_sha256)),
-                        ("pkg_count", JsonValue::Number(out.pkg_count as f64)),
-                    ]));
-                }
-                Err(e) => {
-                    let msg = format!("{:#}", e);
-                    if specs.len() == 1 {
-                        return Err(format!("sync {}: {}", spec.repo_id, msg));
-                    }
-                    failed_repos.push(obj(vec![
-                        ("repo_id", JsonValue::String(spec.repo_id.clone())),
-                        ("source_url", JsonValue::String(spec.source_url.clone())),
-                        ("error", JsonValue::String(msg)),
-                    ]));
-                }
+            let out = sync_repo_source_with_settings(&mut guard, &raw_root, spec, settings, force)
+                .map_err(|e| format!("sync {}: {:#}", spec.repo_id, e))?;
+            if !out.cache_hit {
+                any_updated = true;
             }
-        }
-
-        if outcomes.is_empty() && !failed_repos.is_empty() {
-            let first_err = failed_repos[0].get_str("error");
-            let first_id = failed_repos[0].get_str("repo_id");
-            return Err(format!("sync {}: {}", first_id, first_err));
+            outcomes.push(obj(vec![
+                ("repo_id", JsonValue::String(out.repo_id)),
+                ("cache_hit", JsonValue::Bool(out.cache_hit)),
+                ("primary_sha256", JsonValue::String(out.primary_sha256)),
+                ("pkg_count", JsonValue::Number(out.pkg_count as f64)),
+            ]));
         }
 
         let (resolved_edges, missing_deps) = if any_updated {
@@ -140,7 +118,6 @@ impl RepoCacheStore {
 
         Ok(obj(vec![
             ("synced_repos", JsonValue::Array(outcomes)),
-            ("failed_repos", JsonValue::Array(failed_repos)),
             (
                 "capability_dictionary_size",
                 JsonValue::Number(cap_cnt as f64),
@@ -240,26 +217,6 @@ impl RepoCacheStore {
         query::query_dependency_plan(&guard, packages, arch).map_err(|e| e.to_string())
     }
 
-    pub fn repo_graph(
-        &self,
-        packages: &[String],
-        arch: &str,
-        baseline_scan: Option<&HostScan>,
-        include_base_os: bool,
-        max_depth: usize,
-    ) -> Result<JsonValue, String> {
-        let guard = self.conn.lock().unwrap();
-        query::query_repo_dependency_graph(
-            &guard,
-            packages,
-            arch,
-            baseline_scan,
-            include_base_os,
-            max_depth,
-        )
-        .map_err(|e| e.to_string())
-    }
-
     pub fn plan_host_bundle(
         &self,
         scan: &HostScan,
@@ -267,110 +224,16 @@ impl RepoCacheStore {
         materialize_rpms: bool,
         settings: &RepoConnectionSettings,
     ) -> Result<BundlePlan, String> {
-        let (mut plan, cands) = {
-            let guard = self.conn.lock().unwrap();
-            query::resolve_host_bundle_plan(&guard, &self.cache_dir, scan, target_pkgs)
-                .map_err(|e| format!("{:#}", e))?
-        };
-        if materialize_rpms {
-            query::materialize_bundle_items_parallel(&self.cache_dir, &mut plan, &cands, settings)
-                .map_err(|e| format!("{:#}", e))?;
-        }
-        Ok(plan)
-    }
-
-    /// Resolves arbitrary packages (including uninstalled `foo`) + transitive dependencies
-    /// across enabled repos, releasing the SQLite mutex BEFORE parallel HTTP RPM downloads.
-    pub fn plan_auto_bundle(
-        &self,
-        target_pkgs: &[String],
-        arch: &str,
-        baseline_scan: Option<&HostScan>,
-        materialize_rpms: bool,
-        settings: &RepoConnectionSettings,
-    ) -> Result<(BundlePlan, JsonValue), String> {
-        self.plan_auto_bundle_with_mode(
+        let guard = self.conn.lock().unwrap();
+        query::plan_host_bundle(
+            &guard,
+            &self.cache_dir,
+            scan,
             target_pkgs,
-            arch,
-            baseline_scan,
-            None,
             materialize_rpms,
             settings,
         )
-    }
-
-    pub fn plan_auto_bundle_with_mode(
-        &self,
-        target_pkgs: &[String],
-        arch: &str,
-        baseline_scan: Option<&HostScan>,
-        mode_override: Option<&str>,
-        materialize_rpms: bool,
-        settings: &RepoConnectionSettings,
-    ) -> Result<(BundlePlan, JsonValue), String> {
-        let prep = {
-            let guard = self.conn.lock().unwrap();
-            query::resolve_auto_bundle_plan(
-                &guard,
-                &self.cache_dir,
-                target_pkgs,
-                arch,
-                baseline_scan,
-                mode_override,
-            )
-            .map_err(|e| format!("{:#}", e))?
-        };
-        query::finish_auto_bundle_plan(&self.cache_dir, prep, materialize_rpms, settings)
-            .map_err(|e| format!("{:#}", e))
-    }
-
-    /// Mirrors an upstream repository (`opts.repo_id` / `opts.source_url`) into a local directory
-    /// (`opts.dest_dir`), ensuring metadata is synced in `repocache.sqlite` first.
-    pub fn mirror_to_directory<F>(
-        &self,
-        opts: &MirrorOptions,
-        priority: i32,
-        settings: &RepoConnectionSettings,
-        on_progress: F,
-    ) -> Result<MirrorSummary, String>
-    where
-        F: FnMut(MirrorProgress),
-    {
-        let spec = RepoSourceSpec {
-            repo_id: opts.repo_id.clone(),
-            source_url: opts.source_url.clone(),
-            priority,
-            enabled: true,
-        };
-        self.sync_sources_with_settings(&[spec], settings, false)?;
-        let guard = self.conn.lock().unwrap();
-        mirror::mirror_repo_to_directory(&guard, &self.cache_dir, opts, settings, on_progress)
-            .map_err(|e| format!("{:#}", e))
-    }
-
-    /// Runs a read query closure with locked access to `&Connection` and `cache_dir`.
-    pub fn with_conn<T, F>(&self, f: F) -> Result<T, String>
-    where
-        F: FnOnce(&Connection, &Path) -> Result<T, String>,
-    {
-        let guard = self.conn.lock().unwrap();
-        f(&guard, &self.cache_dir)
-    }
-
-    /// Materializes and SHA-256 verifies a specific `(repo_id, rpm_filename)` without holding the SQLite lock during HTTP download.
-    pub fn materialize_rpm_for_serving(
-        &self,
-        repo_id: &str,
-        rpm_filename: &str,
-        settings: &RepoConnectionSettings,
-    ) -> Result<(PathBuf, String, u64), String> {
-        let cand = {
-            let guard = self.conn.lock().unwrap();
-            query::lookup_rpm_candidate_by_repo_and_file(&guard, repo_id, rpm_filename)
-                .map_err(|e| format!("{:#}", e))?
-        };
-        query::ensure_cached_rpm_payload(&self.cache_dir, &cand, rpm_filename, settings)
-            .map_err(|e| format!("{:#}", e))
+        .map_err(|e| format!("{:#}", e))
     }
 }
 
@@ -495,13 +358,13 @@ mod tests {
         let cfg_path = tmp.path().join("config/repos.json");
         let mut cfg = RepoServerConfig::load_or_init(&cfg_path, None).unwrap();
         cfg.settings.default_base_url = "https://mirror.internal/rhel9".to_string();
-        cfg.upsert_repo(RepoEntryConfig::new(
-            "internal-baseos",
-            "Internal BaseOS",
-            "{default_base_url}/baseos/os",
-            15,
-            true,
-        ));
+        cfg.upsert_repo(RepoEntryConfig {
+            repo_id: "internal-baseos".to_string(),
+            name: "Internal BaseOS".to_string(),
+            source_url: "{default_base_url}/baseos/os".to_string(),
+            priority: 15,
+            enabled: true,
+        });
         cfg.save(&cfg_path).unwrap();
         let reloaded_cfg = RepoServerConfig::load_or_init(&cfg_path, None).unwrap();
         assert_eq!(
@@ -583,7 +446,6 @@ mod tests {
                 },
             ],
             services: Vec::new(),
-            ..Default::default()
         };
 
         let host_plan = store
@@ -648,135 +510,5 @@ mod tests {
             )
             .unwrap();
         assert_eq!(obj_type, "view");
-    }
-
-    #[test]
-    fn test_docker_ce_and_nvidia_cuda_cross_repo_bundle_resolution() {
-        let tmp = tempfile::tempdir().unwrap();
-        let baseos = tmp.path().join("BaseOS");
-        let docker_repo = tmp.path().join("docker-ce-stable");
-        let cuda_repo = tmp.path().join("nvidia-cuda");
-
-        fs::create_dir_all(baseos.join("Packages")).unwrap();
-        fs::create_dir_all(docker_repo.join("Packages")).unwrap();
-        fs::create_dir_all(&cuda_repo).unwrap();
-
-        let seccomp_rpm = b"MOCK-RPM-LIBSECCOMP-2.5.2";
-        let containerd_rpm = b"MOCK-RPM-CONTAINERD-1.7.27";
-        let docker_rpm = b"MOCK-RPM-DOCKER-CE-29.10.1";
-        let cuda_drv_rpm = b"MOCK-RPM-KMOD-NVIDIA-570.86";
-
-        let seccomp_sha = sha256_hex(seccomp_rpm);
-        let containerd_sha = sha256_hex(containerd_rpm);
-        let docker_sha = sha256_hex(docker_rpm);
-        let cuda_drv_sha = sha256_hex(cuda_drv_rpm);
-
-        fs::write(baseos.join("Packages/libseccomp-2.5.2-2.el9.x86_64.rpm"), seccomp_rpm).unwrap();
-        fs::write(docker_repo.join("Packages/containerd.io-1.7.27-3.1.el9.x86_64.rpm"), containerd_rpm).unwrap();
-        fs::write(docker_repo.join("Packages/docker-ce-29.10.1-1.el9.x86_64.rpm"), docker_rpm).unwrap();
-        fs::write(cuda_repo.join("kmod-nvidia-570.86.15-1.el9.x86_64.rpm"), cuda_drv_rpm).unwrap();
-
-        write_test_repo(
-            &baseos,
-            &format!(
-                r#"<package type="rpm">
-                    <name>libseccomp</name><arch>x86_64</arch>
-                    <version epoch="0" ver="2.5.2" rel="2.el9"/>
-                    <checksum type="sha256">{}</checksum>
-                    <size package="{}"/>
-                    <location href="Packages/libseccomp-2.5.2-2.el9.x86_64.rpm"/>
-                    <format><rpm:provides><rpm:entry name="libseccomp" flags="EQ" epoch="0" ver="2.5.2" rel="2.el9"/></rpm:provides><rpm:requires/></format>
-                </package>"#,
-                seccomp_sha,
-                seccomp_rpm.len()
-            ),
-        );
-        write_test_repo(
-            &docker_repo,
-            &format!(
-                r#"<package type="rpm">
-                    <name>containerd.io</name><arch>x86_64</arch>
-                    <version epoch="0" ver="1.7.27" rel="3.1.el9"/>
-                    <checksum type="sha256">{}</checksum>
-                    <size package="{}"/>
-                    <location href="Packages/containerd.io-1.7.27-3.1.el9.x86_64.rpm"/>
-                    <format>
-                      <rpm:provides><rpm:entry name="containerd.io" flags="EQ" epoch="0" ver="1.7.27" rel="3.1.el9"/></rpm:provides>
-                      <rpm:requires><rpm:entry name="libseccomp" flags="GE" epoch="0" ver="2.5"/></rpm:requires>
-                    </format>
-                </package>
-                <package type="rpm">
-                    <name>docker-ce</name><arch>x86_64</arch>
-                    <version epoch="3" ver="29.10.1" rel="1.el9"/>
-                    <checksum type="sha256">{}</checksum>
-                    <size package="{}"/>
-                    <location href="Packages/docker-ce-29.10.1-1.el9.x86_64.rpm"/>
-                    <format>
-                      <rpm:provides><rpm:entry name="docker-ce"/></rpm:provides>
-                      <rpm:requires><rpm:entry name="containerd.io" flags="GE" epoch="0" ver="1.6.24"/></rpm:requires>
-                    </format>
-                </package>"#,
-                containerd_sha,
-                containerd_rpm.len(),
-                docker_sha,
-                docker_rpm.len()
-            ),
-        );
-        write_test_repo(
-            &cuda_repo,
-            &format!(
-                r#"<package type="rpm">
-                    <name>kmod-nvidia</name><arch>x86_64</arch>
-                    <version epoch="3" ver="570.86.15" rel="1.el9"/>
-                    <checksum type="sha256">{}</checksum>
-                    <size package="{}"/>
-                    <location href="./kmod-nvidia-570.86.15-1.el9.x86_64.rpm"/>
-                    <format><rpm:provides><rpm:entry name="kmod-nvidia"/></rpm:provides><rpm:requires/></format>
-                </package>"#,
-                cuda_drv_sha,
-                cuda_drv_rpm.len()
-            ),
-        );
-
-        let store = RepoCacheStore::open(tmp.path().join("repocache")).unwrap();
-        let specs = vec![
-            RepoSourceSpec { repo_id: "BaseOS".into(), source_url: baseos.to_string_lossy().into(), priority: 10, enabled: true },
-            RepoSourceSpec { repo_id: "docker-ce-stable".into(), source_url: docker_repo.to_string_lossy().into(), priority: 55, enabled: true },
-            RepoSourceSpec { repo_id: "nvidia-cuda".into(), source_url: cuda_repo.to_string_lossy().into(), priority: 60, enabled: true },
-        ];
-        store.sync_sources(&specs, false).unwrap();
-
-        let cuda_hits = store.search_packages("kmod-nvidia", Some("nvidia-cuda"), None, 10).unwrap();
-        let first_hit = &cuda_hits.as_array().unwrap()[0];
-        assert!(!first_hit.get_str("download_url").contains("/./"));
-
-        let gpu_host = HostScan {
-            scan_id: "scan-gpu01".into(),
-            hostname: "gpu-node01".into(),
-            os_name: "Red Hat Enterprise Linux".into(),
-            os_version: "9.4".into(),
-            arch: "x86_64".into(),
-            kernel: String::new(),
-            scanned_at: "1700000000".into(),
-            scanner_version: "test".into(),
-            meta: TargetMeta::default(),
-            packages: Vec::new(),
-            services: Vec::new(),
-            ..Default::default()
-        };
-        let bundle = store
-            .plan_host_bundle(
-                &gpu_host,
-                &["docker-ce".into(), "kmod-nvidia".into()],
-                true,
-                &RepoConnectionSettings::default(),
-            )
-            .unwrap();
-        assert_eq!(bundle.resolved_items.len(), 4);
-        let names: Vec<_> = bundle.resolved_items.iter().map(|i| i.name.as_str()).collect();
-        assert!(names.contains(&"libseccomp"));
-        assert!(names.contains(&"containerd.io"));
-        assert!(names.contains(&"docker-ce"));
-        assert!(names.contains(&"kmod-nvidia"));
     }
 }
