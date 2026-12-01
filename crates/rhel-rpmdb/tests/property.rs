@@ -387,3 +387,18 @@ fn committed_page_one_cannot_declare_more_than_commit_size(
     ));
     Ok(())
 }
+
+#[test]
+fn reordered_legacy_fields_and_unrecognized_issuer_keep_the_package() {
+    let mut blob = file_header(268);
+    let (start, end) = (8, 8 + 32);
+    blob[start..end].rotate_left(16);
+    let at = blob.len() - 20;
+    blob[at] = 0xff;
+    let p = parse_header(&blob).unwrap();
+    assert_eq!(p.name, "test");
+    assert_eq!(p.signing_key_id, None);
+    let mut i18n = header();
+    i18n[12..16].copy_from_slice(&9u32.to_be_bytes());
+    assert!(parse_header(&i18n).is_ok());
+}

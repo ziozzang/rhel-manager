@@ -5,7 +5,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 
 const MAGIC: &[u8; 16] = b"SQLite format 3\0";
 // RPMDB-08. Maximum RPM header plus SQLite record and index overhead.
-const MAX_PAYLOAD: u64 = 0x0fff_ffff + 16 * 0xffff + 128;
+const MAX_PAYLOAD: u64 = crate::MAX_BLOB as u64 + 128;
 
 pub(super) struct Database<'a, R> {
     wal: Option<crate::wal::Wal<'a>>,
@@ -401,7 +401,14 @@ fn package_rows<R: Read + Seek>(
 
 pub fn read_packages_blobs(db: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
     let mut out = Vec::new();
-    packages(Cursor::new(db), |blob| out.push(blob.to_vec()))?;
+    let mut retained = 0usize;
+    packages(Cursor::new(db), |blob| {
+        retained = retained.saturating_add(blob.len() + 2 * std::mem::size_of::<Vec<u8>>());
+        if retained <= crate::MAX_RETAINED {
+            out.push(blob.to_vec());
+        }
+    })?;
+    crate::retained_limit(retained)?;
     Ok(out)
 }
 

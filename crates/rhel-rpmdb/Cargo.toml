@@ -4,8 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["file-api"]
+file-api = ["dep:rhel-rpmdb-files"]
+
 [dependencies]
-rustix = { version = "1", features = ["fs"] }
+rhel-rpmdb-files = { path = "../rhel-rpmdb-files", optional = true }
 rhel-core = { path = "../rhel-core" }
 
 [lints]

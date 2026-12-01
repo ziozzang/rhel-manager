@@ -19,6 +19,7 @@ members = [
     "crates/rhel-proc",
     "crates/rhel-repocache",
     "crates/rhel-rpmdb",
+    "crates/rhel-rpmdb-files",
     "crates/rhel-sbom",
     "crates/rhel-scanner",
     "crates/rhel-secdb",

@@ -300,6 +300,37 @@ pub struct Package {
 }
 
 impl Package {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let files = &self.files;
+        let deps = self.provides.iter().chain(&self.requires);
+        2 * std::mem::size_of::<Self>()
+            + self.name.capacity()
+            + self.version.capacity()
+            + self.release.capacity()
+            + [
+                &self.arch,
+                &self.source_rpm,
+                &self.repo_id,
+                &self.license,
+                &self.vendor,
+                &self.modularity_label,
+            ]
+            .into_iter()
+            .flatten()
+            .map(String::capacity)
+            .sum::<usize>()
+            + (self.provides.capacity() + self.requires.capacity())
+                * std::mem::size_of::<Dependency>()
+            + deps
+                .map(|d| d.name.capacity() + d.version.capacity())
+                .sum::<usize>()
+            + files.dirs.capacity() * std::mem::size_of::<Vec<u8>>()
+            + files.dirs.iter().map(Vec::capacity).sum::<usize>()
+            + files.indices.capacity() * 4
+            + files.names.capacity()
+            + files.states.capacity()
+            + files.digests.capacity()
+    }
     pub fn into_installed(self) -> InstalledPackage {
         InstalledPackage {
             name: self.name,
@@ -343,7 +374,11 @@ impl<'a> Tags<'a> {
         Ok(f)
     }
     fn text(&self, tag: u32) -> Result<Option<String>, Error> {
-        Ok(self.field(tag, 6)?.map(|f| read_cstr(f.data)))
+        match self.0.get(&tag) {
+            Some(f) if matches!(f.kind, 6 | RPM_I18NSTRING_TYPE) => Ok(Some(read_cstr(f.data))),
+            Some(_) => Err(invalid("unexpected RPM tag type")),
+            None => Ok(None),
+        }
     }
     fn number(&self, tag: u32) -> Result<Option<u32>, Error> {
         self.field(tag, 4)?
@@ -381,6 +416,28 @@ impl<'a> Tags<'a> {
         Ok(read_u32_array(f.data))
     }
     fn deps(&self, name: u32, flags: u32, version: u32) -> Result<Vec<Dependency>, Error> {
+        // Measured Rocky kernel headers have at most 23,111 entries per tag
+        // and 889,830 bytes of dependency text across all six arrays.
+        let mut text_bytes = 0usize;
+        for tag in [name, flags, version] {
+            if let Some(field) = self.0.get(&tag) {
+                if field.count > 65536 {
+                    return Err(Error::Limit {
+                        field: "RPM dependency count",
+                        value: field.count as u64,
+                    });
+                }
+                if field.kind == 8 {
+                    text_bytes += field.data.len();
+                }
+            }
+        }
+        if text_bytes > 2 << 20 {
+            return Err(Error::Limit {
+                field: "RPM dependency text",
+                value: text_bytes as u64,
+            });
+        }
         let names = self.strings(name)?;
         let flags = self.numbers(flags)?;
         let versions = self.strings(version)?;
@@ -404,6 +461,9 @@ impl<'a> Tags<'a> {
     }
     fn files(&self) -> Result<Files, Error> {
         let names = self.field(1117, 8)?;
+        if self.0.get(&1118).is_some_and(|f| f.count > 65536) {
+            return Err(invalid("RPM directory count"));
+        }
         let dirs = self.strings(1118)?;
         let indices = self.numbers(1116)?;
         let digests = self.field(1035, 8)?;
@@ -429,6 +489,12 @@ impl<'a> Tags<'a> {
 }
 
 fn read_tags(blob: &[u8]) -> Result<Tags<'_>, Error> {
+    if blob.len() > crate::MAX_BLOB {
+        return Err(Error::Limit {
+            field: "RPM header bytes",
+            value: blob.len() as u64,
+        });
+    }
     let start = if blob.starts_with(&RPM_HEADER_MAGIC) {
         8
     } else {
@@ -456,6 +522,8 @@ fn read_tags(blob: &[u8]) -> Result<Tags<'_>, Error> {
     let mut remaining = len;
     let mut region = None;
     let mut prev_end = 0;
+    let mut unordered = false;
+    let mut spans = Vec::with_capacity(n);
     for (i, entry) in entries.as_chunks::<16>().0.iter().enumerate() {
         let tag = read_u32_be(entry, 0)?;
         let kind = read_u32_be(entry, 4)?;
@@ -488,12 +556,27 @@ fn read_tags(blob: &[u8]) -> Result<Tags<'_>, Error> {
                 return Err(invalid("RPM region boundary"));
             }
         }
+        let end = offset + data.len();
         if offset < prev_end {
-            return Err(invalid("overlapping RPM fields"));
+            if region.is_some_and(|(sealed, _)| i < sealed) {
+                return Err(invalid("overlapping immutable RPM fields"));
+            }
+            unordered = true;
         }
-        prev_end = offset + data.len();
+        spans.push((offset, end));
+        prev_end = end;
         // Installed headers may append a replacement for an immutable tag (e.g. relocated paths).
         tags.insert(tag, Field { kind, count, data });
+    }
+    if unordered {
+        spans.sort_unstable();
+        let mut end = 0;
+        for (start, next) in spans {
+            if start < end {
+                return Err(invalid("overlapping RPM fields"));
+            }
+            end = next;
+        }
     }
     Ok(Tags(tags))
 }
@@ -508,7 +591,8 @@ pub fn parse_header(blob: &[u8]) -> Result<Package, Error> {
     let mut signing_key_id = None;
     for tag in [268, 267, 259, 262] {
         if let Some(f) = t.field(tag, 7)? {
-            signing_key_id = crate::signature::issuer(f.data)?;
+            // Issuer metadata is informational. RPM signature verification is a separate operation.
+            signing_key_id = crate::signature::issuer(f.data).ok().flatten();
             if signing_key_id.is_some() {
                 break;
             }

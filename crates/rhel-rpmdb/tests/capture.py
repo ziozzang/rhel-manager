@@ -1,5 +1,6 @@
 """Refresh per-package rpm query results from pinned, disposable image containers."""
 import hashlib
+import json
 from pathlib import Path
 import subprocess
 
@@ -13,6 +14,9 @@ for label, ref in sorted(images.items()):
     if label == "centos7":
         with (here / "data/centos7/Packages").open("wb") as out:
             subprocess.run(run + ["cat", "/var/lib/rpm/Packages"], stdout=out, check=True)
+        tags, owners = json.loads(subprocess.check_output(run + ["python", "-c", (here / "centos7-oracle.py").read_text()]))
+        (here / "data/centos7/tags.txt").write_text("\n".join(tags) + "\n")
+        (here / "data/centos7/owners.jsonl").write_text("".join(json.dumps(row, separators=(",", ":")) + "\n" for row in owners))
     fmt = ("%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{SOURCERPM}"
            "|%{BASENAMES:arraysize}\x1e"
            "[%{FILENAMES}\x1f%{FILEDIGESTS}\\n]\x1e"

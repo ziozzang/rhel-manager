@@ -94,7 +94,7 @@ fn complete_rpm_query_matrix() -> Result<()> {
         for (actual, expected) in rows.iter().zip(expected.lines()) {
             assert_eq!(actual, expected, "{label}");
         }
-        if label != "centos7" {
+        {
             for line in fs::read_to_string(dir.join("tags.txt"))?.lines() {
                 let fields: Vec<_> = line.split('|').collect();
                 let p = by_id.get(&fields[..6].join("|")).ok_or("unknown package")?;

@@ -5,10 +5,14 @@
     clippy::indexing_slicing,
     clippy::panic
 )]
+#[cfg(feature = "file-api")]
+use std::path::Path;
 mod bdb;
 mod error;
 mod history;
+#[cfg(feature = "file-api")]
 mod live;
+#[cfg(feature = "file-api")]
 pub use live::{parse_rpmdb_sqlite_file, read_live_sqlite, read_live_with};
 pub mod header;
 mod signature;
@@ -17,25 +21,13 @@ mod wal;
 pub use error::Error;
 
 use rhel_core::model::InstalledPackage;
-use std::{
-    io::{Cursor, Read, Seek},
-    path::Path,
-};
+use std::io::{Cursor, Read, Seek};
 
 /// Read all intact packages and count unreadable RPM headers.
+#[cfg(feature = "file-api")]
 pub fn parse_rpmdb_file_report(path: impl AsRef<Path>) -> Result<PackageReport, Error> {
     live::with_stable_pair(path.as_ref(), live::open_regular, |db, wal| {
-        let mut packages = Vec::new();
-        let mut bad_blobs = 0;
-        visit_snapshot(db, wal, |row| match row {
-            Ok(p) => packages.push(p.into_installed()),
-            Err(_) => bad_blobs += 1,
-        })?;
-        packages.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(PackageReport {
-            packages,
-            bad_blobs,
-        })
+        collect_installed(db, wal, false)
     })
 }
 
@@ -51,14 +43,47 @@ pub fn parse_rpmdb_report(bytes: &[u8]) -> Result<PackageReport, Error> {
 }
 
 pub fn parse_rpmdb_reader(reader: impl Read + Seek) -> Result<PackageReport, Error> {
+    collect_installed(reader, None, true)
+}
+
+fn collect_installed(
+    reader: impl Read + Seek,
+    wal: Option<&mut dyn ReadSeek>,
+    require_sqlite: bool,
+) -> Result<PackageReport, Error> {
     let mut report = PackageReport {
         packages: Vec::new(),
         bad_blobs: 0,
     };
-    sqlite::packages(reader, |blob| match header::parse_rpm_header_blob(blob) {
-        Ok(pkg) => report.packages.push(pkg),
+    let mut retained = 0usize;
+    let backend = visit_snapshot(reader, wal, |row| match row {
+        Ok(p) if retained <= MAX_RETAINED => {
+            let p = p.into_installed();
+            retained += 2 * std::mem::size_of::<InstalledPackage>()
+                + p.name.capacity()
+                + p.epoch.capacity()
+                + p.version.capacity()
+                + p.release.capacity()
+                + p.arch.capacity()
+                + p.install_time.capacity()
+                + p.source_rpm.as_ref().map_or(0, String::capacity)
+                + (p.provides.capacity() + p.requires.capacity()) * std::mem::size_of::<String>()
+                + p.provides
+                    .iter()
+                    .chain(&p.requires)
+                    .map(String::capacity)
+                    .sum::<usize>();
+            if retained <= MAX_RETAINED {
+                report.packages.push(p);
+            }
+        }
+        Ok(_) => (),
         Err(_) => report.bad_blobs += 1,
     })?;
+    if require_sqlite && backend != Backend::Sqlite {
+        return Err(error::invalid("SQLite magic"));
+    }
+    retained_limit(retained)?;
     report.packages.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(report)
 }
@@ -80,7 +105,19 @@ pub use header::{parse_header, Dependency, FileEntry, Files, Package};
 pub trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek + ?Sized> ReadSeek for T {}
 
-const MAX_BLOB: usize = 0x0fff_ffff + 16 * 0xffff + 16;
+// Leave space for decoded tags and indexes within the 80 MiB deep-scan budget.
+const MAX_BLOB: usize = 16 << 20;
+const MAX_RETAINED: usize = 32 << 20;
+fn retained_limit(n: usize) -> Result<(), Error> {
+    if n > MAX_RETAINED {
+        Err(Error::Limit {
+            field: "retained package data",
+            value: n as u64,
+        })
+    } else {
+        Ok(())
+    }
+}
 fn page_limit(n: u64) -> Result<(), Error> {
     if n > 1 << 20 {
         Err(Error::Limit {
@@ -155,10 +192,18 @@ pub fn read_snapshot(
 ) -> Result<Snapshot, Error> {
     let mut packages = Vec::new();
     let mut bad_blobs = 0;
+    let mut retained = 0usize;
     let backend = visit_snapshot(db, wal, |row| match row {
-        Ok(p) => packages.push(p),
+        Ok(p) if retained <= MAX_RETAINED => {
+            retained += p.retained_bytes();
+            if retained <= MAX_RETAINED {
+                packages.push(p);
+            }
+        }
+        Ok(_) => (),
         Err(_) => bad_blobs += 1,
     })?;
+    retained_limit(retained)?;
     Ok(Snapshot {
         backend,
         packages,

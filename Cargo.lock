@@ -1546,15 +1546,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
-name = "mvn_version"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fc03571d82ba9a461bbb00cd9449d3be0be4d0b52d1324b5d775ee10e89b5a2"
-dependencies = [
- "num-bigint",
-]
-
-[[package]]
 name = "netlink-packet-core"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2397,8 +2388,15 @@ name = "rhel-rpmdb"
 version = "0.1.0"
 dependencies = [
  "rhel-core",
- "rustix",
+ "rhel-rpmdb-files",
  "tempfile",
+]
+
+[[package]]
+name = "rhel-rpmdb-files"
+version = "0.1.0"
+dependencies = [
+ "rustix",
 ]
 
 [[package]]
@@ -2493,7 +2491,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cvss",
- "mvn_version",
  "pep440_rs",
  "proptest",
  "rhel-core",
@@ -2911,9 +2908,9 @@ dependencies = [
 
 [[package]]
 name = "spdx"
-version = "0.13.7"
+version = "0.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9704219ef7583d19c5f5ef7de4635606e5f6fc27528d41b6bae654cb5a3df1b3"
+checksum = "a8da593e30beb790fc9424502eb898320b44e5eb30367dbda1c1edde8e2f32d7"
 dependencies = [
  "smallvec",
 ]

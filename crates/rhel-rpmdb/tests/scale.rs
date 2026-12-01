@@ -1,6 +1,22 @@
 //! Generate inputs with scale.py, then run a single case in a fresh release process.
 use std::{fs::File, io, path::PathBuf, time::Instant};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+fn budget(start: Instant, millis: Option<u128>, mib: u64) -> Result<()> {
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let peak: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|v| v.split_whitespace().next())
+        .ok_or("missing peak RSS")?
+        .parse()?;
+    let elapsed = start.elapsed().as_millis();
+    eprintln!("elapsed={elapsed} ms peak={peak} KiB");
+    assert!(peak <= mib * 1024, "peak RSS exceeded {mib} MiB");
+    if let Some(max) = millis {
+        assert!(elapsed <= max, "exceeded {max} ms");
+    }
+    Ok(())
+}
 fn input(name: &str) -> Result<File> {
     Ok(File::open(
         PathBuf::from(std::env::var_os("RPMDB_SCALE_DIR").ok_or("missing RPMDB_SCALE_DIR")?)
@@ -13,7 +29,7 @@ fn inventory_1000() -> Result<()> {
     let start = Instant::now();
     let p = rhel_rpmdb::parse_rpmdb_reader(input("1000")?)?;
     assert_eq!((p.packages.len(), p.bad_blobs), (1000, 0));
-    eprintln!("1000 inventory rows: {:?}", start.elapsed());
+    budget(start, Some(150), 30)?;
     Ok(())
 }
 fn scan(file: &str, expected: usize) -> Result<()> {
@@ -36,6 +52,7 @@ fn scan(file: &str, expected: usize) -> Result<()> {
     if expected == 5000 && files != 1_000_000 {
         return Err(io::Error::other("wrong file count").into());
     }
+    budget(start, None, 80)?;
     eprintln!("{packages} packages, {files} files, {size} DB bytes, {bytes} bytes of names and digests: {:?}",start.elapsed());
     Ok(())
 }
@@ -57,6 +74,7 @@ fn files_1000() -> Result<()> {
     })?;
     assert_eq!((n, bad), (1000, 0));
     assert!(!owners.is_empty());
+    budget(start, Some(600), 30)?;
     eprintln!(
         "1000 packages, {} owned paths, {} relationships: {:?}",
         owners.len(),
@@ -82,6 +100,6 @@ fn streamed_inventory_1000() -> Result<()> {
         Err(_) => bad += 1,
     })?;
     assert_eq!((names.len(), bad), (1000, 0));
-    eprintln!("1000 package coordinates: {:?}", start.elapsed());
+    budget(start, Some(150), 30)?;
     Ok(())
 }
