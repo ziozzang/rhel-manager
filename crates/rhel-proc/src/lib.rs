@@ -31,10 +31,20 @@ fn invalid(reason: &'static str) -> io::Error {
 // PROC-13: procfs emits one mapping/socket at a time. Bound malformed lines
 // and reuse the buffer. Preserve every pathname byte except the line delimiter.
 fn lines<R: io::BufRead>(
-    mut reader: R,
+    reader: R,
     mut visit: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
+    lines_until(reader, |line| visit(line).map(|()| false))
+}
+
+// Bound both parser work and the number/size of records retained by callers.
+fn lines_until<R: io::BufRead>(
+    mut reader: R,
+    mut finished: impl FnMut(&[u8]) -> io::Result<bool>,
+) -> io::Result<()> {
     use io::Read;
+    let mut remaining = 16 * 1024 * 1024usize;
+    let mut rows = 131_072usize;
     const MAX: u64 = 128 * 1024;
     let mut line = Vec::new();
     loop {
@@ -45,6 +55,14 @@ fn lines<R: io::BufRead>(
         if line.len() as u64 > MAX {
             return Err(invalid("oversized procfs line"));
         }
-        visit(line.strip_suffix(b"\n").unwrap_or(&line))?;
+        remaining = remaining
+            .checked_sub(line.len())
+            .ok_or_else(|| invalid("oversized procfs table"))?;
+        rows = rows
+            .checked_sub(1)
+            .ok_or_else(|| invalid("too many procfs rows"))?;
+        if finished(line.strip_suffix(b"\n").unwrap_or(&line))? {
+            return Ok(());
+        }
     }
 }

@@ -32,6 +32,14 @@ else:
     bind(socket.AF_INET, socket.SOCK_DGRAM, "0.0.0.0", 8053)
     bind(socket.AF_INET6, socket.SOCK_DGRAM, "::", 8053)
     bind(socket.AF_INET, socket.SOCK_DGRAM, "127.0.0.1").connect(("127.0.0.1", 8053))
+    for kind in [socket.SOCK_STREAM, socket.SOCK_DGRAM]:
+        sock = socket.socket(socket.AF_UNIX, kind)
+        sock.bind(f"/run/rhm-unix-{kind}")
+        if kind == socket.SOCK_STREAM:
+            sock.listen()
+        sockets.append(sock)
+    sockets.append(socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP))
+    sockets.append(socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6))
     workers = []
     for _ in range(4):
         pid = os.fork()

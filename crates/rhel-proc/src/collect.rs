@@ -18,6 +18,7 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Privilege {
     Root,
+    RestrictedRoot,
     NonRootWithCaps,
     NonRoot,
 }
@@ -37,7 +38,11 @@ impl Credentials {
             .ok_or_else(|| invalid("missing effective capabilities"))?;
         const REQUIRED: u64 = 1 << 2 | 1 << 19;
         let level = if effective_uid == 0 {
-            Privilege::Root
+            if caps & REQUIRED == REQUIRED {
+                Privilege::Root
+            } else {
+                Privilege::RestrictedRoot
+            }
         } else if caps & REQUIRED == REQUIRED {
             Privilege::NonRootWithCaps
         } else {
@@ -227,7 +232,12 @@ pub struct Snapshot {
 }
 impl Snapshot {
     pub fn exit_code(&self) -> u8 {
-        if self.coverage.partial() || self.credentials.level == Privilege::NonRoot {
+        if self.coverage.partial()
+            || matches!(
+                self.credentials.level,
+                Privilege::NonRoot | Privilege::RestrictedRoot
+            )
+        {
             3
         } else {
             0
@@ -246,9 +256,21 @@ impl Snapshot {
     }
 }
 
+fn proc_file(path: &Path) -> io::Result<File> {
+    let file = File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err(invalid("expected a regular procfs file"));
+    }
+    Ok(file)
+}
+
 fn small(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
-    File::open(path)?.take(limit + 1).read_to_end(&mut data)?;
+    proc_file(path)?.take(limit + 1).read_to_end(&mut data)?;
     if data.len() as u64 > limit {
         return Err(invalid("oversized procfs field"));
     }
@@ -276,7 +298,19 @@ fn executable(dir: &Path) -> io::Result<Executable> {
     )?);
     let path = fs::read_link(fd_path(&fd))?;
     let raw = path.as_os_str().as_bytes();
-    let deleted = fd.metadata()?.nlink() == 0;
+    let pinned = fd.metadata()?;
+    let deleted = if pinned.nlink() == 0 {
+        true
+    } else if raw.ends_with(b" (deleted)") {
+        // The kernel suffix can also be part of a live file name.
+        match fs::metadata(&path) {
+            Ok(live) => (live.dev(), live.ino()) != (pinned.dev(), pinned.ino()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(e) => return Err(e),
+        }
+    } else {
+        false
+    };
     let name = if deleted {
         crate::parse::rpm_path(raw.strip_suffix(b" (deleted)").unwrap_or(raw))
     } else {
@@ -323,6 +357,7 @@ fn stat(dir: &Path) -> io::Result<crate::Stat> {
 #[derive(Default)]
 struct SocketInventory {
     tables: BTreeMap<(u64, Protocol), Vec<Socket>>,
+    retried: BTreeSet<(u64, Protocol)>,
     owners: BTreeMap<u64, Vec<ProcessId>>,
 }
 impl SocketInventory {
@@ -332,16 +367,32 @@ impl SocketInventory {
             if self.tables.contains_key(&key) {
                 continue;
             }
-            let table = File::open(dir.join("net").join(protocol.name()))
+            let net = dir.join("net");
+            let table = proc_file(&net.join(protocol.name()))
                 .and_then(|file| read_sockets(BufReader::new(file), protocol));
-            // Check the representative again before caching. Failed reads are
-            // retried through the next process sharing the namespace.
-            if let Some(rows) = coverage.socket_tables.observe(table) {
-                if coverage.namespaces.observe(namespace(dir, "net")) != Some(ns) {
-                    return;
-                }
-                self.tables.insert(key, rows);
+            if coverage.namespaces.observe(namespace(dir, "net")) != Some(ns) {
+                return;
             }
+            if let Err(error) = &table {
+                // With IPv6 disabled the kernel omits the whole IPv6 family.
+                if error.kind() == io::ErrorKind::NotFound
+                    && matches!(protocol, Protocol::Tcp6 | Protocol::Udp6 | Protocol::Raw6)
+                    && net.is_dir()
+                    && ["tcp6", "udp6", "raw6", "if_inet6"].iter().all(|name|
+                        matches!(fs::metadata(net.join(name)), Err(e) if e.kind() == io::ErrorKind::NotFound))
+                {
+                    self.tables.insert(key, Vec::new());
+                    continue;
+                }
+                // Access and lifetime can differ between representatives. Allow
+                // one alternate PID, but never reparse a malformed table.
+                if error.raw_os_error().is_some() && self.retried.insert(key) {
+                    coverage.socket_tables.observe(table);
+                    continue;
+                }
+            }
+            let rows = coverage.socket_tables.observe(table).unwrap_or_default();
+            self.tables.insert(key, rows);
         }
     }
     fn finish(self, out: &mut Snapshot) {
@@ -364,6 +415,33 @@ impl SocketInventory {
     }
 }
 
+struct PinnedProcess {
+    directory: File,
+    initial: crate::Stat,
+}
+
+impl PinnedProcess {
+    fn open(entry: &Path, pid: u32) -> io::Result<Self> {
+        let directory = File::from(open(
+            entry,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let initial = stat(&fd_path(&directory))?;
+        if initial.id.pid != pid {
+            return Err(invalid("pid changed"));
+        }
+        Ok(Self { directory, initial })
+    }
+
+    fn verify_identity(&self) -> io::Result<()> {
+        if stat(&fd_path(&self.directory))?.id != self.initial.id {
+            return Err(invalid("process identity changed"));
+        }
+        Ok(())
+    }
+}
+
 fn scan_pid(
     entry: &Path,
     pid: u32,
@@ -373,16 +451,9 @@ fn scan_pid(
 ) -> io::Result<()> {
     // PROC-01, PROC-02, PROC-14: pin proc/PID (never retargets a recycled PID).
     // Only inspect documented read-only files. Never access environ or mem.
-    let pin = File::from(open(
-        entry,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?);
-    let dir = fd_path(&pin);
-    let before = stat(&dir)?;
-    if before.id.pid != pid {
-        return Err(invalid("pid changed"));
-    }
+    let pinned = PinnedProcess::open(entry, pid)?;
+    let dir = fd_path(&pinned.directory);
+    let before = &pinned.initial;
     let mut cov = Coverage::default();
     let uid = cov
         .metadata
@@ -404,19 +475,24 @@ fn scan_pid(
     } else {
         cov.exe.observe(executable(&dir))
     };
-    let mappings = if before.kernel_thread {
+    let zombie = before.state == b'Z';
+    let mappings = if before.kernel_thread || zombie {
         Mappings::default()
     } else {
         cov.maps
-            .observe(File::open(dir.join("maps")).and_then(|f| read_maps(BufReader::new(f))))
+            .observe(proc_file(&dir.join("maps")).and_then(|f| read_maps(BufReader::new(f))))
             .unwrap_or_default()
     };
-    let mount_namespace = cov.namespaces.observe(namespace(&dir, "mnt"));
-    let network_namespace = cov.namespaces.observe(namespace(&dir, "net"));
-    let inodes = fd_inodes(&dir, &mut cov.socket_owner);
-    if stat(&dir)?.id != before.id {
-        return Err(invalid("process identity changed"));
-    }
+    let (mount_namespace, network_namespace, inodes) = if zombie {
+        (None, None, BTreeSet::new())
+    } else {
+        (
+            cov.namespaces.observe(namespace(&dir, "mnt")),
+            cov.namespaces.observe(namespace(&dir, "net")),
+            fd_inodes(&dir, &mut cov.socket_owner),
+        )
+    };
+    pinned.verify_identity()?;
     for inode in inodes {
         sockets.owners.entry(inode).or_default().push(before.id);
     }
@@ -434,10 +510,10 @@ fn scan_pid(
     out.processes.push(Process {
         id: before.id,
         ppid: before.ppid,
-        comm: before.comm,
+        comm: pinned.initial.comm,
         uid,
         argv,
-        kernel_thread: before.kernel_thread,
+        kernel_thread: pinned.initial.kernel_thread,
         owner_pkg: None,
         library_owners: BTreeMap::new(),
         cgroup,
@@ -475,27 +551,30 @@ pub fn collect(root: &Path, redactor: &Redactor) -> io::Result<Snapshot> {
         }
     }
     if credentials.level != Privilege::Root {
-        let mountinfo = out
-            .coverage
-            .metadata
-            .observe(optional_text(&root.join("self/mountinfo")));
-        out.coverage.restricted_pid_view = mountinfo.is_some_and(|s| {
-            s.lines()
-                .filter_map(|line| line.split_once(" - proc "))
-                .any(|(_, opts)| {
-                    opts.split([',', ' ', '\n']).any(|o| {
-                        matches!(
-                            o,
-                            "hidepid=1"
-                                | "hidepid=2"
-                                | "hidepid=4"
-                                | "hidepid=invisible"
-                                | "hidepid=noaccess"
-                                | "hidepid=ptraceable"
-                        )
-                    })
-                })
+        let restricted = proc_file(&root.join("self/mountinfo")).and_then(|file| {
+            let mut hidden = false;
+            crate::lines_until(BufReader::new(file), |line| {
+                hidden = String::from_utf8_lossy(line)
+                    .split_once(" - proc ")
+                    .is_some_and(|(_, opts)| {
+                        opts.split([',', ' ']).any(|o| {
+                            matches!(
+                                o,
+                                "hidepid=1"
+                                    | "hidepid=2"
+                                    | "hidepid=4"
+                                    | "hidepid=invisible"
+                                    | "hidepid=noaccess"
+                                    | "hidepid=ptraceable"
+                            )
+                        })
+                    });
+                Ok(hidden)
+            })?;
+            Ok(hidden)
         });
+        out.coverage.restricted_pid_view =
+            out.coverage.metadata.observe(restricted).unwrap_or(false);
     }
     if out.coverage.restricted_pid_view {
         out.coverage
@@ -550,14 +629,14 @@ pub fn boot_time(root: &Path) -> io::Result<u64> {
         .ok()
         .and_then(|m| u64::try_from(m.mtime()).ok());
     let mut btime = None;
-    let kernel = File::open(root.join("stat")).and_then(|file| {
-        crate::lines(BufReader::new(file), |line| {
+    let kernel = proc_file(&root.join("stat")).and_then(|file| {
+        crate::lines_until(BufReader::new(file), |line| {
             if let Some(value) = line.strip_prefix(b"btime ") {
                 btime = std::str::from_utf8(value)
                     .ok()
                     .and_then(|v| v.trim().parse().ok());
             }
-            Ok(())
+            Ok(btime.is_some())
         })
     });
     if pid1.is_none() {
@@ -568,4 +647,29 @@ pub fn boot_time(root: &Path) -> io::Result<u64> {
         .chain(pid1)
         .max()
         .ok_or_else(|| invalid("missing boot time"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_follows_original_directory_across_pid_reuse() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let pid = root.path().join("21");
+        let old = root.path().join("exited");
+        let row = |start| format!("21 (app) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {start}");
+        fs::create_dir(&pid)?;
+        fs::write(pid.join("stat"), row(100))?;
+        let pin = PinnedProcess::open(&pid, 21)?;
+        fs::rename(&pid, &old)?;
+        fs::create_dir(&pid)?;
+        fs::write(pid.join("stat"), row(101))?;
+        pin.verify_identity()?;
+        fs::write(old.join("stat"), row(102))?;
+        assert!(pin.verify_identity().is_err());
+        fs::remove_file(old.join("stat"))?;
+        assert!(pin.verify_identity().is_err());
+        Ok(())
+    }
 }

@@ -92,11 +92,13 @@ pub fn parse_cgroup(input: &str) -> Cgroup {
             1
         };
         if rank > priority {
-            result.unit = path
+            if let Some(unit) = path
                 .split('/')
                 .find(|c| c.ends_with(".service") || c.ends_with(".scope"))
-                .map(str::to_owned);
-            priority = rank;
+            {
+                result.unit = Some(unit.to_owned());
+                priority = rank;
+            }
         }
         let mut parent = "";
         let k8s = path

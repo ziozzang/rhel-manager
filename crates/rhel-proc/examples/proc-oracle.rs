@@ -78,6 +78,7 @@ fn main() -> io::Result<()> {
             .copied()
             .unwrap_or(0)
     );
+    println!("B\t{}", rhel_proc::boot_time(&root)?);
     for p in &snapshot.processes {
         println!(
             "A\t{}\t{}\t{}",
@@ -98,24 +99,36 @@ fn main() -> io::Result<()> {
             println!("R\t{}", p.id.pid);
         }
     }
-    for s in snapshot.listeners {
-        if let Endpoint::Inet(a) = s.socket.endpoint {
-            let owners = s
-                .owners
-                .iter()
-                .map(|o| o.pid.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            println!(
-                "S\t{}\t{}\t{}\t{}\t{}\t{}",
-                s.netns_inode,
-                s.socket.protocol.name(),
-                a.ip(),
-                a.port(),
-                s.socket.inode,
-                owners
-            );
-        }
+    for s in snapshot
+        .listeners
+        .into_iter()
+        .chain(snapshot.unix_listeners)
+        .chain(snapshot.raw_sockets)
+    {
+        let (address, port) = match s.socket.endpoint {
+            Endpoint::Inet(a) => (a.ip().to_string(), a.port()),
+            Endpoint::Raw { local, ip_protocol } => (local.to_string(), ip_protocol),
+            Endpoint::Unix(path) => (
+                path.map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "*".into()),
+                0,
+            ),
+        };
+        let owners = s
+            .owners
+            .iter()
+            .map(|o| o.pid.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "S\t{}\t{}\t{}\t{}\t{}\t{}",
+            s.netns_inode,
+            s.socket.protocol.name(),
+            address,
+            port,
+            s.socket.inode,
+            owners
+        );
     }
     Ok(())
 }
