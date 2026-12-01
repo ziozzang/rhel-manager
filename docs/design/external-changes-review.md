@@ -22,6 +22,12 @@ The decision basis is SPEC 1.3 §1 and §§4.1–4.10, ACCEPTANCE 1.1 and TEST_B
 | Package identity index | `rhel-repocache/src/schema.rs` (`idx_rp_nevra`) | §4.10 · SRV-05/10 | keep | The existing lookup searches by package name or full name/epoch/version/release/architecture. The additional index is idempotent. A reopen test checks a populated v2 database, row identity and the exact-key query plan. | Independent of agent, graph UI and new routes. No latency claim. |
 | Local state exclusions | repository `.gitignore` | §4.9 · Q-07, SRV-16 | keep | Existing mirror data and local dynamic-repo/updater configuration should stay out of future commits even after their UI is removed. | Independent of the five PRs. |
 
+## Agent boundaries
+
+SPEC §1 requires static musl builds for x86-64 and AArch64, an agent dependency tree free of the five banned native libraries, and blocking I/O. The external manifests connect the agent executor to the same deep-scan crate as the scanner. Its archive parser, directory walker and command probes therefore ship together. Removing that dependency restores the boundary for auditing AGT-01. Q-01 and Q-04 apply independently to every parser. The external Rust, Go and Java readers lack the required crate-level lint policy. The permitted unsafe locations in §1.4 do not include a general scanner or format parser. The reviewed format code showed no reason to grant a new exception.
+
+The queue and dispatcher regression tests exercise both retired job names, including delivery by an older controller. They cover that rejection path for AGT-10 and PATCH-05. They do not establish signature verification for other jobs.
+
 ## Rework plan and release checks
 
 1. **Inventory (Steps 1–3).** Connect the bounded RPM, process and artifact readers to a versioned snapshot. Record denied reads and cap hits in coverage. Confirm image path handling on both kernel paths, measure unresolved TEST_BASIS values on fixtures, then add acceptance tests. Feed the same snapshot to the #6 encoder and the read-only UI.
