@@ -77,6 +77,7 @@ pub fn parse_rpm_header_blob(blob: &[u8]) -> Result<InstalledPackage, Error> {
     let mut req_vers: Vec<String> = Vec::new();
 
     let mut remaining = store.len();
+    let mut dependency_budget = DEPENDENCY_BYTES;
     for entry in entries.as_chunks::<16>().0 {
         let tag = read_u32_be(entry, 0)?;
         let rtype = read_u32_be(entry, 4)?;
@@ -105,22 +106,22 @@ pub fn parse_rpm_header_blob(blob: &[u8]) -> Result<InstalledPackage, Error> {
             }
             RPMTAG_SOURCERPM if rtype == RPM_STRING_TYPE => source_rpm = Some(read_cstr(data)),
             RPMTAG_PROVIDENAME if rtype == RPM_STRING_ARRAY_TYPE => {
-                prov_names = read_cstr_array(data, count)?;
+                prov_names = read_cstr_array(data, count, &mut dependency_budget)?;
             }
             RPMTAG_PROVIDEFLAGS if rtype == RPM_INT32_TYPE => {
-                prov_flags = read_u32_array(data);
+                prov_flags = read_u32_array(data)?;
             }
             RPMTAG_PROVIDEVERSION if rtype == RPM_STRING_ARRAY_TYPE => {
-                prov_vers = read_cstr_array(data, count)?;
+                prov_vers = read_cstr_array(data, count, &mut dependency_budget)?;
             }
             RPMTAG_REQUIRENAME if rtype == RPM_STRING_ARRAY_TYPE => {
-                req_names = read_cstr_array(data, count)?;
+                req_names = read_cstr_array(data, count, &mut dependency_budget)?;
             }
             RPMTAG_REQUIREFLAGS if rtype == RPM_INT32_TYPE => {
-                req_flags = read_u32_array(data);
+                req_flags = read_u32_array(data)?;
             }
             RPMTAG_REQUIREVERSION if rtype == RPM_STRING_ARRAY_TYPE => {
-                req_vers = read_cstr_array(data, count)?;
+                req_vers = read_cstr_array(data, count, &mut dependency_budget)?;
             }
             _ => {}
         }
@@ -296,14 +297,32 @@ fn read_cstr(data: &[u8]) -> String {
     String::from_utf8_lossy(data.split(|b| *b == 0).next().unwrap_or_default()).into_owned()
 }
 
-fn read_cstr_array(data: &[u8], count: usize) -> Result<Vec<String>, Error> {
-    // Keep owned dependency strings below a fixed allocation budget.
-    if count > 1 << 20 {
+// Per tag and per header respectively, before constructing owned dependencies.
+const DEPENDENCY_ITEMS: usize = 32_768;
+const DEPENDENCY_BYTES: usize = 4 * 1024 * 1024;
+
+fn check_dependency_count(count: usize) -> Result<(), Error> {
+    if count > DEPENDENCY_ITEMS {
         return Err(Error::Limit {
             field: "dependency count",
             value: count as u64,
         });
     }
+    Ok(())
+}
+
+fn read_cstr_array(data: &[u8], count: usize, budget: &mut usize) -> Result<Vec<String>, Error> {
+    check_dependency_count(count)?;
+    // Replacement characters can take three bytes per invalid input byte.
+    let charge = if std::str::from_utf8(data).is_ok() {
+        data.len()
+    } else {
+        data.len().saturating_mul(3)
+    };
+    *budget = budget.checked_sub(charge).ok_or(Error::Limit {
+        field: "dependency string bytes",
+        value: (DEPENDENCY_BYTES - *budget + charge) as u64,
+    })?;
     Ok(data
         .split(|b| *b == 0)
         .take(count)
@@ -311,18 +330,32 @@ fn read_cstr_array(data: &[u8], count: usize) -> Result<Vec<String>, Error> {
         .collect())
 }
 
-fn read_u32_array(data: &[u8]) -> Vec<u32> {
-    data.as_chunks::<4>()
+fn read_u32_array(data: &[u8]) -> Result<Vec<u32>, Error> {
+    check_dependency_count(data.len() / 4)?;
+    Ok(data
+        .as_chunks::<4>()
         .0
         .iter()
         .copied()
         .map(u32::from_be_bytes)
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_dependency_arrays_before_allocation() -> Result<(), Error> {
+        let mut budget = 4;
+        assert!(read_cstr_array(&[], DEPENDENCY_ITEMS + 1, &mut budget).is_err());
+        assert!(read_u32_array(&vec![0; (DEPENDENCY_ITEMS + 1) * 4]).is_err());
+        assert_eq!(read_cstr_array(b"a\0b\0", 2, &mut budget)?, ["a", "b"]);
+        assert!(read_cstr_array(b"c\0", 1, &mut budget).is_err());
+        let mut budget = 2;
+        assert!(read_cstr_array(&[0xff, 0], 1, &mut budget).is_err());
+        Ok(())
+    }
 
     #[test]
     fn test_rpm_header_roundtrip() -> Result<(), Error> {

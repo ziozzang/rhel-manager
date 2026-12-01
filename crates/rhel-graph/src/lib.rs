@@ -17,8 +17,9 @@ const PROTECTED_PACKAGES: &[&str] = &[
 
 /// Builds a directed dependency graph where edge (from -> to) means `from` requires `to`.
 pub fn build_dependency_graph(scan: &HostScan, summary: &ScanSummary) -> DependencyGraph {
+    let packages = scan.packages.iter().filter(|p| p.name != "gpg-pubkey");
     let mut providers: HashMap<String, String> = HashMap::new();
-    for p in &scan.packages {
+    for p in packages.clone() {
         providers.insert(p.name.clone(), p.name.clone());
         for prov in &p.provides {
             let cap = normalize_cap(prov);
@@ -50,7 +51,7 @@ pub fn build_dependency_graph(scan: &HostScan, summary: &ScanSummary) -> Depende
     let mut reverse_deps: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut edges = Vec::new();
 
-    for p in &scan.packages {
+    for p in packages.clone() {
         let entry = direct_deps.entry(p.name.clone()).or_default();
         for req in &p.requires {
             let cap = normalize_cap(req);
@@ -74,10 +75,10 @@ pub fn build_dependency_graph(scan: &HostScan, summary: &ScanSummary) -> Depende
         }
     }
 
-    let layers = compute_layers(&scan.packages, &direct_deps);
+    let layers = compute_layers(packages.clone(), &direct_deps);
 
     let mut nodes = Vec::with_capacity(scan.packages.len());
-    for p in &scan.packages {
+    for p in packages.clone() {
         let findings = pkg_findings.get(p.name.as_str());
         let mut sev = "Safe".to_string();
         let mut has_kev = false;
@@ -145,7 +146,7 @@ pub fn analyze_impact(g: &DependencyGraph, scan: &HostScan, targets: &[String]) 
     let node_map: HashMap<&str, &GraphNode> = g.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut target_set = BTreeSet::new();
     for t in targets {
-        if node_map.contains_key(t.as_str()) {
+        if t != "gpg-pubkey" && node_map.contains_key(t.as_str()) {
             target_set.insert(t.clone());
         }
     }
@@ -241,7 +242,7 @@ pub fn find_unused_leaf_packages(
 
     let mut out = Vec::new();
     for n in &g.nodes {
-        if !n.reverse_deps.is_empty() {
+        if n.name == "gpg-pubkey" || !n.reverse_deps.is_empty() {
             continue;
         }
         if service_pkgs.contains(n.name.as_str()) {
@@ -279,7 +280,7 @@ pub fn analyze_removal_impact(
     let node_map: HashMap<&str, &GraphNode> = g.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut target_set = BTreeSet::new();
     for t in targets {
-        if node_map.contains_key(t.as_str()) {
+        if t != "gpg-pubkey" && node_map.contains_key(t.as_str()) {
             target_set.insert(t.clone());
         }
     }
@@ -360,8 +361,8 @@ pub fn analyze_removal_impact(
     }
 }
 
-fn compute_layers(
-    pkgs: &[InstalledPackage],
+fn compute_layers<'a>(
+    pkgs: impl Iterator<Item = &'a InstalledPackage>,
     direct_deps: &HashMap<String, BTreeMap<String, String>>,
 ) -> HashMap<String, usize> {
     let mut layers = HashMap::new();
@@ -477,4 +478,34 @@ fn highest_severity<'a>(current: &'a str, next: &'a str, has_kev: bool) -> &'a s
     } else {
         current
     }
+}
+
+#[test]
+fn inventory_keys_are_absent_from_graph_and_removal() -> Result<(), String> {
+    let scan = HostScan::from_json(&rhel_core::json::parse(
+        r#"{"hostname":"host","packages":[{"name":"gpg-pubkey"},{"name":"demo","requires":["gpg-pubkey"]}]}"#,
+    )?)?;
+    let summary = ScanSummary {
+        scan_id: String::new(),
+        hostname: String::new(),
+        os_name: String::new(),
+        os_version: String::new(),
+        arch: String::new(),
+        scanned_at: String::new(),
+        meta: Default::default(),
+        total_packages: 1,
+        vulnerable_packages: 0,
+        total_findings: 0,
+        critical_count: 0,
+        important_count: 0,
+        moderate_count: 0,
+        kev_count: 0,
+        findings: vec![],
+    };
+    let graph = build_dependency_graph(&scan, &summary);
+    assert_eq!(graph.nodes.len(), 1);
+    assert!(graph.edges.is_empty());
+    assert_eq!(find_unused_leaf_packages(&graph, &scan)[0].name, "demo");
+    assert!(!analyze_removal_impact(&graph, &scan, &["gpg-pubkey".into()]).safe_to_remove);
+    Ok(())
 }

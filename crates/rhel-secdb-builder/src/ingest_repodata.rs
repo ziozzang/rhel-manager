@@ -215,14 +215,6 @@ fn parse_repomd(bytes: &[u8]) -> Result<RepomdLocations> {
 }
 
 #[derive(Debug, Deserialize)]
-struct ModuleDoc {
-    #[serde(default)]
-    document: String,
-    #[serde(default)]
-    data: Option<ModuleData>,
-}
-
-#[derive(Debug, Deserialize)]
 struct ModuleData {
     #[serde(default)]
     name: String,
@@ -241,12 +233,18 @@ struct ModuleArtifacts {
 /// Parse a `modules.yaml` multi-document stream into a map of `canonical_nevra -> "name:stream"`.
 pub fn parse_modules_yaml<R: Read>(mut reader: R) -> Result<HashMap<String, String>> {
     let mut map = HashMap::new();
-    for parsed in serde_saphyr::read::<_, ModuleDoc>(&mut reader) {
-        let parsed = parsed?;
-        if parsed.document != "modulemd" {
+    // Untyped fields such as the EL8 context ID "200e0407" may look like
+    // overflowing floats while serde buffers the tagged document.
+    let options = serde_saphyr::options! {
+        non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::AsString
+    };
+    for parsed in serde_saphyr::read_with_options::<_, serde_json::Value>(&mut reader, options) {
+        let mut document = parsed?;
+        if document.get("document").and_then(|v| v.as_str()) != Some("modulemd") {
             continue;
         }
-        if let Some(data) = parsed.data {
+        if let Some(value) = document.get_mut("data").filter(|v| !v.is_null()) {
+            let data: ModuleData = serde_json::from_value(value.take())?;
             let stream_str = match &data.stream {
                 serde_json::Value::String(s) => s.clone(),
                 serde_json::Value::Number(n) => n.to_string(),
@@ -705,4 +703,48 @@ fn arch_compatible(src_arch: &str, dst_arch: &str) -> bool {
 
 fn module_compatible(src_mod: &str, dst_mod: &str) -> bool {
     src_mod.is_empty() || dst_mod.is_empty() || src_mod == dst_mod
+}
+
+#[test]
+fn mixed_appstream_documents_keep_module_artifacts() -> Result<()> {
+    // Relevant fields from UBI 8 AppStream maven and EL9 AppStream mariadb.
+    let stream = r#"---
+document: modulemd
+version: 2
+data:
+  name: maven
+  stream: "3.5"
+  context: 200e0407
+  artifacts:
+    rpms: [aopalliance-0:1.0-17.module+el8+2452+b359bfcd.noarch]
+---
+---
+document: modulemd-defaults
+version: 1
+data:
+  module: mariadb
+  profiles:
+    10.11: [server]
+---
+metadata: auxiliary
+---
+[unrelated, sequence]
+---
+document: modulemd-translations
+data: {name: [unexpected, shape]}
+---
+document: modulemd
+version: 2
+data:
+  name: mariadb
+  stream: "10.11"
+  artifacts:
+    rpms: [galera-0:26.4.27-1.module+el9.8.0+40232+a354f53a.src]
+"#;
+    let map = parse_modules_yaml(stream.as_bytes())?;
+    assert_eq!(map.len(), 2);
+    assert!(map.values().any(|m| m == "maven:3.5"));
+    assert!(map.values().any(|m| m == "mariadb:10.11"));
+    assert!(parse_modules_yaml(b"document: modulemd\ndata: [".as_slice()).is_err());
+    Ok(())
 }

@@ -19,11 +19,7 @@ pub struct Evr {
 
 impl Evr {
     pub fn normalize_str(&self) -> String {
-        let e = if self.epoch.is_empty() {
-            "0"
-        } else {
-            &self.epoch
-        };
+        let e = epoch_or_zero(&self.epoch);
         if self.release.is_empty() {
             format!("{e}:{}", self.version)
         } else {
@@ -51,11 +47,7 @@ impl Nevra {
     }
 
     pub fn canonical(&self) -> String {
-        let e = if self.epoch.is_empty() {
-            "0"
-        } else {
-            &self.epoch
-        };
+        let e = epoch_or_zero(&self.epoch);
         if self.arch.is_empty() {
             format!("{}-{}:{}-{}", self.name, e, self.version, self.release)
         } else {
@@ -167,6 +159,7 @@ fn epoch_or_zero(epoch: &str) -> &str {
 /// Sorting comparison for RPM labels. A missing release precedes any present one.
 pub fn label_compare(a: (&str, &str, &str), b: (&str, &str, &str)) -> Ordering {
     rpmvercmp(epoch_or_zero(a.0), epoch_or_zero(b.0))
+        .then_with(|| (!a.1.is_empty()).cmp(&(!b.1.is_empty())))
         .then_with(|| rpmvercmp(a.1, b.1))
         .then_with(|| (!a.2.is_empty()).cmp(&(!b.2.is_empty())))
         .then_with(|| rpmvercmp(a.2, b.2))
@@ -178,7 +171,10 @@ pub fn compare_evr(ea: &str, va: &str, ra: &str, eb: &str, vb: &str, rb: &str) -
 
 fn split_evr(raw: &str) -> (&str, &str, &str) {
     let raw = raw.trim();
-    let (epoch, vr) = raw.split_once(':').unwrap_or(("", raw));
+    let (epoch, vr) = raw
+        .split_once(':')
+        .filter(|(prefix, _)| !prefix.trim_start_matches('-').contains('-'))
+        .unwrap_or(("", raw));
     let (version, release) = vr.rsplit_once('-').unwrap_or((vr, ""));
     (epoch, version, release)
 }
@@ -301,14 +297,14 @@ pub fn parse_nevra(raw: &str) -> Option<Nevra> {
     }
 
     let (epoch, version) = match ev.split_once(':') {
-        Some((e, v)) if !v.is_empty() && parse_epoch(Some(e)).is_ok() => (epoch_or_zero(e), v),
-        None => ("0", ev),
+        Some((e, v)) if !v.is_empty() => (parse_epoch(Some(e)).ok()?.to_string(), v),
+        None => ("0".to_owned(), ev),
         _ => return None,
     };
 
     Some(Nevra {
         name: name.to_string(),
-        epoch: epoch.to_string(),
+        epoch,
         version: version.to_string(),
         release: release.to_string(),
         arch,
@@ -317,7 +313,7 @@ pub fn parse_nevra(raw: &str) -> Option<Nevra> {
 
 /// Normalize `(epoch, version, release)` into canonical EVR string.
 pub fn normalize_evr(epoch: &str, version: &str, release: &str) -> String {
-    let e = if epoch.is_empty() { "0" } else { epoch };
+    let e = epoch_or_zero(epoch);
     if release.is_empty() {
         if version.is_empty() {
             String::new()
@@ -332,6 +328,24 @@ pub fn normalize_evr(epoch: &str, version: &str, release: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_labels_and_absent_fields() -> Result<(), EpochError> {
+        let Some(mut n) = parse_nevra("pkg-00:1-1.x86_64") else {
+            return Err(EpochError::Invalid);
+        };
+        assert_eq!(n.epoch, "0");
+        for missing in ["", "(none)"] {
+            n.epoch = missing.to_owned();
+            assert_eq!(n.canonical(), "pkg-0:1-1.x86_64");
+            assert_eq!(n.evr().normalize_str(), "0:1-1");
+            assert_eq!(normalize_evr(missing, "1", "1"), "0:1-1");
+        }
+        assert_eq!(label_compare(("", "", ""), ("", "~", "")), Ordering::Less);
+        assert_eq!(parse_evr("1.0-1:2")?.release, "1:2");
+        assert_eq!(parse_evr("bad:1"), Err(EpochError::Invalid));
+        Ok(())
+    }
 
     #[test]
     fn test_evr_compare() {

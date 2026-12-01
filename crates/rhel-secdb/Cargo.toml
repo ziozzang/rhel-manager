@@ -2,7 +2,7 @@
 name = "rhel-secdb"
 version.workspace = true
 edition.workspace = true
-license = "MIT"
+license.workspace = true
 
 [dependencies]
 rhel-core = { path = "../rhel-core" }

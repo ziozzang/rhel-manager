@@ -256,6 +256,23 @@ fn columns<'a>(payload: &'a [u8], mut visit: impl FnMut(usize, Column<'a>)) -> R
     Ok(())
 }
 
+fn root_page(data: &[u8]) -> Option<u32> {
+    let first = *data.first()?;
+    if first & 0x80 != 0 {
+        return None;
+    }
+    let n = data.iter().fold(0u64, |v, b| (v << 8) | u64::from(*b));
+    u32::try_from(n).ok().filter(|&page| page != 0)
+}
+
+#[test]
+fn positive_root_page_fits_u32() {
+    assert_eq!(root_page(&[0xff]), None);
+    assert_eq!(root_page(&[0, 0xff]), Some(255));
+    assert_eq!(root_page(&[0]), None);
+    assert_eq!(root_page(&[1, 0, 0, 0, 0, 0]), None);
+}
+
 pub(crate) fn packages(db: impl Read + Seek, mut visit: impl FnMut(&[u8])) -> Result<(), Error> {
     let mut database = Database::open(db)?;
     let mut root = None;
@@ -265,8 +282,7 @@ pub(crate) fn packages(db: impl Read + Seek, mut visit: impl FnMut(&[u8])) -> Re
             0 => table = col.data == b"table",
             1 => packages = col.data == b"Packages",
             3 if (1..=6).contains(&col.kind) => {
-                let n = col.data.iter().fold(0u64, |v, b| (v << 8) | u64::from(*b));
-                page = u32::try_from(n).ok();
+                page = root_page(col.data);
             }
             _ => {}
         })?;

@@ -2,7 +2,7 @@
 name = "rhel-core"
 version.workspace = true
 edition.workspace = true
-license = "MIT"
+license.workspace = true
 
 [dependencies]
 quick-xml = { workspace = true, optional = true }

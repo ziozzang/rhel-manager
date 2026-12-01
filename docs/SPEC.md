@@ -3,7 +3,7 @@
 
 > **Target Consumer:** 구현 에이전트(코딩 에이전트) 및 리뷰어
 > **Base Repository:** `github.com/ziozzang/rhel-manager` (기존 12개 크레이트를 유지·발전. 전면 재작성 금지)
-> **Language:** Rust (workspace edition 2021 유지, 신규 크레이트는 2024 허용 / MSRV 1.83+)
+> **Language:** Rust (workspace edition 2021 유지, 신규 크레이트는 2024 허용 / MSRV 1.89+)
 > **품질 기준:** 각 절의 완료 판정은 짝 문서 `docs/ACCEPTANCE.md`의 기준 ID(예: `RPMDB-03`)를 따른다. §5의 표는 요약이며 두 문서가 다르면 ACCEPTANCE.md가 우선한다. 각 기준의 근거와 테스트 케이스 도출은 `docs/TEST_BASIS.md`.
 > **v1.0 대비 핵심 변경:** ① SBOM(SPDX/CycloneDX) 출력 신설 ② 컨테이너를 skip하지 않고 검사 ③ 에이전트 root / non-root 이원화 ④ 패치 실행을 호스트 `dnf`에 위임 ⑤ Debian·CentOS 7·russh 범위 제외 ⑥ proxy-auth + 이메일 기반 관리자 ⑦ RHEL 8 BerkeleyDB rpmdb 필수화
 

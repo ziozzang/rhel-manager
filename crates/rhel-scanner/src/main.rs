@@ -699,7 +699,7 @@ fn collect_live_rhel_cli(
         .args([
             "-qa",
             "--qf",
-            "%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{INSTALLTIME}\n",
+            "%{NAME}|%{EPOCH}|%{VERSION}|%{RELEASE}|%{ARCH}|%{INSTALLTIME}|%{SOURCERPM}\n",
         ])
         .output()
         .map_err(|e| format!("failed to execute `rpm`: {}", e))?;
@@ -720,26 +720,10 @@ fn collect_live_rhel_cli(
         if line.is_empty() {
             continue;
         }
-        let parts: Vec<&str> = line.split('|').collect();
-        if parts.len() < 5 {
-            continue;
-        }
-        let name = parts[0].to_string();
-        rhel_core::rpmver::parse_epoch(Some(parts[1])).map_err(|e| format!("{name}: {e}"))?;
-        let epoch = parts[1].to_string();
-        let install_time = parts.get(5).copied().unwrap_or("").to_string();
-
-        packages.push(InstalledPackage {
-            source_rpm: None,
-            requires: query_rpm_list(&["-qR", &name]),
-            provides: query_rpm_list(&["-q", "--provides", &name]),
-            name,
-            epoch,
-            version: parts[2].to_string(),
-            release: parts[3].to_string(),
-            arch: parts[4].to_string(),
-            install_time,
-        });
+        let mut pkg = parse_rpm_query_row(line)?;
+        pkg.requires = query_rpm_list(&["-qR", &pkg.name]);
+        pkg.provides = query_rpm_list(&["-q", "--provides", &pkg.name]);
+        packages.push(pkg);
     }
 
     let ts = unix_now();
@@ -756,6 +740,43 @@ fn collect_live_rhel_cli(
         packages,
         services: Vec::new(),
     })
+}
+
+fn parse_rpm_query_row(line: &str) -> Result<InstalledPackage, String> {
+    let fields: Vec<_> = line.split('|').collect();
+    let [name, epoch, version, release, arch, install_time, source] = fields.as_slice() else {
+        return Err("unexpected rpm query columns".into());
+    };
+    let optional = |s: &str| (!matches!(s, "" | "(none)")).then(|| s.to_owned());
+    let numeric =
+        rhel_core::rpmver::parse_epoch(Some(epoch)).map_err(|e| format!("{name}: {e}"))?;
+    Ok(InstalledPackage {
+        name: (*name).into(),
+        epoch: optional(epoch)
+            .map(|_| numeric.to_string())
+            .unwrap_or_default(),
+        version: (*version).into(),
+        release: (*release).into(),
+        arch: optional(arch).unwrap_or_default(),
+        install_time: (*install_time).into(),
+        source_rpm: optional(source),
+        requires: Vec::new(),
+        provides: Vec::new(),
+    })
+}
+
+#[test]
+fn rpm_query_preserves_missing_tags_and_explicit_zero() -> Result<(), String> {
+    let key = parse_rpm_query_row("gpg-pubkey|(none)|1|1|(none)|1|(none)")?;
+    assert_eq!(
+        (key.epoch.as_str(), key.arch.as_str(), key.source_rpm),
+        ("", "", None)
+    );
+    let pkg = parse_rpm_query_row("pkg|0|1|1|noarch|1|pkg-1-1.src.rpm")?;
+    assert_eq!(pkg.epoch, "0");
+    assert_eq!(pkg.source_rpm.as_deref(), Some("pkg-1-1.src.rpm"));
+    assert!(parse_rpm_query_row("pkg|bad|1|1|noarch|1|(none)").is_err());
+    Ok(())
 }
 
 fn query_rpm_list(args: &[&str]) -> Vec<String> {
