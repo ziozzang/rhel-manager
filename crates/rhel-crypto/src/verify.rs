@@ -10,11 +10,16 @@ use std::{collections::BTreeSet, io::Read};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// The unverified payload cannot be used directly through this envelope.
+/// ```compile_fail
+/// use rhel_crypto::{Signed, PatchPlan};
+/// fn bypass(signed: Signed<PatchPlan>) -> PatchPlan { signed.payload }
+/// ```
 pub struct Signed<T> {
     schema_version: SchemaV1,
     pub policy: SignedPolicy,
     pub key_id: KeyId,
-    pub payload: T,
+    payload: T,
     pub signature: Bytes<64>,
 }
 
@@ -36,7 +41,8 @@ pub trait Document: sealed::Sealed + Serialize {
     where
         Self: Sized,
     {
-        self.validity().validate_interval()?;
+        self.validity()
+            .validate_interval(crate::MAX_DOCUMENT_SECONDS)?;
         self.validate_fields()?;
         let key_id = key_id(key);
         let signature = Bytes(key.sign(&self.signing_bytes(key_id, &policy)?).to_bytes());
@@ -73,6 +79,12 @@ impl Document for BundleManifest {
         self.validity
     }
     fn validate_fields(&self) -> Result<(), Error> {
+        if self.blobs.len() > crate::MAX_BLOBS
+            || self.blobs.values().any(|&n| n > crate::MAX_BLOB_BYTES)
+            || self.blobs.values().sum::<u64>() > crate::MAX_BUNDLE_BYTES
+        {
+            return Err(Error::BlobSize);
+        }
         if !crate::model::id(&self.snapshot_id) || self.sequence_number == 0 {
             return Err(Error::Field("bundle snapshot ID or sequence number"));
         }
@@ -92,7 +104,7 @@ impl<T: Document> Signed<T> {
         )
         .map_err(|_| Error::Signature)?;
         let validity = self.payload.validity();
-        validity.check(now, "document")?;
+        validity.check(now, "document", crate::MAX_DOCUMENT_SECONDS)?;
         if validity.created_at < self.policy.policy.validity.created_at {
             return Err(Error::Field("document predates its delegation"));
         }
@@ -122,14 +134,14 @@ impl<'a> VerifiedManifest<'a> {
     }
 
     /// Hash the contents of the same immutable CAS object that will be published.
-    pub fn verify_blob(&mut self, id: Sha256Digest, mut reader: impl Read) -> Result<(), Error> {
-        if !self.manifest().blobs.contains(&id) {
-            return Err(Error::UnknownBlob);
-        }
+    pub fn verify_blob(&mut self, id: Sha256Digest, reader: impl Read) -> Result<(), Error> {
+        let size = *self.manifest().blobs.get(&id).ok_or(Error::UnknownBlob)?;
         // A failed recheck must leave this digest pending again.
         self.remaining.insert(id);
         let mut hash = Sha256::new();
-        std::io::copy(&mut reader, &mut hash)?;
+        if std::io::copy(&mut reader.take(size + 1), &mut hash)? != size {
+            return Err(Error::BlobSize);
+        }
         if hash.finalize().as_slice() != id.0 {
             return Err(Error::BlobDigest);
         }
@@ -182,19 +194,41 @@ impl Signed<BundleManifest> {
         self.check_bundle(trusted, now, current)?;
         Ok(VerifiedManifest {
             signed: self,
-            remaining: self.payload.blobs.clone(),
+            remaining: self.payload.blobs.keys().copied().collect(),
         })
     }
 }
 
 /// Durable per-host journal. Keep across key changes and process restarts.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct PlanHistory {
     schema_version: SchemaV1,
     consumed: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    completed: BTreeSet<String>,
     created_at: u64,
 }
+
+/// A verified preview cannot be passed to an executor expecting a claim.
+/// ```compile_fail
+/// use rhel_crypto::{ClaimedPlan, VerifiedPlan};
+/// fn execute(_: ClaimedPlan<'_>) {}
+/// fn preview(p: VerifiedPlan<'_>) { execute(p); }
+/// ```
+pub struct VerifiedPlan<'a>(&'a PatchPlan);
+impl<'a> VerifiedPlan<'a> {
+    pub fn plan(&self) -> &'a PatchPlan {
+        self.0
+    }
+}
+pub struct ClaimedPlan<'a>(&'a PatchPlan);
+impl<'a> ClaimedPlan<'a> {
+    pub fn plan(&self) -> &'a PatchPlan {
+        self.0
+    }
+}
+
+pub const MAX_PLAN_IDS: usize = 4096;
 
 impl Signed<PatchPlan> {
     /// Authenticate before using any field to prepare a DNF dry run.
@@ -205,7 +239,7 @@ impl Signed<PatchPlan> {
         host_id: &str,
         pinned_snapshot: &str,
         previous: &PlanHistory,
-    ) -> Result<&PatchPlan, Error> {
+    ) -> Result<VerifiedPlan<'_>, Error> {
         self.authenticate(trusted, now)?;
         let plan = &self.payload;
         if plan.action.host_id != host_id {
@@ -220,7 +254,12 @@ impl Signed<PatchPlan> {
         if plan.validity.created_at < previous.created_at {
             return Err(Error::TimeRollback);
         }
-        Ok(plan)
+        if let crate::RpmOperation::Undo { original_plan } = &plan.action.operation {
+            if !previous.completed.contains(original_plan) {
+                return Err(Error::UnknownUndo);
+            }
+        }
+        Ok(VerifiedPlan(plan))
     }
 
     /// Re-check trust and freshness under the caller's transaction lock just
@@ -233,13 +272,76 @@ impl Signed<PatchPlan> {
         pinned_snapshot: &str,
         actual_preflight: Sha256Digest,
         history: &mut PlanHistory,
-    ) -> Result<&PatchPlan, Error> {
-        let plan = self.verify_plan(trusted, now, host_id, pinned_snapshot, history)?;
+    ) -> Result<ClaimedPlan<'_>, Error> {
+        let plan = self
+            .verify_plan(trusted, now, host_id, pinned_snapshot, history)?
+            .plan();
+        if plan.action.dry_run {
+            return Err(Error::DryRunOnly);
+        }
         if actual_preflight != plan.action.dnf_preflight_hash {
             return Err(Error::Preflight);
         }
+        if history.consumed.len() >= MAX_PLAN_IDS {
+            // A time-bound ID can never be re-signed at a later creation time.
+            // Keep legacy IDs and unfinished reservations for crash recovery.
+            let oldest = history
+                .completed
+                .iter()
+                .filter_map(|id| {
+                    crate::model::timed_id(id)
+                        .filter(|time| *time < plan.validity.created_at)
+                        .map(|time| (time, id))
+                })
+                .min()
+                .map(|(_, id)| id.clone())
+                .ok_or(Error::JournalFull)?;
+            history.completed.remove(&oldest);
+            history.consumed.remove(&oldest);
+        }
         history.consumed.insert(plan.plan_id.clone());
         history.created_at = plan.validity.created_at;
-        Ok(plan)
+        Ok(ClaimedPlan(plan))
+    }
+}
+
+impl PlanHistory {
+    /// Record a successful DNF result under the same per-host journal lock.
+    pub fn mark_completed(&mut self, claim: ClaimedPlan<'_>) -> Result<(), Error> {
+        let id = &claim.plan().plan_id;
+        if !self.consumed.contains(id) {
+            return Err(Error::UnknownUndo);
+        }
+        self.completed.insert(id.clone());
+        Ok(())
+    }
+
+    pub fn restore(bytes: &[u8]) -> Result<Self, Error> {
+        #[derive(Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Stored {
+            schema_version: SchemaV1,
+            consumed: BTreeSet<String>,
+            #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+            completed: BTreeSet<String>,
+            created_at: u64,
+        }
+        let stored: Stored = crate::wire::decode(bytes)?;
+        let history = Self {
+            schema_version: stored.schema_version,
+            consumed: stored.consumed,
+            completed: stored.completed,
+            created_at: stored.created_at,
+        };
+        if history.consumed.len() > MAX_PLAN_IDS
+            || !history.completed.is_subset(&history.consumed)
+            || !history.consumed.iter().all(|id| {
+                crate::model::id(id)
+                    || crate::model::timed_id(id).is_some_and(|time| time <= history.created_at)
+            })
+        {
+            return Err(Error::Field("plan history"));
+        }
+        Ok(history)
     }
 }

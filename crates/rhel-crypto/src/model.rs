@@ -1,7 +1,7 @@
 use crate::Error;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Version marker on every v1 envelope and persisted journal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,16 +53,27 @@ pub struct Validity {
     pub expires_at: u64,
 }
 
+pub const MAX_POLICY_SECONDS: u64 = 90 * 86400;
+pub const MAX_DOCUMENT_SECONDS: u64 = 7 * 86400;
+pub const MAX_BLOB_BYTES: u64 = 8 << 30;
+pub const MAX_BUNDLE_BYTES: u64 = 1 << 40;
+pub const MAX_BLOBS: usize = 32768;
+
 impl Validity {
-    pub(crate) fn validate_interval(self) -> Result<(), Error> {
-        if self.created_at >= self.expires_at {
+    pub(crate) fn validate_interval(self, max_seconds: u64) -> Result<(), Error> {
+        if self.created_at >= self.expires_at || self.expires_at - self.created_at > max_seconds {
             return Err(Error::Field("validity interval"));
         }
         Ok(())
     }
 
-    pub(crate) fn check(self, now: u64, subject: &'static str) -> Result<(), Error> {
-        self.validate_interval()?;
+    pub(crate) fn check(
+        self,
+        now: u64,
+        subject: &'static str,
+        max_seconds: u64,
+    ) -> Result<(), Error> {
+        self.validate_interval(max_seconds)?;
         if now < self.created_at {
             return Err(Error::Future(subject));
         }
@@ -80,7 +91,7 @@ pub struct BundleManifest {
     pub sequence_number: u64,
     pub validity: Validity,
     /// Each blob is addressed by its digest. No filesystem paths are accepted.
-    pub blobs: BTreeSet<Sha256Digest>,
+    pub blobs: BTreeMap<Sha256Digest, u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,9 +175,51 @@ pub(crate) fn id(s: &str) -> bool {
     token(s, b".-_:")
 }
 
+/// SHA-256 of byte-sorted DNF transaction rows, including the trailing LF.
+pub fn dnf_preflight_hash(changes: &BTreeSet<PkgTransition>) -> Sha256Digest {
+    let mut rows: Vec<_> = changes
+        .iter()
+        .map(|change| {
+            let kind = match change.kind {
+                ChangeKind::Install => "install",
+                ChangeKind::Upgrade => "upgrade",
+                ChangeKind::Upgraded => "upgraded",
+                ChangeKind::Downgrade => "downgrade",
+                ChangeKind::Downgraded => "downgraded",
+                ChangeKind::Remove => "remove",
+                ChangeKind::Obsolete => "obsolete",
+                ChangeKind::Obsoleted => "obsoleted",
+                ChangeKind::Reinstall => "reinstall",
+                ChangeKind::Reinstalled => "reinstalled",
+            };
+            let p = &change.package;
+            format!(
+                "{kind}\t{}-{}:{}-{}.{}\n",
+                p.name, p.epoch, p.version, p.release, p.arch
+            )
+        })
+        .collect();
+    rows.sort_unstable();
+    let mut hash = Sha256::new();
+    for row in rows {
+        hash.update(row);
+    }
+    Bytes(hash.finalize().into())
+}
+
+/// Optional time-bound plan ID. '@' is outside the legacy ID alphabet.
+pub(crate) fn timed_id(id: &str) -> Option<u64> {
+    let (time, suffix) = id.split_once('@')?;
+    let seconds: u64 = time.parse().ok()?;
+    (time == seconds.to_string() && id.len() <= 255 && self::id(suffix)).then_some(seconds)
+}
+
 impl PatchPlan {
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        if !id(&self.plan_id) || !id(&self.snapshot_id) || !id(&self.action.host_id) {
+        if (!id(&self.plan_id) && timed_id(&self.plan_id) != Some(self.validity.created_at))
+            || !id(&self.snapshot_id)
+            || !id(&self.action.host_id)
+        {
             return Err(Error::Field("plan, snapshot or host ID"));
         }
         let valid_nevra = |p: &Nevra| {
@@ -185,9 +238,14 @@ impl PatchPlan {
         {
             return Err(Error::Field("transaction changes"));
         }
+        if dnf_preflight_hash(&action.changes) != action.dnf_preflight_hash {
+            return Err(Error::Preflight);
+        }
         match &action.operation {
             RpmOperation::Undo { original_plan } => {
-                if !id(original_plan) || original_plan == &self.plan_id {
+                if (!id(original_plan) && timed_id(original_plan).is_none())
+                    || original_plan == &self.plan_id
+                {
                     return Err(Error::Field("original plan ID"));
                 }
             }
@@ -196,6 +254,19 @@ impl PatchPlan {
             | RpmOperation::Downgrade(targets) => {
                 if targets.is_empty() || targets.len() > 2048 || !targets.iter().all(valid_nevra) {
                     return Err(Error::Field("target RPM NEVRA"));
+                }
+                let kind = match action.operation {
+                    RpmOperation::Install(_) => ChangeKind::Install,
+                    RpmOperation::Downgrade(_) => ChangeKind::Downgrade,
+                    _ => ChangeKind::Upgrade,
+                };
+                if !targets.iter().all(|package| {
+                    action.changes.contains(&PkgTransition {
+                        kind,
+                        package: package.clone(),
+                    })
+                }) {
+                    return Err(Error::Field("target missing from transaction"));
                 }
             }
         }

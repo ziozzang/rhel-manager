@@ -24,6 +24,25 @@ fn bundle() -> Signed<BundleManifest> {
 fn plan() -> Signed<PatchPlan> {
     decode_plan(PLAN).unwrap()
 }
+fn plan_body() -> PatchPlan {
+    plan()
+        .verify_plan(&trust(), 20, "host-1", "snap-1", &PlanHistory::default())
+        .unwrap()
+        .plan()
+        .clone()
+}
+fn bundle_body() -> BundleManifest {
+    bundle()
+        .verify_bundle(&trust(), 20, &BundleHistory::default())
+        .unwrap()
+        .manifest()
+        .clone()
+}
+fn edit_wire<T: serde::Serialize>(value: &T, old: &str, new: &str) -> Vec<u8> {
+    let wire = String::from_utf8(encode(value).unwrap()).unwrap();
+    assert!(wire.contains(old));
+    wire.replace(old, new).into_bytes()
+}
 fn verify(m: &Signed<BundleManifest>, trusted: &TrustedPolicy) -> Result<(), Error> {
     m.verify_bundle(trusted, 20, &BundleHistory::default())
         .map(|_| ())
@@ -36,7 +55,7 @@ fn checkpoint(m: &Signed<BundleManifest>, t: &TrustedPolicy) -> BundleHistory {
 }
 
 fn resign_bundle(sequence: u64, created: u64) -> Signed<BundleManifest> {
-    let mut m = bundle().payload;
+    let mut m = bundle_body();
     m.sequence_number = sequence;
     m.validity.created_at = created;
     m.sign(&signer(3), cert()).unwrap()
@@ -55,15 +74,31 @@ fn rotate() -> SignedPolicy {
 #[test]
 fn independent_openssl_wire_vectors_match_byte_for_byte() {
     let c = cert();
+    for (bytes, fixture) in [
+        (
+            c.policy.signing_bytes().unwrap(),
+            include_str!("vectors/policy.hex"),
+        ),
+        (
+            plan_body().signing_bytes(key_id(&signer(2)), &c).unwrap(),
+            include_str!("vectors/plan.hex"),
+        ),
+        (
+            bundle_body().signing_bytes(key_id(&signer(3)), &c).unwrap(),
+            include_str!("vectors/bundle.hex"),
+        ),
+    ] {
+        assert_eq!(hex::encode(bytes), fixture.trim_end());
+    }
     assert_eq!(
         encode(&c.policy.clone().sign(&signer(1)).unwrap()).unwrap(),
         POLICY
     );
-    let p = plan().payload.sign(&signer(2), c.clone()).unwrap();
+    let p = plan_body().sign(&signer(2), c.clone()).unwrap();
     assert_eq!(encode(&p).unwrap(), PLAN);
     p.verify_plan(&trust(), 20, "host-1", "snap-1", &PlanHistory::default())
         .unwrap();
-    let m = bundle().payload.sign(&signer(3), c).unwrap();
+    let m = bundle_body().sign(&signer(3), c).unwrap();
     assert_eq!(encode(&m).unwrap(), BUNDLE);
     verify(&m, &trust()).unwrap();
 }
@@ -87,7 +122,7 @@ fn expired_future_and_invalid_intervals_have_distinct_outcomes() {
         m.verify_bundle(&t, 100, &h),
         Err(Error::Expired("key policy"))
     ));
-    let mut bad = m.payload;
+    let mut bad = bundle_body();
     bad.validity.expires_at = bad.validity.created_at;
     let result = bad.sign(&signer(3), cert()).and_then(|b| verify(&b, &t));
     assert!(matches!(result, Err(Error::Field(_))));
@@ -100,7 +135,7 @@ fn blob_membership_contents_and_read_errors() {
         .verify_bundle(&trust(), 20, &BundleHistory::default())
         .unwrap();
     let id = sha256(b"blob");
-    assert_eq!(checked.manifest().blobs, [id].into());
+    assert_eq!(checked.manifest().blobs, [(id, 4)].into());
     checked.verify_blob(id, &b"blob"[..]).unwrap();
     assert!(matches!(
         checked.verify_blob(id, &b"blOb"[..]),
@@ -144,8 +179,7 @@ fn cannot_reuse_or_backdate_after_checkpoint_reload() {
 fn rotation_is_independent_durable_and_irreversible() {
     let old = trust();
     let t = old.update(rotate(), 20).unwrap();
-    let new = bundle()
-        .payload
+    let new = bundle_body()
         .sign(&signer(4), t.checkpoint().clone())
         .unwrap();
     verify(&new, &t).unwrap();
@@ -196,10 +230,10 @@ fn broken_chains_unknown_key_and_wrong_role_fail_closed() {
         root.restore(forged.clone()),
         Err(Error::Delegation)
     ));
-    let m = bundle().payload.sign(&signer(3), forged).unwrap();
+    let m = bundle_body().sign(&signer(3), forged).unwrap();
     assert!(matches!(verify(&m, &trust()), Err(Error::PolicyMismatch)));
     for (seed, role) in [(2, true), (4, false)] {
-        let m = bundle().payload.sign(&signer(seed), cert()).unwrap();
+        let m = bundle_body().sign(&signer(seed), cert()).unwrap();
         let result = verify(&m, &trust());
         assert!(matches!(
             (role, result),
@@ -232,7 +266,7 @@ fn plan_requires_host_snapshot_preflight_and_single_claim() {
         p.claim_plan(&t, 20, "host-1", "snap-1", sha256(b"other"), &mut h),
         Err(Error::Preflight)
     ));
-    let digest = p.payload.action.dnf_preflight_hash;
+    let digest = plan_body().action.dnf_preflight_hash;
     assert!(matches!(
         p.claim_plan(&t, 90, "host-1", "snap-1", digest, &mut h),
         Err(Error::Expired(_))
@@ -240,12 +274,12 @@ fn plan_requires_host_snapshot_preflight_and_single_claim() {
     assert_eq!(h, PlanHistory::default());
     p.claim_plan(&t, 20, "host-1", "snap-1", digest, &mut h)
         .unwrap();
-    let restored = serde_json::from_slice(&encode(&h).unwrap()).unwrap();
+    let restored = PlanHistory::restore(&encode(&h).unwrap()).unwrap();
     assert!(matches!(
         p.verify_plan(&t, 20, "host-1", "snap-1", &restored),
         Err(Error::PlanReplay)
     ));
-    let mut prior = p.payload;
+    let mut prior = plan_body();
     prior.plan_id = "other".into();
     prior.validity.created_at -= 1;
     let signed = prior.sign(&signer(2), cert()).unwrap();
@@ -257,8 +291,7 @@ fn plan_requires_host_snapshot_preflight_and_single_claim() {
 
 #[test]
 fn tampered_preflight_and_unsigned_extensions_are_rejected() {
-    let mut p = plan();
-    p.payload.action.dnf_preflight_hash = sha256(b"changed");
+    let p = decode_plan(&edit_wire(&plan(), "40295f7c", "50295f7c")).unwrap();
     assert!(matches!(
         p.verify_plan(&trust(), 20, "host-1", "snap-1", &PlanHistory::default()),
         Err(Error::Signature)
@@ -281,7 +314,7 @@ fn tampered_preflight_and_unsigned_extensions_are_rejected() {
             .as_bytes()
     )
     .is_err());
-    let mut unsafe_plan = plan().payload;
+    let mut unsafe_plan = plan_body();
     unsafe_plan.action.services = BTreeSet::from(["../example.service".into()]);
     assert!(unsafe_plan.sign(&signer(2), cert()).is_err());
 }
@@ -309,15 +342,26 @@ proptest! {
     }
     #[test]
     fn unsigned_sequence_changes_never_verify(seq in 2u64..=u64::MAX) {
-        let mut m = bundle();
-        m.payload.sequence_number = seq;
+        let m = decode_bundle(&edit_wire(&bundle(),"\"sequence_number\":1",&format!("\"sequence_number\":{seq}"))).unwrap();
         prop_assert!(matches!(verify(&m, &trust()), Err(Error::Signature)));
     }
     #[test]
-    fn arbitrary_bytes_and_canonical_roundtrips(bytes in proptest::collection::vec(any::<u8>(), 0..4096)) {
-        if let Ok(v) = decode_bundle(&bytes) { prop_assert_eq!(encode(&v).unwrap(), &bytes[..]); }
-        if let Ok(v) = decode_plan(&bytes) { prop_assert_eq!(encode(&v).unwrap(), &bytes[..]); }
-        if let Ok(v) = decode_policy(&bytes) { prop_assert_eq!(encode(&v).unwrap(), &bytes[..]); }
+    fn canonical_signed_roundtrips(id in "[a-z0-9]{1,32}", size in 0..=MAX_BLOB_BYTES, sequence in 1..=u64::MAX, preview in any::<bool>()) {
+        let mut payload = plan_body();
+        payload.plan_id = id;
+        payload.action.dry_run = preview;
+        let p = payload.sign(&signer(2),cert()).unwrap();
+        let bytes = encode(&p).unwrap();
+        prop_assert_eq!(encode(&decode_plan(&bytes).unwrap()).unwrap(),bytes);
+        let mut m = bundle_body();
+        m.sequence_number=sequence;
+        m.blobs.insert(sha256(b"blob"),size);
+        let bytes=encode(&m.sign(&signer(3),cert()).unwrap()).unwrap();
+        prop_assert_eq!(encode(&decode_bundle(&bytes).unwrap()).unwrap(),bytes);
+        let mut policy = cert().policy;
+        policy.generation = sequence;
+        let bytes = encode(&policy.sign(&signer(1)).unwrap()).unwrap();
+        prop_assert_eq!(encode(&decode_policy(&bytes).unwrap()).unwrap(),bytes);
     }
 }
 
@@ -336,18 +380,14 @@ fn new_offline_root_requires_independent_reprovisioning_and_keeps_replay_history
     ));
     let new = new_root.restore(replacement.clone()).unwrap();
     let old_history = checkpoint(&bundle(), &trust());
-    let signed = bundle()
-        .payload
-        .sign(&signer(4), replacement.clone())
-        .unwrap();
+    let signed = bundle_body().sign(&signer(4), replacement.clone()).unwrap();
     assert!(matches!(
         signed.verify_bundle(&new, 20, &old_history),
         Err(Error::Sequence)
     ));
-    let next = resign_bundle(2, 15)
-        .payload
-        .sign(&signer(4), replacement)
-        .unwrap();
+    let mut next = bundle_body();
+    next.sequence_number = 2;
+    let next = next.sign(&signer(4), replacement).unwrap();
     assert!(next.verify_bundle(&new, 20, &old_history).is_ok());
 }
 
@@ -364,7 +404,7 @@ fn unchanged_online_key_cannot_use_superseded_policy_even_before_expiry() {
             21,
             "host-1",
             "snap-1",
-            p.payload.action.dnf_preflight_hash,
+            plan_body().action.dnf_preflight_hash,
             &mut h
         ),
         Err(Error::PolicyMismatch)
@@ -415,10 +455,10 @@ fn publication_rechecks_all_blobs_time_revocation_and_competing_imports() {
 
 #[test]
 fn rejects_unusable_plans_key_metadata_and_oversize_encodings() {
-    let mut p = plan().payload;
+    let mut p = plan_body();
     p.plan_id.clear();
     assert!(matches!(p.validate_fields(), Err(Error::Field(_))));
-    let mut p = plan().payload;
+    let mut p = plan_body();
     p.action.operation = RpmOperation::Undo {
         original_plan: "old".into(),
     };
@@ -431,7 +471,7 @@ fn rejects_unusable_plans_key_metadata_and_oversize_encodings() {
     assert!(p.validate_fields().is_err());
     p.action.changes.clear();
     assert!(p.validate_fields().is_err());
-    let mut m = bundle().payload;
+    let mut m = bundle_body();
     m.sequence_number = 0;
     assert!(m.validate_fields().is_err());
     let mut invalid = cert().policy;
@@ -441,7 +481,7 @@ fn rejects_unusable_plans_key_metadata_and_oversize_encodings() {
         root.restore(invalid.sign(&signer(1)).unwrap()),
         Err(Error::Field(_))
     ));
-    let mut m = bundle().payload;
+    let mut m = bundle_body();
     m.validity.created_at = 9;
     assert!(matches!(
         verify(&m.sign(&signer(3), cert()).unwrap(), &trust()),
@@ -450,5 +490,278 @@ fn rejects_unusable_plans_key_metadata_and_oversize_encodings() {
     assert!(matches!(
         encode(&"a".repeat(MAX_WIRE_BYTES)),
         Err(Error::Size)
+    ));
+}
+
+// Create a correctly signed envelope without calling the producer's field checks.
+fn raw_bundle(m: &BundleManifest, domain: &str) -> Signed<BundleManifest> {
+    use ed25519_dalek::Signer;
+    #[derive(serde::Serialize)]
+    struct Wire<'a> {
+        schema_version: SchemaV1,
+        policy: SignedPolicy,
+        key_id: KeyId,
+        payload: &'a BundleManifest,
+        signature: Bytes<64>,
+    }
+    let key = signer(3);
+    let id = key_id(&key);
+    let policy = cert();
+    let sig = key.sign(&encode(&(domain, id, &policy, m)).unwrap());
+    decode_bundle(
+        &encode(&Wire {
+            schema_version: SchemaV1,
+            policy,
+            key_id: id,
+            payload: m,
+            signature: Bytes(sig.to_bytes()),
+        })
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn preview_only_claim_is_rejected_without_changing_history() {
+    let mut p = plan_body();
+    p.action.dry_run = true;
+    let hash = p.action.dnf_preflight_hash;
+    let p = p.sign(&signer(2), cert()).unwrap();
+    let mut h = PlanHistory::default();
+    let t = trust();
+    assert!(
+        p.verify_plan(&t, 20, "host-1", "snap-1", &h)
+            .unwrap()
+            .plan()
+            .action
+            .dry_run
+    );
+    assert!(matches!(
+        p.claim_plan(&t, 20, "host-1", "snap-1", hash, &mut h),
+        Err(Error::DryRunOnly)
+    ));
+    assert_eq!(h, PlanHistory::default());
+}
+
+#[test]
+fn signed_inventory_bounds_reads_counts_and_total_bytes() {
+    use std::io::Read;
+    let b = bundle();
+    let t = trust();
+    let h = BundleHistory::default();
+    let mut staged = b.verify_bundle(&t, 20, &h).unwrap();
+    let id = sha256(b"blob");
+    staged.verify_blob(id, &b"blob"[..]).unwrap();
+    let mut stream = std::io::repeat(0).take(100);
+    assert!(matches!(
+        staged.verify_blob(id, &mut stream),
+        Err(Error::BlobSize)
+    ));
+    assert_eq!(stream.limit(), 95);
+    assert!(matches!(
+        staged.verify_blob(id, &b"blo"[..]),
+        Err(Error::BlobSize)
+    ));
+    assert!(matches!(
+        staged.finish(&t, 20, &h),
+        Err(Error::MissingBlobs(1))
+    ));
+    let tampered = decode_bundle(&edit_wire(
+        &b,
+        &format!("{}\":4", hex::encode(id.0)),
+        &format!("{}\":5", hex::encode(id.0)),
+    ))
+    .unwrap();
+    assert!(matches!(verify(&tampered, &t), Err(Error::Signature)));
+    let mut body = bundle_body();
+    body.blobs.insert(id, u64::MAX);
+    assert!(matches!(
+        verify(&raw_bundle(&body, BundleManifest::DOMAIN), &t),
+        Err(Error::BlobSize)
+    ));
+    body.blobs = (0..MAX_BUNDLE_BYTES / MAX_BLOB_BYTES)
+        .map(|i| (sha256(&i.to_le_bytes()), MAX_BLOB_BYTES))
+        .collect();
+    assert!(body.validate_fields().is_ok());
+    body.blobs.insert(id, 1);
+    assert!(matches!(body.validate_fields(), Err(Error::BlobSize)));
+    body.blobs = (0..=MAX_BLOBS)
+        .map(|i| (sha256(&i.to_le_bytes()), 0))
+        .collect();
+    assert!(matches!(body.validate_fields(), Err(Error::BlobSize)));
+}
+
+#[test]
+fn validity_bounds_apply_to_received_signatures_and_policy_updates() {
+    let t = trust();
+    let mut m = bundle_body();
+    for length in [0, MAX_DOCUMENT_SECONDS + 1] {
+        m.validity.expires_at = m.validity.created_at + length;
+        assert!(matches!(
+            verify(&raw_bundle(&m, BundleManifest::DOMAIN), &t),
+            Err(Error::Field(_))
+        ));
+    }
+    m.validity.expires_at = m.validity.created_at + MAX_DOCUMENT_SECONDS;
+    verify(&raw_bundle(&m, BundleManifest::DOMAIN), &t).unwrap();
+    let mut p = rotate().policy;
+    p.validity.expires_at = p.validity.created_at + MAX_POLICY_SECONDS + 1;
+    assert!(matches!(
+        t.update(p.sign(&signer(1)).unwrap(), 20),
+        Err(Error::Field(_))
+    ));
+    let mut p = rotate().policy;
+    p.validity.expires_at = 20;
+    assert!(matches!(
+        t.update(p.sign(&signer(1)).unwrap(), 20),
+        Err(Error::Expired("key policy"))
+    ));
+    let mut p = rotate().policy;
+    p.validity.created_at = 9;
+    assert!(matches!(
+        t.update(p.sign(&signer(1)).unwrap(), 20),
+        Err(Error::PolicyRollback)
+    ));
+    let mut p = rotate().policy;
+    p.active.insert(key_id(&signer(2)), Role::Bundle);
+    assert!(matches!(
+        t.update(p.sign(&signer(1)).unwrap(), 20),
+        Err(Error::RevocationRollback)
+    ));
+}
+
+#[test]
+fn plan_role_and_document_domains_are_independent() {
+    let p = plan_body().sign(&signer(3), cert()).unwrap();
+    assert!(matches!(
+        p.verify_plan(&trust(), 20, "host-1", "snap-1", &PlanHistory::default()),
+        Err(Error::Role)
+    ));
+    assert!(matches!(
+        verify(&raw_bundle(&bundle_body(), PatchPlan::DOMAIN), &trust()),
+        Err(Error::Signature)
+    ));
+}
+
+#[test]
+fn transaction_targets_hash_and_completed_undo_are_bound() {
+    let t = trust();
+    let p = plan_body();
+    let hash = dnf_preflight_hash(&p.action.changes);
+    assert_eq!(hash, p.action.dnf_preflight_hash);
+    let mut invalid = p.clone();
+    let mut change = invalid.action.changes.pop_first().unwrap();
+    change.kind = ChangeKind::Remove;
+    invalid.action.changes.insert(change);
+    assert!(matches!(invalid.validate_fields(), Err(Error::Preflight)));
+    invalid.action.dnf_preflight_hash = dnf_preflight_hash(&invalid.action.changes);
+    assert!(matches!(
+        invalid.validate_fields(),
+        Err(Error::Field("target missing from transaction"))
+    ));
+    let mut undo = p.clone();
+    undo.action.operation = RpmOperation::Undo {
+        original_plan: p.plan_id.clone(),
+    };
+    undo.plan_id = "undo-1".into();
+    let undo = undo.sign(&signer(2), cert()).unwrap();
+    let signed = p.sign(&signer(2), cert()).unwrap();
+    let mut h = PlanHistory::default();
+    let can_undo = |h: &PlanHistory| undo.verify_plan(&t, 20, "host-1", "snap-1", h).map(|_| ());
+    assert!(matches!(can_undo(&h), Err(Error::UnknownUndo)));
+    let claim = signed
+        .claim_plan(&t, 20, "host-1", "snap-1", hash, &mut h)
+        .unwrap();
+    assert!(matches!(can_undo(&h), Err(Error::UnknownUndo)));
+    h.mark_completed(claim).unwrap();
+    let restored = PlanHistory::restore(&encode(&h).unwrap()).unwrap();
+    can_undo(&restored).unwrap();
+}
+
+#[test]
+fn journal_capacity_preserves_old_ids_including_after_reload() {
+    let history = |count: usize| {
+        let ids: BTreeSet<_> = (0..count).map(|i| format!("prior-{i}")).collect();
+        format!(
+            "{{\"schema_version\":1,\"consumed\":{},\"created_at\":12}}",
+            serde_json::to_string(&ids).unwrap()
+        )
+    };
+    let mut full = PlanHistory::restore(history(MAX_PLAN_IDS).as_bytes()).unwrap();
+    let before = full.clone();
+    let p = plan();
+    assert!(matches!(
+        p.claim_plan(
+            &trust(),
+            20,
+            "host-1",
+            "snap-1",
+            plan_body().action.dnf_preflight_hash,
+            &mut full
+        ),
+        Err(Error::JournalFull)
+    ));
+    assert_eq!(full, before);
+    assert!(PlanHistory::restore(history(MAX_PLAN_IDS + 1).as_bytes()).is_err());
+    assert!(matches!(
+        PlanHistory::restore(&vec![0; MAX_WIRE_BYTES + 1]),
+        Err(Error::Size)
+    ));
+}
+
+#[test]
+fn rfc8032_section_7_1_empty_message() {
+    use ed25519_dalek::Signer;
+    let seed =
+        hex::decode("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").unwrap();
+    let key = SigningKey::from_bytes(&seed.try_into().unwrap());
+    assert_eq!(
+        hex::encode(key_id(&key).0),
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    );
+    let signature = key.sign(b"");
+    assert_eq!(
+        hex::encode(signature.to_bytes()),
+        concat!(
+            "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155",
+            "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+        )
+    );
+    key.verifying_key().verify_strict(b"", &signature).unwrap();
+}
+
+#[test]
+fn completed_time_bound_ids_can_be_retired_without_allowing_replay() {
+    let mut ids: BTreeSet<_> = (1..MAX_PLAN_IDS).map(|i| format!("legacy-{i}")).collect();
+    ids.insert("14@old".into());
+    let bytes = format!(
+        "{{\"schema_version\":1,\"consumed\":{},\"completed\":[\"14@old\"],\"created_at\":14}}",
+        serde_json::to_string(&ids).unwrap()
+    );
+    let mut h = PlanHistory::restore(bytes.as_bytes()).unwrap();
+    let t = trust();
+    let mut p = plan_body();
+    p.plan_id = "15@current".into();
+    let sig = p.clone().sign(&signer(2), cert()).unwrap();
+    let claim = sig
+        .claim_plan(
+            &t,
+            20,
+            "host-1",
+            "snap-1",
+            p.action.dnf_preflight_hash,
+            &mut h,
+        )
+        .unwrap();
+    h.mark_completed(claim).unwrap();
+    let restored = PlanHistory::restore(&encode(&h).unwrap()).unwrap();
+    p.plan_id = "14@old".into();
+    assert!(p.clone().sign(&signer(2), cert()).is_err());
+    p.validity.created_at = 14;
+    assert!(matches!(
+        p.sign(&signer(2), cert())
+            .unwrap()
+            .verify_plan(&t, 20, "host-1", "snap-1", &restored),
+        Err(Error::TimeRollback)
     ));
 }

@@ -56,6 +56,14 @@ pub enum Error {
     TimeRollback,
     #[error("plan ID already consumed on this host")]
     PlanReplay,
+    #[error("preview-only plan cannot authorize execution")]
+    DryRunOnly,
+    #[error("plan journal capacity reached")]
+    JournalFull,
+    #[error("undo requires a completed original plan on this host")]
+    UnknownUndo,
+    #[error("signed blob length or inventory exceeds its limit")]
+    BlobSize,
     #[error("plan targets a different host")]
     Host,
     #[error("plan references a different snapshot")]

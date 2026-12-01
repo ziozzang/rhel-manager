@@ -87,7 +87,12 @@ impl Root {
                 &Signature::from_bytes(&signed.signature.0),
             )
             .map_err(|_| Error::Delegation)?;
-        if policy.generation == 0 || policy.validity.created_at >= policy.validity.expires_at {
+        if policy.generation == 0
+            || policy
+                .validity
+                .validate_interval(crate::MAX_POLICY_SECONDS)
+                .is_err()
+        {
             return Err(Error::Field("key policy generation or interval"));
         }
         for key in policy.active.keys() {
@@ -119,7 +124,8 @@ impl TrustedPolicy {
         let next = self.root.restore(candidate)?;
         let old = &self.signed.policy;
         let new = &next.signed.policy;
-        new.validity.check(now, "key policy")?;
+        new.validity
+            .check(now, "key policy", crate::MAX_POLICY_SECONDS)?;
         if new.generation < old.generation
             || (new.generation == old.generation && new != old)
             || new.validity.created_at < old.validity.created_at
@@ -139,7 +145,9 @@ impl TrustedPolicy {
 
     pub(crate) fn signer(&self, key: KeyId, role: Role, now: u64) -> Result<VerifyingKey, Error> {
         let policy = &self.signed.policy;
-        policy.validity.check(now, "key policy")?;
+        policy
+            .validity
+            .check(now, "key policy", crate::MAX_POLICY_SECONDS)?;
         if policy.revoked.contains(&key) {
             return Err(Error::Revoked);
         }

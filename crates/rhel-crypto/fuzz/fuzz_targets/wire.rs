@@ -14,6 +14,7 @@ fuzz_target!(|bytes: &[u8]| {
             .restore(decode_policy(include_bytes!("../../tests/vectors/policy.json")).unwrap())
             .unwrap()
     });
+    let _ = PlanHistory::restore(bytes);
     if let Ok(p) = decode_plan(bytes) {
         let _ = p.verify_plan(trust, 20, "host-1", "snap-1", &PlanHistory::default());
     }

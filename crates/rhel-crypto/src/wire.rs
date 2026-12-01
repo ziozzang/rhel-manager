@@ -12,7 +12,7 @@ pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
-fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T, Error> {
+pub(crate) fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T, Error> {
     if bytes.len() > MAX_WIRE_BYTES {
         return Err(Error::Size);
     }
