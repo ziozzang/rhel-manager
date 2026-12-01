@@ -9,6 +9,14 @@ rhel-core = { path = "../rhel-core", features = ["quick-xml"] }
 flate2 = { workspace = true }
 quick-xml = { workspace = true }
 zstd = { workspace = true }
+rhel-cas = { path = "../rhel-cas" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
+thiserror = "2"
+sha2 = "0.10"
+
 
 [lints]
 workspace = true

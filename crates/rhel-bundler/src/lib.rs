@@ -1,3 +1,5 @@
+pub mod airgap;
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
@@ -314,12 +316,8 @@ impl RepoIndex {
             resolved_items: items,
             missing_deps: missing_set.into_iter().collect(),
             total_size_bytes,
-            dry_run_command:
-                "tar -xzf rhel-patch-bundle.tar.gz && cd rhel-patch-bundle && sudo ./install.sh --dry-run"
-                    .to_string(),
-            install_command:
-                "tar -xzf rhel-patch-bundle.tar.gz && cd rhel-patch-bundle && sudo ./install.sh"
-                    .to_string(),
+            dry_run_command: String::new(),
+            install_command: String::new(),
         }
     }
 
@@ -354,6 +352,15 @@ pub fn build_tar_gz_from_plan(plan: &BundlePlan) -> Result<Vec<u8>, String> {
 
     let mut sha_lines = Vec::new();
     for item in &plan.resolved_items {
+        if !item.filename.ends_with(".rpm")
+            || item.filename.len() + prefix.len() + "/rpms/".len() > 100
+            || !item
+                .filename
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._+-~^".contains(&b))
+        {
+            return Err("invalid RPM filename for legacy tar archive".into());
+        }
         let data =
             fs::read(&item.full_path).map_err(|e| format!("read rpm {}: {}", item.full_path, e))?;
         let digest = sha256_hex(&data);
@@ -385,11 +392,10 @@ pub fn build_tar_gz_from_plan(plan: &BundlePlan) -> Result<Vec<u8>, String> {
         mtime,
     );
 
-    let install_sh = generate_install_script(plan);
     append_tar_entry(
         &mut tar_buf,
         &format!("{}/install.sh", prefix),
-        install_sh.as_bytes(),
+        LEGACY_INSTALL_NOTICE.as_bytes(),
         0o755,
         mtime,
     );
@@ -704,40 +710,10 @@ fn format_xml_entry(e: &BytesStart<'_>) -> Option<String> {
     Some(format!("{} {} {}", name, op, evr))
 }
 
-fn generate_install_script(plan: &BundlePlan) -> String {
-    format!(
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-
-# RHEL Offline Security Patch Installer
-# Target Host: {host} (Scan ID: {scan_id})
-# Packages: {count}
-
-DRY_RUN=0
-if [[ "${{1:-}}" == "--dry-run" || "${{1:-}}" == "--test" ]]; then
-  DRY_RUN=1
-fi
-
-echo "[1/3] Verifying SHA256 checksums..."
-sha256sum -c SHA256SUMS
-
-echo "[2/3] Checking RPM transaction (dry-run)..."
-rpm -Uvh --test rpms/*.rpm
-
-if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "Dry-run succeeded. Re-run without --dry-run to apply updates."
-  exit 0
-fi
-
-echo "[3/3] Applying offline RPM updates..."
-rpm -Uvh rpms/*.rpm
-echo "Done. Review impacted services (systemctl status / needs-restarting -s)."
-"#,
-        host = plan.hostname,
-        scan_id = plan.scan_id,
-        count = plan.resolved_items.len()
-    )
-}
+// Keep the legacy archive member for callers that look for it. An unsigned
+// BundlePlan cannot authorize even a privileged package-manager preflight.
+const LEGACY_INSTALL_NOTICE: &str =
+    "#!/bin/sh\necho 'Installation requires a verified host-specific PatchPlan.' >&2\nexit 1\n";
 
 fn append_tar_entry(buf: &mut Vec<u8>, name: &str, data: &[u8], mode: u32, mtime: u64) {
     let mut header = [0u8; 512];
@@ -764,7 +740,7 @@ fn append_tar_entry(buf: &mut Vec<u8>, name: &str, data: &[u8], mode: u32, mtime
     buf.extend_from_slice(data);
     let rem = data.len() % 512;
     if rem != 0 {
-        buf.extend(std::iter::repeat_n(0u8, 512 - rem));
+        buf.resize(buf.len() + 512 - rem, 0);
     }
 }
 
