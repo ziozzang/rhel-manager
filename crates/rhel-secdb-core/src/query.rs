@@ -62,7 +62,7 @@ pub fn check_package_cve(
 
     let mut stmt = conn.prepare(
         "SELECT DISTINCT r.vulnerability,p.cpe,p.module_stream
-        FROM current_revision r JOIN csaf_product p ON p.revision=r.id
+        FROM latest_revision r JOIN csaf_product p ON p.revision=r.id
         WHERE r.source='CSAF' AND r.withdrawn=0 AND p.package=?1 AND (p.arch IS NULL OR p.arch=?2)
         AND (?3 IS NULL OR r.vulnerability=?3) AND (?4 IS NULL OR p.cpe=?4)
         AND (?5 IS NULL OR p.module_stream=?5)
@@ -88,9 +88,10 @@ pub fn check_package_cve(
         let erratum = assessment
             .evidence
             .iter()
-            .find(|e| fixed.is_some() && e.product.fixed_nevra.as_deref() == fixed)
-            .and_then(|e| e.product.erratum.clone())
+            .filter(|e| fixed.is_some() && e.product.fixed_nevra.as_deref() == fixed)
+            .find_map(|e| e.product.erratum.clone().filter(|s| !s.is_empty()))
             .unwrap_or_default();
+        let (severity, cvss_v3_score) = vendor_metrics(conn, &cid)?;
         result.push(CveCheckResult {
             cve_id: cid,
             pkg_name: installed.name.clone(),
@@ -100,14 +101,46 @@ pub fn check_package_cve(
             verdict: assessment.verdict,
             fixed_nevra: assessment.compared_fix.unwrap_or_default(),
             rhsa_id: erratum,
-            severity: String::new(),
-            cvss_v3_score: None,
+            severity,
+            cvss_v3_score,
         });
     }
     result.sort_by(|a, b| {
         (&a.cve_id, &a.cpe, &a.module_stream).cmp(&(&b.cve_id, &b.cpe, &b.module_stream))
     });
     Ok(result)
+}
+
+fn vendor_metrics(conn: &Connection, cve: &str) -> Result<(String, Option<f64>)> {
+    let (severity,value,vector,legacy): (String,Option<String>,Option<String>,Option<f64>) =
+        conn.query_row("WITH metrics AS (
+            SELECT m.*,r.modified_us,r.advisory FROM current_revision r
+            JOIN source_metric m ON m.revision=r.id
+            WHERE r.source='CSAF' AND r.withdrawn=0 AND r.vulnerability=?1
+        ), score AS (
+            SELECT value,vector FROM metrics WHERE upper(kind)='CVSS'
+            AND (version IN ('3.0','3.1') OR vector GLOB 'CVSS:3.[01]/*')
+            ORDER BY modified_us DESC,advisory,value,vector LIMIT 1
+        )
+        SELECT COALESCE((SELECT value FROM metrics WHERE lower(kind)='severity' AND value IS NOT NULL
+                         ORDER BY modified_us DESC,advisory,value LIMIT 1),
+                        (SELECT severity FROM cves WHERE cve_id=?1),''),
+               (SELECT value FROM score),(SELECT vector FROM score),
+               (SELECT cvss_v3_score FROM cves WHERE cve_id=?1)",
+        [cve],|row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
+    let score = match (value, vector) {
+        (Some(value), _) => {
+            let score = value.parse::<f64>()?;
+            anyhow::ensure!(
+                (0.0..=10.0).contains(&score),
+                "invalid stored CVSS v3 score"
+            );
+            Some(score)
+        }
+        (None, Some(vector)) => Some(crate::cvss::base_score(&vector)?),
+        (None, None) => legacy,
+    };
+    Ok((severity, score))
 }
 
 pub(crate) fn legacy_rows(
@@ -198,17 +231,12 @@ pub(crate) fn legacy_rows(
                 let fixed = binary_rpm(&r.fixed_nevra)?;
                 (fixed.name == installed.name && fixed.arch == installed.arch).then_some((r, fixed))
             });
-        // Several errata can fix the same CVE. Select the earliest applicable fix
-        // with a stable tie-break so the cited erratum agrees with the verdict.
-        let first_fix = candidates.min_by(|(a, x), (b, y)| {
-            label_compare(
-                (&x.epoch, &x.version, &x.release),
-                (&y.epoch, &y.version, &y.release),
-            )
-            .then_with(|| a.fixed_nevra.cmp(&b.fixed_nevra))
-            .then_with(|| a.rhsa_id.cmp(&b.rhsa_id))
+        let selected_fix = candidates.max_by(|(a, x), (b, y)| {
+            crate::vendor::fix_priority(installed, x, y)
+                .then_with(|| a.fixed_nevra.cmp(&b.fixed_nevra))
+                .then_with(|| a.rhsa_id.cmp(&b.rhsa_id))
         });
-        let (verdict, best_fixed, best_rhsa) = if let Some((record, fixed)) = first_fix {
+        let (verdict, best_fixed, best_rhsa) = if let Some((record, fixed)) = selected_fix {
             let comparison = label_compare(
                 (&installed.epoch, &installed.version, &installed.release),
                 (&fixed.epoch, &fixed.version, &fixed.release),
@@ -408,8 +436,9 @@ pub fn find_pkg_ids_by_cve(conn: &Connection, cve_id: &str) -> Result<Vec<i64>> 
         let mut rows = stmt.query([cve_id])?;
         let mut ids = std::collections::BTreeSet::new();
         while let Some(row) = rows.next()? {
-            let rpm = binary_rpm(&row.get::<_, String>(1)?)
-                .ok_or_else(|| anyhow!("invalid stored binary RPM"))?;
+            let Some(rpm) = binary_rpm(&row.get::<_, String>(1)?) else {
+                continue;
+            };
             let a = crate::vendor::assess_current(
                 conn,
                 &rpm,

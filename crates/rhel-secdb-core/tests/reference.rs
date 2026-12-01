@@ -20,41 +20,110 @@ fn revision<'a>(source: Source, id: &'a str, raw: &'a [u8]) -> Revision<'a> {
 
 #[test]
 fn ubi9_vendor_verdicts_survive_external_evidence() {
+    check_inventory(false);
+}
+
+#[test]
+#[ignore = "requires a UBI 9 image with the vulnerable curl packages installed"]
+fn installed_ubi9_packages_are_vulnerable() {
+    check_inventory(true);
+}
+
+fn check_inventory(live: bool) {
     let mut conn = open_in_memory().unwrap();
-    let mut docs = BTreeMap::<_, Facts>::new();
+    let mut inventory = BTreeMap::<_, BTreeSet<_>>::new();
     let mut expected = BTreeSet::new();
+    let mut projected = BTreeSet::new();
     for line in include_str!("data/ubi9.tsv").lines() {
         let columns: Vec<_> = line.split('\t').collect();
         let [cve, name, cpe, installed, status, fix, verdict] = columns.as_slice() else {
-            panic!("bad fixture")
+            panic!("bad inventory")
         };
-        let status = match *status {
-            "fixed" => Status::Fixed,
-            "known_not_affected" => Status::NotAffected,
-            _ => panic!("bad status"),
-        };
-        docs.entry(*cve).or_default().products.push(Product {
-            package: name.to_string(),
-            cpe: cpe.to_string(),
-            module_stream: String::new(),
-            arch: (!fix.is_empty()).then(|| "x86_64".into()),
-            status,
-            action: None,
-            fixed_nevra: (!fix.is_empty()).then(|| fix.to_string()),
-            erratum: None,
-        });
+        inventory.entry(*cve).or_default().insert((*name, *cpe));
+        projected.insert((
+            cve.to_string(),
+            name.to_string(),
+            cpe.to_string(),
+            status.to_string(),
+            fix.to_string(),
+        ));
         expected.insert((*cve, *installed, *cpe, *verdict));
     }
-    assert_eq!(docs.len(), 6);
-    assert_eq!(expected.len(), 12);
-    for (id, facts) in docs {
-        record(
-            &mut conn,
-            revision(Source::Csaf, id, include_bytes!("data/ubi9.tsv")),
-            facts,
-        )
-        .unwrap();
+    let mut actual = BTreeSet::new();
+    for (cve, targets) in inventory {
+        let compressed: &[u8] = match cve {
+            "CVE-2022-3602" => include_bytes!("data/cve-2022-3602.json.zst"),
+            "CVE-2022-3786" => include_bytes!("data/cve-2022-3786.json.zst"),
+            "CVE-2023-0464" => include_bytes!("data/cve-2023-0464.json.zst"),
+            "CVE-2023-38545" => include_bytes!("data/cve-2023-38545.json.zst"),
+            "CVE-2023-4911" => include_bytes!("data/cve-2023-4911.json.zst"),
+            "CVE-2024-3094" => include_bytes!("data/cve-2024-3094.json.zst"),
+            _ => panic!("missing CSAF fixture"),
+        };
+        let raw = zstd::decode_all(compressed).unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let vuln = doc["vulnerabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["cve"] == cve)
+            .unwrap();
+        let tree = &doc["product_tree"];
+        let mut cpes = BTreeMap::new();
+        collect_cpes(tree, &mut cpes);
+        let mut facts = Facts::default();
+        for rel in tree["relationships"].as_array().unwrap() {
+            let Some(cpe) = cpes.get(rel["relates_to_product_reference"].as_str().unwrap()) else {
+                continue;
+            };
+            let id = &rel["full_product_name"]["product_id"];
+            let component = rel["product_reference"].as_str().unwrap();
+            for (name, area) in &targets {
+                if area != cpe {
+                    continue;
+                }
+                let (status, fix) = if component == *name {
+                    ("known_not_affected", None)
+                } else if rhel_secdb_core::rpmver::parse_nevra(component)
+                    .is_some_and(|p| p.name == *name && p.arch == "x86_64")
+                {
+                    ("fixed", Some(component))
+                } else {
+                    continue;
+                };
+                if !vuln["product_status"][status]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(id))
+                {
+                    continue;
+                }
+                actual.insert((
+                    cve.to_owned(),
+                    name.to_string(),
+                    area.to_string(),
+                    status.to_owned(),
+                    fix.unwrap_or("").to_owned(),
+                ));
+                facts.products.push(Product {
+                    package: name.to_string(),
+                    cpe: area.to_string(),
+                    module_stream: String::new(),
+                    arch: fix.map(|_| "x86_64".into()),
+                    status: if fix.is_some() {
+                        Status::Fixed
+                    } else {
+                        Status::NotAffected
+                    },
+                    action: None,
+                    fixed_nevra: fix.map(str::to_owned),
+                    erratum: None,
+                });
+            }
+        }
+        record(&mut conn, revision(Source::Csaf, cve, &raw), facts).unwrap();
     }
+    assert_eq!(actual, projected);
+    assert_eq!(expected.len(), 16);
     for with_external in [false, true] {
         if with_external {
             for (id, score) in [
@@ -103,34 +172,119 @@ fn ubi9_vendor_verdicts_survive_external_evidence() {
             )
             .unwrap();
         }
+        if live {
+            for package in ["curl-minimal", "libcurl-minimal"] {
+                let output = std::process::Command::new("rpm")
+                    .args([
+                        "-q",
+                        package,
+                        "--qf",
+                        "%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+                let nevra = std::str::from_utf8(&output.stdout).unwrap();
+                let cve = "CVE-2023-38545";
+                let cpe = "cpe:/o:redhat:enterprise_linux:9::baseos";
+                assert!(expected.contains(&(cve, nevra, cpe, "VULNERABLE")));
+                let result = assess(&conn, nevra, cve, cpe, "").unwrap();
+                assert_eq!(result.verdict.to_string(), "VULNERABLE");
+                assert!(result.available_fix.is_some());
+                println!("{nevra} {cve} {}", result.verdict);
+            }
+        }
         for &(cve, installed, cpe, wanted) in &expected {
             let verdict = assess(&conn, installed, cve, cpe, "").unwrap();
             assert_eq!(verdict.verdict.to_string(), wanted, "{installed}, {cve}");
-            assert!(verdict.available_fix.is_none());
+            assert_eq!(verdict.available_fix.is_some(), wanted == "VULNERABLE");
         }
     }
 }
 
-// FIRST CVSS v3.1 Examples §§3–4. Compute the unrounded inputs from their
-// published base metrics, independently of the library's Roundup.
+fn collect_cpes<'a>(node: &'a serde_json::Value, result: &mut BTreeMap<&'a str, &'a str>) {
+    let p = &node["product"];
+    if let Some(cpe) = p["product_identification_helper"]["cpe"].as_str() {
+        result.insert(p["product_id"].as_str().unwrap(), cpe);
+    }
+    if let Some(children) = node["branches"].as_array() {
+        for child in children {
+            collect_cpes(child, result);
+        }
+    }
+}
+
 #[test]
-fn first_v31_example_vectors() {
-    // CVE-2014-3566 AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N
-    let impact = 6.42 * 0.22;
+fn first_example_vectors() {
+    for ver in ["3.0", "3.1"] {
+        for (metrics, want) in [
+            ("AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N", 3.1),
+            ("AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:L/A:N", 6.4),
+        ] {
+            assert_eq!(
+                rhel_secdb_core::cvss::base_score(&format!("CVSS:{ver}/{metrics}")).unwrap(),
+                want
+            );
+        }
+    }
+    let base = "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:L/A:N";
     assert_eq!(
-        cvss_roundup(impact + 8.22 * 0.85 * 0.44 * 0.85 * 0.62),
-        Some(3.1)
+        rhel_secdb_core::cvss::base_score(&format!("{base}/E:F/MPR:N")).unwrap(),
+        6.4
     );
-    // CVE-2013-0375 AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:L/A:N
-    let isc: f64 = 1.0 - 0.78 * 0.78;
-    let impact = 7.52 * (isc - 0.029) - 3.25 * (isc - 0.02).powi(15);
-    assert_eq!(
-        cvss_roundup(1.08 * (impact + 8.22 * 0.85 * 0.77 * 0.68 * 0.85)),
-        Some(6.4)
-    );
+    for extra in ["E:Q", "AV:L", "RC:CC"] {
+        assert!(rhel_secdb_core::cvss::base_score(&format!("{base}/{extra}")).is_err());
+    }
     assert_eq!(cvss_roundup(4.000000000000001), Some(4.0));
     assert_eq!(cvss_roundup(4.000006), Some(4.1));
     for invalid in [-1.0, 10.1, f64::NAN, f64::INFINITY] {
         assert!(cvss_roundup(invalid).is_none());
+    }
+}
+
+/// Run explicitly on RPM distributions. Re-read the fixture inventory using the
+/// system librpm as an independent oracle for both the comparator and verdict.
+#[test]
+#[ignore = "requires RPM Python bindings; run explicitly on all three RPM distributions"]
+fn system_librpm() {
+    use rhel_secdb_core::rpmver::{label_compare, parse_nevra};
+    let py = if std::path::Path::new("/usr/libexec/platform-python").exists() {
+        "/usr/libexec/platform-python"
+    } else {
+        "/usr/bin/python3"
+    };
+    let fixtures = include_str!("data/ubi9.tsv").lines().filter_map(|line| {
+        let cols: Vec<_> = line.split('\t').collect();
+        (cols[4] == "fixed").then(|| (cols[3], cols[5], Some(cols[6] == "VULNERABLE")))
+    });
+    let boundaries = [
+        ("p-1:1-1.x86_64", "p-0:99-9.x86_64", None),
+        ("p-0:01.0-01.x86_64", "p-0:1.0-1.x86_64", None),
+        ("p-0:1~rc1-1.x86_64", "p-0:1-1.x86_64", None),
+        ("p-0:1^git-1.x86_64", "p-0:1.1-1.x86_64", None),
+    ];
+    for (installed, fixed, vulnerable) in fixtures.chain(boundaries) {
+        let a = parse_nevra(installed).unwrap();
+        let b = parse_nevra(fixed).unwrap();
+        let output=std::process::Command::new(py).args(["-c",
+            "import rpm,sys; print(rpm.labelCompare(tuple(sys.argv[1:4]),tuple(sys.argv[4:7])))",
+            &a.epoch,&a.version,&a.release,&b.epoch,&b.version,&b.release]).output().unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let oracle = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap()
+            .cmp(&0);
+        assert_eq!(
+            label_compare(
+                (&a.epoch, &a.version, &a.release),
+                (&b.epoch, &b.version, &b.release)
+            ),
+            oracle
+        );
+        if let Some(want) = vulnerable {
+            assert_eq!(oracle.is_lt(), want);
+        }
     }
 }

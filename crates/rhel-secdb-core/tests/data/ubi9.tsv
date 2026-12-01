@@ -12,3 +12,11 @@ CVE-2023-4911	glibc	cpe:/o:redhat:enterprise_linux:9::baseos	glibc-0:2.34-290.el
 CVE-2023-4911	glibc-common	cpe:/o:redhat:enterprise_linux:9::baseos	glibc-common-0:2.34-290.el9_9.x86_64	fixed	glibc-common-0:2.34-60.el9_2.7.x86_64	FIXED
 CVE-2023-4911	glibc-minimal-langpack	cpe:/o:redhat:enterprise_linux:9::baseos	glibc-minimal-langpack-0:2.34-290.el9_9.x86_64	fixed	glibc-minimal-langpack-0:2.34-60.el9_2.7.x86_64	FIXED
 CVE-2024-3094	xz-libs	cpe:/o:redhat:enterprise_linux:9	xz-libs-0:5.2.5-8.el9_9.1.x86_64	known_not_affected		NOT_AFFECTED
+CVE-2023-38545	curl-minimal	cpe:/o:redhat:enterprise_linux:9::baseos	curl-minimal-0:7.76.1-14.el9_0.5.x86_64	fixed	curl-minimal-0:7.76.1-23.el9_2.4.x86_64	VULNERABLE
+CVE-2023-38545	curl-minimal	cpe:/o:redhat:enterprise_linux:9::baseos	curl-minimal-0:7.76.1-14.el9_0.5.x86_64	fixed	curl-minimal-0:7.76.1-26.el9_3.2.x86_64	VULNERABLE
+CVE-2023-38545	libcurl-minimal	cpe:/o:redhat:enterprise_linux:9::baseos	libcurl-minimal-0:7.76.1-14.el9_0.5.x86_64	fixed	libcurl-minimal-0:7.76.1-23.el9_2.4.x86_64	VULNERABLE
+CVE-2023-38545	libcurl-minimal	cpe:/o:redhat:enterprise_linux:9::baseos	libcurl-minimal-0:7.76.1-14.el9_0.5.x86_64	fixed	libcurl-minimal-0:7.76.1-26.el9_3.2.x86_64	VULNERABLE
+CVE-2023-38545	curl-minimal	cpe:/o:redhat:enterprise_linux:9::baseos	curl-minimal-0:7.76.1-19.el9_1.2.x86_64	fixed	curl-minimal-0:7.76.1-23.el9_2.4.x86_64	VULNERABLE
+CVE-2023-38545	curl-minimal	cpe:/o:redhat:enterprise_linux:9::baseos	curl-minimal-0:7.76.1-19.el9_1.2.x86_64	fixed	curl-minimal-0:7.76.1-26.el9_3.2.x86_64	VULNERABLE
+CVE-2023-38545	libcurl-minimal	cpe:/o:redhat:enterprise_linux:9::baseos	libcurl-minimal-0:7.76.1-19.el9_1.2.x86_64	fixed	libcurl-minimal-0:7.76.1-23.el9_2.4.x86_64	VULNERABLE
+CVE-2023-38545	libcurl-minimal	cpe:/o:redhat:enterprise_linux:9::baseos	libcurl-minimal-0:7.76.1-19.el9_1.2.x86_64	fixed	libcurl-minimal-0:7.76.1-26.el9_3.2.x86_64	VULNERABLE

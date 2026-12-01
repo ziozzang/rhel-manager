@@ -47,7 +47,7 @@ impl Ecosystem {
                 .map(str::to_ascii_lowercase)
                 .collect::<Vec<_>>()
                 .join("-"),
-            Self::Cargo => name.to_ascii_lowercase(),
+            Self::Cargo => name.to_ascii_lowercase().replace('_', "-"),
             _ => name.to_owned(),
         })
     }
@@ -85,10 +85,13 @@ impl Ecosystem {
             raw
         };
         // golang.org/x/mod/semver allows v1 and v1.2 as shorthand release tags.
-        if self == Self::Go && v.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-            match v.bytes().filter(|b| *b == b'.').count() {
-                0 => return Ok(semver::Version::parse(&format!("{v}.0.0"))?),
-                1 => return Ok(semver::Version::parse(&format!("{v}.0"))?),
+        let (core, suffix) = v
+            .strip_suffix("+incompatible")
+            .map_or((v, ""), |core| (core, "+incompatible"));
+        if self == Self::Go && core.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            match core.bytes().filter(|b| *b == b'.').count() {
+                0 => return Ok(semver::Version::parse(&format!("{core}.0.0{suffix}"))?),
+                1 => return Ok(semver::Version::parse(&format!("{core}.0{suffix}"))?),
                 _ => (),
             }
         }
@@ -162,6 +165,8 @@ impl ArtifactRange {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Match {
+    /// An opaque release cannot be ordered against a version endpoint.
+    NeedsVersionOrder,
     NeedsCommitGraph,
     Affected,
 }
@@ -188,19 +193,22 @@ pub fn assess(
     let mut stmt = conn.prepare(
         "SELECT r.source,r.advisory,r.vulnerability,a.constraint_json FROM current_revision r
         JOIN artifact_range a ON a.revision=r.id WHERE r.source IN ('OSV','GHSA','GoVulnDB','RustSec') AND r.withdrawn=0
-        AND a.ecosystem=?1 AND a.package=?2",
+        AND a.ecosystem=?1 AND (a.package=?2 OR (?1='crates.io' AND replace(a.package,'_','-')=?2))",
     )?;
     let mut rows = stmt.query(params![ecosystem.as_str(), ecosystem.package_key(package)?])?;
     let mut result = BTreeMap::new();
+    let ordered = ecosystem.compare(version, version).is_ok();
     while let Some(r) = rows.next()? {
         let constraint: Constraint = serde_json::from_str(&r.get::<_, String>(3)?)?;
         let matched = match constraint {
             Constraint::Git { .. } => Match::NeedsCommitGraph,
             Constraint::Exact(s) if !ecosystem.same_release(&s, version) => continue,
+            Constraint::Interval {
+                lower: None,
+                upper: None,
+            } => Match::Affected,
+            Constraint::Interval { .. } if !ordered => Match::NeedsVersionOrder,
             Constraint::Interval { lower, upper } => {
-                if lower.is_none() && upper.is_none() {
-                    ecosystem.compare(version, version)?;
-                }
                 let mut inside = true;
                 for (bound, outside) in [(lower, Ordering::Less), (upper, Ordering::Greater)] {
                     if let Some(b) = bound {
@@ -226,4 +234,51 @@ pub fn assess(
             .or_insert(matched);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn matches_native_version_tools() {
+        let rows = include_str!("../tests/data/ecosystem.tsv");
+        assert_eq!(rows.lines().count(), 18);
+        for row in rows.lines() {
+            let parts: Vec<_> = row.split('\t').collect();
+            let ecosystem = match parts[0] {
+                "npm" => Ecosystem::Npm,
+                "Go" => Ecosystem::Go,
+                "Cargo" => Ecosystem::Cargo,
+                "PyPI" => Ecosystem::Pypi,
+                "Maven" => Ecosystem::Maven,
+                _ => panic!("unknown ecosystem"),
+            };
+            assert_eq!(
+                ecosystem.compare(parts[1], parts[2]).unwrap(),
+                parts[3].parse::<i32>().unwrap().cmp(&0),
+                "{row}"
+            );
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn maven_comparison_is_symmetric(a in "[!-~]{1,512}", b in "[!-~]{1,512}") {
+            prop_assert_eq!(Ecosystem::Maven.compare(&a,&b).unwrap(), Ecosystem::Maven.compare(&b,&a).unwrap().reverse());
+        }
+    }
+    #[test]
+    fn maven_numeric_and_separator_limits() {
+        for adversarial in ["9".repeat(512), "-".repeat(512), "9-".repeat(256)] {
+            assert_eq!(
+                Ecosystem::Maven
+                    .compare(&adversarial, &adversarial)
+                    .unwrap(),
+                Ordering::Equal
+            );
+            assert!(Ecosystem::Maven.compare(&(adversarial + "1"), "1").is_err());
+        }
+    }
 }

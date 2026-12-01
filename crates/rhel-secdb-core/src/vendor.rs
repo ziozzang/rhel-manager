@@ -96,6 +96,25 @@ fn evr(a: &Nevra, b: &Nevra) -> Ordering {
     )
 }
 
+// Multiple Red Hat errata may describe parallel minor-release streams.
+fn minor_branch(release: &str) -> Option<&str> {
+    release.split('.').find(|part| {
+        part.strip_prefix("el")
+            .and_then(|tag| tag.split_once('_'))
+            .is_some_and(|(major, minor)| {
+                [major, minor]
+                    .iter()
+                    .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            })
+    })
+}
+
+pub(crate) fn fix_priority(installed: &Nevra, a: &Nevra, b: &Nevra) -> Ordering {
+    let branch = minor_branch(&installed.release);
+    let applies = |fix: &Nevra| branch.is_some() && minor_branch(&fix.release) == branch;
+    applies(a).cmp(&applies(b)).then_with(|| evr(a, b))
+}
+
 pub(crate) fn has_csaf_revision(conn: &Connection, vulnerability: &str) -> Result<bool> {
     Ok(crate::db::has_source_schema(conn)?
         && conn.query_row(
@@ -178,8 +197,9 @@ pub(crate) fn assess_current(
     module_stream: &str,
 ) -> Result<Assessment> {
     let mut stmt = conn.prepare(
-        "SELECT r.advisory,p.arch,p.status,p.action,p.fixed_nevra,p.erratum
-        FROM current_revision r JOIN csaf_product p ON p.revision=r.id
+        "SELECT r.advisory,p.arch,p.status,p.action,p.fixed_nevra,p.erratum,c.id IS NULL
+        FROM latest_revision r JOIN csaf_product p ON p.revision=r.id
+        LEFT JOIN current_revision c ON c.id=r.id
         WHERE r.source='CSAF' AND r.withdrawn=0 AND r.vulnerability=?1 AND p.package=?2 AND p.cpe=?3
         AND p.module_stream=?4 AND (p.arch IS NULL OR p.arch=?5)
         ORDER BY r.advisory,p.arch,p.status,p.action,p.fixed_nevra,p.erratum",
@@ -192,10 +212,16 @@ pub(crate) fn assess_current(
         rpm.arch
     ])?;
     let mut evidence = Vec::new();
-    let mut earliest: Option<(Nevra, usize)> = None;
+    let mut threshold: Option<(Nevra, usize)> = None;
+    let mut incomplete_fix = false;
+    let mut conflicting_revision = false;
     let (mut unaffected, mut investigating, mut affected, mut no_patch) =
         (false, false, false, false);
     while let Some(row) = rows.next()? {
+        if row.get::<_, bool>(6)? {
+            conflicting_revision = true;
+            continue;
+        }
         let product = Product {
             package: rpm.name.clone(),
             cpe: cpe.to_string(),
@@ -214,12 +240,13 @@ pub(crate) fn assess_current(
         match product.status {
             Status::Fixed => {
                 if let Some(fix) = checked_fix {
-                    if earliest
-                        .as_ref()
-                        .is_none_or(|(prior, _)| evr(&fix, prior) == Ordering::Less)
-                    {
-                        earliest = Some((fix, evidence.len()));
+                    if threshold.as_ref().is_none_or(|(prior, _)| {
+                        fix_priority(rpm, &fix, prior) == Ordering::Greater
+                    }) {
+                        threshold = Some((fix, evidence.len()));
                     }
+                } else {
+                    incomplete_fix = true;
                 }
             }
             Status::KnownAffected => affected = true,
@@ -233,21 +260,26 @@ pub(crate) fn assess_current(
     }
     let mut available_fix = None;
     let mut compared_fix = None;
-    let verdict = match (unaffected, investigating, affected || earliest.is_some()) {
+    let verdict = match (
+        unaffected,
+        investigating,
+        affected || threshold.is_some() || incomplete_fix,
+    ) {
+        _ if conflicting_revision => Verdict::Unknown,
         (true, false, false) => Verdict::NotAffected,
         (false, true, false) => Verdict::UnderInvestigation,
-        (false, false, true) => match earliest {
+        (false, false, true) => match threshold {
             Some((fix, idx)) if evr(rpm, &fix) != Ordering::Less => {
                 compared_fix = evidence[idx].product.fixed_nevra.clone();
                 Verdict::Fixed
             }
-            Some(_) if no_patch => Verdict::Unknown,
             Some((fix, idx)) => {
-                available_fix = Some(fix.canonical());
+                available_fix = (!no_patch).then(|| fix.canonical());
                 compared_fix = evidence[idx].product.fixed_nevra.clone();
                 Verdict::Vulnerable
             }
-            None => Verdict::Vulnerable,
+            None if affected => Verdict::Vulnerable,
+            None => Verdict::Unknown,
         },
         _ => Verdict::Unknown,
     };

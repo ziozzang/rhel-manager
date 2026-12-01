@@ -439,7 +439,8 @@ fn legacy_entry_point_cannot_resurrect_a_withdrawn_or_conflicting_fix() {
                 assert_ne!(rows[0].fixed_nevra, "pkg-99-1.x86_64");
                 assert!(check_package_cve(&db, "pkg-1-1.x86_64", None, None, None).is_err());
             } else {
-                assert!(rows.is_empty());
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].verdict, Verdict::Unknown);
                 assert_eq!(
                     vendor::assess(&db, "pkg-1-1.x86_64", "CVE", &fix.cpe, "app:18")
                         .unwrap()
@@ -591,4 +592,309 @@ fn failed_upgrade_leaves_the_legacy_schema_intact() {
         )
         .unwrap();
     assert!(!created);
+}
+
+#[test]
+fn incomplete_fix_conflicts_and_actions_only_suppress_recommendations() {
+    let mut db = open_in_memory().unwrap();
+    let mut p = product(Status::Fixed);
+    p.action = Some("wont_fix".into());
+    record(
+        &mut db,
+        revision(Source::Csaf, 1, false),
+        vendor_fact(p.clone()),
+    )
+    .unwrap();
+    let a = vendor::assess(&db, "pkg-1-1.x86_64", "CVE", &p.cpe, &p.module_stream).unwrap();
+    assert_eq!(a.verdict, Verdict::Vulnerable);
+    assert_eq!(a.compared_fix, p.fixed_nevra);
+    assert!(a.available_fix.is_none());
+    p.fixed_nevra = None;
+    let mut f = vendor_fact(p.clone());
+    f.products.push(product(Status::NotAffected));
+    record(&mut db, revision(Source::Csaf, 2, false), f).unwrap();
+    assert_eq!(
+        vendor::assess(&db, "pkg-1-1.x86_64", "CVE", &p.cpe, &p.module_stream)
+            .unwrap()
+            .verdict,
+        Verdict::Unknown
+    );
+}
+
+#[test]
+fn errata_follow_the_installed_minor_branch_in_both_apis() {
+    let mut db = open_in_memory().unwrap();
+    db.execute("INSERT INTO cves(cve_id) VALUES ('CVE')", [])
+        .unwrap();
+    let mut facts = Facts::default();
+    for rel in ["23.el9_2.4", "26.el9_3.2"] {
+        let mut p = product(Status::Fixed);
+        let fix = format!("pkg-0:7.76.1-{rel}.x86_64");
+        p.fixed_nevra = Some(fix.clone());
+        db.execute("INSERT INTO vuln_status(cve_id,cpe,pkg_name,module_stream,status,fixed_nevra) VALUES ('CVE',?1,'pkg',?2,'fixed',?3)",rusqlite::params![p.cpe,p.module_stream,fix]).unwrap();
+        facts.products.push(p);
+    }
+    let p = facts.products[0].clone();
+    for revised in [false, true] {
+        if revised {
+            record(&mut db, revision(Source::Csaf, 1, false), facts.clone()).unwrap();
+        }
+        for (release, expected) in [
+            ("23.el9_2.4", Verdict::Fixed),
+            ("26.el9_3.0", Verdict::Vulnerable),
+            ("26.el9_3.2", Verdict::Fixed),
+        ] {
+            let a = vendor::assess(
+                &db,
+                &format!("pkg-0:7.76.1-{release}.x86_64"),
+                "CVE",
+                &p.cpe,
+                &p.module_stream,
+            )
+            .unwrap();
+            assert_eq!(a.verdict, expected);
+            assert!(a
+                .compared_fix
+                .unwrap()
+                .contains(if release.starts_with("23") {
+                    "el9_2"
+                } else {
+                    "el9_3"
+                }));
+        }
+    }
+}
+
+#[test]
+fn normalized_identifiers_and_opaque_releases_survive_replay() {
+    let mut db = open_in_memory().unwrap();
+    let mut facts = Facts::default();
+    for c in [
+        Constraint::Exact("snapshot".into()),
+        interval(None, bound("2.0.0", false)),
+    ] {
+        facts.ranges.push(range(Ecosystem::Cargo, "Serde_JSON", c));
+    }
+    let mut r = revision(Source::Osv, 1, false);
+    r.vulnerability = " CVE ";
+    r.advisory = " notice ";
+    record(&mut db, r, facts.clone()).unwrap();
+    for a in &mut facts.ranges {
+        a.package = "serde-json".into();
+    }
+    assert_eq!(
+        record(&mut db, revision(Source::Osv, 1, false), facts).unwrap(),
+        RecordOutcome::Repeated
+    );
+    assert_eq!(current(&db, "CVE").unwrap()[0].advisory, "notice");
+    assert_eq!(
+        unmanaged::assess(&db, Ecosystem::Cargo, "serde-json", "snapshot")
+            .unwrap()
+            .into_values()
+            .collect::<Vec<_>>(),
+        [Match::Affected]
+    );
+    let f = Facts {
+        ranges: vec![range(
+            Ecosystem::Go,
+            "g",
+            interval(bound("v1+incompatible", true), bound("v1.3.0", false)),
+        )],
+        ..Default::default()
+    };
+    record(&mut db, revision(Source::Osv, 2, false), f).unwrap();
+    assert_eq!(
+        unmanaged::assess(&db, Ecosystem::Go, "g", "v1.2+incompatible")
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn cvss_metrics_retained_and_erratum_selected() {
+    let mut db = open_in_memory().unwrap();
+    let mut p = product(Status::Fixed);
+    let mut f = vendor_fact(p.clone());
+    p.erratum = Some("RHSA-test".into());
+    f.products.push(p.clone());
+    let mut m = metric("9.8");
+    m.version = Some("3.1".into());
+    m.vector = Some("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H".into());
+    f.metrics.push(m.clone());
+    let mut sev = m.clone();
+    sev.kind = "severity".into();
+    sev.value = Some("important".into());
+    sev.vector = None;
+    sev.version = None;
+    f.metrics.push(sev);
+    record(&mut db, revision(Source::Csaf, 1, false), f).unwrap();
+    let rows = check_package_cve(
+        &db,
+        "pkg-1-1.x86_64",
+        Some("CVE"),
+        Some(&p.cpe),
+        Some(&p.module_stream),
+    )
+    .unwrap();
+    assert_eq!(rows[0].rhsa_id, "RHSA-test");
+    assert_eq!(
+        (&*rows[0].severity, rows[0].cvss_v3_score),
+        ("important", Some(9.8))
+    );
+    let mut vector_only = vendor_fact(p.clone());
+    vector_only.metrics.push(Metric {
+        value: None,
+        version: None,
+        ..m.clone()
+    });
+    db.execute(
+        "INSERT INTO cves(cve_id,severity,cvss_v3_score) VALUES ('CVE','moderate',2.0)",
+        [],
+    )
+    .unwrap();
+    record(&mut db, revision(Source::Csaf, 2, false), vector_only).unwrap();
+    let rows = check_package_cve(
+        &db,
+        "pkg-1-1.x86_64",
+        Some("CVE"),
+        Some(&p.cpe),
+        Some(&p.module_stream),
+    )
+    .unwrap();
+    assert_eq!(
+        (&*rows[0].severity, rows[0].cvss_v3_score),
+        ("moderate", Some(9.8))
+    );
+    for (version, vector, value) in [
+        ("3.0", m.vector.clone(), "9.8"),
+        ("3.1", m.vector.clone(), "1"),
+        ("3.1", Some("CVSS:3.1/AV:N".into()), "9.8"),
+        ("3.1", None, "NaN"),
+    ] {
+        let bad = Metric {
+            version: Some(version.into()),
+            vector,
+            value: Some(value.into()),
+            ..m.clone()
+        };
+        assert!(record(
+            &mut db,
+            revision(Source::Csaf, 2, false),
+            Facts {
+                metrics: vec![bad],
+                ..Default::default()
+            }
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn imported_source_and_unknown_architectures_do_not_hide_installed_binaries() {
+    let mut db = open_in_memory().unwrap();
+    let mut p = product(Status::KnownAffected);
+    p.arch = None;
+    db.execute("INSERT INTO repo_cpe VALUES ('repo',?1)", [&p.cpe])
+        .unwrap();
+    for arch in ["src", "unknown", "x86_64"] {
+        db.execute("INSERT INTO packages(nevra,name,version,release,arch,repo_id,module_stream) VALUES (?1,'pkg','1','1',?2,'repo',?3)",rusqlite::params![format!("pkg-1-1.{arch}"),arch,p.module_stream]).unwrap();
+    }
+    record(&mut db, revision(Source::Csaf, 1, false), vendor_fact(p)).unwrap();
+    assert_eq!(
+        rhel_secdb_core::query::find_pkg_ids_by_cve(&db, "CVE").unwrap(),
+        [3]
+    );
+}
+
+#[test]
+fn source_limits_apply_before_writing_and_to_preexisting_database_rows() {
+    let mut db = open_in_memory().unwrap();
+    let large = "x".repeat(16 * 1024 + 1);
+    let mut r = revision(Source::Osv, 1, false);
+    let raw = vec![0; 32 * 1024 * 1024 + 1];
+    r.raw = &raw;
+    assert!(record(&mut db, r, Facts::default()).is_err());
+    let mut p = product(Status::Fixed);
+    p.erratum = Some(large.clone());
+    assert!(record(&mut db, revision(Source::Csaf, 1, false), vendor_fact(p)).is_err());
+    for f in [
+        score(&large),
+        Facts {
+            ranges: vec![range(
+                Ecosystem::Go,
+                "g",
+                Constraint::Git {
+                    repo: "r".into(),
+                    events: large.clone(),
+                },
+            )],
+            ..Default::default()
+        },
+        Facts {
+            metrics: vec![metric("1"); 65537],
+            ..Default::default()
+        },
+    ] {
+        assert!(record(&mut db, revision(Source::Osv, 1, false), f).is_err());
+    }
+    assert!(current(&db, "CVE").unwrap().is_empty());
+    record(&mut db, revision(Source::Osv, 1, false), Facts::default()).unwrap();
+    db.execute(
+        "INSERT INTO source_metric(revision,kind) VALUES(1,?1)",
+        [large],
+    )
+    .unwrap();
+    assert!(detail(&db, 1).is_err());
+    db.execute("DELETE FROM source_metric", []).unwrap();
+    db.execute("UPDATE source_revision SET raw=zeroblob(33554433)", [])
+        .unwrap();
+    assert!(detail(&db, 1).is_err());
+    db.execute("UPDATE source_revision SET raw=x''", [])
+        .unwrap();
+    db.execute_batch("WITH RECURSIVE n(i) AS (VALUES(101) UNION ALL SELECT i+1 FROM n WHERE i<65636) INSERT INTO source_receipt SELECT 1,i FROM n").unwrap();
+    assert!(detail(&db, 1).is_err());
+    let mut next = revision(Source::Osv, 1, false);
+    next.collected_us = 70000;
+    assert!(record(&mut db, next, Facts::default()).is_err());
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM source_receipt WHERE collected_us=70000",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn conflicting_scoped_notice_prevents_a_definite_parallel_verdict() {
+    let mut db = open_in_memory().unwrap();
+    let p = product(Status::Fixed);
+    record(
+        &mut db,
+        revision(Source::Csaf, 1, false),
+        vendor_fact(p.clone()),
+    )
+    .unwrap();
+    record(
+        &mut db,
+        revision(Source::Csaf, 1, false),
+        vendor_fact(product(Status::NotAffected)),
+    )
+    .unwrap();
+    let mut parallel = revision(Source::Csaf, 2, false);
+    parallel.advisory = "second";
+    record(&mut db, parallel, vendor_fact(p.clone())).unwrap();
+    let rows = check_package_cve(
+        &db,
+        "pkg-1-1.x86_64",
+        Some("CVE"),
+        Some(&p.cpe),
+        Some(&p.module_stream),
+    )
+    .unwrap();
+    assert_eq!(rows[0].verdict, Verdict::Unknown);
+    assert!(rows[0].fixed_nevra.is_empty());
 }
