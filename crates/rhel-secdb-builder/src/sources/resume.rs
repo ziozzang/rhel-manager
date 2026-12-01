@@ -50,6 +50,12 @@ impl<G: Get> Get for Cached<G> {
     }
 }
 
+pub(super) fn checkpoint_path(dest: &Path) -> std::path::PathBuf {
+    let mut name = dest.as_os_str().to_owned();
+    name.push(".resume.sqlite");
+    name.into()
+}
+
 pub(super) fn collect(
     get: impl Get,
     feed: Feed<'_>,
@@ -57,7 +63,7 @@ pub(super) fn collect(
     dest: &Path,
 ) -> Result<usize> {
     ensure!(!dest.exists(), "destination already exists");
-    let path = dest.with_added_extension("resume.sqlite");
+    let path = checkpoint_path(dest);
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]

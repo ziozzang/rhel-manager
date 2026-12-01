@@ -125,7 +125,7 @@ impl Metric {
 }
 
 /// Canonicalize the case-insensitive CVE prefix without folding other IDs.
-pub(crate) fn vulnerability_key(id: &str) -> std::borrow::Cow<'_, str> {
+pub fn vulnerability_key(id: &str) -> std::borrow::Cow<'_, str> {
     let id = id.trim();
     if id
         .get(..4)

@@ -31,7 +31,7 @@ enum Qualifier {
 }
 
 #[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(super) struct Version {
+pub struct Version {
     release: Vec<Number>,
     qualifier: Qualifier,
     sequence: Option<Number>,

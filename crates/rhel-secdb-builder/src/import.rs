@@ -10,7 +10,7 @@ use rhel_trust_store::LocalPolicy;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     fs::File,
     io::{BufRead, BufReader, Read, Seek, Write},
     path::Path,
@@ -128,49 +128,62 @@ pub fn revisions(
                 && !r.advisory.trim().is_empty(),
             "inconsistent source revision"
         );
-        let mut ids = BTreeSet::new();
-        for group in r.facts {
-            let facts = Facts {
-                metrics: group.metrics,
-                products: group.products,
-                ranges: group.ranges,
-            };
-            for id in group.vulnerabilities {
+        let raw_hash = rhel_core::sha256::sha256_hex(r.raw.as_bytes());
+        ensure!(
+            r.raw.len() <= 32 << 20 && r.advisory.len() <= 512,
+            "oversized source record"
+        );
+        tx.execute("INSERT OR IGNORE INTO source_document_raw(source,advisory,modified_us,raw_hash,raw,withdrawn) VALUES (?,?,?,?,?,?)",
+            params![source.as_str(),r.advisory.trim(),r.modified_us,raw_hash,r.raw.as_bytes(),r.withdrawn])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO source_document_receipt VALUES (?,?,?,?,?)",
+            params![
+                source.as_str(),
+                r.advisory.trim(),
+                r.modified_us,
+                raw_hash,
+                h.collected_us
+            ],
+        )?;
+        // Index groups by alias without duplicating every product across all aliases in RAM.
+        let mut groups: BTreeMap<String, Vec<&Group>> = BTreeMap::new();
+        let mut links = 0usize;
+        for group in &r.facts {
+            for id in &group.vulnerabilities {
+                links += 1;
                 ensure!(
-                    ids.insert(id.to_ascii_lowercase())
-                        && ids.len() <= 65536
-                        && ids.len().saturating_mul(r.raw.len()) <= 512 << 20,
-                    "duplicate or oversized alias expansion"
+                    links <= 65536 && id.len() <= 512,
+                    "oversized alias projection"
                 );
-                evidence::record_in(
-                    &tx,
-                    Revision {
-                        source,
-                        advisory: &r.advisory,
-                        vulnerability: &id,
-                        modified_us: r.modified_us,
-                        collected_us: h.collected_us,
-                        withdrawn: r.withdrawn,
-                        raw: r.raw.as_bytes(),
-                    },
-                    facts.clone(),
-                )?;
+                groups
+                    .entry(evidence::vulnerability_key(id).into_owned())
+                    .or_default()
+                    .push(group);
             }
         }
-        if ids.is_empty() {
-            ensure!(r.withdrawn, "empty active revision");
+        ensure!(
+            groups.len().saturating_mul(r.raw.len()) <= 512 << 20,
+            "oversized raw evidence expansion"
+        );
+        for (id, group_list) in groups {
+            let mut facts = Facts::default();
+            for group in group_list {
+                facts.products.extend_from_slice(&group.products);
+                facts.ranges.extend_from_slice(&group.ranges);
+                facts.metrics.extend_from_slice(&group.metrics);
+            }
             evidence::record_in(
                 &tx,
                 Revision {
                     source,
-                    advisory: &r.advisory,
-                    vulnerability: &r.advisory,
+                    advisory: r.advisory.trim(),
+                    vulnerability: &id,
                     modified_us: r.modified_us,
                     collected_us: h.collected_us,
-                    withdrawn: true,
+                    withdrawn: r.withdrawn,
                     raw: r.raw.as_bytes(),
                 },
-                Facts::default(),
+                facts,
             )?;
         }
         tx.execute("INSERT INTO source_document VALUES (?1,?2,?3) ON CONFLICT(source,advisory) DO UPDATE SET modified_us=max(modified_us,excluded.modified_us)",

@@ -425,7 +425,7 @@ fn interrupted_nvd_reuses_first_page_and_accepts_a_growing_catalog() {
     assert!(
         super::super::resume::collect(Replay::new(vec![b(&first)]), window(), ts(), &dest).is_err()
     );
-    assert!(dest.with_added_extension("resume.sqlite").exists());
+    assert!(crate::sources::resume::checkpoint_path(&dest).exists());
     assert!(!dest.exists());
     let page_at = |offset: usize, id: &str| {
         let mut p = page.clone();
@@ -442,7 +442,7 @@ fn interrupted_nvd_reuses_first_page_and_accepts_a_growing_catalog() {
         super::super::resume::collect(pages, window(), ts(), &dest).unwrap(),
         3
     );
-    assert!(!dest.with_added_extension("resume.sqlite").exists());
+    assert!(!crate::sources::resume::checkpoint_path(&dest).exists());
     assert_eq!(read(&dest)[0]["mode"], "revisions");
     assert_eq!(read(&dest)[0]["publisher"], read(&dest)[1]["source"]);
 }

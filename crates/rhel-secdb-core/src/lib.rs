@@ -6,3 +6,5 @@ pub mod query;
 pub mod rpmver;
 pub mod unmanaged;
 pub mod vendor;
+
+pub mod maven;

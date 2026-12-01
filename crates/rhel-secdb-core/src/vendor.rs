@@ -122,7 +122,7 @@ pub(crate) fn fix_priority(installed: &Nevra, a: &Nevra, b: &Nevra) -> Ordering 
 pub(crate) fn has_csaf_revision(conn: &Connection, vulnerability: &str) -> Result<bool> {
     Ok(crate::db::has_source_schema(conn)?
         && conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM latest_revision WHERE source='CSAF' AND vulnerability=?1)",
+            "SELECT EXISTS(SELECT 1 FROM observed_revision WHERE source='CSAF' AND vulnerability=?1)",
             [vulnerability],
             |row| row.get::<_, bool>(0),
         )?)

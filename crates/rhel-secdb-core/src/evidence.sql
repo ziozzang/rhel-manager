@@ -32,6 +32,17 @@ CREATE TABLE IF NOT EXISTS source_document (
     source TEXT NOT NULL, advisory TEXT NOT NULL, modified_us INTEGER NOT NULL,
     PRIMARY KEY(source, advisory)
 );
+-- Includes raw-only notices and tombstones which name no vulnerability.
+CREATE TABLE IF NOT EXISTS source_document_raw (
+    source TEXT NOT NULL, advisory TEXT NOT NULL, modified_us INTEGER NOT NULL,
+    raw_hash TEXT NOT NULL, raw BLOB NOT NULL, withdrawn INTEGER NOT NULL,
+    PRIMARY KEY(source, advisory, modified_us, raw_hash, withdrawn)
+);
+CREATE TABLE IF NOT EXISTS source_document_receipt (
+    source TEXT NOT NULL, advisory TEXT NOT NULL, modified_us INTEGER NOT NULL,
+    raw_hash TEXT NOT NULL, collected_us INTEGER NOT NULL,
+    PRIMARY KEY(source, advisory, modified_us, raw_hash, collected_us)
+);
 CREATE TABLE IF NOT EXISTS source_import_history (
     source TEXT PRIMARY KEY, checkpoint TEXT NOT NULL
 );
@@ -44,7 +55,10 @@ AND NOT EXISTS (SELECT 1 FROM observed_revision n
 
 -- An inconsistent publisher timestamp cannot win through insertion order.
 CREATE VIEW IF NOT EXISTS current_revision AS
-SELECT r.* FROM latest_revision r WHERE NOT EXISTS (SELECT 1 FROM observed_revision peer
+SELECT r.* FROM latest_revision r WHERE NOT EXISTS (SELECT 1 FROM source_document_raw d
+    WHERE d.source=r.source AND d.advisory=r.advisory AND d.modified_us=r.modified_us
+    AND (d.raw_hash<>r.raw_hash OR d.withdrawn<>r.withdrawn))
+AND NOT EXISTS (SELECT 1 FROM observed_revision peer
     WHERE peer.source=r.source AND peer.advisory=r.advisory AND peer.vulnerability=r.vulnerability
     AND peer.modified_us=r.modified_us AND peer.id<>r.id);
 

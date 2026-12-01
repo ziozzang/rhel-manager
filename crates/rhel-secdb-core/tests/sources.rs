@@ -966,12 +966,12 @@ fn future_withdrawal_cannot_hide_vendor_revision() {
 #[test]
 fn newer_schema_is_preserved() {
     let db = open_in_memory().unwrap();
-    db.execute_batch("PRAGMA user_version=3").unwrap();
+    db.execute_batch("PRAGMA user_version=4").unwrap();
     assert!(init_schema(&db).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
             .unwrap(),
-        3
+        4
     );
 }
 

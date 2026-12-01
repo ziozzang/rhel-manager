@@ -11,7 +11,7 @@ mod advisory;
 mod archive;
 mod csaf;
 mod fetch;
-mod maven;
+use rhel_secdb_core::maven;
 mod projection;
 mod ranges;
 mod resume;

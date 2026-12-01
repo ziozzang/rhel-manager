@@ -60,9 +60,7 @@ impl Ecosystem {
         validate_version(b)?;
         Ok(match self {
             Self::Pypi => pep440_rs::Version::from_str(a)?.cmp(&pep440_rs::Version::from_str(b)?),
-            Self::Maven => {
-                mvn_version::ComparableVersion::new(a).cmp(&mvn_version::ComparableVersion::new(b))
-            }
+            Self::Maven => crate::maven::Version::parse(a)?.cmp(&crate::maven::Version::parse(b)?),
             Self::Cargo | Self::Go | Self::Npm => self.semver(a)?.cmp_precedence(&self.semver(b)?),
         })
     }
@@ -274,7 +272,7 @@ mod tests {
     proptest! {
         #[test]
         fn maven_comparison_is_symmetric(a in "[!-~]{1,512}", b in "[!-~]{1,512}") {
-            prop_assert_eq!(Ecosystem::Maven.compare(&a,&b).unwrap(), Ecosystem::Maven.compare(&b,&a).unwrap().reverse());
+            prop_assert_eq!(Ecosystem::Maven.compare(&a,&b).ok(), Ecosystem::Maven.compare(&b,&a).ok().map(Ordering::reverse));
         }
     }
     proptest! {
@@ -286,14 +284,14 @@ mod tests {
     }
     #[test]
     fn maven_numeric_and_separator_limits() {
-        for adversarial in ["9".repeat(512), "-".repeat(512), "9-".repeat(256)] {
-            assert_eq!(
-                Ecosystem::Maven
-                    .compare(&adversarial, &adversarial)
-                    .unwrap(),
-                Ordering::Equal
-            );
-            assert!(Ecosystem::Maven.compare(&(adversarial + "1"), "1").is_err());
+        let digits = "9".repeat(512);
+        assert_eq!(
+            Ecosystem::Maven.compare(&digits, &digits).unwrap(),
+            Ordering::Equal
+        );
+        assert!(Ecosystem::Maven.compare(&(digits + "1"), "1").is_err());
+        for invalid in ["-".repeat(512), "9-".repeat(256)] {
+            assert!(Ecosystem::Maven.compare(&invalid, &invalid).is_err());
         }
     }
 }

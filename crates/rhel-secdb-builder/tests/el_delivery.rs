@@ -203,7 +203,7 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
     let issue = "CVE-2099-10001";
     let header = json!({"schema_version":1,"schema":"rhel-manager/source-revisions/v1","publisher":"CSAF","collected_us":ms*1000,"count":1});
     let product = json!({"package":"rhm-exec-probe","cpe":cpe,"module_stream":"","arch":"noarch","status":"fixed","fixed_nevra":"rhm-exec-probe-0:2-1.noarch","action":"vendor_fix","erratum":"fixture"});
-    let row = json!({"source":"CSAF","publisher":"CSAF","advisory":"fixture","modified_us":ms*1000,"withdrawn":false,"raw":"synthetic signed test advisory","facts":[{"vulnerabilities":[issue,"CVE-2099-10002"],"products":[product],"ranges":[],"metrics":[]}]});
+    let row = json!({"source":"CSAF","publisher":"CSAF","advisory":"fixture","modified_us":ms*1000-2,"withdrawn":false,"raw":"synthetic signed test advisory","facts":[{"vulnerabilities":[issue,"CVE-2099-10002"],"products":[product],"ranges":[],"metrics":[]}]});
     let raw = format!("{header}\n{row}\n");
     let path = dir.path().join("source.jsonl");
     fs::write(&path, &raw)?;
@@ -322,6 +322,34 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
             && state
                 .result
                 .is_some_and(|o| o.verified && o.exit_code == 0 && o.dnf_history_id.is_none())
+    );
+    let mut replacement = row.clone();
+    replacement["raw"] = json!("synthetic replacement");
+    replacement["modified_us"] = json!(ms * 1000 - 1);
+    replacement["facts"][0]["vulnerabilities"] = json!([issue]);
+    let next = format!("{header}\n{replacement}\n");
+    fs::write(&path, &next)?;
+    ensure!(ingest(&mut db, &signed).is_err());
+    ensure!(ingest(&mut db, &sign_data(&next, 2)?)? == 1);
+    ensure!(
+        vendor::assess(&db, &installed, "CVE-2099-10002", cpe, "")?
+            .verdict
+            .to_string()
+            == "UNKNOWN"
+    );
+    let mut withdrawn = replacement;
+    withdrawn["modified_us"] = json!(ms * 1000);
+    withdrawn["withdrawn"] = json!(true);
+    withdrawn["facts"] = json!([]);
+    withdrawn["raw"] = json!("synthetic withdrawal");
+    let next = format!("{header}\n{withdrawn}\n");
+    fs::write(&path, &next)?;
+    ensure!(ingest(&mut db, &sign_data(&next, 3)?)? == 1);
+    ensure!(
+        vendor::assess(&db, &installed, issue, cpe, "")?
+            .verdict
+            .to_string()
+            == "UNKNOWN"
     );
     eprintln!("enrolled {host}, scanned {} packages, {issue} {}, signed DNF preview {expected}, fixture v1 retained", inv["rpm"]["packages"].as_array().unwrap().len(), finding.verdict);
     Ok(())
