@@ -744,12 +744,12 @@ make stop      # 실행 중 서버 안전 종료</div>
         </div>
         <div class="form-row">
           <label style="width:95px;">GitHub 리포:</label>
-          <input type="text" id="updGithubRepo" placeholder="owner/repo (예: ziozzang/rhel-manager)" style="flex:1;" />
+          <input type="text" id="updGithubRepo" placeholder="owner/repository" style="flex:1;" />
           <input type="password" id="updGithubToken" placeholder="GitHub Token (선택, 비공개 리포용)" style="width:210px;" />
         </div>
         <div class="form-row">
           <label style="width:95px;">내부망 경로:</label>
-          <input type="text" id="updInternalUrl" placeholder="내부망 릴리스 JSON URL 또는 /mnt/mirror/latest.json" style="flex:1;" />
+          <input type="text" id="updInternalUrl" placeholder="내부망 릴리스 JSON 주소 또는 파일 경로" style="flex:1;" />
         </div>
         <div class="form-row">
           <label>타임아웃(초): <input type="number" id="updTimeout" value="15" min="3" max="300" style="width:62px;" /></label>

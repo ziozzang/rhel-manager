@@ -120,10 +120,20 @@ impl UpdaterConfig {
     }
 
     pub(super) fn display_proxy_url(&self) -> String {
-        if self.proxy_url.is_empty() { return String::new(); }
-        let Ok(url) = reqwest::Url::parse(&self.proxy_url) else { return "********".into(); };
-        if url.host().is_none() { return "********".into(); }
-        if url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none() {
+        if self.proxy_url.is_empty() {
+            return String::new();
+        }
+        let Ok(url) = reqwest::Url::parse(&self.proxy_url) else {
+            return "********".into();
+        };
+        if url.host().is_none() {
+            return "********".into();
+        }
+        if url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+        {
             return self.proxy_url.clone();
         }
         let mut display = url;

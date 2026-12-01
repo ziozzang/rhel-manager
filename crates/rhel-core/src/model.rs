@@ -50,6 +50,19 @@ impl TargetMeta {
         }
     }
 
+    pub fn checked_from_json(v: &JsonValue) -> Result<Self, String> {
+        if let Some(n) = v.get("rpmdb_bad_blobs") {
+            if !matches!(n, JsonValue::Null)
+                && !n
+                    .as_f64()
+                    .is_some_and(|v| v >= 0. && v <= u32::MAX as f64 && v.fract() == 0.)
+            {
+                return Err("rpmdb_bad_blobs must be an unsigned count".into());
+            }
+        }
+        Ok(Self::from_json(v))
+    }
+
     pub fn rpmdb_is_partial(&self) -> bool {
         self.rpmdb_bad_blobs.is_some_and(|count| count > 0)
     }
@@ -561,15 +574,11 @@ impl HostScan {
         if hostname.is_empty() {
             return Err("hostname is required".to_string());
         }
-        if let Some(count) = v.get("meta").and_then(|meta| meta.get("rpmdb_bad_blobs")) {
-            if !count
-                .as_f64()
-                .is_some_and(|n| n >= 0.0 && n <= u32::MAX as f64 && n.fract() == 0.0)
-            {
-                return Err("rpmdb_bad_blobs must be an unsigned count".into());
-            }
-        }
-        let meta = v.get("meta").map(TargetMeta::from_json).unwrap_or_default();
+        let meta = v
+            .get("meta")
+            .map(TargetMeta::checked_from_json)
+            .transpose()?
+            .unwrap_or_default();
 
         let packages: Vec<InstalledPackage> = v
             .get("packages")

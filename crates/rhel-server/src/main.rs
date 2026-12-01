@@ -1,6 +1,6 @@
-mod secdb_import;
 mod lifecycle;
 mod maintenance;
+mod secdb_import;
 use maintenance::{Credentials, SecDbVerifier};
 mod updater;
 
@@ -1236,10 +1236,19 @@ fn main() {
     });
 
     let trust_dir = env::var_os("RHEL_TRUST_DIR").map(PathBuf::from);
-    let verifier = trust_dir.as_deref().map(rhel_trust_store::LocalPolicy::open)
-        .transpose().unwrap_or_else(|e| { eprintln!("cannot load configured signing policy: {e}"); std::process::exit(1) });
-    let (active_path, secdb_sha) = secdb_import::restore(Path::new(&scan_dir), Path::new(&secdb_path))
-        .unwrap_or_else(|e| { eprintln!("cannot restore active security database: {e}"); std::process::exit(1) });
+    let verifier = trust_dir
+        .as_deref()
+        .map(rhel_trust_store::LocalPolicy::open)
+        .transpose()
+        .unwrap_or_else(|e| {
+            eprintln!("cannot load configured signing policy: {e}");
+            std::process::exit(1)
+        });
+    let (active_path, secdb_sha) =
+        secdb_import::restore(Path::new(&scan_dir), Path::new(&secdb_path)).unwrap_or_else(|e| {
+            eprintln!("cannot restore active security database: {e}");
+            std::process::exit(1)
+        });
     let matcher = Matcher::load_from_file(&active_path).unwrap_or_else(|e| {
         eprintln!("[server] failed to load sec-db: {e}");
         std::process::exit(1);
@@ -1306,7 +1315,8 @@ fn main() {
     let state = Arc::new(AppState {
         scans: RwLock::new(scans),
         matcher: RwLock::new(matcher),
-        secdb_import_dir: env::var_os("RHEL_SECDB_IMPORT_DIR").map(PathBuf::from)
+        secdb_import_dir: env::var_os("RHEL_SECDB_IMPORT_DIR")
+            .map(PathBuf::from)
             .unwrap_or_else(|| secdb_import::parent_dir(Path::new(&secdb_path)).to_owned()),
         secdb_source: PathBuf::from(&secdb_path),
         secdb_path: RwLock::new(active_path.to_string_lossy().into_owned()),
@@ -1526,16 +1536,26 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         && val_trim.bytes().all(|byte| byte.is_ascii_digit())
                 });
                 let Some(length) = length else {
-                    send_json(&mut stream, 400, &obj(vec![(
-                        "error", JsonValue::String("invalid Content-Length".into()),
-                    )]));
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![(
+                            "error",
+                            JsonValue::String("invalid Content-Length".into()),
+                        )]),
+                    );
                     return;
                 };
                 content_len = length;
             } else if key_lower == "transfer-encoding" {
-                send_json(&mut stream, 400, &obj(vec![(
-                    "error", JsonValue::String("unsupported request framing".into()),
-                )]));
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("unsupported request framing".into()),
+                    )]),
+                );
                 return;
             } else if key_lower == "authorization" {
                 if let Some(tok) = val_trim.strip_prefix("Bearer ") {
@@ -1555,7 +1575,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         || (path.ends_with('/') && path != "/")
         || path.split('/').any(|part| matches!(part, "." | ".."))
     {
-        send_json(&mut stream, 404, &obj(vec![("error", JsonValue::String("unknown endpoint".into()))]));
+        send_json(
+            &mut stream,
+            404,
+            &obj(vec![(
+                "error",
+                JsonValue::String("unknown endpoint".into()),
+            )]),
+        );
         return;
     }
     if method == "OPTIONS" {
@@ -1635,7 +1662,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             _ => None,
         };
         if let Some((status, message)) = denied {
-            state.audit.record(&actor, action, "server", "denied", message);
+            state
+                .audit
+                .record(&actor, action, "server", "denied", message);
             send_json(
                 &mut stream,
                 status,
@@ -1694,7 +1723,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     "secdb_backend",
                     JsonValue::String(matcher.backend_kind.clone()),
                 ),
-                ("secdb_sha256", JsonValue::String(state.secdb_sha256.read().unwrap().clone())),
+                (
+                    "secdb_sha256",
+                    JsonValue::String(state.secdb_sha256.read().unwrap().clone()),
+                ),
                 (
                     "advisory_count",
                     JsonValue::Number(matcher.advisory_count as f64),
@@ -1775,9 +1807,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 let mut cfg = state.updater_config.write().unwrap();
                 let prev_tok = cfg.github_token.clone();
                 let mut next = UpdaterConfig::from_json(payload);
-                if next.github_token == "********"
-                    || next.github_token.is_empty()
-                {
+                if next.github_token == "********" || next.github_token.is_empty() {
                     next.github_token = prev_tok;
                 }
                 if payload.get_bool("clear_github_token") {
@@ -1785,8 +1815,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 }
                 if payload.get_bool("clear_proxy_url") {
                     next.proxy_url.clear();
-                } else if next.proxy_url == "********" || next.proxy_url == cfg.display_proxy_url()
-                    || matches!(payload.get("proxy_url"), None | Some(JsonValue::Null)) {
+                } else if next.proxy_url == "********"
+                    || next.proxy_url == cfg.display_proxy_url()
+                    || matches!(payload.get("proxy_url"), None | Some(JsonValue::Null))
+                {
                     next.proxy_url.clone_from(&cfg.proxy_url);
                 }
                 next.save(&state.updater_config_path).map(|()| *cfg = next)
@@ -2673,7 +2705,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 .get("root_capable")
                 .and_then(|b| b.as_bool())
                 .unwrap_or(true);
-            let mut meta = v.get("meta").map(TargetMeta::from_json).unwrap_or_default();
+            let mut meta = match v.get("meta").map(TargetMeta::checked_from_json).transpose() {
+                Ok(meta) => meta.unwrap_or_default(),
+                Err(e) => {
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![("error", JsonValue::String(e))]),
+                    );
+                    return;
+                }
+            };
             let ip_list = v.get_string_vec("ip_addrs");
             if !ip_list.is_empty() {
                 meta.ip_addrs = ip_list;
@@ -2759,7 +2801,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let os_version = v.get_str("os_version");
             let arch = v.get_str("arch");
             let root_capable = v.get_bool("root_capable");
-            let meta = v.get("meta").map(TargetMeta::from_json).unwrap_or_default();
+            let meta = match v.get("meta").map(TargetMeta::checked_from_json).transpose() {
+                Ok(meta) => meta.unwrap_or_default(),
+                Err(e) => {
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![("error", JsonValue::String(e))]),
+                    );
+                    return;
+                }
+            };
 
             match state.auth.enroll_agent_ext(
                 &enroll_tok,
@@ -3874,7 +3926,12 @@ mod tests {
     struct FixtureVerifier(String);
 
     impl SecDbVerifier for FixtureVerifier {
-        fn verify(&self, artifact: &[u8], manifest: &str, previous: &rhel_crypto::BundleHistory) -> Result<rhel_crypto::BundleHistory, maintenance::SignatureError> {
+        fn verify(
+            &self,
+            artifact: &[u8],
+            manifest: &str,
+            previous: &rhel_crypto::BundleHistory,
+        ) -> Result<rhel_crypto::BundleHistory, maintenance::SignatureError> {
             if manifest == "fixture" && self.0 == sha256_hex(artifact) {
                 Ok(previous.clone())
             } else {
