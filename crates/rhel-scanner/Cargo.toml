@@ -9,6 +9,10 @@ name = "rhel-sec-scanner"
 path = "src/main.rs"
 
 [dependencies]
+flate2 = { workspace = true }
 rhel-agent-exec = { path = "../rhel-agent-exec" }
 rhel-core = { path = "../rhel-core" }
+rhel-deepscan = { path = "../rhel-deepscan" }
 rhel-rpmdb = { path = "../rhel-rpmdb" }
+tar = { workspace = true }
+tempfile = { workspace = true }

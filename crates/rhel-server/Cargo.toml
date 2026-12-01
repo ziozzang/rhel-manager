@@ -9,19 +9,22 @@ name = "rhel-sec-server"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { workspace = true }
 flate2 = { workspace = true }
 reqwest = { workspace = true }
 rhel-agent-exec = { path = "../rhel-agent-exec" }
 rhel-bundler = { path = "../rhel-bundler" }
 rhel-control = { path = "../rhel-control" }
 rhel-core = { path = "../rhel-core" }
+rhel-deepscan = { path = "../rhel-deepscan" }
 rhel-graph = { path = "../rhel-graph" }
 rhel-repocache = { path = "../rhel-repocache" }
 rhel-rpmdb = { path = "../rhel-rpmdb" }
 rhel-secdb = { path = "../rhel-secdb" }
-tar = { workspace = true }
-
-[dev-dependencies]
+rhel-secdb-builder = { path = "../rhel-secdb-builder" }
 rhel-secdb-core = { path = "../rhel-secdb-core" }
 rusqlite = { workspace = true }
+serde_json = { workspace = true }
+tar = { workspace = true }
 tempfile = { workspace = true }
+zstd = { workspace = true }

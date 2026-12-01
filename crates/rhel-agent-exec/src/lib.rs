@@ -14,6 +14,7 @@
 //!    a structured `PatchVerificationReport` + updated `HostScan` for server CVE re-evaluation.
 
 pub mod bundle;
+pub mod external_patch;
 pub mod system;
 pub mod verifier;
 
@@ -89,6 +90,11 @@ pub fn execute_patch_job(
         cfg.simulate_root
     ));
 
+    // Read-only `deep-search` can run without root privileges!
+    if job.action == "deep-search" {
+        return crate::external_patch::execute_deep_search(job, baseline_scan, report, logs);
+    }
+
     if !effective_root {
         let msg = "agent is not running as root (euid != 0); privileged patch execution blocked";
         logs.push(format!("[preflight] BLOCKED: {}", msg));
@@ -103,17 +109,19 @@ pub fn execute_patch_job(
         };
     }
 
-    if let Err(lock_err) = check_no_concurrent_rpm_process(&cfg.proc_root) {
-        logs.push(format!("[preflight] FAILED: {}", lock_err));
-        report.summary = lock_err;
-        return ExecutionOutcome {
-            status: "failed".to_string(),
-            exit_code: 16,
-            log: logs.join("\n"),
-            verification: report,
-            updated_scan: None,
-            pending_services: Vec::new(),
-        };
+    if job.action != "patch-external" {
+        if let Err(lock_err) = check_no_concurrent_rpm_process(&cfg.proc_root) {
+            logs.push(format!("[preflight] FAILED: {}", lock_err));
+            report.summary = lock_err;
+            return ExecutionOutcome {
+                status: "failed".to_string(),
+                exit_code: 16,
+                log: logs.join("\n"),
+                verification: report,
+                updated_scan: None,
+                pending_services: Vec::new(),
+            };
+        }
     }
 
     match job.action.as_str() {
@@ -121,6 +129,7 @@ pub fn execute_patch_job(
         "remove" => execute_remove(job, baseline_scan, cfg, report, logs),
         "restart-services" => execute_restart_services(job, cfg, report, logs),
         "reboot" => execute_reboot(job, cfg, report, logs),
+        "patch-external" => crate::external_patch::execute_patch_external(job, baseline_scan, cfg, report, logs),
         other => {
             let msg = format!("unsupported job action '{}'", other);
             logs.push(msg.clone());
@@ -727,6 +736,7 @@ fn build_post_patch_scan(
                     meta: Default::default(),
                     packages: Vec::new(),
                     services: Vec::new(),
+                    ..Default::default()
                 });
                 scan.scanned_at = ts;
                 scan.packages = live_pkgs;
@@ -886,6 +896,7 @@ mod tests {
                 state: "active".into(),
                 packages: vec!["openssl-libs".into()],
             }],
+            ..Default::default()
         }
     }
 
@@ -909,6 +920,7 @@ mod tests {
             exit_code: 0,
             result_log: String::new(),
             verification: None,
+            ..Default::default()
         }
     }
 
@@ -1020,5 +1032,44 @@ mod tests {
             .filter(|p| p.name == "kernel-core")
             .collect();
         assert_eq!(kernels.len(), 2);
+    }
+
+    #[test]
+    fn test_docker_and_nvidia_gpu_driver_service_restart_and_reboot_flag() {
+        let mut scan = sample_host_scan();
+        scan.services.push(ServiceBinding {
+            unit: "docker.service".into(),
+            state: "active".into(),
+            packages: Vec::new(),
+        });
+
+        // 1) Upgrading `docker-ce` restarts active `docker.service` without requiring OS reboot
+        let docker_bundle =
+            make_test_bundle_tar_gz("docker-ce", "3:28.0.0-1.el9", "3:29.10.1-1.el9", false);
+        let docker_job = sample_job("docker-ce", false, "affected-services");
+        let cfg = ExecutionConfig {
+            simulate_root: true,
+            rpmdb_path: None,
+            proc_root: PathBuf::from("/nonexistent-proc"),
+        };
+        let out_docker = execute_patch_job(&docker_job, Some(&docker_bundle), Some(&scan), &cfg);
+        assert_eq!(out_docker.status, "succeeded");
+        assert!(!out_docker.verification.reboot_required);
+        assert!(out_docker
+            .verification
+            .restarted_services
+            .contains(&"docker.service".to_string()));
+
+        // 2) Upgrading `kmod-nvidia` flags `reboot_required = true` for GPU kernel module reload
+        let cuda_bundle = make_test_bundle_tar_gz(
+            "kmod-nvidia",
+            "3:560.35.03-1.el9",
+            "3:570.86.15-1.el9",
+            false,
+        );
+        let cuda_job = sample_job("kmod-nvidia", false, "affected-services");
+        let out_cuda = execute_patch_job(&cuda_job, Some(&cuda_bundle), Some(&scan), &cfg);
+        assert_eq!(out_cuda.status, "succeeded");
+        assert!(out_cuda.verification.reboot_required);
     }
 }

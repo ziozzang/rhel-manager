@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rhel_core::model::{PackageJob, PatchVerificationReport};
+use rhel_core::model::{ExternalPatchItem, PackageJob, PatchVerificationReport};
 
 pub struct JobQueue {
     jobs: Mutex<BTreeMap<String, PackageJob>>,
@@ -57,13 +57,56 @@ impl JobQueue {
         force: bool,
         created_by: &str,
     ) -> Result<PackageJob, String> {
-        if !matches!(action, "upgrade" | "remove" | "restart-services" | "reboot") {
+        self.enqueue_full(
+            scan_id,
+            campaign_id,
+            wave_index,
+            agent_id,
+            hostname,
+            action,
+            packages,
+            restart_policy,
+            dry_run,
+            force,
+            created_by,
+            Vec::new(),
+            String::new(),
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_full(
+        &self,
+        scan_id: &str,
+        campaign_id: &str,
+        wave_index: usize,
+        agent_id: &str,
+        hostname: &str,
+        action: &str,
+        packages: Vec<String>,
+        restart_policy: &str,
+        dry_run: bool,
+        force: bool,
+        created_by: &str,
+        search_paths: Vec<String>,
+        search_query: String,
+        external_patches: Vec<ExternalPatchItem>,
+    ) -> Result<PackageJob, String> {
+        if !matches!(
+            action,
+            "upgrade" | "remove" | "restart-services" | "reboot" | "deep-search" | "patch-external"
+        ) {
             return Err(
-                "action must be 'upgrade', 'remove', 'restart-services', or 'reboot'".to_string(),
+                "action must be 'upgrade', 'remove', 'restart-services', 'reboot', 'deep-search', or 'patch-external'"
+                    .to_string(),
             );
         }
         if matches!(action, "upgrade" | "remove") && packages.is_empty() {
             return Err("packages list cannot be empty".to_string());
+        }
+        if action == "patch-external" && external_patches.is_empty() {
+            return Err("external_patches list cannot be empty for 'patch-external'".to_string());
         }
 
         let now = unix_now();
@@ -99,6 +142,9 @@ impl JobQueue {
             exit_code: 0,
             result_log: String::new(),
             verification: None,
+            search_paths,
+            search_query,
+            external_patches,
         };
 
         let mut guard = self.jobs.lock().unwrap();

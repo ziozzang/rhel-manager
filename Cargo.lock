@@ -1014,6 +1014,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "rhel-core",
+ "rhel-deepscan",
  "rhel-rpmdb",
  "tar",
  "tempfile",
@@ -1039,6 +1040,15 @@ dependencies = [
 [[package]]
 name = "rhel-core"
 version = "0.1.0"
+
+[[package]]
+name = "rhel-deepscan"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "rhel-core",
+ "tempfile",
+]
 
 [[package]]
 name = "rhel-graph"
@@ -1074,9 +1084,13 @@ dependencies = [
 name = "rhel-scanner"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "rhel-agent-exec",
  "rhel-core",
+ "rhel-deepscan",
  "rhel-rpmdb",
+ "tar",
+ "tempfile",
 ]
 
 [[package]]
@@ -1125,20 +1139,25 @@ dependencies = [
 name = "rhel-server"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "flate2",
  "reqwest",
  "rhel-agent-exec",
  "rhel-bundler",
  "rhel-control",
  "rhel-core",
+ "rhel-deepscan",
  "rhel-graph",
  "rhel-repocache",
  "rhel-rpmdb",
  "rhel-secdb",
+ "rhel-secdb-builder",
  "rhel-secdb-core",
  "rusqlite",
+ "serde_json",
  "tar",
  "tempfile",
+ "zstd",
 ]
 
 [[package]]

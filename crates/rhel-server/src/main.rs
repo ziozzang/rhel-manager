@@ -1,4 +1,6 @@
+mod dynrepo_distro;
 mod lifecycle;
+mod secdb_ops;
 mod updater;
 
 use std::collections::BTreeMap;
@@ -11,6 +13,7 @@ use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use dynrepo_distro::{analyze_distro_upgrade, DynamicRepoManager, DynamicRepoRule};
 use lifecycle::{
     bind_with_retry, current_privilege_status, detect_existing_server,
     enforce_non_root_in_current_process, spawn_background_daemon, stop_server_process,
@@ -25,16 +28,24 @@ use rhel_control::auth::AuthStore;
 use rhel_control::jobs::JobQueue;
 use rhel_control::rollout::{RolloutCampaign, RolloutManager};
 use rhel_core::json::{self, obj, str_array, JsonValue};
-use rhel_core::model::{AgentRecord, HostScan, PackageJob, PatchVerificationReport, TargetMeta};
+use rhel_core::model::{
+    AgentRecord, ExternalPatchItem, HostScan, PackageJob, PatchVerificationReport, TargetMeta,
+};
 use rhel_core::sha256::sha256_hex;
+use rhel_deepscan::{run_deep_scan, DeepScanOptions};
 use rhel_graph::{
     analyze_impact, analyze_removal_impact, build_dependency_graph, find_unused_leaf_packages,
 };
-use rhel_repocache::config::{RepoConnectionSettings, RepoEntryConfig, RepoServerConfig};
-use rhel_repocache::sync::RepoSourceSpec;
+use rhel_repocache::config::{
+    infer_repo_id_and_name, normalize_repo_base_url, parse_yum_repo_ini, RepoConnectionSettings,
+    RepoEntryConfig, RepoServerConfig,
+};
+use rhel_repocache::mirror::{list_mirrored_directories, MirrorOptions};
+use rhel_repocache::sync::{fetch_yum_repo_text, RepoSourceSpec};
 use rhel_repocache::RepoCacheStore;
 use rhel_rpmdb::parse_rpmdb_sqlite_bytes;
 use rhel_secdb::Matcher;
+use secdb_ops::{RepoMirrorManager, SecDbBuildManager, SecDbBuildRequest};
 use updater::{
     apply_update_to_binary, check_for_updates, rollback_binary, UpdateCheckResult, UpdaterConfig,
     CURRENT_SERVER_VERSION, DEFAULT_UPDATER_CONFIG_PATH,
@@ -47,6 +58,7 @@ struct AppState {
     matcher: RwLock<Matcher>,
     secdb_path: RwLock<String>,
     secdb_sha256: RwLock<String>,
+    secdb_builder: SecDbBuildManager,
     repo_dir: RwLock<String>,
     repo_config: RwLock<RepoServerConfig>,
     repo_config_path: PathBuf,
@@ -54,6 +66,9 @@ struct AppState {
     updater_config_path: PathBuf,
     last_update_check: RwLock<Option<UpdateCheckResult>>,
     repocache: RepoCacheStore,
+    repo_mirror: RepoMirrorManager,
+    mirrors_dir: PathBuf,
+    dynrepo: DynamicRepoManager,
     reload_token: String,
     admins: AdminStore,
     auth: AuthStore,
@@ -122,56 +137,153 @@ impl AppState {
         Ok((version, kind, adv_count, actual_sha))
     }
 
+    fn secdb_dir(&self) -> PathBuf {
+        let current_path = PathBuf::from(self.secdb_path.read().unwrap().clone());
+        current_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("data/sec-db"))
+    }
+
+    fn local_repodata_dirs_for_secdb_build(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self
+            .repocache
+            .enabled_cached_repo_dirs()
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        let rdir = PathBuf::from(self.repo_dir.read().unwrap().clone());
+        if let Ok(entries) = fs::read_dir(&rdir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.join("repodata").is_dir() && !dirs.contains(&p) {
+                    dirs.push(p);
+                }
+            }
+        }
+        dirs
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn import_secdb(
+        &self,
+        raw_bytes: &[u8],
+        filename_hint: Option<&str>,
+        expected_sha256: Option<&str>,
+        activate: bool,
+    ) -> Result<(
+        String,
+        String,
+        String,
+        u64,
+        bool,
+        String,
+        String,
+        usize,
+        bool,
+    ), String> {
+        let secdb_dir = self.secdb_dir();
+        let outcome =
+            secdb_ops::import_secdb_package(&secdb_dir, raw_bytes, filename_hint, expected_sha256)?;
+        let secdb_ops::ImportedSecDbOutcome {
+            filename,
+            saved_path,
+            sha256,
+            size_bytes,
+            was_bundle,
+            secdb_version,
+            secdb_backend,
+            advisory_count,
+            matcher,
+        } = outcome;
+        if activate {
+            *self.matcher.write().unwrap() = matcher;
+            *self.secdb_path.write().unwrap() = saved_path.clone();
+            *self.secdb_sha256.write().unwrap() = sha256.clone();
+            Ok((
+                filename,
+                saved_path,
+                sha256,
+                size_bytes,
+                was_bundle,
+                secdb_version,
+                secdb_backend,
+                advisory_count,
+                true,
+            ))
+        } else {
+            Ok((
+                filename,
+                saved_path,
+                sha256,
+                size_bytes,
+                was_bundle,
+                secdb_version,
+                secdb_backend,
+                advisory_count,
+                false,
+            ))
+        }
+    }
+
     fn upload_and_reload_secdb(
         &self,
         raw_bytes: &[u8],
         filename_hint: Option<&str>,
         expected_sha256: Option<&str>,
     ) -> Result<(String, String, usize, String, String), String> {
-        if raw_bytes.is_empty() {
-            return Err("empty sec-db payload".to_string());
-        }
-        let actual_sha = sha256_hex(raw_bytes);
-        if let Some(exp) = expected_sha256.filter(|s| !s.trim().is_empty()) {
-            if !actual_sha.eq_ignore_ascii_case(exp.trim()) {
-                return Err(format!(
-                    "uploaded sec-db sha256 mismatch: expected {}, got {}",
-                    exp.trim(),
-                    actual_sha
-                ));
-            }
-        }
+        let (_, saved_path, sha256, _, _, ver, kind, cnt, _) =
+            self.import_secdb(raw_bytes, filename_hint, expected_sha256, true)?;
+        Ok((ver, kind, cnt, sha256, saved_path))
+    }
 
-        let ext = if raw_bytes.len() >= 4 && raw_bytes[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
-            "sqlite.zst"
-        } else if raw_bytes.starts_with(b"SQLite format 3") {
-            "sqlite"
+    fn resolve_scan_optional(&self, scan_id_or_host: &str) -> Option<HostScan> {
+        let key = scan_id_or_host.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let scans = self.scans.read().ok()?;
+        scans
+            .get(key)
+            .cloned()
+            .or_else(|| scans.values().find(|s| s.hostname == key).cloned())
+    }
+
+    fn register_mirrored_local_repo(
+        &self,
+        repo_id: &str,
+        dest_dir: &Path,
+        priority: i32,
+    ) -> Result<String, String> {
+        let local_id = if repo_id.starts_with("local-") {
+            repo_id.to_string()
         } else {
-            "json"
+            format!("local-{}", repo_id)
         };
-
-        let safe_fname = filename_hint
-            .and_then(|f| Path::new(f).file_name())
-            .map(|f| f.to_string_lossy().to_string())
-            .filter(|f| !f.is_empty() && !f.contains(".."))
-            .unwrap_or_else(|| format!("uploaded-secdb-{}.{}", unix_now(), ext));
-
-        let current_path = PathBuf::from(self.secdb_path.read().unwrap().clone());
-        let dest_dir = current_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| self.scan_dir.clone());
-        let _ = fs::create_dir_all(&dest_dir);
-
-        let dest_path = dest_dir.join(&safe_fname);
-        let tmp_path = dest_dir.join(format!(".{}.tmp", safe_fname));
-        fs::write(&tmp_path, raw_bytes).map_err(|e| format!("write temp sec-db: {}", e))?;
-        fs::rename(&tmp_path, &dest_path).map_err(|e| format!("atomic rename sec-db: {}", e))?;
-
-        let dest_str = dest_path.to_string_lossy().to_string();
-        let (ver, kind, cnt, sha) = self.reload_secdb(Some(&dest_str), Some(&actual_sha))?;
-        Ok((ver, kind, cnt, sha, dest_str))
+        let dest_str = dest_dir.to_string_lossy().to_string();
+        let settings = {
+            let mut cfg = self.repo_config.write().unwrap();
+            cfg.upsert_repo(RepoEntryConfig::new(
+                local_id.clone(),
+                format!("Local Mirror ({})", repo_id),
+                dest_str.clone(),
+                priority,
+                true,
+            ));
+            let _ = cfg.save(&self.repo_config_path);
+            cfg.settings.clone()
+        };
+        let spec = RepoSourceSpec {
+            repo_id: local_id.clone(),
+            source_url: dest_str,
+            priority,
+            enabled: true,
+        };
+        self.repocache
+            .sync_sources_with_settings(&[spec], &settings, false)?;
+        self.dynrepo.invalidate_cache();
+        Ok(local_id)
     }
 
     /// Incrementally synchronizes configured & local repository metadata directly into
@@ -180,7 +292,8 @@ impl AppState {
         &self,
         new_dir: Option<&str>,
         explicit_sources: Option<&[(String, PathBuf)]>,
-    ) -> Result<(Vec<String>, usize), String> {
+        sync_remote: bool,
+    ) -> Result<(Vec<String>, usize, Vec<JsonValue>), String> {
         let settings = self.repo_config.read().unwrap().settings.clone();
 
         let specs: Vec<RepoSourceSpec> = if let Some(srcs) = explicit_sources.filter(|s| !s.is_empty()) {
@@ -218,35 +331,47 @@ impl AppState {
                             } else {
                                 30
                             };
-                            cfg.upsert_repo(RepoEntryConfig {
-                                repo_id: name.clone(),
-                                name: format!("Local {} Repository", name),
-                                source_url: p.to_string_lossy().to_string(),
-                                priority: prio,
-                                enabled: true,
-                            });
+                            cfg.upsert_repo(
+                                RepoEntryConfig::new(
+                                    name.clone(),
+                                    format!("Local {} Repository", name),
+                                    p.to_string_lossy().to_string(),
+                                    prio,
+                                    true,
+                                )
+                                .with_meta("local", ""),
+                            );
                         }
                     }
                 }
             }
 
+            for r in &cfg.repositories {
+                let _ = self.repocache.set_source_enabled(&r.repo_id, r.enabled);
+            }
+
             cfg.to_sync_specs(true, &[])
                 .into_iter()
                 .filter(|s| {
-                    let is_http =
-                        s.source_url.starts_with("http://") || s.source_url.starts_with("https://");
-                    !is_http || cfg.settings.auto_sync_on_startup
+                    let is_http = s.source_url.contains("://");
+                    !is_http || sync_remote || cfg.settings.auto_sync_on_startup
                 })
                 .collect()
         };
 
+        let mut failed_repos = Vec::new();
         if !specs.is_empty() {
-            self.repocache
+            let sync_res = self
+                .repocache
                 .sync_sources_with_settings(&specs, &settings, false)?;
+            if let Some(arr) = sync_res.get("failed_repos").and_then(|a| a.as_array()) {
+                failed_repos = arr.to_vec();
+            }
         }
+        self.dynrepo.invalidate_cache();
 
         let stats = self.repocache.catalog_stats()?;
-        Ok((stats.enabled_repos, stats.total_packages))
+        Ok((stats.enabled_repos, stats.total_packages, failed_repos))
     }
 
     fn get_repo_config_view(&self) -> JsonValue {
@@ -295,6 +420,8 @@ impl AppState {
                 ("source_url", JsonValue::String(r.source_url.clone())),
                 ("resolved_url", JsonValue::String(resolved)),
                 ("kind", JsonValue::String(kind)),
+                ("category", JsonValue::String(r.category.clone())),
+                ("gpgkey", JsonValue::String(r.gpgkey.clone())),
                 ("priority", JsonValue::Number(r.priority as f64)),
                 ("enabled", JsonValue::Bool(r.enabled)),
                 ("pkg_count", JsonValue::Number(pkg_cnt as f64)),
@@ -473,7 +600,10 @@ impl AppState {
                 if let Some(existing_job) = self.jobs.get(job_id) {
                     if let Some(scan) = self.find_scan_for_job(&existing_job) {
                         let summary = self.matcher.read().unwrap().analyze(&scan);
-                        ver.post_vuln_count = summary.vulnerable_packages as i32;
+                        ver.post_vuln_count = (summary.vulnerable_packages
+                            + summary.vulnerable_artifacts
+                            + summary.vulnerable_runtimes)
+                            as i32;
                     }
                 }
             }
@@ -568,7 +698,10 @@ impl AppState {
                 new_scan.scan_id = job.scan_id.clone();
             }
             let summary = self.matcher.read().unwrap().analyze(&new_scan);
-            outcome.verification.post_vuln_count = summary.vulnerable_packages as i32;
+            outcome.verification.post_vuln_count = (summary.vulnerable_packages
+                + summary.vulnerable_artifacts
+                + summary.vulnerable_runtimes)
+                as i32;
             let _ = fs::write(
                 self.scan_dir.join(format!("{}.json", new_scan.scan_id)),
                 new_scan.to_json().to_json_pretty(),
@@ -679,6 +812,9 @@ fn main() {
     let mut updater_config_path = env::var("RHEL_UPDATER_CONFIG")
         .unwrap_or_else(|_| DEFAULT_UPDATER_CONFIG_PATH.to_string());
     let mut repocache_dir = "data/repocache".to_string();
+    let mut mirrors_dir = "data/mirrors".to_string();
+    let mut dynrepo_config_path =
+        env::var("RHEL_DYNREPO_CONFIG").unwrap_or_else(|_| "data/config/dynamic_repos.json".to_string());
     let mut scan_dir = "data/uploads".to_string();
     let mut audit_path = "data/audit/audit.jsonl".to_string();
     let mut seed_sample = String::new();
@@ -710,11 +846,22 @@ fn main() {
     let mut cli_update_url = String::new();
     let mut cli_github_repo = String::new();
 
-    // Direct CLI external repo query/sync/probe flags
+    // Direct CLI external repo query/sync/probe + Auto-Bundler + Directory Mirror flags
     let mut cli_repo_probe = String::new();
     let mut cli_repo_sync = String::new();
     let mut cli_repo_query = String::new();
     let mut cli_repo_filter = String::new();
+    let mut cli_bundle_pkg = String::new();
+    let mut cli_bundle_arch = "x86_64".to_string();
+    let mut cli_bundle_mode = String::new();
+    let mut cli_bundle_scan = String::new();
+    let mut cli_bundle_out = String::new();
+    let mut cli_repo_mirror = String::new();
+    let mut cli_mirror_dest = String::new();
+    let mut cli_mirror_arch = "x86_64".to_string();
+    let mut cli_mirror_pkgs = String::new();
+    let mut cli_mirror_metadata_only = false;
+    let mut cli_mirror_register = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -848,6 +995,14 @@ fn main() {
                 cli_repo_sync = args[i + 1].clone();
                 i += 2;
             }
+            "--mirrors-dir" if i + 1 < args.len() => {
+                mirrors_dir = args[i + 1].clone();
+                i += 2;
+            }
+            "--dynrepo-config" if i + 1 < args.len() => {
+                dynrepo_config_path = args[i + 1].clone();
+                i += 2;
+            }
             "--repo-query" if i + 1 < args.len() => {
                 cli_repo_query = args[i + 1].clone();
                 i += 2;
@@ -855,6 +1010,50 @@ fn main() {
             "--repo-id" if i + 1 < args.len() => {
                 cli_repo_filter = args[i + 1].clone();
                 i += 2;
+            }
+            "--bundle-pkg" if i + 1 < args.len() => {
+                cli_bundle_pkg = args[i + 1].clone();
+                i += 2;
+            }
+            "--bundle-arch" if i + 1 < args.len() => {
+                cli_bundle_arch = args[i + 1].clone();
+                i += 2;
+            }
+            "--bundle-mode" if i + 1 < args.len() => {
+                cli_bundle_mode = args[i + 1].clone();
+                i += 2;
+            }
+            "--bundle-scan" if i + 1 < args.len() => {
+                cli_bundle_scan = args[i + 1].clone();
+                i += 2;
+            }
+            "--bundle-out" if i + 1 < args.len() => {
+                cli_bundle_out = args[i + 1].clone();
+                i += 2;
+            }
+            "--repo-mirror" if i + 1 < args.len() => {
+                cli_repo_mirror = args[i + 1].clone();
+                i += 2;
+            }
+            "--mirror-dest" if i + 1 < args.len() => {
+                cli_mirror_dest = args[i + 1].clone();
+                i += 2;
+            }
+            "--mirror-arch" if i + 1 < args.len() => {
+                cli_mirror_arch = args[i + 1].clone();
+                i += 2;
+            }
+            "--mirror-pkgs" if i + 1 < args.len() => {
+                cli_mirror_pkgs = args[i + 1].clone();
+                i += 2;
+            }
+            "--mirror-metadata-only" => {
+                cli_mirror_metadata_only = true;
+                i += 1;
+            }
+            "--mirror-register" => {
+                cli_mirror_register = true;
+                i += 1;
             }
             _ => i += 1,
         }
@@ -1085,21 +1284,27 @@ fn main() {
         RepoServerConfig::default_with_local_and_presets(Some(Path::new(&repo_dir)))
     });
 
-    // 5. Execute one-shot CLI repo probe / sync / query without disturbing any running HTTP server
-    if !cli_repo_probe.is_empty() || !cli_repo_sync.is_empty() || !cli_repo_query.is_empty() {
+    // 5. Execute one-shot CLI repo probe / sync / query / auto-bundle / mirror without disturbing any running HTTP server
+    if !cli_repo_probe.is_empty()
+        || !cli_repo_sync.is_empty()
+        || !cli_repo_query.is_empty()
+        || !cli_bundle_pkg.is_empty()
+        || !cli_repo_mirror.is_empty()
+    {
+        let mut repo_cfg_mut = repo_cfg;
         let repocache = RepoCacheStore::open(&repocache_dir).unwrap_or_else(|e| {
             eprintln!("[server] failed to open repocache {}: {}", repocache_dir, e);
             std::process::exit(1);
         });
         if !cli_repo_probe.is_empty() {
-            let raw_url = repo_cfg
+            let raw_url = repo_cfg_mut
                 .repositories
                 .iter()
                 .find(|r| r.repo_id == cli_repo_probe)
                 .map(|r| r.source_url.clone())
                 .unwrap_or_else(|| cli_repo_probe.clone());
-            let resolved = repo_cfg.resolve_url(&raw_url);
-            match repocache.probe(&resolved, &repo_cfg.settings) {
+            let resolved = repo_cfg_mut.resolve_url(&raw_url);
+            match repocache.probe(&resolved, &repo_cfg_mut.settings) {
                 Ok(res) => println!("{}", res.to_json_pretty()),
                 Err(e) => {
                     eprintln!("[repo-probe] failed: {}", e);
@@ -1117,8 +1322,8 @@ fn main() {
                     .filter(|s| !s.is_empty())
                     .collect()
             };
-            let specs = repo_cfg.to_sync_specs(filter_ids.is_empty(), &filter_ids);
-            match repocache.sync_sources_with_settings(&specs, &repo_cfg.settings, false) {
+            let specs = repo_cfg_mut.to_sync_specs(filter_ids.is_empty(), &filter_ids);
+            match repocache.sync_sources_with_settings(&specs, &repo_cfg_mut.settings, false) {
                 Ok(res) => println!("{}", res.to_json_pretty()),
                 Err(e) => {
                     eprintln!("[repo-sync] failed: {}", e);
@@ -1136,6 +1341,166 @@ fn main() {
                 Ok(res) => println!("{}", res.to_json_pretty()),
                 Err(e) => {
                     eprintln!("[repo-query] failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        if !cli_bundle_pkg.is_empty() {
+            if repocache.catalog_stats().map(|s| s.total_packages).unwrap_or(0) == 0 {
+                let local_specs: Vec<RepoSourceSpec> = repo_cfg_mut
+                    .to_sync_specs(true, &[])
+                    .into_iter()
+                    .filter(|s| !s.source_url.starts_with("http"))
+                    .collect();
+                let _ = repocache.sync_sources_with_settings(&local_specs, &repo_cfg_mut.settings, false);
+            }
+            let pkgs: Vec<String> = cli_bundle_pkg
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let baseline_scan = if !cli_bundle_scan.is_empty() {
+                let mut map = BTreeMap::new();
+                if Path::new(&cli_bundle_scan).is_file() {
+                    load_single_scan(&cli_bundle_scan, &mut map);
+                    map.into_values().next()
+                } else {
+                    load_scans_from_dir(&scan_dir, &mut map);
+                    load_scans_from_dir(&seed_dir, &mut map);
+                    map.get(&cli_bundle_scan)
+                        .cloned()
+                        .or_else(|| map.values().find(|s| s.hostname == cli_bundle_scan).cloned())
+                }
+            } else {
+                None
+            };
+            let materialize = !cli_bundle_out.is_empty();
+            let mode_opt = if !cli_bundle_mode.is_empty() {
+                Some(cli_bundle_mode.as_str())
+            } else if baseline_scan.is_none() {
+                Some("addon_only")
+            } else {
+                None
+            };
+            match repocache.plan_auto_bundle_with_mode(
+                &pkgs,
+                &cli_bundle_arch,
+                baseline_scan.as_ref(),
+                mode_opt,
+                materialize,
+                &repo_cfg_mut.settings,
+            ) {
+                Ok((plan, summary)) => {
+                    if !cli_bundle_out.is_empty() {
+                        match build_tar_gz_from_plan(&plan) {
+                            Ok(bytes) => {
+                                if let Some(parent) = Path::new(&cli_bundle_out)
+                                    .parent()
+                                    .filter(|p| !p.as_os_str().is_empty())
+                                {
+                                    let _ = fs::create_dir_all(parent);
+                                }
+                                if let Err(e) = fs::write(&cli_bundle_out, &bytes) {
+                                    eprintln!("[bundle-pkg] write {} failed: {}", cli_bundle_out, e);
+                                    std::process::exit(1);
+                                }
+                                println!(
+                                    "{}",
+                                    obj(vec![
+                                        ("status", JsonValue::String("bundle_written".to_string())),
+                                        ("output_path", JsonValue::String(cli_bundle_out.clone())),
+                                        ("bundle_bytes", JsonValue::Number(bytes.len() as f64)),
+                                        ("bundle_sha256", JsonValue::String(sha256_hex(&bytes))),
+                                        ("summary", summary),
+                                    ])
+                                    .to_json_pretty()
+                                );
+                            }
+                            Err(e) => {
+                                eprintln!("[bundle-pkg] archive build failed: {}", e);
+                                std::process::exit(1);
+                            }
+                        }
+                    } else {
+                        println!("{}", summary.to_json_pretty());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[bundle-pkg] failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        if !cli_repo_mirror.is_empty() {
+            let (repo_id, raw_url, prio) = match repo_cfg_mut
+                .repositories
+                .iter()
+                .find(|r| r.repo_id == cli_repo_mirror)
+            {
+                Some(r) => (r.repo_id.clone(), r.source_url.clone(), r.priority),
+                None => {
+                    let rid = if !cli_repo_filter.is_empty() {
+                        cli_repo_filter.clone()
+                    } else {
+                        Path::new(cli_repo_mirror.trim_end_matches('/'))
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("custom-mirror")
+                            .to_string()
+                    };
+                    (rid, cli_repo_mirror.clone(), 40)
+                }
+            };
+            let resolved_url = repo_cfg_mut.resolve_url(&raw_url);
+            let dest_dir = if !cli_mirror_dest.is_empty() {
+                PathBuf::from(&cli_mirror_dest)
+            } else {
+                PathBuf::from(&mirrors_dir).join(&repo_id)
+            };
+            let pkg_filter: Vec<String> = cli_mirror_pkgs
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let opts = MirrorOptions {
+                repo_id: repo_id.clone(),
+                source_url: resolved_url,
+                dest_dir: dest_dir.clone(),
+                arch_filter: cli_mirror_arch.clone(),
+                package_filter: pkg_filter,
+                include_deps: true,
+                metadata_only: cli_mirror_metadata_only,
+                skip_existing: true,
+                max_packages: 0,
+            };
+            match repocache.mirror_to_directory(&opts, prio, &repo_cfg_mut.settings, |_| {}) {
+                Ok(summary) => {
+                    if cli_mirror_register {
+                        let local_id = format!("local-{}", repo_id);
+                        repo_cfg_mut.upsert_repo(RepoEntryConfig::new(
+                            local_id.clone(),
+                            format!("Local Mirror ({})", repo_id),
+                            dest_dir.to_string_lossy().to_string(),
+                            prio.saturating_sub(1).max(5),
+                            true,
+                        ));
+                        let _ = repo_cfg_mut.save(Path::new(&repo_config_path));
+                        let _ = repocache.sync_sources_with_settings(
+                            &[RepoSourceSpec {
+                                repo_id: local_id,
+                                source_url: dest_dir.to_string_lossy().to_string(),
+                                priority: prio.saturating_sub(1).max(5),
+                                enabled: true,
+                            }],
+                            &repo_cfg_mut.settings,
+                            false,
+                        );
+                    }
+                    println!("{}", summary.to_json().to_json_pretty());
+                }
+                Err(e) => {
+                    eprintln!("[repo-mirror] failed: {}", e);
                     std::process::exit(1);
                 }
             }
@@ -1379,11 +1744,14 @@ fn main() {
         );
     }
 
+    let _ = fs::create_dir_all(&mirrors_dir);
+    let dynrepo = DynamicRepoManager::open(PathBuf::from(&dynrepo_config_path));
     let state = Arc::new(AppState {
         scans: RwLock::new(scans),
         matcher: RwLock::new(matcher),
         secdb_path: RwLock::new(secdb_path),
         secdb_sha256: RwLock::new(secdb_sha),
+        secdb_builder: SecDbBuildManager::new(),
         repo_dir: RwLock::new(repo_dir),
         repo_config: RwLock::new(repo_cfg),
         repo_config_path: PathBuf::from(&repo_config_path),
@@ -1391,6 +1759,9 @@ fn main() {
         updater_config_path: PathBuf::from(&updater_config_path),
         last_update_check: RwLock::new(initial_update_check),
         repocache,
+        repo_mirror: RepoMirrorManager::new(),
+        mirrors_dir: PathBuf::from(&mirrors_dir),
+        dynrepo,
         reload_token,
         admins,
         auth,
@@ -1415,7 +1786,7 @@ fn main() {
             std::process::exit(1);
         });
 
-    let _ = state.reload_repos(None, None);
+    let _ = state.reload_repos(None, None, false);
     {
         let rstats = state.repocache.catalog_stats().unwrap_or(rhel_repocache::query::RepoCatalogStats {
             enabled_repos: Vec::new(),
@@ -1480,10 +1851,18 @@ fn normalize_addr(a: &str) -> String {
     }
 }
 
+fn parse_scan_or_spdx(val: &JsonValue) -> Result<HostScan, String> {
+    if val.get_str("spdxVersion").starts_with("SPDX-") {
+        rhel_core::spdx::from_spdx_json(val)
+    } else {
+        HostScan::from_json(val)
+    }
+}
+
 fn load_single_scan(path: &str, scans: &mut BTreeMap<String, HostScan>) {
     if let Ok(raw) = fs::read_to_string(path) {
         if let Ok(val) = json::parse(&raw) {
-            if let Ok(mut sample) = HostScan::from_json(&val) {
+            if let Ok(mut sample) = parse_scan_or_spdx(&val) {
                 if sample.scan_id.is_empty() {
                     sample.scan_id = format!("{}-sample", sample.hostname);
                 }
@@ -1874,7 +2253,292 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
             }
         }
-        // --- External Sec-DB Reload & Direct Push Upload ---
+        // --- Sec-DB Studio: Probe / Build / Export / Air-Gapped Import / Catalog / Reload ---
+        ("POST", "/api/v1/secdb/probe") => {
+            let mut v = json::parse(&body_str).unwrap_or_else(|_| obj(Vec::new()));
+            if v.get("proxy_url").is_none() {
+                let settings = state.repo_config.read().unwrap().settings.clone();
+                if let JsonValue::Object(ref mut m) = v {
+                    if !settings.proxy_url.is_empty() {
+                        m.insert("proxy_url".to_string(), JsonValue::String(settings.proxy_url));
+                    }
+                    if !m.contains_key("verify_tls") {
+                        m.insert("verify_tls".to_string(), JsonValue::Bool(settings.verify_tls));
+                    }
+                }
+            }
+            let res = secdb_ops::probe_secdb_feeds(&v);
+            state.audit.record(
+                &admin_actor,
+                "secdb.probe",
+                "redhat-csaf",
+                if res.get_bool("online_reachable") { "ok" } else { "offline" },
+                &format!("hint={}", res.get_str("environment_hint")),
+            );
+            send_json(&mut stream, 200, &res);
+        }
+        ("GET", "/api/v1/secdb/catalog") => {
+            let secdb_dir = state.secdb_dir();
+            let active = state.secdb_path.read().unwrap().clone();
+            let mut cat = secdb_ops::list_secdb_catalog(&secdb_dir, &active);
+            let matcher = state.matcher.read().unwrap();
+            if let JsonValue::Object(ref mut m) = cat {
+                m.insert(
+                    "active_version".to_string(),
+                    JsonValue::String(matcher.version.clone()),
+                );
+                m.insert(
+                    "active_backend".to_string(),
+                    JsonValue::String(matcher.backend_kind.clone()),
+                );
+                m.insert(
+                    "active_advisories".to_string(),
+                    JsonValue::Number(matcher.advisory_count as f64),
+                );
+                m.insert("build_job".to_string(), state.secdb_builder.snapshot());
+            }
+            send_json(&mut stream, 200, &cat);
+        }
+        ("GET", "/api/v1/secdb/build/status") => {
+            send_json(&mut stream, 200, &state.secdb_builder.snapshot());
+        }
+        ("POST", "/api/v1/secdb/build") => {
+            if !state.reload_token.is_empty() && bearer_token != state.reload_token {
+                send_json(
+                    &mut stream,
+                    401,
+                    &obj(vec![("error", JsonValue::String("unauthorized reload token".to_string()))]),
+                );
+                return;
+            }
+            let v = json::parse(&body_str).unwrap_or_else(|_| obj(Vec::new()));
+            let mut req = SecDbBuildRequest::from_json(&v);
+            if req.proxy_url.is_empty() {
+                let settings = state.repo_config.read().unwrap().settings.clone();
+                if !settings.proxy_url.is_empty() {
+                    req.proxy_url = settings.proxy_url;
+                }
+                if v.get("verify_tls").is_none() {
+                    req.verify_tls = settings.verify_tls;
+                }
+            }
+            let secdb_dir = state.secdb_dir();
+            let local_dirs = state.local_repodata_dirs_for_secdb_build();
+            let blocking = v.get_bool("blocking");
+
+            if blocking {
+                match secdb_ops::run_secdb_pipeline_blocking(&secdb_dir, &local_dirs, &req) {
+                    Ok((out_path, sha, sz, cves, vulns, pkgs)) => {
+                        let out_str = out_path.to_string_lossy().to_string();
+                        let mut activated = false;
+                        if req.auto_activate && state.reload_secdb(Some(&out_str), Some(&sha)).is_ok() {
+                            activated = true;
+                        }
+                        state.audit.record(
+                            &admin_actor,
+                            &format!("secdb.{}", req.mode),
+                            &req.output_filename,
+                            "ok",
+                            &format!(
+                                "bytes={}, cves={}, vulns={}, pkgs={}, activated={}",
+                                sz, cves, vulns, pkgs, activated
+                            ),
+                        );
+                        send_json(
+                            &mut stream,
+                            200,
+                            &obj(vec![
+                                ("status", JsonValue::String("succeeded".to_string())),
+                                ("mode", JsonValue::String(req.mode)),
+                                ("output_path", JsonValue::String(out_str)),
+                                ("sha256", JsonValue::String(sha)),
+                                ("size_bytes", JsonValue::Number(sz as f64)),
+                                ("cves_count", JsonValue::Number(cves as f64)),
+                                ("vuln_rows_count", JsonValue::Number(vulns as f64)),
+                                ("packages_count", JsonValue::Number(pkgs as f64)),
+                                ("activated", JsonValue::Bool(activated)),
+                            ]),
+                        );
+                    }
+                    Err(e) => {
+                        state.audit.record(&admin_actor, "secdb.build", &req.output_filename, "failed", &e);
+                        send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                    }
+                }
+                return;
+            }
+
+            let st_bg = Arc::clone(&state);
+            let actor_bg = admin_actor.clone();
+            let mode_bg = req.mode.clone();
+            let fname_bg = req.output_filename.clone();
+            match state.secdb_builder.start_job(
+                secdb_dir,
+                local_dirs,
+                req,
+                move |out_path, sha, do_activate| {
+                    let out_str = out_path.to_string_lossy().to_string();
+                    if do_activate {
+                        let (ver, kind, cnt, _) = st_bg.reload_secdb(Some(&out_str), Some(sha))?;
+                        st_bg.audit.record(
+                            &actor_bg,
+                            &format!("secdb.{}.activate", mode_bg),
+                            &ver,
+                            "ok",
+                            &format!("file={}, backend={}, entries={}", fname_bg, kind, cnt),
+                        );
+                    } else {
+                        st_bg.audit.record(
+                            &actor_bg,
+                            &format!("secdb.{}", mode_bg),
+                            &fname_bg,
+                            "ok",
+                            &format!("sha256={}", &sha[..16.min(sha.len())]),
+                        );
+                    }
+                    Ok(())
+                },
+            ) {
+                Ok(snap) => send_json(&mut stream, 202, &snap),
+                Err(e) => send_json(&mut stream, 409, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        ("GET", "/api/v1/secdb/export") => {
+            let secdb_dir = state.secdb_dir();
+            let active = state.secdb_path.read().unwrap().clone();
+            let file_param = query.get("file").map(|s| s.as_str());
+            let fmt = query.get("format").map(|s| s.as_str()).unwrap_or("bundle");
+            match secdb_ops::export_secdb_package(&secdb_dir, &active, file_param, fmt) {
+                Ok((dl_name, ctype, bytes, sha)) => {
+                    state.audit.record(
+                        &admin_actor,
+                        "secdb.export",
+                        &dl_name,
+                        "ok",
+                        &format!("format={}, bytes={}, sha256={}", fmt, bytes.len(), &sha[..16.min(sha.len())]),
+                    );
+                    let cd = format!("attachment; filename=\"{}\"", dl_name);
+                    send_response(&mut stream, 200, ctype, &bytes, Some(&cd));
+                }
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        ("POST", "/api/v1/secdb/import") => {
+            if !state.reload_token.is_empty() && bearer_token != state.reload_token {
+                send_json(
+                    &mut stream,
+                    401,
+                    &obj(vec![("error", JsonValue::String("unauthorized reload token".to_string()))]),
+                );
+                return;
+            }
+            let fname = req_headers
+                .get("x-filename")
+                .or_else(|| query.get("filename"))
+                .map(|s| s.as_str());
+            let exp_sha = req_headers
+                .get("x-sha256")
+                .or_else(|| query.get("sha256"))
+                .map(|s| s.as_str());
+            let activate = query
+                .get("activate")
+                .map(|s| s != "false" && s != "0")
+                .unwrap_or(true);
+
+            match state.import_secdb(&body, fname, exp_sha, activate) {
+                Ok((filename, saved_path, sha256, size_bytes, was_bundle, ver, kind, cnt, activated)) => {
+                    state.audit.record(
+                        &admin_actor,
+                        "secdb.import",
+                        &filename,
+                        "ok",
+                        &format!(
+                            "bundle={}, bytes={}, backend={}, entries={}, activated={}, sha256={}",
+                            was_bundle,
+                            size_bytes,
+                            kind,
+                            cnt,
+                            activated,
+                            &sha256[..16.min(sha256.len())]
+                        ),
+                    );
+                    send_json(
+                        &mut stream,
+                        200,
+                        &obj(vec![
+                            ("status", JsonValue::String("imported".to_string())),
+                            ("filename", JsonValue::String(filename)),
+                            ("saved_path", JsonValue::String(saved_path)),
+                            ("sha256", JsonValue::String(sha256)),
+                            ("size_bytes", JsonValue::Number(size_bytes as f64)),
+                            ("was_bundle", JsonValue::Bool(was_bundle)),
+                            ("activated", JsonValue::Bool(activated)),
+                            ("secdb_version", JsonValue::String(ver)),
+                            ("secdb_backend", JsonValue::String(kind)),
+                            ("advisory_count", JsonValue::Number(cnt as f64)),
+                        ]),
+                    );
+                }
+                Err(e) => {
+                    state.audit.record(&admin_actor, "secdb.import", "secdb", "failed", &e);
+                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                }
+            }
+        }
+        ("POST", "/api/v1/secdb/activate") => {
+            if !state.reload_token.is_empty() && bearer_token != state.reload_token {
+                send_json(
+                    &mut stream,
+                    401,
+                    &obj(vec![("error", JsonValue::String("unauthorized reload token".to_string()))]),
+                );
+                return;
+            }
+            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
+            let filename = v.get_str("filename");
+            let exp_sha = v.get_str("sha256");
+            let secdb_dir = state.secdb_dir();
+            let active = state.secdb_path.read().unwrap().clone();
+            let resolved = match secdb_ops::resolve_catalog_secdb_path(
+                &secdb_dir,
+                &active,
+                if filename.is_empty() { None } else { Some(filename.as_str()) },
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_json(&mut stream, 404, &obj(vec![("error", JsonValue::String(e))]));
+                    return;
+                }
+            };
+            let target_str = resolved.to_string_lossy().to_string();
+            match state.reload_secdb(
+                Some(&target_str),
+                if exp_sha.is_empty() { None } else { Some(exp_sha.as_str()) },
+            ) {
+                Ok((ver, kind, cnt, sha)) => {
+                    state.audit.record(
+                        &admin_actor,
+                        "secdb.activate",
+                        &filename,
+                        "ok",
+                        &format!("version={}, backend={}, entries={}", ver, kind, cnt),
+                    );
+                    send_json(
+                        &mut stream,
+                        200,
+                        &obj(vec![
+                            ("status", JsonValue::String("activated".to_string())),
+                            ("active_path", JsonValue::String(target_str)),
+                            ("secdb_version", JsonValue::String(ver)),
+                            ("secdb_backend", JsonValue::String(kind)),
+                            ("advisory_count", JsonValue::Number(cnt as f64)),
+                            ("sha256", JsonValue::String(sha)),
+                        ]),
+                    );
+                }
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
         ("POST", "/api/v1/secdb/reload") => {
             if !state.reload_token.is_empty() && bearer_token != state.reload_token {
                 state
@@ -2002,6 +2666,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 return;
             };
 
+            let sync_now_flag = v.get("sync_now").and_then(|b| b.as_bool());
+            let mut sync_target_ids: Vec<String> = Vec::new();
+
             let save_res = {
                 let mut cfg = state.repo_config.write().unwrap();
                 if let Some(sv) = v.get("settings") {
@@ -2012,6 +2679,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
 
                 if let Some(rv) = v.get("repository") {
                     if let Some(entry) = RepoEntryConfig::from_json(rv) {
+                        if entry.enabled && sync_now_flag.unwrap_or(true) {
+                            sync_target_ids.push(entry.repo_id.clone());
+                        }
                         cfg.upsert_repo(entry);
                     }
                 }
@@ -2022,9 +2692,15 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     }
                     for item in arr {
                         if let Some(entry) = RepoEntryConfig::from_json(item) {
+                            if entry.enabled && sync_now_flag.unwrap_or(false) {
+                                sync_target_ids.push(entry.repo_id.clone());
+                            }
                             cfg.upsert_repo(entry);
                         }
                     }
+                }
+                for r in &cfg.repositories {
+                    let _ = state.repocache.set_source_enabled(&r.repo_id, r.enabled);
                 }
                 cfg.save(&state.repo_config_path)
             };
@@ -2045,7 +2721,32 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             cfg_snap.repositories.len()
                         ),
                     );
-                    send_json(&mut stream, 200, &state.get_repo_config_view());
+
+                    let mut sync_outcome: Option<JsonValue> = None;
+                    let mut sync_err: Option<String> = None;
+                    if !sync_target_ids.is_empty() {
+                        let specs = cfg_snap.to_sync_specs(false, &sync_target_ids);
+                        match state.repocache.sync_sources_with_settings(
+                            &specs,
+                            &cfg_snap.settings,
+                            false,
+                        ) {
+                            Ok(res) => sync_outcome = Some(res),
+                            Err(e) => sync_err = Some(e),
+                        }
+                    }
+                    state.dynrepo.invalidate_cache();
+
+                    let mut view = state.get_repo_config_view();
+                    if let JsonValue::Object(ref mut m) = view {
+                        if let Some(sr) = sync_outcome {
+                            m.insert("sync_result".to_string(), sr);
+                        }
+                        if let Some(se) = sync_err {
+                            m.insert("sync_error".to_string(), JsonValue::String(se));
+                        }
+                    }
+                    send_json(&mut stream, 200, &view);
                 }
                 Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
             }
@@ -2082,16 +2783,70 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 );
                 return;
             }
-            let (resolved_url, settings) = {
+            let (resolved_url, settings, cfg_clone) = {
                 let cfg = state.repo_config.read().unwrap();
-                (cfg.resolve_url(&raw_url), cfg.settings.clone())
+                (cfg.resolve_url(&raw_url), cfg.settings.clone(), cfg.clone())
             };
-            match state.repocache.probe(&resolved_url, &settings) {
-                Ok(res) => {
+
+            let is_remote = resolved_url.contains("://");
+            let (probe_target, parsed_sections_json) = if resolved_url.to_ascii_lowercase().ends_with(".repo") {
+                let ini_text = if is_remote {
+                    match fetch_yum_repo_text(&resolved_url, &settings) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e.to_string()))]));
+                            return;
+                        }
+                    }
+                } else {
+                    match fs::read_to_string(&resolved_url) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e.to_string()))]));
+                            return;
+                        }
+                    }
+                };
+                match parse_yum_repo_ini(&ini_text, false) {
+                    Ok(entries) => {
+                        let target = entries
+                            .iter()
+                            .find(|e| e.enabled)
+                            .or_else(|| entries.first())
+                            .map(|e| cfg_clone.resolve_url(&e.source_url))
+                            .unwrap_or_else(|| resolved_url.clone());
+                        let arr = JsonValue::Array(
+                            entries
+                                .iter()
+                                .map(|e| e.to_json(&cfg_clone.resolve_url(&e.source_url)))
+                                .collect(),
+                        );
+                        (target, Some(arr))
+                    }
+                    Err(e) => {
+                        send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                        return;
+                    }
+                }
+            } else {
+                (normalize_repo_base_url(&resolved_url), None)
+            };
+
+            match state.repocache.probe(&probe_target, &settings) {
+                Ok(mut res) => {
+                    let (sug_id, sug_name) = infer_repo_id_and_name(&probe_target);
+                    if let JsonValue::Object(ref mut m) = res {
+                        m.insert("normalized_url".to_string(), JsonValue::String(probe_target.clone()));
+                        m.insert("suggested_repo_id".to_string(), JsonValue::String(sug_id));
+                        m.insert("suggested_name".to_string(), JsonValue::String(sug_name));
+                        if let Some(secs) = parsed_sections_json {
+                            m.insert("parsed_repo_sections".to_string(), secs);
+                        }
+                    }
                     state.audit.record(
                         &admin_actor,
                         "repocache.probe",
-                        &resolved_url,
+                        &probe_target,
                         "ok",
                         &format!(
                             "latency={}ms, sha256={}",
@@ -2104,10 +2859,124 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 Err(e) => {
                     state
                         .audit
-                        .record(&admin_actor, "repocache.probe", &resolved_url, "failed", &e);
+                        .record(&admin_actor, "repocache.probe", &probe_target, "failed", &e);
                     send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
                 }
             }
+        }
+        ("POST", "/api/v1/repocache/import-repo") => {
+            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
+            let repo_url = v.get_str("repo_url").trim().to_string();
+            let raw_text = v.get_str("repo_text");
+            let include_debug = v.get_bool("include_debug_source");
+            let sync_now = v.get("sync").and_then(|b| b.as_bool()).unwrap_or(true);
+
+            let settings = state.repo_config.read().unwrap().settings.clone();
+            let ini_body = if !raw_text.trim().is_empty() {
+                raw_text
+            } else if !repo_url.is_empty() {
+                let resolved = state.repo_config.read().unwrap().resolve_url(&repo_url);
+                if resolved.contains("://") {
+                    match fetch_yum_repo_text(&resolved, &settings) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e.to_string()))]));
+                            return;
+                        }
+                    }
+                } else {
+                    match fs::read_to_string(&resolved) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e.to_string()))]));
+                            return;
+                        }
+                    }
+                }
+            } else {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String("repo_url or repo_text is required".to_string()))]),
+                );
+                return;
+            };
+
+            let entries = match parse_yum_repo_ini(&ini_body, include_debug) {
+                Ok(list) => list,
+                Err(e) => {
+                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                    return;
+                }
+            };
+
+            let mut imported_ids = Vec::new();
+            let mut sync_specs = Vec::new();
+            {
+                let mut cfg = state.repo_config.write().unwrap();
+                for e in &entries {
+                    imported_ids.push(e.repo_id.clone());
+                    if e.enabled {
+                        sync_specs.push(RepoSourceSpec {
+                            repo_id: e.repo_id.clone(),
+                            source_url: cfg.resolve_url(&e.source_url),
+                            priority: e.priority,
+                            enabled: true,
+                        });
+                    }
+                    cfg.upsert_repo(e.clone());
+                }
+                let _ = cfg.save(&state.repo_config_path);
+            }
+
+            let sync_res = if sync_now && !sync_specs.is_empty() {
+                match state
+                    .repocache
+                    .sync_sources_with_settings(&sync_specs, &settings, false)
+                {
+                    Ok(sr) => sr,
+                    Err(e) => obj(vec![("sync_error", JsonValue::String(e))]),
+                }
+            } else {
+                JsonValue::Null
+            };
+            state.dynrepo.invalidate_cache();
+
+            state.audit.record(
+                &admin_actor,
+                "repocache.import_ini",
+                &imported_ids.join(","),
+                "ok",
+                &format!("imported={} sync={}", imported_ids.len(), sync_now),
+            );
+            send_json(
+                &mut stream,
+                200,
+                &obj(vec![
+                    ("imported_repo_ids", str_array(&imported_ids)),
+                    ("sync_result", sync_res),
+                    ("config", state.get_repo_config_view()),
+                ]),
+            );
+        }
+        ("POST", "/api/v1/repocache/ensure-presets") => {
+            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
+            let filter_ids = v.get_string_vec("preset_ids");
+            let enabled = v.get_bool("enabled");
+            let added = {
+                let mut cfg = state.repo_config.write().unwrap();
+                let cnt = cfg.ensure_presets(&filter_ids, enabled);
+                let _ = cfg.save(&state.repo_config_path);
+                cnt
+            };
+            send_json(
+                &mut stream,
+                200,
+                &obj(vec![
+                    ("added_presets", JsonValue::Number(added as f64)),
+                    ("config", state.get_repo_config_view()),
+                ]),
+            );
         }
         ("POST", "/api/v1/repos/reload") => {
             if !state.reload_token.is_empty() && bearer_token != state.reload_token {
@@ -2145,14 +3014,19 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 Some(sources.as_slice())
             };
 
-            match state.reload_repos(new_dir, src_slice) {
-                Ok((repos, pkg_cnt)) => {
+            match state.reload_repos(new_dir, src_slice, true) {
+                Ok((repos, pkg_cnt, failed_repos)) => {
                     state.audit.record(
                         &admin_actor,
                         "repos.reload",
                         "repos",
                         "ok",
-                        &format!("repos={:?}, packages={}", repos, pkg_cnt),
+                        &format!(
+                            "repos={:?}, packages={}, failed={}",
+                            repos,
+                            pkg_cnt,
+                            failed_repos.len()
+                        ),
                     );
                     send_json(
                         &mut stream,
@@ -2161,6 +3035,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             ("status", JsonValue::String("reloaded".to_string())),
                             ("repos", str_array(&repos)),
                             ("repo_packages", JsonValue::Number(pkg_cnt as f64)),
+                            ("failed_repos", JsonValue::Array(failed_repos)),
                         ]),
                     );
                 }
@@ -2197,11 +3072,33 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let persist = v.get("persist").and_then(|b| b.as_bool()).unwrap_or(true);
             let repo_ids = v.get_string_vec("repo_ids");
 
-            let explicit_entries: Vec<RepoEntryConfig> = v
+            let raw_explicit_entries: Vec<RepoEntryConfig> = v
                 .get("sources")
                 .and_then(|a| a.as_array())
                 .map(|arr| arr.iter().filter_map(RepoEntryConfig::from_json).collect())
                 .unwrap_or_default();
+
+            let cur_settings = state.repo_config.read().unwrap().settings.clone();
+            let mut explicit_entries = Vec::new();
+            for entry in raw_explicit_entries {
+                let resolved_check = state.repo_config.read().unwrap().resolve_url(&entry.source_url);
+                if resolved_check.to_ascii_lowercase().ends_with(".repo") {
+                    let ini_res = if resolved_check.contains("://") {
+                        fetch_yum_repo_text(&resolved_check, &cur_settings).map_err(|e| e.to_string())
+                    } else {
+                        fs::read_to_string(&resolved_check).map_err(|e| e.to_string())
+                    };
+                    match ini_res.and_then(|txt| parse_yum_repo_ini(&txt, false)) {
+                        Ok(parsed) => explicit_entries.extend(parsed),
+                        Err(e) => {
+                            send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                            return;
+                        }
+                    }
+                } else {
+                    explicit_entries.push(entry);
+                }
+            }
 
             let (specs, settings) = {
                 let mut cfg = state.repo_config.write().unwrap();
@@ -2214,6 +3111,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     }
                     let sp = explicit_entries
                         .into_iter()
+                        .filter(|e| e.enabled)
                         .map(|e| RepoSourceSpec {
                             repo_id: e.repo_id,
                             source_url: cfg.resolve_url(&e.source_url),
@@ -2233,12 +3131,18 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 .sync_sources_with_settings(&specs, &settings, force)
             {
                 Ok(res) => {
+                    state.dynrepo.invalidate_cache();
+                    let failed_cnt = res
+                        .get("failed_repos")
+                        .and_then(|a| a.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0);
                     state.audit.record(
                         &admin_actor,
                         "repocache.sync",
                         "repocache.sqlite",
-                        "ok",
-                        &format!("sources={}, force={}", specs.len(), force),
+                        if failed_cnt == 0 { "ok" } else { "partial" },
+                        &format!("sources={}, failed={}, force={}", specs.len(), failed_cnt, force),
                     );
                     send_json(&mut stream, 200, &res);
                 }
@@ -2269,6 +3173,655 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let arch = v.get_str("arch");
             match state.repocache.plan(&pkgs, &arch) {
                 Ok(res) => send_json(&mut stream, 200, &res),
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        ("GET", "/api/v1/repocache/graph") | ("POST", "/api/v1/repocache/graph") => {
+            let v = if method == "POST" && !body_str.trim().is_empty() {
+                json::parse(&body_str).unwrap_or(JsonValue::Null)
+            } else {
+                JsonValue::Null
+            };
+            let mut pkgs = v.get_string_vec("packages");
+            if pkgs.is_empty() {
+                let raw = {
+                    let s = v.get_str("packages_csv");
+                    if !s.is_empty() {
+                        s
+                    } else {
+                        query
+                            .get("pkg")
+                            .or_else(|| query.get("packages"))
+                            .cloned()
+                            .unwrap_or_default()
+                    }
+                };
+                pkgs = raw
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            if pkgs.is_empty() {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("조회할 패키지명(packages)을 하나 이상 지정하세요.".to_string()),
+                    )]),
+                );
+                return;
+            }
+            let arch = {
+                let a = v.get_str("arch");
+                if !a.is_empty() {
+                    a
+                } else {
+                    query
+                        .get("arch")
+                        .cloned()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "x86_64".to_string())
+                }
+            };
+            let scan_id = {
+                let s = v.get_str("scan_id");
+                if !s.is_empty() {
+                    s
+                } else {
+                    query.get("scan_id").cloned().unwrap_or_default()
+                }
+            };
+            let baseline_scan = if !scan_id.is_empty() {
+                state.resolve_scan_optional(&scan_id)
+            } else {
+                None
+            };
+            let include_base_os = if v.get("include_base_os").is_some() {
+                v.get_bool("include_base_os")
+            } else {
+                query
+                    .get("include_base_os")
+                    .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false)
+            };
+            let max_depth = {
+                let d = v.get_f64("max_depth") as usize;
+                if d > 0 {
+                    d
+                } else {
+                    query
+                        .get("max_depth")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(4)
+                }
+            };
+            match state.repocache.repo_graph(
+                &pkgs,
+                &arch,
+                baseline_scan.as_ref(),
+                include_base_os,
+                max_depth,
+            ) {
+                Ok(res) => send_json(&mut stream, 200, &res),
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        // --- Uninstalled / Arbitrary Package Auto-Bundler (`foo` + transitive deps -> `.tar.gz`) ---
+        ("POST", "/api/v1/bundler/plan") => {
+            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
+            let mut pkgs = v.get_string_vec("packages");
+            if pkgs.is_empty() {
+                let raw = v.get_str("packages_csv");
+                pkgs = raw
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            let arch = {
+                let a = v.get_str("arch");
+                if a.is_empty() { "x86_64".to_string() } else { a }
+            };
+            let mode = v.get_str("mode");
+            let scan_id = v.get_str("scan_id");
+            let baseline_scan = if mode == "host_delta" && !scan_id.is_empty() {
+                state.resolve_scan_optional(&scan_id)
+            } else {
+                None
+            };
+            let eff_mode = if mode.trim().is_empty() {
+                if baseline_scan.is_some() {
+                    Some("host_delta")
+                } else {
+                    Some("addon_only")
+                }
+            } else {
+                Some(mode.as_str())
+            };
+            let materialize = v.get_bool("materialize");
+            let settings = state.repo_config.read().unwrap().settings.clone();
+            match state.repocache.plan_auto_bundle_with_mode(
+                &pkgs,
+                &arch,
+                baseline_scan.as_ref(),
+                eff_mode,
+                materialize,
+                &settings,
+            ) {
+                Ok((_plan, summary)) => send_json(&mut stream, 200, &summary),
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        ("POST", "/api/v1/bundler/download") => {
+            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
+            let mut pkgs = v.get_string_vec("packages");
+            if pkgs.is_empty() {
+                let raw = v.get_str("packages_csv");
+                pkgs = raw
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            let arch = {
+                let a = v.get_str("arch");
+                if a.is_empty() { "x86_64".to_string() } else { a }
+            };
+            let mode = v.get_str("mode");
+            let scan_id = v.get_str("scan_id");
+            let baseline_scan = if mode == "host_delta" && !scan_id.is_empty() {
+                state.resolve_scan_optional(&scan_id)
+            } else {
+                None
+            };
+            let eff_mode = if mode.trim().is_empty() {
+                if baseline_scan.is_some() {
+                    Some("host_delta")
+                } else {
+                    Some("addon_only")
+                }
+            } else {
+                Some(mode.as_str())
+            };
+            let settings = state.repo_config.read().unwrap().settings.clone();
+            let (plan, summary) = match state.repocache.plan_auto_bundle_with_mode(
+                &pkgs,
+                &arch,
+                baseline_scan.as_ref(),
+                eff_mode,
+                true,
+                &settings,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                    return;
+                }
+            };
+            if plan.resolved_items.is_empty() {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String(
+                            "수집할 신규/업데이트 RPM이 없습니다 (선택 호스트에 이미 최신 버전이 모두 설치됨). '고속 애드온 번들' 또는 '전체 풀 클로저' 모드를 선택하세요."
+                                .to_string(),
+                        ),
+                    )]),
+                );
+                return;
+            }
+            let archive_t0 = std::time::Instant::now();
+            match build_tar_gz_from_plan(&plan) {
+                Ok(bytes) => {
+                    let archive_ms = archive_t0.elapsed().as_millis() as u64;
+                    let first_pkg = pkgs
+                        .first()
+                        .map(|s| {
+                            s.chars()
+                                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                                .collect::<String>()
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "custom".to_string());
+                    let fname = if pkgs.len() > 1 {
+                        format!("pkg-bundle-{}-plus{}-{}.tar.gz", first_pkg, pkgs.len() - 1, arch)
+                    } else {
+                        format!("pkg-bundle-{}-{}.tar.gz", first_pkg, arch)
+                    };
+                    state.audit.record(
+                        &admin_actor,
+                        "bundler.auto.download",
+                        &fname,
+                        "ok",
+                        &format!(
+                            "mode={}, requested={:?}, rpms={}, bytes={}, resolve_ms={}, dl_ms={}, tar_ms={}",
+                            summary.get_str("mode"),
+                            pkgs,
+                            plan.resolved_items.len(),
+                            bytes.len(),
+                            summary.get_f64("resolve_ms") as u64,
+                            summary.get_f64("download_ms") as u64,
+                            archive_ms
+                        ),
+                    );
+                    let cd = format!("attachment; filename=\"{}\"", fname);
+                    send_response(&mut stream, 200, "application/gzip", &bytes, Some(&cd));
+                }
+                Err(e) => send_json(&mut stream, 500, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        // --- External-to-Local Directory Mirroring Endpoints ---
+        ("GET", "/api/v1/repocache/mirrors") => {
+            let items = list_mirrored_directories(&state.mirrors_dir);
+            send_json(
+                &mut stream,
+                200,
+                &obj(vec![
+                    (
+                        "mirrors_dir",
+                        JsonValue::String(state.mirrors_dir.to_string_lossy().to_string()),
+                    ),
+                    ("items", items),
+                    ("job", state.repo_mirror.snapshot()),
+                ]),
+            );
+        }
+        ("GET", "/api/v1/repocache/mirror/status") => {
+            send_json(&mut stream, 200, &state.repo_mirror.snapshot());
+        }
+        ("POST", "/api/v1/repocache/mirror") => {
+            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
+            let raw_repo_id = v.get_str("repo_id");
+            let raw_url_in = v.get_str("source_url");
+
+            let (repo_id, resolved_url, prio, settings) = {
+                let cfg = state.repo_config.read().unwrap();
+                let found = cfg
+                    .repositories
+                    .iter()
+                    .find(|r| !raw_repo_id.is_empty() && r.repo_id == raw_repo_id);
+                let raw_u = if !raw_url_in.trim().is_empty() {
+                    raw_url_in.trim().to_string()
+                } else if let Some(r) = found {
+                    r.source_url.clone()
+                } else {
+                    String::new()
+                };
+                let rid = if !raw_repo_id.trim().is_empty() {
+                    raw_repo_id
+                        .trim()
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | '.'))
+                        .collect::<String>()
+                } else {
+                    Path::new(raw_u.trim_end_matches('/'))
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("custom-mirror")
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_' | '.'))
+                        .collect::<String>()
+                };
+                let p = found.map(|r| r.priority).unwrap_or(40);
+                (rid, cfg.resolve_url(&raw_u), p, cfg.settings.clone())
+            };
+
+            if resolved_url.trim().is_empty() || repo_id.is_empty() {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("미러링할 repo_id 또는 외부 source_url을 지정하세요.".to_string()),
+                    )]),
+                );
+                return;
+            }
+
+            let dest_raw = v.get_str("dest_dir");
+            let dest_dir = if dest_raw.trim().is_empty() {
+                state.mirrors_dir.join(&repo_id)
+            } else {
+                let clean = dest_raw.trim();
+                if clean.contains("..") {
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![(
+                            "error",
+                            JsonValue::String("dest_dir에 상위 경로(..)는 허용되지 않습니다.".to_string()),
+                        )]),
+                    );
+                    return;
+                }
+                PathBuf::from(clean)
+            };
+
+            let mut pkg_filter = v.get_string_vec("package_filter");
+            if pkg_filter.is_empty() {
+                let csv = v.get_str("package_filter_csv");
+                pkg_filter = csv
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            let arch_filter = {
+                let a = v.get_str("arch_filter");
+                if a.trim().is_empty() { "x86_64".to_string() } else { a.trim().to_string() }
+            };
+            let include_deps = v
+                .get("include_dependencies")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(true);
+            let metadata_only = v.get_bool("metadata_only");
+            let skip_existing = v
+                .get("skip_existing")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(true);
+            let max_packages = v.get_f64("max_packages").max(0.0) as usize;
+            let register_local = v
+                .get("register_local_repo")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            let blocking = v.get_bool("blocking");
+
+            let opts = MirrorOptions {
+                repo_id: repo_id.clone(),
+                source_url: resolved_url.clone(),
+                dest_dir: dest_dir.clone(),
+                arch_filter,
+                package_filter: pkg_filter,
+                include_deps,
+                metadata_only,
+                skip_existing,
+                max_packages,
+            };
+
+            if blocking {
+                match state.repocache.mirror_to_directory(&opts, prio, &settings, |_| {}) {
+                    Ok(summary) => {
+                        let mut reg_id = String::new();
+                        if register_local {
+                            if let Ok(lid) = state.register_mirrored_local_repo(
+                                &repo_id,
+                                &dest_dir,
+                                prio.saturating_sub(1).max(5),
+                            ) {
+                                reg_id = lid;
+                            }
+                        }
+                        state.audit.record(
+                            &admin_actor,
+                            "repocache.mirror",
+                            &repo_id,
+                            "ok",
+                            &format!(
+                                "dest={}, total_rpms={}, downloaded={}, skipped={}, bytes={}, local_repo={}",
+                                summary.dest_dir,
+                                summary.total_rpms,
+                                summary.downloaded_rpms,
+                                summary.skipped_existing_rpms,
+                                summary.bytes_written,
+                                reg_id
+                            ),
+                        );
+                        let mut out = summary.to_json();
+                        if let JsonValue::Object(ref mut m) = out {
+                            m.insert("registered_local_repo".to_string(), JsonValue::String(reg_id));
+                        }
+                        send_json(&mut stream, 200, &out);
+                    }
+                    Err(e) => {
+                        state.audit.record(&admin_actor, "repocache.mirror", &repo_id, "failed", &e);
+                        send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                    }
+                }
+                return;
+            }
+
+            let st_bg = Arc::clone(&state);
+            let actor_bg = admin_actor.clone();
+            match state.repo_mirror.start_mirror(opts, settings, move |m_opts, m_set, prog_arc| {
+                let summary = st_bg.repocache.mirror_to_directory(
+                    &m_opts,
+                    prio,
+                    &m_set,
+                    |p| secdb_ops::update_mirror_progress(&prog_arc, p),
+                )?;
+                let mut reg_id = String::new();
+                if register_local {
+                    reg_id = st_bg.register_mirrored_local_repo(
+                        &m_opts.repo_id,
+                        &m_opts.dest_dir,
+                        prio.saturating_sub(1).max(5),
+                    )?;
+                }
+                st_bg.dynrepo.invalidate_cache();
+                st_bg.audit.record(
+                    &actor_bg,
+                    "repocache.mirror",
+                    &m_opts.repo_id,
+                    "ok",
+                    &format!(
+                        "dest={}, rpms={}, downloaded={}, skipped={}, local_repo={}",
+                        summary.dest_dir,
+                        summary.total_rpms,
+                        summary.downloaded_rpms,
+                        summary.skipped_existing_rpms,
+                        reg_id
+                    ),
+                );
+                Ok((summary, reg_id))
+            }) {
+                Ok(snap) => send_json(&mut stream, 202, &snap),
+                Err(e) => send_json(&mut stream, 409, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        // --- Dynamic Per-IP / Per-Hostname Virtual Repo Policy & Preview Endpoints ---
+        ("GET", "/api/v1/dynrepo/config") => {
+            send_json(&mut stream, 200, &state.dynrepo.get_config_view());
+        }
+        ("POST", "/api/v1/dynrepo/rules") => {
+            let Ok(v) = json::parse(&body_str) else {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
+                );
+                return;
+            };
+            if let Some(fb) = v.get("fallback_to_enabled_repos").and_then(|b| b.as_bool()) {
+                let _ = state.dynrepo.update_fallback(fb);
+            }
+            let rule_node = v.get("rule").unwrap_or(&v);
+            if let Some(rule) = DynamicRepoRule::from_json(rule_node) {
+                let rid = rule.rule_id.clone();
+                match state.dynrepo.upsert_rule(rule) {
+                    Ok(view) => {
+                        state.audit.record(
+                            &admin_actor,
+                            "dynrepo.rule.upsert",
+                            &rid,
+                            "ok",
+                            "updated dynamic IP/hostname repo rule",
+                        );
+                        send_json(&mut stream, 200, &view);
+                    }
+                    Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+                }
+            } else {
+                send_json(&mut stream, 200, &state.dynrepo.get_config_view());
+            }
+        }
+        ("POST", "/api/v1/dynrepo/preview") => {
+            let v = json::parse(&body_str).unwrap_or_else(|_| obj(Vec::new()));
+            let sim_ip = {
+                let ip = v.get_str("client_ip");
+                if !ip.trim().is_empty() {
+                    ip
+                } else {
+                    extract_client_ip(&stream, &req_headers, &query)
+                }
+            };
+            let sim_host = v.get_str("hostname");
+            let arch = {
+                let a = v.get_str("arch");
+                if a.trim().is_empty() { "x86_64".to_string() } else { a }
+            };
+            let host_hdr = req_headers
+                .get("host")
+                .cloned()
+                .unwrap_or_else(|| state.addr.clone());
+            let base_url = format!("http://{}", host_hdr);
+            let agents = state.auth.list_agents();
+            let scans = state.scans.read().unwrap().clone();
+            let ctx = state.dynrepo.build_client_context(
+                &sim_ip,
+                if sim_host.trim().is_empty() { None } else { Some(sim_host.as_str()) },
+                &agents,
+                &scans,
+            );
+            match state
+                .dynrepo
+                .preview_client_repodata(&state.repocache, &ctx, &arch, &base_url)
+            {
+                Ok(res) => send_json(&mut stream, 200, &res),
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        // --- Distro Upgrade Readiness & Dynamic Upgrade Channel Binding ---
+        ("POST", "/api/v1/distro-upgrade/analyze") => {
+            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
+            let scan_id = v.get_str("scan_id");
+            let Some(scan) = state.resolve_scan_optional(&scan_id).or_else(|| {
+                state.scans.read().ok().and_then(|m| m.values().next().cloned())
+            }) else {
+                send_json(
+                    &mut stream,
+                    404,
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("분석할 호스트 스캔을 찾을 수 없습니다.".to_string()),
+                    )]),
+                );
+                return;
+            };
+            let target_release = v.get_str("target_release");
+            let mut target_repos = v.get_string_vec("target_repos");
+            if target_repos.is_empty() {
+                let csv = v.get_str("target_repos_csv");
+                target_repos = csv
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            match analyze_distro_upgrade(&state.repocache, &scan, &target_release, &target_repos) {
+                Ok(res) => {
+                    state.audit.record(
+                        &admin_actor,
+                        "distro.upgrade.analyze",
+                        &scan.hostname,
+                        "ok",
+                        &format!(
+                            "{} -> {}, ready={}, inhibitors={}",
+                            scan.os_version,
+                            res.get_str("target_release"),
+                            res.get_bool("ready_to_proceed"),
+                            res.get_f64("inhibitors_count") as usize
+                        ),
+                    );
+                    send_json(&mut stream, 200, &res);
+                }
+                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+            }
+        }
+        ("POST", "/api/v1/distro-upgrade/bind-channel") => {
+            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
+            let scan_id = v.get_str("scan_id");
+            let Some(scan) = state.resolve_scan_optional(&scan_id) else {
+                send_json(
+                    &mut stream,
+                    404,
+                    &obj(vec![("error", JsonValue::String("대상 호스트를 찾을 수 없습니다.".to_string()))]),
+                );
+                return;
+            };
+            let target_release = {
+                let r = v.get_str("target_release");
+                if r.is_empty() { "9.5".to_string() } else { r }
+            };
+            let mut target_repos = v.get_string_vec("target_repos");
+            if target_repos.is_empty() {
+                let csv = v.get_str("target_repos_csv");
+                target_repos = csv
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            if target_repos.is_empty() {
+                target_repos = state
+                    .repocache
+                    .catalog_stats()
+                    .map(|s| s.enabled_repos)
+                    .unwrap_or_default();
+            }
+            let clean_host: String = scan
+                .hostname
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+                .collect();
+            let rule_id = format!("upgrade-{}", clean_host);
+            let cidrs: Vec<String> = scan
+                .meta
+                .ip_addrs
+                .iter()
+                .map(|ip| format!("{}/32", ip.trim()))
+                .collect();
+            let rule = DynamicRepoRule {
+                rule_id: rule_id.clone(),
+                name: format!("{} Distro Upgrade 채널 ({} -> {})", scan.hostname, scan.os_version, target_release),
+                priority: 5,
+                enabled: true,
+                cidrs,
+                host_globs: vec![scan.hostname.clone()],
+                tags: Vec::new(),
+                repo_ids: target_repos.clone(),
+                package_allowlist: Vec::new(),
+                package_blocklist: Vec::new(),
+                target_releasever: target_release.clone(),
+                description: format!(
+                    "Distro Upgrade 전용 최우선 동적 리포 바인딩 (타겟 릴리스 {}, 리포 {:?})",
+                    target_release, target_repos
+                ),
+            };
+            match state.dynrepo.upsert_rule(rule) {
+                Ok(cfg_view) => {
+                    state.audit.record(
+                        &admin_actor,
+                        "distro.upgrade.bind_channel",
+                        &scan.hostname,
+                        "ok",
+                        &format!("rule_id={}, target_release={}, repos={:?}", rule_id, target_release, target_repos),
+                    );
+                    send_json(
+                        &mut stream,
+                        200,
+                        &obj(vec![
+                            ("status", JsonValue::String("bound".to_string())),
+                            ("rule_id", JsonValue::String(rule_id)),
+                            ("hostname", JsonValue::String(scan.hostname)),
+                            ("target_release", JsonValue::String(target_release)),
+                            ("dynrepo", cfg_view),
+                        ]),
+                    );
+                }
                 Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
             }
         }
@@ -2327,7 +3880,101 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
             }
         }
-        // --- Scans & Host Inventory ---
+        // --- Unified Host & Container Fleet Overview + Scans Inventory ---
+        ("GET", "/api/v1/fleet/overview") => {
+            let matcher = state.matcher.read().unwrap();
+            let scans_guard = state.scans.read().unwrap();
+            let mut hosts_count = 0usize;
+            let mut containers_count = 0usize;
+            let mut total_runtimes = 0usize;
+            let mut total_artifacts = 0usize;
+            let mut os_dist: BTreeMap<String, usize> = BTreeMap::new();
+            let mut vuln_pkg_targets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let mut targets = Vec::with_capacity(scans_guard.len());
+
+            for scan in scans_guard.values() {
+                let is_container = scan.meta.target_type == "container" || !scan.meta.image_ref.is_empty();
+                if is_container {
+                    containers_count += 1;
+                } else {
+                    hosts_count += 1;
+                }
+                total_runtimes += scan.runtimes.len();
+                total_artifacts += scan.artifacts.len();
+                *os_dist.entry(format!("{} {}", scan.os_name, scan.os_version)).or_insert(0) += 1;
+
+                let sum = matcher.analyze(scan);
+                for f in &sum.findings {
+                    vuln_pkg_targets
+                        .entry(f.package_name.clone())
+                        .or_default()
+                        .push(scan.hostname.clone());
+                }
+
+                let rt_labels: Vec<String> = scan
+                    .runtimes
+                    .iter()
+                    .map(|r| format!("{} {}", r.runtime_type, r.version))
+                    .collect();
+                targets.push(obj(vec![
+                    ("scan_id", JsonValue::String(scan.scan_id.clone())),
+                    ("hostname", JsonValue::String(scan.hostname.clone())),
+                    (
+                        "target_type",
+                        JsonValue::String(if is_container { "container" } else { "host" }.to_string()),
+                    ),
+                    ("os_name", JsonValue::String(scan.os_name.clone())),
+                    ("os_version", JsonValue::String(scan.os_version.clone())),
+                    ("arch", JsonValue::String(scan.arch.clone())),
+                    ("kernel", JsonValue::String(scan.kernel.clone())),
+                    ("image_ref", JsonValue::String(scan.meta.image_ref.clone())),
+                    ("container_id", JsonValue::String(scan.meta.container_id.clone())),
+                    ("ip_addrs", str_array(&scan.meta.ip_addrs)),
+                    ("tags", str_array(&scan.meta.tags)),
+                    ("assigned_admin", JsonValue::String(scan.meta.assigned_admin.clone())),
+                    ("services_count", JsonValue::Number(scan.services.len() as f64)),
+                    ("runtimes_count", JsonValue::Number(scan.runtimes.len() as f64)),
+                    ("artifacts_count", JsonValue::Number(scan.artifacts.len() as f64)),
+                    ("runtimes", str_array(&rt_labels)),
+                    ("total_packages", JsonValue::Number(sum.total_packages as f64)),
+                    ("vulnerable_packages", JsonValue::Number(sum.vulnerable_packages as f64)),
+                    ("kev_count", JsonValue::Number(sum.kev_count as f64)),
+                    ("critical_count", JsonValue::Number(sum.critical_count as f64)),
+                    ("important_count", JsonValue::Number(sum.important_count as f64)),
+                ]));
+            }
+
+            let shared_vulns: Vec<JsonValue> = vuln_pkg_targets
+                .into_iter()
+                .filter(|(_, hosts)| hosts.len() >= 2)
+                .map(|(pkg, hosts)| {
+                    obj(vec![
+                        ("package_name", JsonValue::String(pkg)),
+                        ("affected_targets", str_array(&hosts)),
+                        ("count", JsonValue::Number(hosts.len() as f64)),
+                    ])
+                })
+                .collect();
+            let os_arr: Vec<JsonValue> = os_dist
+                .into_iter()
+                .map(|(label, cnt)| obj(vec![("os", JsonValue::String(label)), ("count", JsonValue::Number(cnt as f64))]))
+                .collect();
+
+            send_json(
+                &mut stream,
+                200,
+                &obj(vec![
+                    ("total_targets", JsonValue::Number(targets.len() as f64)),
+                    ("hosts_count", JsonValue::Number(hosts_count as f64)),
+                    ("containers_count", JsonValue::Number(containers_count as f64)),
+                    ("total_runtimes", JsonValue::Number(total_runtimes as f64)),
+                    ("total_artifacts", JsonValue::Number(total_artifacts as f64)),
+                    ("os_distribution", JsonValue::Array(os_arr)),
+                    ("shared_vulnerable_packages", JsonValue::Array(shared_vulns)),
+                    ("targets", JsonValue::Array(targets)),
+                ]),
+            );
+        }
         ("GET", "/api/v1/scans") => {
             let matcher = state.matcher.read().unwrap();
             let list: Vec<JsonValue> = state
@@ -2365,7 +4012,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 "ui/cli".to_string()
             };
 
-            match json::parse(&body_str).and_then(|v| HostScan::from_json(&v)) {
+            match json::parse(&body_str).and_then(|v| parse_scan_or_spdx(&v)) {
                 Ok(mut scan) => {
                     let ts = unix_now();
                     if scan.scanned_at.is_empty() {
@@ -2389,10 +4036,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         &scan.hostname,
                         "ok",
                         &format!(
-                            "type={}, pkgs={}, vuln={}, kev={}, admin={}",
+                            "type={}, pkgs={}, vuln={}, artifacts={}, vuln_artifacts={}, runtimes={}, kev={}, admin={}",
                             scan.meta.target_type,
                             summary.total_packages,
                             summary.vulnerable_packages,
+                            summary.total_artifacts,
+                            summary.vulnerable_artifacts,
+                            summary.total_runtimes,
                             summary.kev_count,
                             scan.meta.assigned_admin
                         ),
@@ -2406,6 +4056,140 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
                 }
             }
+        }
+        ("GET", "/api/v1/artifacts/search") => {
+            let q = query.get("q").cloned().unwrap_or_default().to_ascii_lowercase();
+            let eco = query.get("ecosystem").cloned().unwrap_or_default().to_ascii_lowercase();
+            let host_filter = query.get("hostname").cloned().unwrap_or_default().to_ascii_lowercase();
+            let mut matched_artifacts = Vec::new();
+            let mut matched_runtimes = Vec::new();
+            if let Ok(guard) = state.scans.read() {
+                for scan in guard.values() {
+                    if !host_filter.is_empty() && !scan.hostname.to_ascii_lowercase().contains(&host_filter) {
+                        continue;
+                    }
+                    for art in &scan.artifacts {
+                        if !eco.is_empty() && art.ecosystem.to_ascii_lowercase() != eco {
+                            continue;
+                        }
+                        if !q.is_empty() {
+                            let hay = format!(
+                                "{} {} {} {} {} {}",
+                                art.ecosystem, art.name, art.version, art.purl, art.location, art.parent_binary
+                            )
+                            .to_ascii_lowercase();
+                            if !hay.contains(&q) {
+                                continue;
+                            }
+                        }
+                        let mut j = art.to_json();
+                        if let JsonValue::Object(ref mut m) = j {
+                            m.insert("scan_id".to_string(), JsonValue::String(scan.scan_id.clone()));
+                            m.insert("hostname".to_string(), JsonValue::String(scan.hostname.clone()));
+                        }
+                        matched_artifacts.push(j);
+                    }
+                    for rt in &scan.runtimes {
+                        if !eco.is_empty()
+                            && eco != "runtime"
+                            && rt.runtime_type.to_ascii_lowercase() != eco
+                        {
+                            continue;
+                        }
+                        if !q.is_empty() {
+                            let hay = format!(
+                                "{} {} {} {} {}",
+                                rt.runtime_type, rt.version, rt.vendor, rt.manager, rt.install_path
+                            )
+                            .to_ascii_lowercase();
+                            if !hay.contains(&q) {
+                                continue;
+                            }
+                        }
+                        let mut j = rt.to_json();
+                        if let JsonValue::Object(ref mut m) = j {
+                            m.insert("scan_id".to_string(), JsonValue::String(scan.scan_id.clone()));
+                            m.insert("hostname".to_string(), JsonValue::String(scan.hostname.clone()));
+                        }
+                        matched_runtimes.push(j);
+                    }
+                }
+            }
+            send_json(
+                &mut stream,
+                200,
+                &obj(vec![
+                    ("artifact_count", JsonValue::Number(matched_artifacts.len() as f64)),
+                    ("runtime_count", JsonValue::Number(matched_runtimes.len() as f64)),
+                    ("artifacts", JsonValue::Array(matched_artifacts)),
+                    ("runtimes", JsonValue::Array(matched_runtimes)),
+                ]),
+            );
+        }
+        ("POST", "/api/v1/deepscan/inspect") => {
+            let Ok(v) = json::parse(&body_str) else {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
+                );
+                return;
+            };
+            let mut raw_paths = v.get_string_vec("paths");
+            let single = v.get_str("path");
+            if !single.is_empty() {
+                raw_paths.push(single);
+            }
+            let paths: Vec<PathBuf> = raw_paths
+                .into_iter()
+                .filter(|p| !p.trim().is_empty())
+                .map(PathBuf::from)
+                .collect();
+            if paths.is_empty() {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String("paths or path is required".to_string()))]),
+                );
+                return;
+            }
+            let search_q = v.get_str("search_query");
+            let eco_f = v.get_str("ecosystem");
+            let probe_rt = v.get_bool("probe_runtimes");
+            let ds = run_deep_scan(&DeepScanOptions {
+                paths,
+                probe_live_commands: probe_rt,
+                search_query: search_q,
+                ecosystem_filter: eco_f,
+                ..Default::default()
+            });
+            let temp_scan = HostScan {
+                scan_id: "deepscan-inspect".to_string(),
+                hostname: "local-inspect".to_string(),
+                os_name: "RHEL".to_string(),
+                os_version: "9".to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+                artifacts: ds.artifacts.clone(),
+                runtimes: ds.runtimes.clone(),
+                ..Default::default()
+            };
+            let summary = state.matcher.read().unwrap().analyze(&temp_scan);
+            send_json(
+                &mut stream,
+                200,
+                &obj(vec![
+                    ("scanned_files", JsonValue::Number(ds.scanned_files as f64)),
+                    ("scanned_binaries", JsonValue::Number(ds.scanned_binaries as f64)),
+                    ("scanned_archives", JsonValue::Number(ds.scanned_archives as f64)),
+                    ("total_artifacts", JsonValue::Number(ds.artifacts.len() as f64)),
+                    ("vulnerable_artifacts", JsonValue::Number(summary.vulnerable_artifacts as f64)),
+                    ("total_runtimes", JsonValue::Number(ds.runtimes.len() as f64)),
+                    ("vulnerable_runtimes", JsonValue::Number(summary.vulnerable_runtimes as f64)),
+                    ("artifacts", JsonValue::Array(ds.artifacts.iter().map(|a| a.to_json()).collect())),
+                    ("runtimes", JsonValue::Array(ds.runtimes.iter().map(|r| r.to_json()).collect())),
+                    ("findings", JsonValue::Array(summary.findings.iter().map(|f| f.to_json()).collect())),
+                ]),
+            );
         }
         ("POST", "/api/v1/scans/rpmdb") => {
             let actor = if !bearer_token.is_empty() {
@@ -2494,6 +4278,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         },
                         packages,
                         services: Vec::new(),
+                        ..Default::default()
                     };
                     let _ = fs::write(
                         state.scan_dir.join(format!("{}.json", scan_id)),
@@ -2734,6 +4519,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let hostname = v.get_str("hostname");
             let action = v.get_str("action");
             let packages = v.get_string_vec("packages");
+            let search_paths = v.get_string_vec("search_paths");
+            let search_query = v.get_str("search_query");
+            let external_patches: Vec<ExternalPatchItem> = v
+                .get("external_patches")
+                .and_then(|a| a.as_array())
+                .map(|arr| arr.iter().map(ExternalPatchItem::from_json).collect())
+                .unwrap_or_default();
             let restart_policy = v.get_str("restart_policy");
             let dry_run = v.get_bool("dry_run");
             let force = v.get_bool("force");
@@ -2795,7 +4587,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 resolved_scan.map(|s| s.scan_id).unwrap_or_default()
             };
 
-            match state.jobs.enqueue_ext(
+            match state.jobs.enqueue_full(
                 &effective_scan_id,
                 "",
                 0,
@@ -2807,6 +4599,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 dry_run,
                 force,
                 &admin_actor,
+                search_paths.clone(),
+                search_query.clone(),
+                external_patches.clone(),
             ) {
                 Ok(job) => {
                     state.audit.record(
@@ -2815,8 +4610,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         &job.hostname,
                         "ok",
                         &format!(
-                            "job_id={}, agent_id={}, dry_run={}, policy={}, pkgs={:?}",
-                            job.job_id, job.agent_id, dry_run, job.restart_policy, packages
+                            "job_id={}, agent_id={}, dry_run={}, policy={}, pkgs={:?}, ext_patches={}, search_paths={:?}",
+                            job.job_id,
+                            job.agent_id,
+                            dry_run,
+                            job.restart_policy,
+                            packages,
+                            external_patches.len(),
+                            search_paths
                         ),
                     );
                     send_json(&mut stream, 201, &job.to_json());
@@ -2894,6 +4695,15 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 ]),
             );
         }
+        _ if path.starts_with("/repo/dynamic/") || path.starts_with("/repo/by-host/") => {
+            handle_dynamic_repo_serving(&mut stream, method, path, &query, &req_headers, &state);
+        }
+        _ if path.starts_with("/api/v1/dynrepo/rules/") => {
+            handle_dynrepo_rule_action(&mut stream, method, path, &admin_actor, &state);
+        }
+        _ if path.starts_with("/api/v1/secdb/catalog/") => {
+            handle_secdb_catalog_action(&mut stream, method, path, &bearer_token, &admin_actor, &state);
+        }
         _ if path.starts_with("/api/v1/repocache/sources/") => {
             handle_repocache_source_action(&mut stream, method, path, &body_str, &admin_actor, &state);
         }
@@ -2901,7 +4711,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             handle_admin_action(&mut stream, method, path, &admin_actor, &state);
         }
         _ if path.starts_with("/api/v1/scans/") => {
-            handle_scan_action(&mut stream, method, path, &body_str, &admin_actor, &state);
+            handle_scan_action(&mut stream, method, path, &query, &body_str, &admin_actor, &state);
         }
         _ if path.starts_with("/api/v1/agents/") => {
             handle_agent_action(
@@ -3369,6 +5179,7 @@ fn handle_scan_action(
     stream: &mut TcpStream,
     method: &str,
     path: &str,
+    query: &BTreeMap<String, String>,
     body_str: &str,
     admin_actor: &str,
     state: &AppState,
@@ -3465,6 +5276,70 @@ fn handle_scan_action(
     };
 
     match (method, action.as_str()) {
+        ("GET", "") | ("GET", "raw") => {
+            send_json(stream, 200, &scan.to_json());
+        }
+        ("GET", "artifacts") => {
+            let q = query.get("q").cloned().unwrap_or_default().to_ascii_lowercase();
+            let eco = query.get("ecosystem").cloned().unwrap_or_default().to_ascii_lowercase();
+            let artifacts: Vec<JsonValue> = scan
+                .artifacts
+                .iter()
+                .filter(|a| {
+                    if !eco.is_empty() && a.ecosystem.to_ascii_lowercase() != eco {
+                        return false;
+                    }
+                    if !q.is_empty() {
+                        let hay = format!(
+                            "{} {} {} {} {} {}",
+                            a.ecosystem, a.name, a.version, a.purl, a.location, a.parent_binary
+                        )
+                        .to_ascii_lowercase();
+                        if !hay.contains(&q) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .map(|a| a.to_json())
+                .collect();
+            let runtimes: Vec<JsonValue> = scan
+                .runtimes
+                .iter()
+                .filter(|r| {
+                    if !eco.is_empty()
+                        && eco != "runtime"
+                        && r.runtime_type.to_ascii_lowercase() != eco
+                    {
+                        return false;
+                    }
+                    if !q.is_empty() {
+                        let hay = format!(
+                            "{} {} {} {} {}",
+                            r.runtime_type, r.version, r.vendor, r.manager, r.install_path
+                        )
+                        .to_ascii_lowercase();
+                        if !hay.contains(&q) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .map(|r| r.to_json())
+                .collect();
+            send_json(
+                stream,
+                200,
+                &obj(vec![
+                    ("scan_id", JsonValue::String(scan.scan_id.clone())),
+                    ("hostname", JsonValue::String(scan.hostname.clone())),
+                    ("artifact_count", JsonValue::Number(artifacts.len() as f64)),
+                    ("runtime_count", JsonValue::Number(runtimes.len() as f64)),
+                    ("artifacts", JsonValue::Array(artifacts)),
+                    ("runtimes", JsonValue::Array(runtimes)),
+                ]),
+            );
+        }
         ("GET", "summary") | ("POST", "reanalyze") => {
             let summary = state.matcher.read().unwrap().analyze(&scan);
             if action == "reanalyze" {
@@ -3474,8 +5349,11 @@ fn handle_scan_action(
                     &scan.hostname,
                     "ok",
                     &format!(
-                        "vuln={}, kev={}",
-                        summary.vulnerable_packages, summary.kev_count
+                        "vuln_pkgs={}, vuln_artifacts={}, vuln_runtimes={}, kev={}",
+                        summary.vulnerable_packages,
+                        summary.vulnerable_artifacts,
+                        summary.vulnerable_runtimes,
+                        summary.kev_count
                     ),
                 );
             }
@@ -3485,6 +5363,29 @@ fn handle_scan_action(
             let summary = state.matcher.read().unwrap().analyze(&scan);
             let g = build_dependency_graph(&scan, &summary);
             send_json(stream, 200, &g.to_json());
+        }
+        ("GET", "metadata-topology") => {
+            let summary = state.matcher.read().unwrap().analyze(&scan);
+            let topo = rhel_core::spdx::build_system_metadata_view(&scan, &summary);
+            send_json(stream, 200, &topo);
+        }
+        ("GET", "sbom") => {
+            let spdx = rhel_core::spdx::to_syft_spdx_json(&scan);
+            let bytes = spdx.to_json_pretty().into_bytes();
+            let clean_name: String = scan
+                .hostname
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '-' })
+                .collect();
+            state.audit.record(
+                admin_actor,
+                "scan.sbom.export",
+                &scan.hostname,
+                "ok",
+                &format!("format=SPDX-2.3, pkgs={}, artifacts={}", scan.packages.len(), scan.artifacts.len()),
+            );
+            let cd = format!("attachment; filename=\"{}.spdx.json\"", clean_name);
+            send_response(stream, 200, "application/spdx+json; charset=utf-8", &bytes, Some(&cd));
         }
         ("GET", "unused") => {
             let summary = state.matcher.read().unwrap().analyze(&scan);
@@ -3593,6 +5494,265 @@ fn send_json(stream: &mut TcpStream, status: u16, val: &JsonValue) {
     );
 }
 
+fn extract_client_ip(
+    stream: &TcpStream,
+    headers: &BTreeMap<String, String>,
+    query: &BTreeMap<String, String>,
+) -> String {
+    if let Some(ip) = query.get("client_ip").filter(|s| !s.trim().is_empty()) {
+        return ip.trim().to_string();
+    }
+    if let Some(ip) = headers.get("x-client-ip").filter(|s| !s.trim().is_empty()) {
+        return ip.trim().to_string();
+    }
+    if let Some(xff) = headers.get("x-forwarded-for").filter(|s| !s.trim().is_empty()) {
+        if let Some(first) = xff.split(',').next() {
+            return first.trim().to_string();
+        }
+    }
+    stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string())
+}
+
+fn handle_dynamic_repo_serving(
+    stream: &mut TcpStream,
+    method: &str,
+    path: &str,
+    query: &BTreeMap<String, String>,
+    headers: &BTreeMap<String, String>,
+    state: &AppState,
+) {
+    if method != "GET" && method != "HEAD" {
+        send_json(
+            stream,
+            400,
+            &obj(vec![("error", JsonValue::String("GET/HEAD only".to_string()))]),
+        );
+        return;
+    }
+
+    let (path_host_hint, tail) = if let Some(rest) = path.strip_prefix("/repo/by-host/") {
+        let mut segs = rest.splitn(2, '/');
+        let h = percent_decode(segs.next().unwrap_or(""));
+        let t = segs.next().unwrap_or("");
+        (Some(h), t)
+    } else if let Some(rest) = path.strip_prefix("/repo/dynamic/") {
+        (None, rest)
+    } else {
+        (None, "")
+    };
+
+    let mut segs = tail.splitn(2, '/');
+    let arch = segs.next().unwrap_or("x86_64");
+    let resource = segs.next().unwrap_or("");
+
+    let header_host_hint = path_host_hint
+        .or_else(|| query.get("hostname").cloned())
+        .or_else(|| headers.get("x-host-name").cloned());
+    let client_ip = extract_client_ip(stream, headers, query);
+
+    let agents = state.auth.list_agents();
+    let scans = state.scans.read().unwrap().clone();
+    let ctx = state.dynrepo.build_client_context(
+        &client_ip,
+        header_host_hint.as_deref(),
+        &agents,
+        &scans,
+    );
+    let default_repos = state
+        .repocache
+        .catalog_stats()
+        .map(|s| s.enabled_repos)
+        .unwrap_or_default();
+
+    let policy = match state.dynrepo.resolve_policy(&ctx, &default_repos) {
+        Ok(p) => p,
+        Err(e) => {
+            send_json(stream, 403, &obj(vec![("error", JsonValue::String(e))]));
+            return;
+        }
+    };
+
+    if resource == "repodata/repomd.xml" {
+        match state
+            .dynrepo
+            .get_or_build_repodata(&state.repocache, &policy, arch)
+        {
+            Ok(rd) => {
+                let body = if method == "HEAD" { &[][..] } else { &rd.repomd_xml };
+                send_response(stream, 200, "application/xml; charset=utf-8", body, None);
+            }
+            Err(e) => send_json(stream, 500, &obj(vec![("error", JsonValue::String(e))])),
+        }
+        return;
+    }
+
+    if let Some(rd_file) = resource.strip_prefix("repodata/") {
+        match state
+            .dynrepo
+            .get_or_build_repodata(&state.repocache, &policy, arch)
+        {
+            Ok(rd) if rd_file == rd.primary_filename || rd_file == "primary.xml.gz" => {
+                let body = if method == "HEAD" { &[][..] } else { &rd.primary_gz };
+                send_response(stream, 200, "application/gzip", body, None);
+            }
+            Ok(_) => send_json(
+                stream,
+                404,
+                &obj(vec![("error", JsonValue::String("repodata file not found".to_string()))]),
+            ),
+            Err(e) => send_json(stream, 500, &obj(vec![("error", JsonValue::String(e))])),
+        }
+        return;
+    }
+
+    if let Some(pkg_rel) = resource.strip_prefix("Packages/") {
+        let mut p_segs = pkg_rel.splitn(2, '/');
+        let repo_id = percent_decode(p_segs.next().unwrap_or(""));
+        let rpm_fname = percent_decode(p_segs.next().unwrap_or(""));
+        if !policy.repo_ids.iter().any(|r| r == &repo_id) {
+            send_json(
+                stream,
+                403,
+                &obj(vec![(
+                    "error",
+                    JsonValue::String(format!(
+                        "repo '{}' is not authorized for policy '{}'",
+                        repo_id, policy.matched_rule_id
+                    )),
+                )]),
+            );
+            return;
+        }
+        let settings = state.repo_config.read().unwrap().settings.clone();
+        match state
+            .repocache
+            .materialize_rpm_for_serving(&repo_id, &rpm_fname, &settings)
+        {
+            Ok((local_path, _sha, _sz)) => match fs::read(&local_path) {
+                Ok(bytes) => {
+                    let body = if method == "HEAD" { &[][..] } else { &bytes };
+                    send_response(stream, 200, "application/x-rpm", body, None);
+                }
+                Err(e) => send_json(
+                    stream,
+                    500,
+                    &obj(vec![("error", JsonValue::String(format!("read rpm: {}", e)))]),
+                ),
+            },
+            Err(e) => send_json(stream, 404, &obj(vec![("error", JsonValue::String(e))])),
+        }
+        return;
+    }
+
+    send_json(
+        stream,
+        404,
+        &obj(vec![("error", JsonValue::String("unknown dynamic repo path".to_string()))]),
+    );
+}
+
+fn handle_dynrepo_rule_action(
+    stream: &mut TcpStream,
+    method: &str,
+    path: &str,
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let trimmed = path.trim_start_matches("/api/v1/dynrepo/rules/").trim_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.is_empty() || parts[0].is_empty() {
+        send_json(
+            stream,
+            404,
+            &obj(vec![("error", JsonValue::String("invalid rule_id".to_string()))]),
+        );
+        return;
+    }
+    let rule_id = percent_decode(parts[0]);
+    let action = if parts.len() > 1 { parts[1] } else { "" };
+    if (method == "DELETE" && action.is_empty()) || (method == "POST" && action == "delete") {
+        match state.dynrepo.delete_rule(&rule_id) {
+            Ok(view) => {
+                state.audit.record(
+                    admin_actor,
+                    "dynrepo.rule.delete",
+                    &rule_id,
+                    "ok",
+                    "deleted dynamic repo rule",
+                );
+                send_json(stream, 200, &view);
+            }
+            Err(e) => send_json(stream, 404, &obj(vec![("error", JsonValue::String(e))])),
+        }
+    } else {
+        send_json(
+            stream,
+            404,
+            &obj(vec![("error", JsonValue::String("unknown dynrepo rule action".to_string()))]),
+        );
+    }
+}
+
+fn handle_secdb_catalog_action(
+    stream: &mut TcpStream,
+    method: &str,
+    path: &str,
+    bearer_token: &str,
+    admin_actor: &str,
+    state: &AppState,
+) {
+    if !state.reload_token.is_empty() && bearer_token != state.reload_token {
+        send_json(
+            stream,
+            401,
+            &obj(vec![("error", JsonValue::String("unauthorized reload token".to_string()))]),
+        );
+        return;
+    }
+    let trimmed = path.trim_start_matches("/api/v1/secdb/catalog/").trim_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.is_empty() || parts[0].is_empty() {
+        send_json(
+            stream,
+            404,
+            &obj(vec![("error", JsonValue::String("invalid catalog filename".to_string()))]),
+        );
+        return;
+    }
+    let filename = percent_decode(parts[0]);
+    let action = if parts.len() > 1 { parts[1] } else { "" };
+    if (method == "DELETE" && action.is_empty()) || (method == "POST" && action == "delete") {
+        let secdb_dir = state.secdb_dir();
+        let active = state.secdb_path.read().unwrap().clone();
+        match secdb_ops::delete_secdb_catalog_item(&secdb_dir, &active, &filename) {
+            Ok(()) => {
+                state.audit.record(
+                    admin_actor,
+                    "secdb.catalog.delete",
+                    &filename,
+                    "ok",
+                    "deleted inactive sec-db artifact",
+                );
+                send_json(
+                    stream,
+                    200,
+                    &secdb_ops::list_secdb_catalog(&secdb_dir, &active),
+                );
+            }
+            Err(e) => send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+        }
+    } else {
+        send_json(
+            stream,
+            404,
+            &obj(vec![("error", JsonValue::String("unknown secdb catalog action".to_string()))]),
+        );
+    }
+}
+
 fn send_response(
     stream: &mut TcpStream,
     status: u16,
@@ -3603,14 +5763,17 @@ fn send_response(
     let reason = match status {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         _ => "Internal Server Error",
     };
     let mut header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Admin-User, X-Filename, X-SHA256\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Admin-User, X-Filename, X-SHA256, X-Client-IP, X-Host-Name\r\nConnection: close\r\n",
         status,
         reason,
         content_type,
@@ -3641,6 +5804,8 @@ mod tests {
         let repo_cfg = RepoServerConfig::load_or_init(&cfg_path, Some(&repo_dir)).unwrap();
         let upd_path = tmp.join("config/updater.json");
         let upd_cfg = UpdaterConfig::load_or_init(&upd_path).unwrap();
+        let dyn_path = tmp.join("config/dynamic_repos.json");
+        let dynrepo = DynamicRepoManager::open(dyn_path);
 
         let repocache = RepoCacheStore::open(tmp.join("repocache")).unwrap();
         let local_specs: Vec<RepoSourceSpec> = repo_cfg
@@ -3660,6 +5825,7 @@ mod tests {
             matcher: RwLock::new(matcher),
             secdb_path: RwLock::new(secdb_file.to_string_lossy().to_string()),
             secdb_sha256: RwLock::new(String::new()),
+            secdb_builder: SecDbBuildManager::new(),
             repo_dir: RwLock::new(repo_dir.to_string_lossy().to_string()),
             repo_config: RwLock::new(repo_cfg),
             repo_config_path: cfg_path,
@@ -3667,6 +5833,9 @@ mod tests {
             updater_config_path: upd_path,
             last_update_check: RwLock::new(None),
             repocache,
+            repo_mirror: RepoMirrorManager::new(),
+            mirrors_dir: tmp.join("mirrors"),
+            dynrepo,
             reload_token: String::new(),
             admins: AdminStore::new_with_defaults(),
             auth: AuthStore::new(),
@@ -3698,7 +5867,9 @@ mod tests {
         assert!(cnt >= 5);
         assert!(state.reload_secdb(None, Some("badhash")).is_err());
 
-        let (repos, pkg_cnt) = state.reload_repos(None, None).expect("hot reload repos");
+        let (repos, pkg_cnt, _) = state
+            .reload_repos(None, None, false)
+            .expect("hot reload repos");
         assert!(repos.contains(&"BaseOS".to_string()));
         assert!(pkg_cnt >= 10);
 
@@ -3794,15 +5965,172 @@ mod tests {
             "AppStream",
             "<package type=\"rpm\"><name>nginx</name><arch>x86_64</arch><version epoch=\"1\" ver=\"1.22.1\" rel=\"5.el9_4\"/><format><rpm:provides><rpm:entry name=\"nginx\"/></rpm:provides><rpm:requires><rpm:entry name=\"libssl.so.3()(64bit)\"/></rpm:requires></format></package>",
         );
-        let (merged_repos, merged_cnt) = state
+        let (merged_repos, merged_cnt, _) = state
             .reload_repos(
                 None,
                 Some(&[("BaseOS".into(), baseos), ("AppStream".into(), appstream)]),
+                false,
             )
             .unwrap();
         assert!(merged_repos.contains(&"BaseOS".to_string()));
         assert!(merged_repos.contains(&"AppStream".to_string()));
         assert!(merged_cnt >= 2);
+    }
+
+    #[test]
+    fn test_custom_repo_repodata_url_zst_sync_and_fault_tolerant_reload() {
+        use std::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_test_state(tmp.path());
+
+        let primary_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata packages="2">
+  <package type="rpm">
+    <name>containerd.io</name>
+    <arch>x86_64</arch>
+    <version epoch="0" ver="1.7.23" rel="3.1.el9"/>
+    <checksum type="sha256">1111111111111111111111111111111111111111111111111111111111111111</checksum>
+    <summary>Industry-standard container runtime</summary>
+    <size package="41234560" installed="112000000" archive="112001024"/>
+    <location href="Packages/containerd.io-1.7.23-3.1.el9.x86_64.rpm"/>
+    <format>
+      <rpm:provides><rpm:entry name="containerd.io" flags="EQ" epoch="0" ver="1.7.23" rel="3.1.el9"/></rpm:provides>
+      <rpm:requires/>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>docker-ce</name>
+    <arch>x86_64</arch>
+    <version epoch="3" ver="27.3.1" rel="1.el9"/>
+    <checksum type="sha256">2222222222222222222222222222222222222222222222222222222222222222</checksum>
+    <summary>The open-source application container engine</summary>
+    <size package="28123456" installed="98000000" archive="98001024"/>
+    <location href="Packages/docker-ce-27.3.1-1.el9.x86_64.rpm"/>
+    <format>
+      <rpm:provides><rpm:entry name="docker-ce" flags="EQ" epoch="3" ver="27.3.1" rel="1.el9"/></rpm:provides>
+      <rpm:requires><rpm:entry name="containerd.io" flags="GE" epoch="0" ver="1.6.24"/></rpm:requires>
+    </format>
+  </package>
+</metadata>"#;
+
+        let zst_bytes = zstd::encode_all(primary_xml.as_bytes(), 3).expect("zstd encode primary");
+        let zst_sha = sha256_hex(&zst_bytes);
+        let zst_name = format!("{}-primary.xml.zst", &zst_sha[..12]);
+        let repomd_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<repomd><revision>1730600000</revision><data type=\"primary\"><checksum type=\"sha256\">{}</checksum><size>{}</size><location href=\"repodata/{}\"/></data></repomd>",
+            zst_sha,
+            zst_bytes.len(),
+            zst_name
+        );
+
+        let fs_repo_root = tmp.path().join("linux/centos/9/x86_64/stable");
+        let fs_repodata = fs_repo_root.join("repodata");
+        fs::create_dir_all(&fs_repodata).unwrap();
+        fs::write(fs_repodata.join("repomd.xml"), &repomd_xml).unwrap();
+        fs::write(fs_repodata.join(&zst_name), &zst_bytes).unwrap();
+
+        let (broken_url, pasted_with_repodata) = if let Ok(listener) = TcpListener::bind("127.0.0.1:0") {
+            let port = listener.local_addr().unwrap().port();
+            let repomd_path = "/linux/centos/9/x86_64/stable/repodata/repomd.xml".to_string();
+            let primary_path = format!("/linux/centos/9/x86_64/stable/repodata/{}", zst_name);
+            let repomd_clone = repomd_xml.clone();
+            let zst_clone = zst_bytes.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut s = stream;
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req_path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if req_path == repomd_path {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            repomd_clone.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(repomd_clone.as_bytes());
+                    } else if req_path == primary_path {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            zst_clone.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(&zst_clone);
+                    } else {
+                        let body = b"404 Not Found";
+                        let hdr = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = s.write_all(hdr.as_bytes());
+                        let _ = s.write_all(body);
+                    }
+                }
+            });
+            let scheme = "http";
+            let loopback = format!("{}://127.0.0.1:{}", scheme, port);
+            (
+                format!("{}/broken/codeready-builder/os", loopback),
+                format!("{}/linux/centos/9/x86_64/stable/repodata/", loopback),
+            )
+        } else {
+            (
+                tmp.path()
+                    .join("nonexistent-broken-ubi/codeready-builder/os")
+                    .to_string_lossy()
+                    .to_string(),
+                format!("{}/", fs_repodata.to_string_lossy()),
+            )
+        };
+
+        // Point repo_dir at an empty dir so reload_repos only syncs our configured repos
+        let empty_local = tmp.path().join("empty_local_repos");
+        fs::create_dir_all(&empty_local).unwrap();
+        *state.repo_dir.write().unwrap() = empty_local.to_string_lossy().to_string();
+
+        {
+            let mut cfg = state.repo_config.write().unwrap();
+            cfg.settings.auto_sync_on_startup = false;
+            cfg.repositories.clear();
+            cfg.upsert_repo(RepoEntryConfig::new(
+                "broken-ubi",
+                "Broken Sibling Repo",
+                broken_url,
+                35,
+                true,
+            ));
+            let docker_entry = RepoEntryConfig::from_json(&obj(vec![(
+                "source_url",
+                JsonValue::String(pasted_with_repodata),
+            )]))
+            .unwrap();
+            cfg.upsert_repo(docker_entry);
+        }
+
+        let (enabled_repos, total_pkgs, failed) = state
+            .reload_repos(None, None, true)
+            .expect("fault-tolerant custom repo reload");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].get_str("repo_id"), "broken-ubi");
+        assert!(
+            enabled_repos
+                .iter()
+                .any(|r| r.contains("docker") || r.contains("stable")),
+            "expected custom docker repo in {:?}",
+            enabled_repos
+        );
+        assert!(total_pkgs >= 2);
+
+        let found = state
+            .repocache
+            .search_packages("docker-ce", None, None, 10)
+            .unwrap();
+        assert_eq!(found.as_array().unwrap().len(), 1);
     }
 
     #[test]
@@ -3934,5 +6262,429 @@ mod tests {
         let (chain_valid, entries_cnt) = state.audit.verify_chain();
         assert!(chain_valid, "SHA-256 audit hash chain must be 100% valid");
         assert!(entries_cnt >= 6);
+    }
+
+    #[test]
+    fn test_secdb_build_export_bundle_airgapped_import_and_catalog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_test_state(tmp.path());
+
+        let feed_dir = tmp.path().join("offline_feeds");
+        let vex_dir = feed_dir.join("vex");
+        let adv_dir = feed_dir.join("adv");
+        fs::create_dir_all(&vex_dir).unwrap();
+        fs::create_dir_all(&adv_dir).unwrap();
+
+        let cpe_file = feed_dir.join("repo-to-cpe.json");
+        fs::write(
+            &cpe_file,
+            r#"{"data":{"rhel-9-for-x86_64-baseos-rpms":{"cpes":["cpe:/a:redhat:enterprise_linux:9::baseos"]}}}"#,
+        )
+        .unwrap();
+
+        let csaf_doc = r#"{
+          "document": {
+            "category": "csaf_vex",
+            "title": "Red Hat VEX CVE-2025-1111",
+            "tracking": {
+              "id": "CVE-2025-1111",
+              "current_release_date": "2025-05-01T00:00:00Z"
+            },
+            "aggregate_severity": { "text": "Important" }
+          },
+          "product_tree": {
+            "branches": [
+              {
+                "category": "vendor",
+                "name": "Red Hat",
+                "branches": [
+                  {
+                    "category": "product_family",
+                    "name": "Red Hat Enterprise Linux 9",
+                    "branches": [
+                      {
+                        "category": "product_name",
+                        "name": "Red Hat Enterprise Linux BaseOS (v. 9)",
+                        "product": {
+                          "name": "Red Hat Enterprise Linux BaseOS (v. 9)",
+                          "product_id": "BaseOS-9",
+                          "product_identification_helper": {
+                            "cpe": "cpe:/a:redhat:enterprise_linux:9::baseos"
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "category": "product_version",
+                    "name": "openssl-libs-1:3.0.7-28.el9_4.x86_64",
+                    "product": {
+                      "name": "openssl-libs-1:3.0.7-28.el9_4.x86_64",
+                      "product_id": "openssl-libs-1:3.0.7-28.el9_4.x86_64",
+                      "product_identification_helper": {
+                            "purl": "pkg:rpm/redhat/openssl-libs@3.0.7-28.el9_4?arch=x86_64&epoch=1"
+                      }
+                    }
+                  }
+                ]
+              }
+            ],
+            "relationships": [
+              {
+                "category": "default_component_of",
+                "product_reference": "openssl-libs-1:3.0.7-28.el9_4.x86_64",
+                "relates_to_product_reference": "BaseOS-9",
+                "full_product_name": {
+                  "name": "openssl-libs-1:3.0.7-28.el9_4.x86_64 as a component of BaseOS-9",
+                  "product_id": "BaseOS-9:openssl-libs-1:3.0.7-28.el9_4.x86_64"
+                }
+              }
+            ]
+          },
+          "vulnerabilities": [
+            {
+              "cve": "CVE-2025-1111",
+              "cwe": { "id": "CWE-787", "name": "Out-of-bounds Write" },
+              "scores": [
+                {
+                  "products": ["BaseOS-9:openssl-libs-1:3.0.7-28.el9_4.x86_64"],
+                  "cvss_v3": {
+                    "version": "3.1",
+                    "baseScore": 8.4,
+                    "vectorString": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N"
+                  }
+                }
+              ],
+              "product_status": {
+                "fixed": ["BaseOS-9:openssl-libs-1:3.0.7-28.el9_4.x86_64"]
+              },
+              "remediations": [
+                {
+                  "category": "vendor_fix",
+                  "product_ids": ["BaseOS-9:openssl-libs-1:3.0.7-28.el9_4.x86_64"],
+                  "url": "urn:rhsa:RHSA-2025:9999"
+                }
+              ]
+            }
+          ]
+        }"#;
+        fs::write(vex_dir.join("cve-2025-1111.json"), csaf_doc).unwrap();
+
+        let online_secdb_dir = tmp.path().join("online_secdb");
+        let local_dirs = state.local_repodata_dirs_for_secdb_build();
+        let build_req = SecDbBuildRequest::from_json(&obj(vec![
+            ("mode", JsonValue::String("build".into())),
+            (
+                "output_filename",
+                JsonValue::String("built-rhel9.sqlite.zst".into()),
+            ),
+            ("rhel_versions_csv", JsonValue::String("9".into())),
+            ("repodata_mode", JsonValue::String("local_cache".into())),
+            (
+                "repo_cpe_url",
+                JsonValue::String(cpe_file.to_string_lossy().to_string()),
+            ),
+            (
+                "vex_base_url",
+                JsonValue::String(vex_dir.to_string_lossy().to_string()),
+            ),
+            (
+                "advisories_base_url",
+                JsonValue::String(adv_dir.to_string_lossy().to_string()),
+            ),
+        ]));
+
+        let (built_path, built_sha, built_sz, cves, vulns, pkgs) =
+            secdb_ops::run_secdb_pipeline_blocking(&online_secdb_dir, &local_dirs, &build_req)
+                .expect("offline CSAF -> sqlite.zst build");
+        assert!(built_path.is_file());
+        assert!(built_sz > 100);
+        assert!(cves >= 1);
+        assert!(vulns >= 1);
+        assert!(pkgs >= 5);
+
+        let (bundle_name, ctype, bundle_bytes, exported_inner_sha) =
+            secdb_ops::export_secdb_package(
+                &online_secdb_dir,
+                &built_path.to_string_lossy(),
+                Some("built-rhel9.sqlite.zst"),
+                "bundle",
+            )
+            .expect("export air-gapped secdb bundle");
+        assert!(bundle_name.ends_with(".tar.gz"));
+        assert_eq!(ctype, "application/gzip");
+        assert_eq!(exported_inner_sha, built_sha);
+
+        let airgap_secdb_dir = tmp.path().join("airgap_secdb");
+        fs::create_dir_all(&airgap_secdb_dir).unwrap();
+        *state.secdb_path.write().unwrap() = airgap_secdb_dir
+            .join("initial.json")
+            .to_string_lossy()
+            .to_string();
+
+        let (fname, _saved, imp_sha, _sz, was_bundle, _ver, kind, adv_cnt, activated) = state
+            .import_secdb(
+                &bundle_bytes,
+                Some(&bundle_name),
+                Some(&built_sha),
+                true,
+            )
+            .expect("import air-gapped secdb bundle");
+        assert!(was_bundle);
+        assert!(activated);
+        assert_eq!(fname, "built-rhel9.sqlite.zst");
+        assert_eq!(imp_sha, built_sha);
+        assert_eq!(kind, "sqlite.zst");
+        assert!(adv_cnt >= 1);
+
+        let cat = secdb_ops::list_secdb_catalog(
+            &airgap_secdb_dir,
+            &state.secdb_path.read().unwrap(),
+        );
+        let items = cat.get("items").and_then(|a| a.as_array()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].get_bool("active"));
+    }
+
+    #[test]
+    fn test_uninstalled_foo_auto_bundler_and_directory_mirroring() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_test_state(tmp.path());
+        let settings = state.repo_config.read().unwrap().settings.clone();
+
+        let (full_plan, full_summary) = state
+            .repocache
+            .plan_auto_bundle(&["nginx".to_string()], "x86_64", None, true, &settings)
+            .expect("plan uninstalled foo full closure");
+        assert_eq!(full_summary.get_str("mode"), "full_closure");
+        assert!(full_plan.resolved_items.len() >= 2);
+        assert!(full_plan.resolved_items.iter().any(|i| i.name == "nginx"));
+        let tar_bytes = build_tar_gz_from_plan(&full_plan).expect("build auto-bundle tar.gz");
+        assert!(tar_bytes.len() > 200);
+
+        let (_addon_plan, addon_summary) = state
+            .repocache
+            .plan_auto_bundle_with_mode(
+                &["nginx".to_string()],
+                "x86_64",
+                None,
+                Some("addon_only"),
+                false,
+                &settings,
+            )
+            .expect("plan uninstalled foo fast addon_only");
+        assert_eq!(addon_summary.get_str("mode"), "addon_only");
+
+        let repo_dag = state
+            .repocache
+            .repo_graph(&["nginx".to_string()], "x86_64", None, false, 4)
+            .expect("arbitrary uninstalled package repo dependency graph");
+        assert_eq!(repo_dag.get_str("mode"), "repo_graph");
+        let dag_nodes = repo_dag.get("nodes").and_then(|a| a.as_array()).unwrap();
+        assert!(dag_nodes.iter().any(|n| n.get_str("name") == "nginx" && n.get_str("role") == "target"));
+
+        let upstream_baseos = Path::new("../..").join("data/repos/BaseOS");
+        let mirror_dest = state.mirrors_dir.join("BaseOS");
+        let opts = MirrorOptions {
+            repo_id: "BaseOS".to_string(),
+            source_url: upstream_baseos.to_string_lossy().to_string(),
+            dest_dir: mirror_dest.clone(),
+            arch_filter: "x86_64".to_string(),
+            package_filter: vec!["openssh-server".to_string()],
+            include_deps: true,
+            metadata_only: false,
+            skip_existing: true,
+            max_packages: 0,
+        };
+        let m1 = state
+            .repocache
+            .mirror_to_directory(&opts, 20, &settings, |_| {})
+            .expect("initial directory mirror");
+        assert!(m1.total_rpms >= 2);
+        assert_eq!(m1.downloaded_rpms, m1.total_rpms);
+        assert!(mirror_dest.join("repodata/repomd.xml").is_file());
+        assert!(mirror_dest.join("mirror-manifest.json").is_file());
+        assert!(mirror_dest.join("SHA256SUMS").is_file());
+
+        let m2 = state
+            .repocache
+            .mirror_to_directory(&opts, 20, &settings, |_| {})
+            .expect("incremental directory mirror");
+        assert_eq!(m2.downloaded_rpms, 0);
+        assert_eq!(m2.skipped_existing_rpms, m1.total_rpms);
+
+        let local_id = state
+            .register_mirrored_local_repo("BaseOS", &mirror_dest, 8)
+            .expect("register mirrored local repo");
+        assert_eq!(local_id, "local-BaseOS");
+        let listed = list_mirrored_directories(&state.mirrors_dir);
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_dynamic_ip_hostname_repodata_gateway_and_distro_upgrade_analyzer() {
+        use rhel_core::model::InstalledPackage;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_test_state(tmp.path());
+
+        let mut gpu_meta = TargetMeta::default();
+        gpu_meta.ip_addrs = vec!["10.77.5.12".to_string()];
+        gpu_meta.tags = vec!["gpu".to_string(), "prod".to_string()];
+        state
+            .auth
+            .register_host_direct(
+                "gpu-worker01",
+                "Red Hat Enterprise Linux",
+                "9.4",
+                "x86_64",
+                gpu_meta,
+                "ziozzang",
+                true,
+            )
+            .unwrap();
+
+        state
+            .dynrepo
+            .upsert_rule(DynamicRepoRule {
+                rule_id: "gpu-full".to_string(),
+                name: "GPU Cluster Full Repos".to_string(),
+                priority: 10,
+                enabled: true,
+                cidrs: vec!["10.88.0.0/16".to_string()],
+                host_globs: vec!["gpu-*".to_string()],
+                tags: vec!["gpu".to_string()],
+                repo_ids: vec!["BaseOS".to_string(), "AppStream".to_string()],
+                package_allowlist: Vec::new(),
+                package_blocklist: Vec::new(),
+                target_releasever: "9.4".to_string(),
+                description: "GPU cluster channel".to_string(),
+            })
+            .unwrap();
+
+        state
+            .dynrepo
+            .upsert_rule(DynamicRepoRule {
+                rule_id: "db-freeze".to_string(),
+                name: "DB Subnet Kernel Freeze".to_string(),
+                priority: 20,
+                enabled: true,
+                cidrs: vec!["10.99.10.0/24".to_string()],
+                host_globs: Vec::new(),
+                tags: Vec::new(),
+                repo_ids: vec!["BaseOS".to_string()],
+                package_allowlist: Vec::new(),
+                package_blocklist: vec!["kernel*".to_string()],
+                target_releasever: "9.4".to_string(),
+                description: "DB freeze channel".to_string(),
+            })
+            .unwrap();
+
+        let agents = state.auth.list_agents();
+        let scans = state.scans.read().unwrap().clone();
+        let base_origin = format!("{}://local-server:8080", "http");
+
+        let ctx_gpu = state
+            .dynrepo
+            .build_client_context("10.77.5.12", None, &agents, &scans);
+        assert_eq!(ctx_gpu.hostname, "gpu-worker01");
+        let prev_gpu = state
+            .dynrepo
+            .preview_client_repodata(&state.repocache, &ctx_gpu, "x86_64", &base_origin)
+            .unwrap();
+        assert_eq!(prev_gpu.get_str("matched_rule_id"), "gpu-full");
+
+        let ctx_db = state
+            .dynrepo
+            .build_client_context("10.99.10.42", None, &agents, &scans);
+        let prev_db = state
+            .dynrepo
+            .preview_client_repodata(&state.repocache, &ctx_db, "x86_64", &base_origin)
+            .unwrap();
+        assert_eq!(prev_db.get_str("matched_rule_id"), "db-freeze");
+        assert!(prev_gpu.get_f64("package_count") > prev_db.get_f64("package_count"));
+        assert_ne!(
+            prev_gpu.get_str("primary_sha256"),
+            prev_db.get_str("primary_sha256")
+        );
+
+        let mut scan = scans.values().next().unwrap().clone();
+        scan.os_version = "9.4".to_string();
+        let minor_rep = analyze_distro_upgrade(&state.repocache, &scan, "9.5", &[])
+            .expect("minor distro upgrade analysis");
+        assert_eq!(minor_rep.get_str("upgrade_kind"), "minor_inplace");
+
+        scan.packages.push(InstalledPackage {
+            name: "kmod-nvidia-latest-dkms".to_string(),
+            epoch: "3".to_string(),
+            version: "550.90.07".to_string(),
+            release: "1.el9".to_string(),
+            arch: "x86_64".to_string(),
+            install_time: "1700000000".to_string(),
+            provides: vec!["kmod-nvidia".to_string()],
+            requires: Vec::new(),
+        });
+        scan.packages.push(InstalledPackage {
+            name: "legacy-agent".to_string(),
+            epoch: "0".to_string(),
+            version: "1.0.0".to_string(),
+            release: "1.el9".to_string(),
+            arch: "x86_64".to_string(),
+            install_time: "1700000000".to_string(),
+            provides: vec!["legacy-agent".to_string()],
+            requires: vec!["libssl.so.1.1()(64bit)".to_string()],
+        });
+
+        let major_rep = analyze_distro_upgrade(&state.repocache, &scan, "10.0", &[])
+            .expect("major distro upgrade analysis");
+        assert_eq!(major_rep.get_str("upgrade_kind"), "major_cross_release");
+        assert!(!major_rep.get_bool("ready_to_proceed"));
+        let inhibitors = major_rep
+            .get("inhibitors")
+            .and_then(|a| a.as_array())
+            .unwrap();
+        assert!(inhibitors
+            .iter()
+            .any(|i| i.get_str("code") == "KMOD_MISSING_IN_TARGET_REPO"));
+        assert!(inhibitors
+            .iter()
+            .any(|i| i.get_str("code") == "BROKEN_THIRD_PARTY_DEPENDENCY"));
+    }
+
+    #[test]
+    fn test_fleet_host_container_metadata_topology_and_spdx_sbom_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = make_test_state(tmp.path());
+        let scans = state.scans.read().unwrap().clone();
+
+        let host_scan = scans
+            .values()
+            .find(|s| s.meta.target_type == "host")
+            .expect("sample host scan");
+        let container_scan = scans
+            .values()
+            .find(|s| s.meta.target_type == "container")
+            .expect("sample container scan");
+
+        let matcher = state.matcher.read().unwrap();
+        let host_sum = matcher.analyze(host_scan);
+        let host_topo = rhel_core::spdx::build_system_metadata_view(host_scan, &host_sum);
+        assert!(host_topo
+            .get("rpm_subsystems")
+            .and_then(|a| a.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false));
+        assert!(host_topo
+            .get("runtimes")
+            .and_then(|a| a.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false));
+
+        let spdx_doc = rhel_core::spdx::to_syft_spdx_json(container_scan);
+        assert_eq!(spdx_doc.get_str("spdxVersion"), "SPDX-2.3");
+        let reimported = parse_scan_or_spdx(&spdx_doc).expect("reimport Syft SPDX-2.3 JSON");
+        assert_eq!(reimported.meta.target_type, "container");
+        assert_eq!(reimported.packages.len(), container_scan.packages.len());
+        assert_eq!(reimported.artifacts.len(), container_scan.artifacts.len());
     }
 }

@@ -6,7 +6,7 @@
   "arch": "x86_64",
   "kernel": "5.14.0-362.24.1.el9_3.x86_64",
   "scanned_at": "2026-11-30T05:00:00Z",
-  "scanner_version": "0.1.0-rust",
+  "scanner_version": "0.5.0-spdx-container",
   "meta": {
     "target_type": "host",
     "machine_id": "4f8a9c21d3e44b199a10c7e8d201a5b3",
@@ -20,6 +20,52 @@
     { "unit": "nginx.service", "state": "running", "packages": ["nginx", "openssl-libs", "pcre2", "zlib"] },
     { "unit": "monitoring-agent.service", "state": "running", "packages": ["curl", "libcurl", "openssl-libs"] },
     { "unit": "postgresql.service", "state": "running", "packages": ["postgresql-server", "openssl-libs", "glibc"] }
+  ],
+  "runtimes": [
+    {
+      "runtime_type": "jdk",
+      "version": "17.0.11",
+      "vendor": "Red Hat OpenJDK",
+      "manager": "system",
+      "install_path": "/usr/lib/jvm/java-17-openjdk",
+      "binary_path": "/usr/bin/java",
+      "config_source": "alternatives",
+      "active": true
+    },
+    {
+      "runtime_type": "python",
+      "version": "3.9.18",
+      "vendor": "Red Hat",
+      "manager": "system",
+      "install_path": "/usr",
+      "binary_path": "/usr/bin/python3",
+      "config_source": "rpm",
+      "active": true
+    }
+  ],
+  "artifacts": [
+    {
+      "artifact_id": "maven:spring-boot-starter-web@3.2.5",
+      "ecosystem": "maven",
+      "name": "org.springframework.boot:spring-boot-starter-web",
+      "version": "3.2.5",
+      "purl": "pkg:maven/org.springframework.boot/spring-boot-starter-web@3.2.5",
+      "source_kind": "jar-pom",
+      "location": "/opt/billing/billing-api.jar",
+      "parent_binary": "/opt/billing/billing-api.jar",
+      "compiler_or_runtime": "jdk-17"
+    },
+    {
+      "artifact_id": "gomod:prometheus-node-exporter@1.8.1",
+      "ecosystem": "gomod",
+      "name": "prometheus/node_exporter",
+      "version": "v1.8.1",
+      "purl": "pkg:golang/prometheus/node_exporter@v1.8.1",
+      "source_kind": "go-buildinfo",
+      "location": "/usr/local/bin/node_exporter",
+      "parent_binary": "/usr/local/bin/node_exporter",
+      "compiler_or_runtime": "go1.22.4"
+    }
   ],
   "packages": [
     {

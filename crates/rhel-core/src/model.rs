@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::json::{obj, str_array, JsonValue};
 
 #[derive(Debug, Clone)]
@@ -52,7 +54,183 @@ impl TargetMeta {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Non-RPM software package, embedded crate, Go module, JAR/Maven coordinate,
+/// NPM/JS bundle dependency, Python wheel/dist-info, or PHP Composer package.
+#[derive(Debug, Clone, Default)]
+pub struct ExternalArtifact {
+    pub artifact_id: String,
+    /// `"cargo"` | `"gomod"` | `"maven"` | `"npm"` | `"pypi"` | `"composer"` | `"c-lib"`
+    pub ecosystem: String,
+    pub name: String,
+    pub version: String,
+    pub purl: String,
+    /// Extraction provenance (`"rust-dep-v0"`, `"rust-panic-registry"`, `"go-buildinfo"`,
+    /// `"jar-pom"`, `"nested-jar"`, `"shaded-class"`, `"node-sea"`, `"pkg-snapshot"`,
+    /// `"js-bundle"`, `"npm-lock"`, `"node-modules"`, `"python-dist-info"`, `"pyinstaller"`, etc.)
+    pub source_kind: String,
+    /// Filesystem path or archive-nested path (`/opt/app/svc.jar!/BOOT-INF/lib/log4j-core-2.14.1.jar`)
+    pub location: String,
+    /// Enclosing executable/archive path if embedded inside a compiled binary or Uber-JAR
+    pub parent_binary: String,
+    /// Compiler or runtime metadata (`"go1.22.4"`, `"rustc 1.79.0"`, `"jdk-17"`, `"node-v20.11.0"`)
+    pub compiler_or_runtime: String,
+    pub sha256: String,
+    pub dependencies: Vec<String>,
+    pub metadata: BTreeMap<String, String>,
+}
+
+impl ExternalArtifact {
+    pub fn from_json(v: &JsonValue) -> Self {
+        let mut metadata = BTreeMap::new();
+        if let Some(m) = v.get("metadata").and_then(|x| x.as_object()) {
+            for (k, val) in m {
+                if let Some(s) = val.as_str() {
+                    metadata.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        Self {
+            artifact_id: v.get_str("artifact_id"),
+            ecosystem: v.get_str("ecosystem"),
+            name: v.get_str("name"),
+            version: v.get_str("version"),
+            purl: v.get_str("purl"),
+            source_kind: v.get_str("source_kind"),
+            location: v.get_str("location"),
+            parent_binary: v.get_str("parent_binary"),
+            compiler_or_runtime: v.get_str("compiler_or_runtime"),
+            sha256: v.get_str("sha256"),
+            dependencies: v.get_string_vec("dependencies"),
+            metadata,
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut meta_map = BTreeMap::new();
+        for (k, v) in &self.metadata {
+            meta_map.insert(k.clone(), JsonValue::String(v.clone()));
+        }
+        obj(vec![
+            ("artifact_id", JsonValue::String(self.artifact_id.clone())),
+            ("ecosystem", JsonValue::String(self.ecosystem.clone())),
+            ("name", JsonValue::String(self.name.clone())),
+            ("version", JsonValue::String(self.version.clone())),
+            ("purl", JsonValue::String(self.purl.clone())),
+            ("source_kind", JsonValue::String(self.source_kind.clone())),
+            ("location", JsonValue::String(self.location.clone())),
+            ("parent_binary", JsonValue::String(self.parent_binary.clone())),
+            (
+                "compiler_or_runtime",
+                JsonValue::String(self.compiler_or_runtime.clone()),
+            ),
+            ("sha256", JsonValue::String(self.sha256.clone())),
+            ("dependencies", str_array(&self.dependencies)),
+            ("metadata", JsonValue::Object(meta_map)),
+        ])
+    }
+}
+
+/// Discovered language runtime or version-managed toolchain (`jdk`, `jre`, `python`, `nodejs`, `npm`, `php`, `go`, `rust`).
+#[derive(Debug, Clone, Default)]
+pub struct DetectedRuntime {
+    /// `"jdk"` | `"jre"` | `"java"` | `"python"` | `"nodejs"` | `"npm"` | `"pnpm"` | `"yarn"` | `"php"` | `"go"` | `"rust"`
+    pub runtime_type: String,
+    pub version: String,
+    pub vendor: String,
+    /// `"system"` | `"pyenv"` | `"venv"` | `"conda"` | `"nvm"` | `"fnm"` | `"volta"` | `"sdkman"` | `"phpenv"` | `"remi"` | `"rustup"` | `"custom"`
+    pub manager: String,
+    pub install_path: String,
+    pub binary_path: String,
+    pub config_source: String,
+    pub active: bool,
+    pub details: BTreeMap<String, String>,
+}
+
+impl DetectedRuntime {
+    pub fn from_json(v: &JsonValue) -> Self {
+        let mut details = BTreeMap::new();
+        if let Some(m) = v.get("details").and_then(|x| x.as_object()) {
+            for (k, val) in m {
+                if let Some(s) = val.as_str() {
+                    details.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        Self {
+            runtime_type: v.get_str("runtime_type"),
+            version: v.get_str("version"),
+            vendor: v.get_str("vendor"),
+            manager: v.get_str("manager"),
+            install_path: v.get_str("install_path"),
+            binary_path: v.get_str("binary_path"),
+            config_source: v.get_str("config_source"),
+            active: v.get_bool("active"),
+            details,
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let mut det_map = BTreeMap::new();
+        for (k, v) in &self.details {
+            det_map.insert(k.clone(), JsonValue::String(v.clone()));
+        }
+        obj(vec![
+            ("runtime_type", JsonValue::String(self.runtime_type.clone())),
+            ("version", JsonValue::String(self.version.clone())),
+            ("vendor", JsonValue::String(self.vendor.clone())),
+            ("manager", JsonValue::String(self.manager.clone())),
+            ("install_path", JsonValue::String(self.install_path.clone())),
+            ("binary_path", JsonValue::String(self.binary_path.clone())),
+            ("config_source", JsonValue::String(self.config_source.clone())),
+            ("active", JsonValue::Bool(self.active)),
+            ("details", JsonValue::Object(det_map)),
+        ])
+    }
+}
+
+/// Target specification for patching a non-RPM external package, JAR, or binary via `rhel-agent-exec`.
+#[derive(Debug, Clone, Default)]
+pub struct ExternalPatchItem {
+    pub ecosystem: String,
+    pub name: String,
+    pub target_version: String,
+    /// Path on the target host (e.g., `/opt/app/package.json`, `/opt/app/service.jar`, `/usr/local/bin/gateway`)
+    pub location: String,
+    /// `"auto"` | `"package-manager"` | `"binary-replace"` | `"jar-mitigate-jndi"` | `"jar-replace-nested"`
+    pub strategy: String,
+    /// Staged replacement file path or URL/bundle reference when replacing binaries or JARs
+    pub replacement_path: String,
+    pub expected_sha256: String,
+}
+
+impl ExternalPatchItem {
+    pub fn from_json(v: &JsonValue) -> Self {
+        let st = v.get_str("strategy");
+        Self {
+            ecosystem: v.get_str("ecosystem"),
+            name: v.get_str("name"),
+            target_version: v.get_str("target_version"),
+            location: v.get_str("location"),
+            strategy: if st.is_empty() { "auto".to_string() } else { st },
+            replacement_path: v.get_str("replacement_path"),
+            expected_sha256: v.get_str("expected_sha256"),
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        obj(vec![
+            ("ecosystem", JsonValue::String(self.ecosystem.clone())),
+            ("name", JsonValue::String(self.name.clone())),
+            ("target_version", JsonValue::String(self.target_version.clone())),
+            ("location", JsonValue::String(self.location.clone())),
+            ("strategy", JsonValue::String(self.strategy.clone())),
+            ("replacement_path", JsonValue::String(self.replacement_path.clone())),
+            ("expected_sha256", JsonValue::String(self.expected_sha256.clone())),
+        ])
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct HostScan {
     pub scan_id: String,
     pub hostname: String,
@@ -65,6 +243,8 @@ pub struct HostScan {
     pub meta: TargetMeta,
     pub packages: Vec<InstalledPackage>,
     pub services: Vec<ServiceBinding>,
+    pub artifacts: Vec<ExternalArtifact>,
+    pub runtimes: Vec<DetectedRuntime>,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +309,7 @@ pub struct CVEInfo {
 
 #[derive(Debug, Clone)]
 pub struct AffectedEntry {
+    pub ecosystem: String, // "rpm" (default) | "cargo" | "gomod" | "maven" | "npm" | "pypi" | "composer" | "runtime:*"
     pub os_major: String,
     pub package_name: String,
     pub fixed_epoch: String,
@@ -150,6 +331,10 @@ pub struct Finding {
     pub has_kev: bool,
     pub cves: Vec<CVEInfo>,
     pub risk_score: f64,
+    pub ecosystem: String,
+    pub location: String,
+    pub purl: String,
+    pub remediation: String,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +348,10 @@ pub struct ScanSummary {
     pub meta: TargetMeta,
     pub total_packages: usize,
     pub vulnerable_packages: usize,
+    pub total_artifacts: usize,
+    pub vulnerable_artifacts: usize,
+    pub total_runtimes: usize,
+    pub vulnerable_runtimes: usize,
     pub total_findings: usize,
     pub critical_count: usize,
     pub important_count: usize,
@@ -396,7 +585,7 @@ impl AgentRecord {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PackageJob {
     pub job_id: String,
     pub scan_id: String,
@@ -404,7 +593,8 @@ pub struct PackageJob {
     pub wave_index: usize,
     pub agent_id: String,
     pub hostname: String,
-    pub action: String, // "upgrade" | "remove" | "restart-services" | "reboot"
+    /// `"upgrade"` | `"remove"` | `"restart-services"` | `"reboot"` | `"deep-search"` | `"patch-external"`
+    pub action: String,
     pub packages: Vec<String>,
     pub restart_policy: String, // "none" | "affected-services" | "reboot-if-needed"
     pub dry_run: bool,
@@ -416,6 +606,9 @@ pub struct PackageJob {
     pub exit_code: i32,
     pub result_log: String,
     pub verification: Option<PatchVerificationReport>,
+    pub search_paths: Vec<String>,
+    pub search_query: String,
+    pub external_patches: Vec<ExternalPatchItem>,
 }
 
 impl PackageJob {
@@ -425,6 +618,11 @@ impl PackageJob {
             .filter(|x| !matches!(x, JsonValue::Null))
             .map(PatchVerificationReport::from_json);
         let rp = v.get_str("restart_policy");
+        let external_patches = v
+            .get("external_patches")
+            .and_then(|a| a.as_array())
+            .map(|arr| arr.iter().map(ExternalPatchItem::from_json).collect())
+            .unwrap_or_default();
         Self {
             job_id: v.get_str("job_id"),
             scan_id: v.get_str("scan_id"),
@@ -448,6 +646,9 @@ impl PackageJob {
             exit_code: v.get_f64("exit_code") as i32,
             result_log: v.get_str("result_log"),
             verification,
+            search_paths: v.get_string_vec("search_paths"),
+            search_query: v.get_str("search_query"),
+            external_patches,
         }
     }
 
@@ -476,6 +677,12 @@ impl PackageJob {
                     .as_ref()
                     .map(|r| r.to_json())
                     .unwrap_or(JsonValue::Null),
+            ),
+            ("search_paths", str_array(&self.search_paths)),
+            ("search_query", JsonValue::String(self.search_query.clone())),
+            (
+                "external_patches",
+                JsonValue::Array(self.external_patches.iter().map(|p| p.to_json()).collect()),
             ),
         ])
     }
@@ -556,6 +763,18 @@ impl HostScan {
             })
             .unwrap_or_default();
 
+        let artifacts = v
+            .get("artifacts")
+            .and_then(|a| a.as_array())
+            .map(|arr| arr.iter().map(ExternalArtifact::from_json).collect())
+            .unwrap_or_default();
+
+        let runtimes = v
+            .get("runtimes")
+            .and_then(|a| a.as_array())
+            .map(|arr| arr.iter().map(DetectedRuntime::from_json).collect())
+            .unwrap_or_default();
+
         Ok(HostScan {
             scan_id: v.get_str("scan_id"),
             hostname,
@@ -568,6 +787,8 @@ impl HostScan {
             meta,
             packages,
             services,
+            artifacts,
+            runtimes,
         })
     }
 
@@ -617,6 +838,14 @@ impl HostScan {
                         .collect(),
                 ),
             ),
+            (
+                "artifacts",
+                JsonValue::Array(self.artifacts.iter().map(|a| a.to_json()).collect()),
+            ),
+            (
+                "runtimes",
+                JsonValue::Array(self.runtimes.iter().map(|r| r.to_json()).collect()),
+            ),
         ])
     }
 }
@@ -653,12 +882,20 @@ impl SecDB {
                     .and_then(|x| x.as_array())
                     .map(|arr| {
                         arr.iter()
-                            .map(|af| AffectedEntry {
-                                os_major: af.get_str("os_major"),
-                                package_name: af.get_str("package_name"),
-                                fixed_epoch: af.get_str("fixed_epoch"),
-                                fixed_version: af.get_str("fixed_version"),
-                                fixed_release: af.get_str("fixed_release"),
+                            .map(|af| {
+                                let eco = af.get_str("ecosystem");
+                                AffectedEntry {
+                                    ecosystem: if eco.is_empty() {
+                                        "rpm".to_string()
+                                    } else {
+                                        eco
+                                    },
+                                    os_major: af.get_str("os_major"),
+                                    package_name: af.get_str("package_name"),
+                                    fixed_epoch: af.get_str("fixed_epoch"),
+                                    fixed_version: af.get_str("fixed_version"),
+                                    fixed_release: af.get_str("fixed_release"),
+                                }
                             })
                             .collect()
                     })
@@ -717,6 +954,17 @@ impl Finding {
                 JsonValue::Array(self.cves.iter().map(|c| c.to_json()).collect()),
             ),
             ("risk_score", JsonValue::Number(self.risk_score)),
+            (
+                "ecosystem",
+                JsonValue::String(if self.ecosystem.is_empty() {
+                    "rpm".to_string()
+                } else {
+                    self.ecosystem.clone()
+                }),
+            ),
+            ("location", JsonValue::String(self.location.clone())),
+            ("purl", JsonValue::String(self.purl.clone())),
+            ("remediation", JsonValue::String(self.remediation.clone())),
         ])
     }
 }
@@ -738,6 +986,10 @@ impl ScanSummary {
             ("meta", self.meta.to_json()),
             ("total_packages", JsonValue::Number(self.total_packages as f64)),
             ("vulnerable_packages", JsonValue::Number(self.vulnerable_packages as f64)),
+            ("total_artifacts", JsonValue::Number(self.total_artifacts as f64)),
+            ("vulnerable_artifacts", JsonValue::Number(self.vulnerable_artifacts as f64)),
+            ("total_runtimes", JsonValue::Number(self.total_runtimes as f64)),
+            ("vulnerable_runtimes", JsonValue::Number(self.vulnerable_runtimes as f64)),
             ("total_findings", JsonValue::Number(self.total_findings as f64)),
             ("critical_count", JsonValue::Number(self.critical_count as f64)),
             ("important_count", JsonValue::Number(self.important_count as f64)),

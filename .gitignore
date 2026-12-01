@@ -17,3 +17,6 @@ __pycache__/
 data/repocache/
 data/run/
 data/audit/
+data/mirrors/
+data/config/dynamic_repos.json
+data/config/updater.json

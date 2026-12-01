@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS repo_missing_deps (
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_rp_name_arch_repo ON repo_packages (name, arch, repo_id);
+CREATE INDEX IF NOT EXISTS idx_rp_nevra          ON repo_packages (nevra);
 CREATE INDEX IF NOT EXISTS idx_rp_repo_id        ON repo_packages (repo_id);
 CREATE INDEX IF NOT EXISTS idx_rp_srpm           ON repo_packages (srpm_name);
 CREATE INDEX IF NOT EXISTS idx_rcap_name         ON repo_capabilities (name);
