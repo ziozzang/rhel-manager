@@ -11,7 +11,7 @@
 
 전체 시험에서 실패한 항목은 빌더의 `test_server_reload_http_trigger`다. 시험 서버는 본문의 길이를 19바이트로 선언하고 18바이트를 보낸다. UBI 9에서 수정 전 커밋 277c4eb로 같은 시험을 실행해 같은 실패를 확인했다. 루트 잠금 파일과 빌더 시험은 지정한 수정 범위 밖에 있다. [수정 전 실행 로그](baseline-reload.txt)
 
-각 로그 앞부분에는 PR의 잠금 파일과 시험용 잠금 파일의 SHA-256, 실제 명령, 종료 결과가 있다. Rust 패키지는 오프라인으로 사용했고, 전체 시험에 필요한 sqlite3 명령과 배포판의 Python RPM 바인딩을 설치했다. [UBI 9](ubi9.txt) · [Rocky Linux 9](rocky9.txt) · [UBI 8](ubi8.txt)
+시험에 사용한 정확한 잠금 파일은 PR의 Cargo.lock에 [시험용 차이 파일](tested-lock.patch)을 적용하면 재현할 수 있다. 각 로그 앞부분에는 PR의 잠금 파일과 시험용 잠금 파일의 SHA-256, 실제 명령, 종료 결과가 있다. Rust 패키지는 오프라인으로 사용했고, 전체 시험에 필요한 sqlite3 명령과 배포판의 Python RPM 바인딩을 설치했다. [UBI 9](ubi9.txt) · [Rocky Linux 9](rocky9.txt) · [UBI 8](ubi8.txt)
 
 ## 리뷰 지적별 결과
 
