@@ -1,47 +1,98 @@
 {
-  "settings": {
-    "default_base_url": "https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/x86_64",
-    "timeout_secs": 30,
-    "verify_tls": true,
-    "proxy_url": "",
-    "user_agent": "rhel-manager-repocache/0.4",
-    "auto_sync_on_startup": false
-  },
   "repositories": [
     {
-      "repo_id": "BaseOS",
+      "category": "local",
+      "enabled": false,
+      "gpgkey": "",
       "name": "Local BaseOS Mirror",
-      "source_url": "data/repos/BaseOS",
       "priority": 10,
-      "enabled": true
+      "repo_id": "BaseOS",
+      "resolved_url": "data/repos/BaseOS",
+      "source_url": "data/repos/BaseOS"
     },
     {
-      "repo_id": "AppStream",
+      "category": "local",
+      "enabled": false,
+      "gpgkey": "",
       "name": "Local AppStream Mirror",
-      "source_url": "data/repos/AppStream",
       "priority": 20,
-      "enabled": true
+      "repo_id": "AppStream",
+      "resolved_url": "data/repos/AppStream",
+      "source_url": "data/repos/AppStream"
     },
     {
-      "repo_id": "ubi9-codeready",
+      "category": "redhat",
+      "enabled": true,
+      "gpgkey": "",
       "name": "Red Hat UBI 9 CodeReady Builder (External)",
-      "source_url": "{default_base_url}/codeready-builder/os",
       "priority": 35,
-      "enabled": true
+      "repo_id": "ubi9-codeready",
+      "resolved_url": "https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/x86_64/codeready-builder/os",
+      "source_url": "{default_base_url}/codeready-builder/os"
     },
     {
-      "repo_id": "ubi9-baseos",
-      "name": "Red Hat UBI 9 BaseOS (External)",
-      "source_url": "{default_base_url}/baseos/os",
+      "category": "nvidia",
+      "enabled": true,
+      "gpgkey": "",
+      "name": "cuda-rhe9",
       "priority": 40,
-      "enabled": true
+      "repo_id": "cuda",
+      "resolved_url": "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64",
+      "source_url": "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64"
     },
     {
-      "repo_id": "ubi9-appstream",
+      "category": "docker",
+      "enabled": true,
+      "gpgkey": "",
+      "name": "docker-centos",
+      "priority": 40,
+      "repo_id": "docker",
+      "resolved_url": "https://download.docker.com/linux/centos/9/x86_64/stable",
+      "source_url": "https://download.docker.com/linux/centos/9/x86_64/stable"
+    },
+    {
+      "category": "kubernetes",
+      "enabled": true,
+      "gpgkey": "",
+      "name": "Kubernetes (v1.37)",
+      "priority": 40,
+      "repo_id": "k8s-1.37",
+      "resolved_url": "https://pkgs.k8s.io/core:/stable:/v1.37/rpm",
+      "source_url": "https://pkgs.k8s.io/core:/stable:/v1.37/rpm"
+    },
+    {
+      "category": "redhat",
+      "enabled": true,
+      "gpgkey": "",
+      "name": "Red Hat UBI 9 BaseOS (External)",
+      "priority": 40,
+      "repo_id": "ubi9-baseos",
+      "resolved_url": "https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/x86_64/baseos/os",
+      "source_url": "{default_base_url}/baseos/os"
+    },
+    {
+      "category": "redhat",
+      "enabled": true,
+      "gpgkey": "",
       "name": "Red Hat UBI 9 AppStream (External)",
-      "source_url": "{default_base_url}/appstream/os",
       "priority": 45,
-      "enabled": false
+      "repo_id": "ubi9-appstream",
+      "resolved_url": "https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/x86_64/appstream/os",
+      "source_url": "{default_base_url}/appstream/os"
     }
-  ]
+  ],
+  "settings": {
+    "auto_sync_on_startup": false,
+    "basearch": "x86_64",
+    "cuda_sbsa_url": "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/sbsa",
+    "cuda_x86_64_url": "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64",
+    "default_base_url": "https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/x86_64",
+    "docker_base_url": "https://download.docker.com/linux/rhel",
+    "epel_base_url": "https://kojipkgs.fedoraproject.org/pub/epel/9/Everything",
+    "proxy_url": "",
+    "releasever": "9",
+    "timeout_secs": 30,
+    "user_agent": "rhel-manager-repocache/0.5",
+    "verify_tls": false
+  }
 }

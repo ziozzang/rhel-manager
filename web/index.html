@@ -330,11 +330,27 @@
     </div>
   </div>
 
+  <div id="targetBasketBar" class="card card-pad" style="display:none;margin-bottom:12px;padding:10px 14px;border-color:var(--accent);background:#0d192b;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span class="pill pill-dep" id="basketCountBadge">선택 패키지 0개</span>
+        <span style="font-size:12px;color:var(--muted);">임의 패키지 선택 목록:</span>
+        <div id="globalBasketChips" class="chip-list" style="margin-top:0;"></div>
+      </div>
+      <div class="toolbar-group">
+        <button class="sm" onclick="openBasketInRepoGraph()">2. 의존성 그래프에서 탐색 →</button>
+        <button class="sm primary" onclick="syncBasketToBundler(true)">설치 번들 플랜 계산 →</button>
+        <button class="sm success" onclick="downloadBasketBundleNow()">⚡ 설치용 번들(.tar.gz) 즉시 빌드</button>
+        <button class="sm danger" onclick="clearTargetBasket()">목록 비우기</button>
+      </div>
+    </div>
+  </div>
+
   <div class="tabs">
     <div class="tab active" data-tab="vuln">1. 취약점 매칭 & 단건 패치</div>
-    <div class="tab" data-tab="graph">2. 메타데이터 토폴로지 · Host/Container · 그래프</div>
+    <div class="tab" data-tab="graph">2. 의존성 그래프 · 임의 패키지 탐색 · 토폴로지</div>
     <div class="tab" data-tab="secdb">3. Sec-DB 빌드 · Export · Import</div>
-    <div class="tab" data-tab="repos">4. 리포 미러링 & 미설치 자동 번들러</div>
+    <div class="tab" data-tab="repos">4. 리포 실시간 검색 · 선택 목록 · 설치 번들러</div>
     <div class="tab" data-tab="dynrepo">5. 동적 IP/호스트 리포 & Distro Upgrade</div>
     <div class="tab" data-tab="hosts">6. 호스트 등록·제거 & 관리자</div>
     <div class="tab" data-tab="rollout">7. 패치 실행 · 사후검증 · 벌크 배포</div>
@@ -414,14 +430,33 @@
     <div class="toolbar">
       <div class="toolbar-group">
         <button class="primary" id="btnVizTopology" onclick="setGraphVizMode('topology')">5계층 시스템 메타데이터 토폴로지 맵</button>
-        <button id="btnVizDepGraph" onclick="setGraphVizMode('depgraph')">RPM 의존성 & Blast Radius 그래프</button>
-        <input type="text" id="secdbBlastPkg" placeholder="Sec-DB 리포 역의존 조회 (예: openssl-libs)" style="width:240px;" />
-        <button onclick="queryRepoBlastRadius()">Sec-DB 역의존 조회</button>
+        <button id="btnVizRepoGraph" onclick="setGraphVizMode('repograph')">🔍 통합 리포 임의 패키지 의존성 그래프 (`repocache.sqlite`)</button>
+        <button id="btnVizDepGraph" onclick="setGraphVizMode('depgraph')">호스트 스캔 RPM & Blast Radius 그래프</button>
+        <input type="text" id="secdbBlastPkg" placeholder="Sec-DB 역의존 조회 (예: openssl-libs)" style="width:210px;" />
+        <button onclick="queryRepoBlastRadius()">Sec-DB 역의존</button>
         <button onclick="runImpactForSelected()">업그레이드 영향도</button>
-        <button onclick="runRemovalImpactForSelected()">제거 안전성 검사</button>
+        <button onclick="runRemovalImpactForSelected()">제거 안전성</button>
       </div>
       <div class="toolbar-group">
         <button onclick="downloadCurrentSpdxSbom()">현재 타겟 SPDX-2.3(.spdx.json) 내보내기</button>
+      </div>
+    </div>
+
+    <div id="repoGraphToolbar" class="card card-pad" style="display:none;margin-bottom:12px;padding:12px 14px;background:#0e1729;border-color:#1e3a5f;">
+      <div class="form-row" style="margin-bottom:0;position:relative;">
+        <div style="position:relative;flex:1;min-width:260px;">
+          <input type="text" id="repoGraphSearchInput" placeholder="미설치·외부 리포 임의 패키지 검색 후 그래프 조회 (쉼표 복수 가능: docker-ce, kubelet, cuda, nginx)" style="width:100%;" oninput="onRepoGraphSearchInput(this.value)" onkeydown="if(event.key==='Enter'){hideRepoGraphSuggest();queryArbitraryRepoGraph();}" />
+          <div id="repoGraphSuggestBox" style="display:none;position:absolute;left:0;right:0;top:36px;background:#0b1324;border:1px solid var(--accent);border-radius:8px;z-index:80;max-height:240px;overflow-y:auto;box-shadow:0 10px 26px rgba(0,0,0,0.55);"></div>
+        </div>
+        <select id="repoGraphArchSelect">
+          <option value="x86_64">x86_64 (+noarch)</option>
+          <option value="aarch64">aarch64 (+noarch)</option>
+        </select>
+        <label style="display:flex;align-items:center;gap:4px;"><input type="checkbox" id="repoGraphIncludeBaseOs" onchange="if(document.getElementById('repoGraphSearchInput').value.trim())queryArbitraryRepoGraph()" /> 기본 OS 코어(glibc 등) 포함</label>
+        <button class="primary" onclick="queryArbitraryRepoGraph()">의존성 그래프 조회</button>
+        <button onclick="loadBasketIntoRepoGraph()">선택 패키지 목록 불러오기</button>
+        <button onclick="sendRepoGraphToBundler()">설치 번들 플랜으로 이동 →</button>
+        <button class="success" onclick="buildBundleFromRepoGraph()">⚡ 즉시 설치 번들(.tar.gz) 빌드</button>
       </div>
     </div>
 
@@ -436,6 +471,18 @@
         </div>
         <svg id="metaTopoSvg" width="960" height="520"></svg>
       </div>
+      <div class="graph-canvas-wrap" id="repoGraphWrap" style="display:none;">
+        <div class="graph-legend">
+          <span><i class="legend-dot" style="background:#c084fc;"></i>상위 역의존 (Reverse Blast Radius)</span>
+          <span><i class="legend-dot" style="background:#38bdf8;border:2px solid #fff;"></i>조회 대상 패키지 (Target)</span>
+          <span><i class="legend-dot" style="background:#0ea5e9;"></i>전방 하위 의존성 (Transitive Dependency)</span>
+          <span><i class="legend-dot" style="background:#22c55e;"></i>호스트 설치됨</span>
+          <span><i class="legend-dot" style="background:#f59e0b;"></i>호스트 구버전</span>
+          <span><i class="legend-dot" style="background:#f97316;"></i>미설치(신규 수집 대상)</span>
+          <span>점선 = 이종 리포 간(Cross-Repo) 의존성</span>
+        </div>
+        <svg id="repoDepSvg" width="960" height="520"></svg>
+      </div>
       <div class="graph-canvas-wrap" id="depGraphWrap" style="display:none;">
         <div class="graph-legend">
           <span><i class="legend-dot" style="background:var(--kev);"></i>KEV 악용</span>
@@ -449,8 +496,8 @@
         <svg id="depSvg" width="960" height="520"></svg>
       </div>
       <div class="card card-pad" id="impactPanel" style="margin-bottom:0;">
-        <h3 class="card-title">메타데이터 · 영향도 인스펙터</h3>
-        <div style="font-size:12.5px;color:var(--muted);">토폴로지 블록이나 의존성 노드를 클릭하면 세부 패키지, 런타임 경로, 앱 아티팩트 PURL 및 패치 영향도가 표시됩니다.</div>
+        <h3 class="card-title">메타데이터 · 의존성 그래프 인스펙터</h3>
+        <div style="font-size:12.5px;color:var(--muted);">임의 패키지를 검색하거나 노드를 클릭하면 전이 의존성, 역의존, 소속 리포 및 즉시 설치 번들 빌드 버튼이 표시됩니다.</div>
       </div>
     </div>
   </section>
@@ -717,11 +764,14 @@
 
     <div class="grid-2">
       <div class="card card-pad">
-        <div class="card-title"><span>통합 리포지토리 패키지 실시간 검색 (`repocache.sqlite`)</span></div>
+        <div class="card-title">
+          <span>외부 / 통합 리포지토리 패키지 실시간 검색 & 의존성 플랜 조회 (`repocache.sqlite`)</span>
+          <span class="pill pill-dep" id="repoSearchCountBadge">실시간 검색</span>
+        </div>
         <div class="form-row">
-          <input type="text" id="repoPkgQuery" placeholder="패키지명 / NEVRA 검색 (예: openssl, nginx, glibc)" style="flex:1;" onkeydown="if(event.key==='Enter')searchRepoPackages()" />
-          <select id="repoPkgRepoFilter"><option value="">전체 활성 리포</option></select>
-          <select id="repoPkgArchFilter">
+          <input type="text" id="repoPkgQuery" placeholder="임의 패키지명 / NEVRA 실시간 검색 (예: docker-ce, cuda, kubelet, nginx)" style="flex:1;" oninput="debouncedSearchRepoPackages()" onkeydown="if(event.key==='Enter')searchRepoPackages()" />
+          <select id="repoPkgRepoFilter" onchange="searchRepoPackages()"><option value="">전체 활성 리포</option></select>
+          <select id="repoPkgArchFilter" onchange="searchRepoPackages()">
             <option value="">전체 아키텍처</option>
             <option value="x86_64">x86_64</option>
             <option value="aarch64">aarch64</option>
@@ -729,41 +779,76 @@
           <button class="primary" onclick="searchRepoPackages()">검색</button>
         </div>
         <div id="repoPlanBox" class="code-box" style="display:none;margin-bottom:8px;"></div>
-        <table>
-          <thead>
-            <tr>
-              <th>패키지 (NEVRA)</th>
-              <th>리포</th>
-              <th>크기</th>
-              <th>작업</th>
-            </tr>
-          </thead>
-          <tbody id="repoPkgBody">
-            <tr><td colspan="4" style="text-align:center;color:var(--muted);padding:14px;">검색어를 입력하고 [검색]을 클릭하세요.</td></tr>
-          </tbody>
-        </table>
+        <div style="max-height:390px;overflow-y:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:34px;"><input type="checkbox" id="repoSearchSelectAll" title="현재 검색 결과 전체 담기/해제" onchange="toggleAllRepoSearchPage(this.checked)" /></th>
+                <th>패키지 (NEVRA)</th>
+                <th>리포</th>
+                <th>크기</th>
+                <th>목록 담기 · 그래프 · 빌드</th>
+              </tr>
+            </thead>
+            <tbody id="repoPkgBody">
+              <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:14px;">검색어를 입력하면 실시간으로 패키지를 조회합니다 (체크박스로 선택 패키지 목록에 누적).</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
 
       <div class="card card-pad">
         <div class="card-title">
-          <span>Tab 1 선택 취약 패키지 호스트 패치 번들러</span>
-          <div class="toolbar-group">
-            <button class="sm" onclick="planBundle()">재계산</button>
-            <button class="sm primary" onclick="downloadBundle()">패치 번들 (.tar.gz) 다운로드</button>
-          </div>
+          <span>선택 패키지 목록 (임의 패키지 누적 바구니 → 의존성 그래프 · 설치 번들 빌드)</span>
+          <span class="pill pill-blast" id="repoBasketSummaryBadge">0개 선택됨</span>
         </div>
-        <div id="bundleSummaryText" style="font-size:12px;color:var(--muted);margin-bottom:8px;">Tab 1에서 체크한 취약 패키지의 호스트 맞춤 패치 번들입니다.</div>
-        <table>
-          <thead>
-            <tr>
-              <th>패키지</th>
-              <th>구분</th>
-              <th>리포</th>
-              <th>설치 → 타겟 EVR</th>
-            </tr>
-          </thead>
-          <tbody id="bundleBody"></tbody>
-        </table>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+          좌측 검색이나 <strong>2. 의존성 그래프</strong>에서 담은 임의 패키지 목록입니다. 목록 전체를 한 번에 의존성 그래프로 검증하거나 설치용 번들(<code>.tar.gz</code>)로 고속 빌드할 수 있습니다.
+        </div>
+        <div class="form-row">
+          <button class="sm" onclick="openBasketInRepoGraph()">🔍 2. 의존성 그래프에서 통합 탐색 →</button>
+          <button class="sm primary" onclick="syncBasketToBundler(true)">📦 상단 자동 번들러로 플랜 계산</button>
+          <button class="sm success" onclick="downloadBasketBundleNow()">⚡ 선택 목록 설치 번들(.tar.gz) 즉시 빌드</button>
+          <button class="sm danger" onclick="clearTargetBasket()">비우기</button>
+        </div>
+        <div style="max-height:215px;overflow-y:auto;margin-bottom:12px;">
+          <table>
+            <thead>
+              <tr>
+                <th>패키지명</th>
+                <th>리포 / 아키텍처</th>
+                <th>타겟 NEVRA</th>
+                <th>크기</th>
+                <th>제어</th>
+              </tr>
+            </thead>
+            <tbody id="repoBasketBody">
+              <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:14px;">좌측 실시간 검색에서 체크박스 또는 [+ 목록담기]를 클릭해 패키지를 담으세요.</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div style="border-top:1px solid var(--border);padding-top:12px;">
+          <div class="card-title">
+            <span>Tab 1 선택 취약 패키지 호스트 패치 번들러</span>
+            <div class="toolbar-group">
+              <button class="sm" onclick="planBundle()">재계산</button>
+              <button class="sm primary" onclick="downloadBundle()">패치 번들 (.tar.gz) 다운로드</button>
+            </div>
+          </div>
+          <div id="bundleSummaryText" style="font-size:12px;color:var(--muted);margin-bottom:8px;">Tab 1에서 체크한 취약 패키지의 호스트 맞춤 패치 번들입니다.</div>
+          <table>
+            <thead>
+              <tr>
+                <th>패키지</th>
+                <th>구분</th>
+                <th>리포</th>
+                <th>설치 → 타겟 EVR</th>
+              </tr>
+            </thead>
+            <tbody id="bundleBody"></tbody>
+          </table>
+        </div>
       </div>
     </div>
   </section>
@@ -1123,10 +1208,13 @@ const state = {
   currentScanId: null,
   summary: null,
   graph: null,
+  repoGraph: null,
   metaTopology: null,
   impact: null,
   bundlePlan: null,
   selectedPkgs: new Set(),
+  targetBasket: new Map(),
+  lastRepoSearchItems: [],
   selectedJobId: null,
   filter: 'all',
   targetTypeFilter: 'all',
@@ -1152,10 +1240,19 @@ function switchTab(name) {
   if (name === 'graph') {
     renderFleetMatrix();
     if (state.vizMode === 'topology') renderMetadataTopology();
-    else if (state.graph) renderGraph();
+    else if (state.vizMode === 'repograph') {
+      if (state.repoGraph) renderArbitraryRepoSvg();
+      else if (state.targetBasket.size > 0) loadBasketIntoRepoGraph();
+    } else if (state.graph) renderGraph();
   }
   if (name === 'secdb') { loadSecdbStudio(); }
-  if (name === 'repos') { planBundle(); loadRepoSources(); loadMirrorsList(); }
+  if (name === 'repos') {
+    planBundle();
+    loadRepoSources();
+    loadMirrorsList();
+    renderTargetBasket();
+    if (state.lastRepoSearchItems.length === 0) searchRepoPackages();
+  }
   if (name === 'dynrepo') {
     loadDynRepoConfig();
     if (state.summary) document.getElementById('distroHostLabel').textContent = `${state.summary.hostname} (현재 RHEL ${state.summary.os_version})`;
@@ -1454,7 +1551,290 @@ async function inspectSingleInGraph(pkgName) {
   await runImpactForSelected();
 }
 
-// --- TAB 2: Graph, Impact & Removal Safety ---
+// --- TAB 2: Arbitrary Repo Dependency Graph (`repocache.sqlite`) + Host Graph ---
+function hideRepoGraphSuggest() {
+  const box = document.getElementById('repoGraphSuggestBox');
+  if (box) box.style.display = 'none';
+}
+
+function onRepoGraphSearchInput(rawVal) {
+  clearTimeout(window._repoGraphSuggestTimer);
+  const tokens = (rawVal || '').split(',');
+  const lastTok = (tokens[tokens.length - 1] || '').trim();
+  if (lastTok.length < 2) { hideRepoGraphSuggest(); return; }
+  window._repoGraphSuggestTimer = setTimeout(async () => {
+    const arch = document.getElementById('repoGraphArchSelect').value || 'x86_64';
+    const res = await fetch(`/api/v1/repocache/packages?q=${encodeURIComponent(lastTok)}&arch=${encodeURIComponent(arch)}&limit=12`);
+    const items = await res.json();
+    const box = document.getElementById('repoGraphSuggestBox');
+    if (!Array.isArray(items) || items.length === 0) { hideRepoGraphSuggest(); return; }
+    const seen = new Set();
+    const uniq = items.filter(it => { if (seen.has(it.name)) return false; seen.add(it.name); return true; });
+    box.style.display = 'block';
+    box.innerHTML = uniq.map(it => `
+      <div style="padding:7px 11px;cursor:pointer;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:8px;" onmousedown="pickRepoGraphSuggest('${it.name}')">
+        <div><strong>${it.name}</strong> <span class="mono" style="color:var(--muted);">${it.nevra}</span></div>
+        <span class="pill pill-dep">${it.repo_id}</span>
+      </div>
+    `).join('');
+  }, 160);
+}
+
+function pickRepoGraphSuggest(pkgName) {
+  const input = document.getElementById('repoGraphSearchInput');
+  const parts = input.value.split(',').map(s => s.trim()).filter(Boolean);
+  if (parts.length === 0) parts.push(pkgName);
+  else parts[parts.length - 1] = pkgName;
+  const dedup = Array.from(new Set(parts));
+  input.value = dedup.join(', ');
+  hideRepoGraphSuggest();
+  queryArbitraryRepoGraph();
+}
+
+async function loadBasketIntoRepoGraph() {
+  const names = Array.from(state.targetBasket.keys());
+  if (names.length === 0) {
+    alert('선택 패키지 목록이 비어 있습니다. Tab 4 실시간 검색에서 패키지를 담거나 검색창에 직접 패키지명을 입력하세요.');
+    return;
+  }
+  document.getElementById('repoGraphSearchInput').value = names.join(', ');
+  setGraphVizMode('repograph');
+  await queryArbitraryRepoGraph();
+}
+
+async function queryArbitraryRepoGraph() {
+  hideRepoGraphSuggest();
+  let raw = document.getElementById('repoGraphSearchInput').value.trim();
+  if (!raw && state.targetBasket.size > 0) {
+    raw = Array.from(state.targetBasket.keys()).join(', ');
+    document.getElementById('repoGraphSearchInput').value = raw;
+  }
+  if (!raw) {
+    alert('의존성 그래프를 조회할 임의 패키지명(예: docker-ce, kubelet, nginx)을 입력하세요.');
+    return;
+  }
+  setGraphVizMode('repograph');
+  const arch = document.getElementById('repoGraphArchSelect').value || 'x86_64';
+  const include_base_os = document.getElementById('repoGraphIncludeBaseOs').checked;
+  const res = await fetch('/api/v1/repocache/graph', {
+    method: 'POST',
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({
+      packages_csv: raw,
+      arch,
+      scan_id: state.currentScanId || '',
+      include_base_os,
+      max_depth: 5
+    })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    document.getElementById('impactPanel').innerHTML = `<div class="card-title">통합 리포 의존성 그래프 오류</div><div style="color:#fca5a5;font-size:12px;">${data.error || '조회 실패'}</div>`;
+    return;
+  }
+  state.repoGraph = data;
+  renderArbitraryRepoSvg();
+  renderRepoGraphSummaryPanel();
+}
+
+function renderArbitraryRepoSvg() {
+  const svg = document.getElementById('repoDepSvg');
+  const g = state.repoGraph;
+  if (!svg || !g) return;
+  const nodes = g.nodes || [];
+  const edges = g.edges || [];
+  if (nodes.length === 0) {
+    svg.setAttribute('width', 900);
+    svg.setAttribute('height', 420);
+    const nf = (g.not_found_targets || []).join(', ') || '요청 패키지';
+    svg.innerHTML = `<text x="450" y="210" text-anchor="middle" fill="#fca5a5" font-size="13">활성 리포지토리(repocache.sqlite)에서 '${nf}' 패키지를 찾지 못했습니다. Tab 4에서 해당 리포가 Sync 되었는지 확인하세요.</text>`;
+    return;
+  }
+  const layers = {};
+  let maxLayer = 0;
+  nodes.forEach(n => {
+    const ly = Number(n.layer || 0);
+    if (!layers[ly]) layers[ly] = [];
+    layers[ly].push(n);
+    if (ly > maxLayer) maxLayer = ly;
+  });
+  const colWidth = 228, rowHeight = 68;
+  let maxRows = 1;
+  Object.values(layers).forEach(arr => { if (arr.length > maxRows) maxRows = arr.length; });
+  const width = Math.max(920, (maxLayer + 1) * colWidth + 90);
+  const height = Math.max(500, maxRows * rowHeight + 80);
+  svg.setAttribute('width', width);
+  svg.setAttribute('height', height);
+
+  const pos = {};
+  window._repoGraphNodeMap = {};
+  Object.keys(layers).sort((a,b) => Number(a) - Number(b)).forEach(l => {
+    const arr = layers[l];
+    const x = 34 + Number(l) * colWidth;
+    const startY = Math.max(24, (height - arr.length * rowHeight) / 2 + 12);
+    arr.forEach((n, idx) => {
+      pos[n.id] = { x, y: startY + idx * rowHeight };
+      window._repoGraphNodeMap[n.id] = n;
+    });
+  });
+
+  let html = '';
+  edges.forEach(e => {
+    const a = pos[e.from], b = pos[e.to];
+    if (!a || !b) return;
+    const x1 = a.x + 174, y1 = a.y + 24, x2 = b.x, y2 = b.y + 24;
+    const mx = (x1 + x2) / 2;
+    const col = e.kind === 'reverse' ? '#c084fc' : (e.cross_repo ? '#f59e0b' : '#38bdf8');
+    const dash = e.cross_repo ? 'stroke-dasharray="4 3"' : '';
+    html += `<path d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}" fill="none" stroke="${col}" stroke-width="${e.kind === 'reverse' ? 1.8 : 1.5}" stroke-opacity="0.78" ${dash} />`;
+  });
+
+  const statusDot = { installed_ok: '#22c55e', upgradable: '#f59e0b', not_installed: '#f97316' };
+  nodes.forEach(n => {
+    const p = pos[n.id];
+    const inBasket = state.targetBasket.has(n.name);
+    let border = '#334155', sw = 1.5, fill = '#111c30';
+    if (n.role === 'target') { border = '#38bdf8'; sw = 2.8; fill = '#132844'; }
+    else if (n.role === 'reverse') { border = '#c084fc'; sw = 2.2; }
+    if (inBasket) { border = '#22c55e'; sw = 2.8; }
+    const dotCol = statusDot[n.host_status] || '#f97316';
+    const repoShort = (n.repo_id || '').slice(0, 14);
+    const sizeKb = Math.max(1, Math.round((n.size_bytes || 0) / 1024));
+    html += `<g transform="translate(${p.x},${p.y})" style="cursor:pointer;" onclick="inspectRepoGraphNode('${n.id}')">
+      <rect width="174" height="48" rx="8" fill="${fill}" stroke="${border}" stroke-width="${sw}" />
+      <circle cx="12" cy="15" r="4.5" fill="${dotCol}" />
+      <text x="22" y="18" fill="#f8fafc" font-size="11.5" font-weight="700">${n.name.slice(0, 20)}</text>
+      <text x="10" y="33" fill="#7dd3fc" font-size="9.8" font-family="monospace">[${repoShort}] ${(n.evr || '').slice(0, 13)}</text>
+      <text x="10" y="44" fill="#94a3b8" font-size="9.2" font-family="monospace">${n.role === 'reverse' ? '역의존' : (n.role === 'target' ? '타겟' : '하위의존')} · ${sizeKb}KB${inBasket ? ' · ★담김' : ''}</text>
+    </g>`;
+  });
+  svg.innerHTML = html;
+}
+
+function renderRepoGraphSummaryPanel() {
+  const g = state.repoGraph;
+  if (!g) return;
+  const req = g.requested_packages || [];
+  const nf = g.not_found_targets || [];
+  const repos = g.repos_involved || [];
+  const sizeMb = ((g.total_install_bytes || 0) / 1024 / 1024).toFixed(2);
+  const missing = g.missing_capabilities || [];
+  const chips = arr => (arr && arr.length) ? arr.map(x => `<span class="chip">${x}</span>`).join('') : '<span style="color:var(--muted);font-size:11.5px;">없음</span>';
+  document.getElementById('impactPanel').innerHTML = `
+    <div class="card-title">
+      <span>통합 리포 임의 패키지 의존성 요약</span>
+      <span class="pill pill-safe">${g.resolve_ms || 0} ms 해석</span>
+    </div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+      그래프 노드 <strong>${(g.nodes||[]).length}개</strong> · 엣지 <strong>${(g.edges||[]).length}개</strong> · 예상 수집 용량 <strong>${sizeMb} MB</strong>
+      ${g.skipped_base_os_count > 0 ? `<br/>표준 RHEL 기본 OS 코어 생략: <strong>${g.skipped_base_os_count}개</strong>` : ''}
+    </div>
+    <div class="form-row" style="margin-bottom:10px;">
+      <button class="sm primary" onclick="sendRepoGraphToBundler()">📦 설치 번들 플랜으로 이동 →</button>
+      <button class="sm success" onclick="buildBundleFromRepoGraph()">⚡ 이 그래프 대상 설치 번들(.tar.gz) 빌드</button>
+    </div>
+    <div style="font-size:12px;font-weight:600;">조회 타겟 패키지 (${req.length})</div>
+    <div class="chip-list" style="margin-bottom:8px;">${chips(req)}</div>
+    ${nf.length ? `<div style="font-size:12px;font-weight:600;color:var(--kev);">미발견 패키지</div><div class="chip-list" style="margin-bottom:8px;">${chips(nf)}</div>` : ''}
+    <div style="font-size:12px;font-weight:600;color:var(--accent);">연관 리포지토리 (${repos.length})</div>
+    <div class="chip-list" style="margin-bottom:8px;">${chips(repos)}</div>
+    <div style="font-size:12px;font-weight:600;color:var(--blast);">리포 전체 상위 역의존 패키지 수: ${g.total_reverse_dependents || 0}개</div>
+    ${missing.length ? `<div style="font-size:11.5px;color:var(--imp);margin-top:8px;">미해결 capability (${missing.length}): ${missing.slice(0,8).join(', ')}</div>` : ''}
+    <div style="font-size:11.5px;color:var(--muted);margin-top:10px;">좌측 그래프의 임의 노드를 클릭하면 상세 정보와 <strong>[선택 패키지 목록에 담기/제거]</strong> 버튼이 나타납니다.</div>
+  `;
+}
+
+function inspectRepoGraphNode(nodeId) {
+  const n = (window._repoGraphNodeMap || {})[nodeId];
+  const g = state.repoGraph;
+  if (!n || !g) return;
+  const outEdges = (g.edges || []).filter(e => e.from === n.id && e.kind === 'forward');
+  const inEdges = (g.edges || []).filter(e => e.to === n.id);
+  const inBasket = state.targetBasket.has(n.name);
+  const statusLabel = n.host_status === 'installed_ok'
+    ? `현재 호스트 설치됨 (${n.installed_evr})`
+    : (n.host_status === 'upgradable' ? `구버전 설치됨 (${n.installed_evr} → ${n.evr})` : '현재 호스트 미설치 (번들 수집 대상)');
+  document.getElementById('impactPanel').innerHTML = `
+    <div class="card-title">
+      <span>📦 ${n.name}</span>
+      <span class="pill pill-dep">${n.repo_id}</span>
+    </div>
+    <div class="mono" style="margin-bottom:6px;color:var(--accent);">${n.name}-${n.evr}.${n.arch} (${((n.size_bytes||0)/1024/1024).toFixed(2)} MB)</div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">${statusLabel}</div>
+    <div class="form-row" style="margin-bottom:10px;">
+      <button class="sm ${inBasket ? 'danger' : 'primary'}" onclick="toggleBasketFromGraph('${n.name}')">${inBasket ? '선택 패키지 목록에서 제거' : '+ 선택 패키지 목록에 담기'}</button>
+      <button class="sm" onclick="document.getElementById('repoGraphSearchInput').value='${n.name}';queryArbitraryRepoGraph()">이 패키지 단독 그래프</button>
+      <button class="sm success" onclick="fillAutoBundlerAndDownload('${n.name}')">⚡ 단독 설치 번들(.tar.gz) 빌드</button>
+    </div>
+    <div style="font-size:12px;font-weight:600;">직접 요구하는 하위 의존 패키지 (${outEdges.length})</div>
+    <div class="chip-list" style="margin-bottom:8px;max-height:130px;overflow-y:auto;">
+      ${outEdges.length ? outEdges.map(e => `<span class="chip" style="cursor:pointer;" onclick="inspectRepoGraphNode('${e.to}')">${e.to} <span style="color:var(--muted);">(${e.capability})</span></span>`).join('') : '<span style="color:var(--muted);font-size:11.5px;">하위 의존 없음 (또는 BaseOS 생략됨)</span>'}
+    </div>
+    <div style="font-size:12px;font-weight:600;color:var(--blast);">이 패키지를 필요로 하는 상위 패키지 (${inEdges.length})</div>
+    <div class="chip-list" style="margin-bottom:8px;max-height:120px;overflow-y:auto;">
+      ${inEdges.length ? inEdges.map(e => `<span class="chip" style="cursor:pointer;" onclick="inspectRepoGraphNode('${e.from}')">${e.from}</span>`).join('') : '<span style="color:var(--muted);font-size:11.5px;">없음</span>'}
+    </div>
+    <button class="sm" onclick="renderRepoGraphSummaryPanel()">← 전체 그래프 요약으로 돌아가기</button>
+  `;
+}
+
+function toggleBasketFromGraph(pkgName) {
+  const n = (window._repoGraphNodeMap || {})[pkgName];
+  if (state.targetBasket.has(pkgName)) {
+    state.targetBasket.delete(pkgName);
+  } else {
+    state.targetBasket.set(pkgName, {
+      name: pkgName,
+      nevra: n ? `${n.name}-${n.evr}.${n.arch}` : pkgName,
+      repo_id: (n && n.repo_id) || 'repo',
+      arch: (n && n.arch) || 'x86_64',
+      size_bytes: (n && n.size_bytes) || 0
+    });
+  }
+  renderTargetBasket();
+  renderArbitraryRepoSvg();
+  inspectRepoGraphNode(pkgName);
+}
+
+function getActiveRepoGraphTargetNames() {
+  const g = state.repoGraph;
+  if (g && Array.isArray(g.requested_packages) && g.requested_packages.length > 0) {
+    return g.requested_packages;
+  }
+  const raw = document.getElementById('repoGraphSearchInput').value.trim();
+  if (raw) return raw.split(',').map(s => s.trim()).filter(Boolean);
+  return Array.from(state.targetBasket.keys());
+}
+
+function sendRepoGraphToBundler() {
+  const pkgs = getActiveRepoGraphTargetNames();
+  if (pkgs.length === 0) { alert('먼저 그래프에서 패키지를 조회하거나 선택 목록에 담으세요.'); return; }
+  const arch = document.getElementById('repoGraphArchSelect').value || 'x86_64';
+  const includeBase = document.getElementById('repoGraphIncludeBaseOs').checked;
+  document.getElementById('autoBundlePkgs').value = pkgs.join(', ');
+  document.getElementById('autoBundleArch').value = arch;
+  document.getElementById('autoBundleMode').value = includeBase ? 'full_closure' : 'addon_only';
+  switchTab('repos');
+  planAutoBundle();
+}
+
+async function buildBundleFromRepoGraph() {
+  const pkgs = getActiveRepoGraphTargetNames();
+  if (pkgs.length === 0) { alert('빌드할 패키지를 먼저 검색하거나 선택 목록에 담으세요.'); return; }
+  const arch = document.getElementById('repoGraphArchSelect').value || 'x86_64';
+  const includeBase = document.getElementById('repoGraphIncludeBaseOs').checked;
+  document.getElementById('autoBundlePkgs').value = pkgs.join(', ');
+  document.getElementById('autoBundleArch').value = arch;
+  document.getElementById('autoBundleMode').value = includeBase ? 'full_closure' : 'addon_only';
+  await downloadAutoBundle();
+}
+
+async function fillAutoBundlerAndDownload(pkgName) {
+  document.getElementById('autoBundlePkgs').value = pkgName;
+  document.getElementById('autoBundleMode').value = 'addon_only';
+  await downloadAutoBundle();
+}
+
 async function runImpactForSelected() {
   const pkgs = Array.from(state.selectedPkgs);
   if (pkgs.length === 0 || !state.currentScanId) return;
@@ -2230,32 +2610,170 @@ async function removeRepoSource(repoId) {
   await refreshAll(state.currentScanId);
 }
 
+function debouncedSearchRepoPackages() {
+  clearTimeout(window._repoSearchTimer);
+  window._repoSearchTimer = setTimeout(() => searchRepoPackages(), 170);
+}
+
 async function searchRepoPackages() {
   const q = document.getElementById('repoPkgQuery').value.trim();
   const repo = document.getElementById('repoPkgRepoFilter').value;
   const arch = document.getElementById('repoPkgArchFilter').value;
-  const qs = `q=${encodeURIComponent(q)}&repo=${encodeURIComponent(repo)}&arch=${encodeURIComponent(arch)}&limit=50`;
+  const qs = `q=${encodeURIComponent(q)}&repo=${encodeURIComponent(repo)}&arch=${encodeURIComponent(arch)}&limit=60`;
   const res = await fetch(`/api/v1/repocache/packages?${qs}`);
   const items = await res.json();
+  state.lastRepoSearchItems = Array.isArray(items) ? items : [];
+  const cntBadge = document.getElementById('repoSearchCountBadge');
+  if (cntBadge) cntBadge.textContent = `${state.lastRepoSearchItems.length}건 조회됨`;
+  renderRepoSearchTable();
+}
+
+function renderRepoSearchTable() {
+  const items = state.lastRepoSearchItems || [];
   const tbody = document.getElementById('repoPkgBody');
-  if (!Array.isArray(items) || items.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--muted);padding:14px;">조회된 패키지가 없습니다.</td></tr>';
+  const selAll = document.getElementById('repoSearchSelectAll');
+  if (items.length === 0) {
+    if (selAll) selAll.checked = false;
+    tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:14px;">조회된 패키지가 없습니다.</td></tr>';
     return;
   }
-  tbody.innerHTML = items.map(p => `<tr>
-    <td><strong>${p.name}</strong><div class="mono" style="color:var(--accent);">${p.nevra}</div></td>
-    <td><span class="pill pill-dep">${p.repo_id}</span></td>
+  if (selAll) selAll.checked = items.every(p => state.targetBasket.has(p.name));
+  tbody.innerHTML = items.map((p, idx) => {
+    const inBasket = state.targetBasket.has(p.name);
+    const effArch = p.arch === 'noarch' ? 'x86_64' : p.arch;
+    return `<tr style="${inBasket ? 'background:rgba(34,197,94,0.08);' : ''}">
+      <td><input type="checkbox" ${inBasket ? 'checked' : ''} onchange="toggleBasketByIdx(${idx})" /></td>
+      <td><strong>${p.name}</strong><div class="mono" style="color:var(--accent);">${p.nevra}</div></td>
+      <td><span class="pill pill-dep">${p.repo_id}</span></td>
+      <td class="mono">${((p.size_bytes||0)/1024).toFixed(1)} KB</td>
+      <td>
+        <div class="toolbar-group">
+          <button class="sm ${inBasket ? 'danger' : 'primary'}" onclick="toggleBasketByIdx(${idx})">${inBasket ? '목록제거' : '+ 목록담기'}</button>
+          <button class="sm" onclick="openSingleInRepoGraph('${p.name}','${effArch}')">2. 그래프</button>
+          <button class="sm" onclick="inspectRepoPkgPlan('${p.name}','${effArch}')">플랜</button>
+          <button class="sm success" onclick="fillAutoBundlerWith('${p.name}')">번들러</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+function toggleBasketByIdx(idx) {
+  const p = (state.lastRepoSearchItems || [])[idx];
+  if (!p) return;
+  if (state.targetBasket.has(p.name)) state.targetBasket.delete(p.name);
+  else state.targetBasket.set(p.name, p);
+  renderRepoSearchTable();
+  renderTargetBasket();
+}
+
+function toggleAllRepoSearchPage(checked) {
+  (state.lastRepoSearchItems || []).forEach(p => {
+    if (checked) state.targetBasket.set(p.name, p);
+    else state.targetBasket.delete(p.name);
+  });
+  renderRepoSearchTable();
+  renderTargetBasket();
+}
+
+function removeBasketPkg(pkgName) {
+  state.targetBasket.delete(pkgName);
+  renderRepoSearchTable();
+  renderTargetBasket();
+  if (state.vizMode === 'repograph' && state.repoGraph) renderArbitraryRepoSvg();
+}
+
+function clearTargetBasket() {
+  state.targetBasket.clear();
+  renderRepoSearchTable();
+  renderTargetBasket();
+  if (state.vizMode === 'repograph' && state.repoGraph) renderArbitraryRepoSvg();
+}
+
+function renderTargetBasket() {
+  const entries = Array.from(state.targetBasket.values());
+  const bar = document.getElementById('targetBasketBar');
+  const cntBadge = document.getElementById('basketCountBadge');
+  const globalChips = document.getElementById('globalBasketChips');
+  const sumBadge = document.getElementById('repoBasketSummaryBadge');
+  const tbody = document.getElementById('repoBasketBody');
+
+  const totalBytes = entries.reduce((acc, x) => acc + (x.size_bytes || 0), 0);
+  const totalMb = (totalBytes / 1024 / 1024).toFixed(2);
+
+  if (bar) bar.style.display = entries.length > 0 ? 'block' : 'none';
+  if (cntBadge) cntBadge.textContent = `선택 패키지 ${entries.length}개 (${totalMb} MB)`;
+  if (sumBadge) sumBadge.textContent = `${entries.length}개 · 직접용량 ${totalMb} MB`;
+  if (globalChips) {
+    globalChips.innerHTML = entries.map(p =>
+      `<span class="chip"><strong>${p.name}</strong> <span style="color:var(--muted);">[${p.repo_id}]</span> <span style="cursor:pointer;color:#fca5a5;margin-left:4px;" onclick="removeBasketPkg('${p.name}')">✕</span></span>`
+    ).join('');
+  }
+
+  const autoInput = document.getElementById('autoBundlePkgs');
+  if (autoInput && entries.length > 0) {
+    autoInput.value = entries.map(e => e.name).join(', ');
+  }
+
+  if (!tbody) return;
+  if (entries.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:14px;">좌측 실시간 검색에서 체크박스 또는 [+ 목록담기]를 클릭해 패키지를 담으세요.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = entries.map(p => `<tr>
+    <td><strong>${p.name}</strong></td>
+    <td><span class="pill pill-dep">${p.repo_id}</span> <span class="mono">${p.arch || 'x86_64'}</span></td>
+    <td class="mono" style="color:var(--accent);">${p.nevra || p.name}</td>
     <td class="mono">${((p.size_bytes||0)/1024).toFixed(1)} KB</td>
     <td>
       <div class="toolbar-group">
-        <button class="sm" onclick="inspectRepoPkgPlan('${p.name}','${p.arch === 'noarch' ? 'x86_64' : p.arch}')">의존성</button>
-        <button class="sm success" onclick="fillAutoBundlerWith('${p.name}')">번들담기</button>
+        <button class="sm" onclick="openSingleInRepoGraph('${p.name}','${p.arch === 'noarch' ? 'x86_64' : (p.arch || 'x86_64')}')">그래프</button>
+        <button class="sm danger" onclick="removeBasketPkg('${p.name}')">제거</button>
       </div>
     </td>
   </tr>`).join('');
 }
 
+async function openSingleInRepoGraph(pkgName, arch) {
+  document.getElementById('repoGraphSearchInput').value = pkgName;
+  if (arch) document.getElementById('repoGraphArchSelect').value = arch;
+  setGraphVizMode('repograph');
+  switchTab('graph');
+  await queryArbitraryRepoGraph();
+}
+
+async function openBasketInRepoGraph() {
+  const names = Array.from(state.targetBasket.keys());
+  if (names.length === 0) { alert('먼저 검색 결과에서 패키지를 선택 목록에 담으세요.'); return; }
+  document.getElementById('repoGraphSearchInput').value = names.join(', ');
+  setGraphVizMode('repograph');
+  switchTab('graph');
+  await queryArbitraryRepoGraph();
+}
+
+function syncBasketToBundler(runPlan) {
+  const names = Array.from(state.targetBasket.keys());
+  if (names.length === 0) { alert('선택 패키지 목록이 비어 있습니다.'); return; }
+  document.getElementById('autoBundlePkgs').value = names.join(', ');
+  switchTab('repos');
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+  if (runPlan) planAutoBundle();
+}
+
+async function downloadBasketBundleNow() {
+  const names = Array.from(state.targetBasket.keys());
+  if (names.length === 0) { alert('선택 패키지 목록이 비어 있습니다.'); return; }
+  document.getElementById('autoBundlePkgs').value = names.join(', ');
+  await downloadAutoBundle();
+}
+
 function fillAutoBundlerWith(pkgName) {
+  if (!state.targetBasket.has(pkgName)) {
+    const found = (state.lastRepoSearchItems || []).find(x => x.name === pkgName);
+    state.targetBasket.set(pkgName, found || { name: pkgName, nevra: pkgName, repo_id: 'repo', arch: 'x86_64', size_bytes: 0 });
+    renderRepoSearchTable();
+    renderTargetBasket();
+  }
   const el = document.getElementById('autoBundlePkgs');
   const cur = el.value.split(',').map(s => s.trim()).filter(Boolean);
   if (!cur.includes(pkgName)) cur.push(pkgName);
@@ -2264,18 +2782,20 @@ function fillAutoBundlerWith(pkgName) {
 }
 
 async function inspectRepoPkgPlan(pkgName, arch) {
-  const res = await fetch('/api/v1/repocache/plan', {
+  const mode = document.getElementById('autoBundleMode').value || 'addon_only';
+  const res = await fetch('/api/v1/bundler/plan', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ packages: [pkgName], arch: arch || 'x86_64' })
+    headers: adminHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ packages: [pkgName], arch: arch || 'x86_64', mode, materialize: false })
   });
   const plan = await res.json();
   const box = document.getElementById('repoPlanBox');
   box.style.display = 'block';
-  const dl = plan.download_manifest || [];
+  const dl = plan.resolved_items || [];
+  const sizeMb = ((plan.total_size_bytes || 0) / 1024 / 1024).toFixed(2);
   box.textContent =
-    `[${pkgName} 전이 의존성: 총 ${dl.length}개 패키지]\n` +
-    dl.slice(0, 10).map(x => `  - [${x.repo_id}] ${x.nevra} (${x.reason})`).join('\n');
+    `[${pkgName} (${plan.mode || mode}) 전이 의존성 플랜: ${plan.resolve_ms || 0} ms | 수집 RPM ${dl.length}개 (${sizeMb} MB) | 기본OS 생략 ${plan.skipped_base_os_count || 0}개]\n` +
+    dl.slice(0, 14).map(x => `  - [${x.repo_name}] ${x.filename} (${x.reason}, ${x.cached_locally ? '캐시됨✓' : '원격수집'})`).join('\n');
 }
 
 async function reloadLocalRepos() {
@@ -2427,14 +2947,16 @@ async function previewDynamicRepo() {
   });
   const data = await res.json();
   if (!res.ok) { box.textContent = `[차단/오류] ${data.error || ''}`; return; }
-  const pol = data.policy || {};
-  const ctx = data.client_context || {};
+  const pol = data.policy || data;
+  const ctx = data.client_context || data;
+  const repos = data.exposed_repos || pol.repo_ids || [];
+  const xmlPreview = data.repomd_xml_preview || data.repomd_xml || '';
   box.textContent =
-    `[매칭 규칙: ${pol.matched_rule_id} (${pol.matched_rule_name}) | 사유: ${pol.match_reason}]\n` +
-    `클라이언트 인식: IP=${ctx.client_ip} | 역조회 호스트=${ctx.hostname || ctx.resolved_hostname || '(미등록)'} | 태그=${(ctx.tags||[]).join(',') || '-'}\n` +
-    `합성된 repodata: 총 ${data.package_count}개 RPM 노출 | 리포=${(pol.repo_ids||[]).join(', ')} | primary SHA256=${(data.primary_sha256||'').slice(0,18)}…\n\n` +
-    `[클라이언트 /etc/yum.repos.d/rhel-dynamic.repo 설정]\n${data.dnf_repo_snippet}\n` +
-    `[실시간 생성된 repomd.xml]\n${data.repomd_xml_preview}`;
+    `[매칭 규칙: ${pol.matched_rule_id} (${pol.matched_rule_name || '-'}) | 사유: ${pol.match_reason || '-'}]\n` +
+    `클라이언트 인식: IP=${ctx.client_ip || client_ip} | 역조회 호스트=${ctx.hostname || ctx.resolved_hostname || '(미등록)'} | 태그=${(ctx.tags||[]).join(',') || '-'}\n` +
+    `합성된 repodata: 총 ${data.package_count}개 RPM 노출 | 리포=${repos.join(', ')} | primary SHA256=${(data.primary_sha256||'').slice(0,18)}…\n\n` +
+    `[클라이언트 /etc/yum.repos.d/rhel-dynamic.repo 설정]\n${data.dnf_repo_snippet || ''}\n` +
+    `[실시간 생성된 repomd.xml]\n${xmlPreview}`;
 }
 
 async function runDistroUpgradeAnalysis() {
@@ -2922,20 +3444,31 @@ function setTargetTypeFilter(val) {
 function setGraphVizMode(mode) {
   state.vizMode = mode;
   const topoWrap = document.getElementById('metaTopoWrap');
+  const repoWrap = document.getElementById('repoGraphWrap');
   const depWrap = document.getElementById('depGraphWrap');
+  const repoBar = document.getElementById('repoGraphToolbar');
   const bTopo = document.getElementById('btnVizTopology');
+  const bRepo = document.getElementById('btnVizRepoGraph');
   const bDep = document.getElementById('btnVizDepGraph');
-  if (mode === 'topology') {
-    topoWrap.style.display = 'block';
-    depWrap.style.display = 'none';
-    bTopo.classList.add('primary');
-    bDep.classList.remove('primary');
-    renderMetadataTopology();
+
+  topoWrap.style.display = mode === 'topology' ? 'block' : 'none';
+  repoWrap.style.display = mode === 'repograph' ? 'block' : 'none';
+  depWrap.style.display = mode === 'depgraph' ? 'block' : 'none';
+  if (repoBar) repoBar.style.display = mode === 'repograph' ? 'block' : 'none';
+
+  bTopo.classList.toggle('primary', mode === 'topology');
+  if (bRepo) bRepo.classList.toggle('primary', mode === 'repograph');
+  bDep.classList.toggle('primary', mode === 'depgraph');
+
+  if (mode === 'topology') renderMetadataTopology();
+  else if (mode === 'repograph') {
+    if (state.repoGraph) {
+      renderArbitraryRepoSvg();
+      renderRepoGraphSummaryPanel();
+    } else if (state.targetBasket.size > 0) {
+      loadBasketIntoRepoGraph();
+    }
   } else {
-    topoWrap.style.display = 'none';
-    depWrap.style.display = 'block';
-    bDep.classList.add('primary');
-    bTopo.classList.remove('primary');
     renderGraph();
   }
 }

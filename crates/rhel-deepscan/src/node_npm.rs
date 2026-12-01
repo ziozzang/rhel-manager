@@ -667,3 +667,28 @@ pub fn is_valid_npm_version(s: &str) -> bool {
         && b.bytes().all(|x| x.is_ascii_digit())
         && c.bytes().all(|x| x.is_ascii_digit())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_node_sea_vercel_pkg_sourcemap_and_lockfiles() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"Node.js v20.10.0\0");
+        raw.extend_from_slice(b"NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2:1\0");
+        raw.extend_from_slice(b"/snapshot/app/node_modules/lodash/package.json\0");
+        raw.extend_from_slice(br#"{"name":"lodash","version":"4.17.20"}"#);
+
+        let arts = scan_node_compiled_binary(&raw, "/opt/bin/edge-cli", "sha1");
+        assert!(arts.iter().any(|a| a.name == "lodash" && a.version == "4.17.20"));
+
+        let smap = r#"{"version":3,"sources":["../node_modules/.pnpm/axios@1.5.1/node_modules/axios/index.js"]}"#;
+        let sm_arts = scan_js_bundle_or_sourcemap(smap, "/opt/dist/app.min.js.map", "sha2");
+        assert!(sm_arts.iter().any(|a| a.name == "axios" && a.version == "1.5.1"));
+
+        let pnpm = "lockfileVersion: '6.0'\npackages:\n  /express@4.18.2:\n    resolution: {integrity: sha512-x}\n";
+        let pnpm_arts = parse_pnpm_lock(pnpm, "/opt/pnpm-lock.yaml", "sha3");
+        assert!(pnpm_arts.iter().any(|a| a.name == "express" && a.version == "4.18.2"));
+    }
+}

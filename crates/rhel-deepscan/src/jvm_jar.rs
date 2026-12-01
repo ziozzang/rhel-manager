@@ -201,7 +201,12 @@ pub fn scan_jar_bytes(
         }
     }
 
-    let target_jdk = class_major_to_java_version(max_class_major);
+    let raw_java_ver = class_major_to_java_version(max_class_major);
+    let target_jdk = if raw_java_ver.is_empty() {
+        String::new()
+    } else {
+        format!("jdk-{}", raw_java_ver)
+    };
 
     // 1. Parse `META-INF/MANIFEST.MF`
     let mut manifest_map = BTreeMap::new();
@@ -318,6 +323,8 @@ pub fn scan_jar_bytes(
         }
     }
 
+    let had_pom_coords = !artifacts.is_empty();
+
     // 4. Spring Boot framework artifact from `Spring-Boot-Version` manifest header
     if let Some(sb_ver) = manifest_map.get("Spring-Boot-Version") {
         let coord = "org.springframework.boot:spring-boot".to_string();
@@ -340,7 +347,7 @@ pub fn scan_jar_bytes(
     }
 
     // 5. Fallback to `MANIFEST.MF` (`Bundle-SymbolicName` / `Implementation-Title`) or JAR filename
-    if artifacts.is_empty() {
+    if !had_pom_coords {
         if let Some((coord, ver, g, a)) = infer_coord_from_manifest_or_filename(&manifest_map, location) {
             if seen_coords.insert((coord.clone(), ver.clone())) {
                 let mut meta = BTreeMap::new();

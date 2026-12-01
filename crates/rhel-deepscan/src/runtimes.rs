@@ -72,8 +72,8 @@ pub fn inspect_directory_for_runtimes(dir: &Path, out: &mut Vec<DetectedRuntime>
         scan_fnm_root(dir, out);
     }
 
-    // 7. `volta` root directory (`.volta/tools/image`)
-    if dir.join("tools/image").is_dir() {
+    // 7. `volta` root directory (`.volta/tools/image` or `.volta/tools/user/platform.json`)
+    if dir.join("tools/image").is_dir() || dir.join("tools/user/platform.json").is_file() {
         scan_volta_root(dir, out);
     }
 
@@ -99,11 +99,11 @@ pub fn inspect_directory_for_runtimes(dir: &Path, out: &mut Vec<DetectedRuntime>
         }
     }
 
-    // 11. Go `GOROOT` (`VERSION` + `bin/go`)
-    if dir.join("VERSION").is_file() && dir.join("bin/go").is_file() {
+    // 11. Go `GOROOT` (`VERSION` starting with `go1.` + `bin/` or `src/`)
+    if dir.join("VERSION").is_file() && (dir.join("bin/go").is_file() || dir.join("bin").is_dir() || dir.join("src").is_dir()) {
         if let Ok(vtxt) = fs::read_to_string(dir.join("VERSION")) {
             let first = vtxt.lines().next().unwrap_or("").trim();
-            if let Some(ver) = first.strip_prefix("go") {
+            if let Some(ver) = first.strip_prefix("go").filter(|v| v.starts_with("1.") || v.starts_with("2.")) {
                 out.push(DetectedRuntime {
                     runtime_type: "go".to_string(),
                     version: ver.to_string(),
@@ -529,30 +529,46 @@ fn scan_volta_root(volta_dir: &Path, out: &mut Vec<DetectedRuntime>) {
         ("yarn", "yarn", def_yarn.as_str()),
         ("pnpm", "pnpm", ""),
     ] {
+        let mut found_def = false;
         let img_dir = volta_dir.join("tools/image").join(tool_dir);
-        let Ok(entries) = fs::read_dir(&img_dir) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let ver = e.file_name().to_string_lossy().trim_start_matches('v').to_string();
-            if ver.is_empty() || !e.path().is_dir() {
-                continue;
+        if let Ok(entries) = fs::read_dir(&img_dir) {
+            for e in entries.flatten() {
+                let ver = e.file_name().to_string_lossy().trim_start_matches('v').to_string();
+                if ver.is_empty() || !e.path().is_dir() {
+                    continue;
+                }
+                if ver == def_v {
+                    found_def = true;
+                }
+                if tool_dir == "node" {
+                    scan_standalone_node_prefix(&e.path(), "volta", ver == def_v, &cfg_src, out);
+                } else {
+                    out.push(DetectedRuntime {
+                        runtime_type: rt_type.to_string(),
+                        version: ver.clone(),
+                        vendor: "Volta".to_string(),
+                        manager: "volta".to_string(),
+                        install_path: e.path().to_string_lossy().to_string(),
+                        binary_path: e.path().join("bin").join(tool_dir).to_string_lossy().to_string(),
+                        config_source: cfg_src.clone(),
+                        active: ver == def_v,
+                        details: BTreeMap::new(),
+                    });
+                }
             }
-            if tool_dir == "node" {
-                scan_standalone_node_prefix(&e.path(), "volta", ver == def_v, &cfg_src, out);
-            } else {
-                out.push(DetectedRuntime {
-                    runtime_type: rt_type.to_string(),
-                    version: ver.clone(),
-                    vendor: "Volta".to_string(),
-                    manager: "volta".to_string(),
-                    install_path: e.path().to_string_lossy().to_string(),
-                    binary_path: e.path().join("bin").join(tool_dir).to_string_lossy().to_string(),
-                    config_source: cfg_src.clone(),
-                    active: ver == def_v,
-                    details: BTreeMap::new(),
-                });
-            }
+        }
+        if !def_v.is_empty() && !found_def {
+            out.push(DetectedRuntime {
+                runtime_type: rt_type.to_string(),
+                version: def_v.trim_start_matches('v').to_string(),
+                vendor: "Volta".to_string(),
+                manager: "volta".to_string(),
+                install_path: volta_dir.to_string_lossy().to_string(),
+                binary_path: volta_dir.join("bin").join(tool_dir).to_string_lossy().to_string(),
+                config_source: cfg_src.clone(),
+                active: true,
+                details: BTreeMap::new(),
+            });
         }
     }
 }
@@ -1206,4 +1222,126 @@ pub fn deduplicate_runtimes(list: Vec<DetectedRuntime>) -> Vec<DetectedRuntime> 
             .or_insert(rt);
     }
     map.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{run_deep_scan, DeepScanOptions};
+    use std::fs;
+
+    #[test]
+    fn test_runtime_matrix_jdk_jre_pyenv_nvm_volta_php_go_rust() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let marker = b"bin-placeholder";
+
+        // 1. JDK 17 vs JRE 8
+        fs::create_dir_all(root.join("jvm/temurin-17-jdk/bin")).unwrap();
+        fs::create_dir_all(root.join("jvm/temurin-17-jdk/jmods")).unwrap();
+        fs::write(
+            root.join("jvm/temurin-17-jdk/release"),
+            "JAVA_VERSION=\"17.0.8\"\nIMPLEMENTOR=\"Eclipse Adoptium\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("jvm/temurin-17-jdk/bin/java"), marker).unwrap();
+        fs::write(root.join("jvm/temurin-17-jdk/bin/javac"), marker).unwrap();
+
+        fs::create_dir_all(root.join("jvm/openjdk-8-jre/bin")).unwrap();
+        fs::write(
+            root.join("jvm/openjdk-8-jre/release"),
+            "JAVA_VERSION=\"1.8.0_392\"\nIMPLEMENTOR=\"Red Hat\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("jvm/openjdk-8-jre/bin/java"), marker).unwrap();
+
+        // 2. Python: pyenv + .python-version + venv pyvenv.cfg + conda-meta
+        fs::create_dir_all(root.join(".pyenv/versions/3.11.6/bin")).unwrap();
+        fs::write(root.join(".pyenv/version"), "3.11.6\n").unwrap();
+        fs::write(root.join(".pyenv/versions/3.11.6/bin/python3"), marker).unwrap();
+
+        let proj = root.join("proj");
+        fs::create_dir_all(proj.join(".venv")).unwrap();
+        fs::write(proj.join(".python-version"), "3.12.1\n").unwrap();
+        fs::write(
+            proj.join(".venv/pyvenv.cfg"),
+            "version_info = 3.11.6\nuv = 0.4.18\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("conda/conda-meta")).unwrap();
+        fs::write(
+            root.join("conda/conda-meta/python-3.10.13-h0_0.json"),
+            r#"{"name":"python","version":"3.10.13"}"#,
+        )
+        .unwrap();
+
+        // 3. Node.js & npm/pnpm/yarn: nvm (with recursive alias) + volta + Corepack
+        let nvm_v = root.join(".nvm/versions/node/v20.10.0");
+        fs::create_dir_all(nvm_v.join("bin")).unwrap();
+        fs::create_dir_all(nvm_v.join("lib/node_modules/npm")).unwrap();
+        fs::create_dir_all(root.join(".nvm/alias/lts")).unwrap();
+        fs::write(nvm_v.join("bin/node"), marker).unwrap();
+        fs::write(
+            nvm_v.join("lib/node_modules/npm/package.json"),
+            r#"{"name":"npm","version":"10.2.3"}"#,
+        )
+        .unwrap();
+        fs::write(root.join(".nvm/alias/default"), "lts/iron\n").unwrap();
+        fs::write(root.join(".nvm/alias/lts/iron"), "v20.10.0\n").unwrap();
+
+        fs::create_dir_all(root.join(".volta/tools/user")).unwrap();
+        fs::write(
+            root.join(".volta/tools/user/platform.json"),
+            r#"{"node":{"runtime":"20.11.1","npm":"10.4.0"},"yarn":"4.1.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("package.json"),
+            r#"{"name":"svc","version":"1.0.0","packageManager":"pnpm@8.15.4"}"#,
+        )
+        .unwrap();
+
+        // 4. PHP (`phpenv`) + Go (`GOROOT/VERSION`) + Rust (`rust-toolchain.toml`)
+        fs::create_dir_all(root.join(".phpenv/versions/8.2.12/bin")).unwrap();
+        fs::write(root.join(".phpenv/version"), "8.2.12\n").unwrap();
+        fs::write(root.join(".phpenv/versions/8.2.12/bin/php"), marker).unwrap();
+
+        fs::create_dir_all(root.join("go/bin")).unwrap();
+        fs::write(root.join("go/VERSION"), "go1.22.2\n").unwrap();
+        fs::write(
+            proj.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1.79.0\"\n",
+        )
+        .unwrap();
+
+        let ds = run_deep_scan(&DeepScanOptions {
+            paths: vec![root.to_path_buf()],
+            ..Default::default()
+        });
+
+        let has_rt = |rt: &str, ver: &str| {
+            ds.runtimes
+                .iter()
+                .any(|r| r.runtime_type == rt && r.version.starts_with(ver))
+        };
+        assert!(has_rt("jdk", "17.0.8"), "runtimes={:?}", ds.runtimes);
+        assert!(has_rt("jre", "1.8.0_392"), "runtimes={:?}", ds.runtimes);
+        assert!(has_rt("python", "3.11.6"), "runtimes={:?}", ds.runtimes);
+        assert!(has_rt("python", "3.12.1"), "runtimes={:?}", ds.runtimes);
+        assert!(has_rt("python", "3.10.13"), "runtimes={:?}", ds.runtimes);
+        assert!(has_rt("nodejs", "20.10.0"), "runtimes={:?}", ds.runtimes);
+        assert!(has_rt("npm", "10.2.3"), "runtimes={:?}", ds.runtimes);
+        assert!(has_rt("nodejs", "20.11.1"), "runtimes={:?}", ds.runtimes);
+        assert!(has_rt("pnpm", "8.15.4"), "runtimes={:?}", ds.runtimes);
+        assert!(has_rt("php", "8.2.12"), "runtimes={:?}", ds.runtimes);
+        assert!(has_rt("go", "1.22.2"), "runtimes={:?}", ds.runtimes);
+        assert!(has_rt("rust", "1.79.0"), "runtimes={:?}", ds.runtimes);
+
+        let nvm_active = ds
+            .runtimes
+            .iter()
+            .find(|r| r.runtime_type == "nodejs" && r.manager == "nvm" && r.version == "20.10.0")
+            .expect("nvm node");
+        assert!(nvm_active.active);
+    }
 }

@@ -65,14 +65,28 @@ pub fn scan_rust_binary(
 pub fn detect_rustc_version(raw: &[u8]) -> Option<String> {
     for pos in find_subslice_positions(raw, b"rustc 1.") {
         let slice = &raw[pos..raw.len().min(pos + 64)];
+        // Must start with `rustc 1.<digit>` so packed string literals like `"rustc 1."` are ignored!
+        if !slice.get(8).map(|b| b.is_ascii_digit()).unwrap_or(false) {
+            continue;
+        }
         let end = slice
             .iter()
-            .position(|&b| b == 0 || b == b'\n' || b == b'\r' || b == b')')
+            .position(|&b| {
+                b == 0
+                    || b == b'\n'
+                    || b == b'\r'
+                    || b == b')'
+                    || !(b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'-' | b'('))
+            })
             .map(|i| if slice.get(i) == Some(&b')') { i + 1 } else { i })
             .unwrap_or(slice.len());
         if let Ok(s) = std::str::from_utf8(&slice[..end]) {
             let trimmed = s.trim();
-            if trimmed.len() >= 10 {
+            let ver_tok = trimmed.strip_prefix("rustc ").unwrap_or("");
+            let core = ver_tok.split(|c: char| c.is_whitespace() || c == '-').next().unwrap_or("");
+            if core.split('.').count() >= 3
+                && core.split('.').take(3).all(|seg| !seg.is_empty() && seg.bytes().all(|x| x.is_ascii_digit()))
+            {
                 return Some(trimmed.to_string());
             }
         }
@@ -437,8 +451,8 @@ mod tests {
             ]),
         )]);
         let compressed = encode_cargo_auditable_payload(&payload);
-        let parsed = parse_auditable_zlib(&compressed, "/usr/bin/app-srv", "sha1", "rustc 1.78.0")
-            .expect("parse auditable");
+        let parsed =
+            parse_cargo_auditable_section(&compressed, "app/app-srv", "sha1", "rustc 1.78.0");
         assert_eq!(parsed.len(), 2);
         assert!(parsed.iter().any(|p| p.name == "h2" && p.version == "0.3.24"));
 
