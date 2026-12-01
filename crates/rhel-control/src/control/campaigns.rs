@@ -175,6 +175,7 @@ impl SqliteStore {
         if !id(c)
             || c.len() > 110
             || !id(draft.snapshot_id)
+            || draft.expires_ms > now.saturating_add(7 * 86_400_000)
             || draft.expires_ms <= now
             || draft.expires_ms % 1000 != 0
             || !draft.policy.valid()
@@ -204,7 +205,16 @@ impl SqliteStore {
             for (index, target) in draft.targets.into_iter().enumerate() {
                 let host = &target.action.host_id;
                 if !target.action.valid()
-                    || !valid_changes(&target.undo_changes)
+                    || target.undo_changes
+                        != target
+                            .action
+                            .changes
+                            .iter()
+                            .map(|change| PkgTransition {
+                                kind: change.kind.inverse(),
+                                package: change.package.clone(),
+                            })
+                            .collect::<BTreeSet<_>>()
                     || !digest(&target.inventory_digest)
                     || !seen.insert(host.clone())
                 {
@@ -262,6 +272,7 @@ impl SqliteStore {
     }
     pub fn approve(&mut self, user: &str, c: &str, now: i64) -> Result<()> {
         let user = email(user)?;
+        self.trust.ready()?;
         self.write(now, &user, "approve", c, |tx| {
             allow(tx, &user, &[Role::Approver])?;
             let (author, policy): (String, String) =
@@ -274,6 +285,7 @@ impl SqliteStore {
                 return Err(Error::Forbidden);
             }
             let digest = review_hash(tx, c)?;
+            save_leaves(tx, c, &digest)?;
             changed(tx.execute(
                 "UPDATE campaigns SET phase='approved',approver=?,approved_hash=?
                 WHERE id=? AND phase='draft' AND expires>?",
@@ -284,14 +296,9 @@ impl SqliteStore {
     }
     /// Sign outside the write transaction. No poll can observe a partial set.
     /// An adapter may be called more than once after a crash or simultaneous requests.
-    pub fn sign(
-        &mut self,
-        user: &str,
-        c: &str,
-        signer: &impl Signer,
-        trust: &impl PlanTrust,
-        now: i64,
-    ) -> Result<()> {
+    pub fn sign(&mut self, user: &str, c: &str, signer: &impl Signer, now: i64) -> Result<()> {
+        let trust = self.trust.clone();
+        trust.ready()?;
         let user = email(user)?;
         let plans = self.write(now, &user, "sign", c, |tx| {
             signing_allowed(tx, &user, c, now)?;
@@ -304,7 +311,7 @@ impl SqliteStore {
         let mut size = 0;
         for plan in plans {
             let envelope = signer.sign(&plan)?;
-            verify_envelope(trust, &envelope, &plan, (now / 1000) as u64)?;
+            verify_envelope(trust.as_ref(), &envelope, &plan, (now / 1000) as u64)?;
             size += envelope.len();
             if size > 128 * 1024 * 1024 {
                 return Err(Error::Invalid("campaign envelope size"));
@@ -329,19 +336,14 @@ impl SqliteStore {
         c: &str,
         host: &str,
         signer: &impl Signer,
-        trust: &impl PlanTrust,
         now: i64,
     ) -> Result<()> {
+        let trust = self.trust.clone();
+        trust.ready()?;
         let user = email(user)?;
         let undo = self.write(now, &user, "sign_undo", c, |tx| {
             host_scope(tx, &user, host)?;
-            let approved: String =
-                tx.query_row("SELECT approved_hash FROM campaigns WHERE id=?", [c], |r| {
-                    r.get(0)
-                })?;
-            if approved != review_hash(tx, c)? {
-                return Err(Error::Conflict);
-            }
+            check_leaf(tx, c, host)?;
             let (plan, changes): (String, String) = tx.query_row(
                 "SELECT plan,undo_changes FROM targets
                 JOIN campaigns ON campaigns.id=campaign
@@ -349,33 +351,21 @@ impl SqliteStore {
                 params![c, host],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            let mut undo: PatchPlan = serde_json::from_str(&plan)?;
-            undo.action.operation = RpmOperation::Undo {
-                original_plan: undo.plan_id.clone(),
-            };
-            undo.plan_id.push_str("-undo");
+            let plan: PatchPlan = serde_json::from_str(&plan)?;
             let expires = now
                 .checked_add(3_600_000)
                 .ok_or(Error::Invalid("undo deadline"))?;
-            undo.validity = Validity {
+            let validity = Validity {
                 created_at: (now / 1000) as u64,
                 expires_at: (expires / 1000) as u64,
             };
-            undo.action.changes = serde_json::from_str(&changes)?;
-            undo.action.dnf_preflight_hash = preflight_hash(&undo.action.changes);
-            Ok(undo)
+            plan.into_undo(&changes, validity)
         })?;
         let envelope = signer.sign(&undo)?;
-        verify_envelope(trust, &envelope, &undo, (now / 1000) as u64)?;
+        verify_envelope(trust.as_ref(), &envelope, &undo, (now / 1000) as u64)?;
         self.write(now, &user, "sign_undo", c, |tx| {
             host_scope(tx, &user, host)?;
-            let approved: String =
-                tx.query_row("SELECT approved_hash FROM campaigns WHERE id=?", [c], |r| {
-                    r.get(0)
-                })?;
-            if approved != review_hash(tx, c)? {
-                return Err(Error::Conflict);
-            }
+            check_leaf(tx, c, host)?;
             changed(tx.execute(
                 "UPDATE targets SET undo='ready',undo_envelope=?,undo_created=?,undo_expires=?
                 WHERE campaign=? AND host=? AND undo='requested'",
@@ -457,7 +447,59 @@ impl SqliteStore {
     }
 }
 /// Length-prefixed fields bind both plans, ordering and dispatch policy to review.
-fn review_hash(db: &Connection, c: &str) -> Result<String> {
+fn leaf(db: &Connection, c: &str, host: &str, root: &str) -> Result<String> {
+    let mut h = Sha256::new();
+    h.update(b"rhel-control/approved-target/v1");
+    let fields: [String; 6] = db.query_row(
+        "SELECT plan, inventory, undo_changes, CAST(targets.ring AS TEXT), policy, host
+         FROM targets JOIN campaigns ON campaign=id WHERE campaign=? AND host=?",
+        params![c, host],
+        |r| {
+            Ok([
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ])
+        },
+    )?;
+    for field in [root, c]
+        .into_iter()
+        .chain(fields.iter().map(String::as_str))
+    {
+        h.update((field.len() as u64).to_be_bytes());
+        h.update(field.as_bytes());
+    }
+    Ok(hex::encode(h.finalize()))
+}
+pub(super) fn save_leaves(db: &Connection, c: &str, root: &str) -> Result<()> {
+    let mut stmt = db.prepare("SELECT host FROM targets WHERE campaign=? ORDER BY host")?;
+    let hosts = stmt
+        .query_map([c], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for host in hosts {
+        db.execute(
+            "UPDATE targets SET review_leaf=? WHERE campaign=? AND host=?",
+            params![leaf(db, c, &host, root)?, c, host],
+        )?;
+    }
+    Ok(())
+}
+fn check_leaf(db: &Connection, c: &str, host: &str) -> Result<()> {
+    let (root, saved): (String, Option<String>) = db.query_row(
+        "SELECT approved_hash,review_leaf FROM targets JOIN campaigns ON campaign=id
+         WHERE campaign=? AND host=?",
+        params![c, host],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if saved.as_deref() != Some(&leaf(db, c, host, &root)?) {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+pub(super) fn review_hash(db: &Connection, c: &str) -> Result<String> {
     let mut h = Sha256::new();
     h.update(b"rhel-control/review/v1");
     let policy: String =

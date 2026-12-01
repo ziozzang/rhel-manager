@@ -8,6 +8,20 @@ pub struct Anchor {
     pub sequence: i64,
     pub hash: Vec<u8>,
 }
+impl Anchor {
+    /// Bytes that the independently held audit key signs after chain verification.
+    pub fn signing_bytes(&self, fleet: &str) -> Result<Vec<u8>> {
+        if !id(fleet) || self.hash.len() != 32 || self.sequence <= 0 {
+            return Err(Error::Invalid("audit checkpoint"));
+        }
+        Ok(serde_json::to_vec(&(
+            "rhel-control/audit-anchor/v1",
+            fleet,
+            self.sequence,
+            hex::encode(&self.hash),
+        ))?)
+    }
+}
 fn genesis() -> Anchor {
     Anchor {
         sequence: 0,
@@ -102,6 +116,15 @@ fn record(tx: &Transaction<'_>, at: i64, fields: [&str; 5]) -> Result<()> {
             Ok((r.get(0)?, r.get(1)?))
         })?;
     let [actor, event, target, detail, status] = fields;
+    fn bounded(s: &str) -> &str {
+        let mut end = s.len().min(256);
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s[..end]
+    }
+    let target = bounded(target);
+    let detail = bounded(detail);
     let hash = entry(
         &prev,
         seq,
@@ -126,6 +149,22 @@ impl SqliteStore {
             store: self,
             previous,
         })
+    }
+    pub fn verify_signed_anchor(
+        &self,
+        user: &str,
+        fleet: &str,
+        anchor: &Anchor,
+        signature: &[u8; 64],
+        trusted_key: &ed25519_dalek::VerifyingKey,
+    ) -> Result<Anchor> {
+        trusted_key
+            .verify_strict(
+                &anchor.signing_bytes(fleet)?,
+                &ed25519_dalek::Signature::from_bytes(signature),
+            )
+            .map_err(|_| Error::Audit(anchor.sequence))?;
+        self.verify_chain(user, Some(anchor))
     }
     pub fn verify_chain(&self, user: &str, anchor: Option<&Anchor>) -> Result<Anchor> {
         allow(&self.db, &email(user)?, &[Role::Viewer, Role::Approver])?;

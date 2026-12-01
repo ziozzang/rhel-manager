@@ -15,7 +15,7 @@ pub struct Policy {
 impl Policy {
     pub(crate) fn valid(self) -> bool {
         self.max_per_group > 0
-            && self.failure_percent <= 100
+            && self.failure_percent < 100
             && self.bake_ms >= 0
             && self.timeout_ms > 0
     }

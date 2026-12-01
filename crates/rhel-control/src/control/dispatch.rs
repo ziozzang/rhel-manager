@@ -6,6 +6,8 @@ use crate::rollout::{step, Command, Event};
 /// channel's bearer credential and server clock. There is no push operation.
 pub trait Store {
     fn poll(&mut self, key: &str, now: i64) -> Result<Option<Job>>;
+    /// Confirm durable receipt of an assignment before executing it.
+    fn acknowledge(&mut self, key: &str, plan: &str, kind: Kind, now: i64) -> Result<()>;
     fn progress(&mut self, key: &str, plan: &str, percent: u8, now: i64) -> Result<()>;
     fn report(
         &mut self,
@@ -45,13 +47,12 @@ fn tick(tx: &Transaction<'_>, c: &str, now: i64) -> Result<()> {
     tx.execute("UPDATE targets SET undo='requested',undo_envelope=NULL WHERE campaign=? AND undo='ready' AND undo_expires<=?",params![c,now])?;
     let cutoff = now.saturating_sub(s.policy.timeout_ms);
     let mut stmt = tx.prepare(
-        "SELECT host FROM targets WHERE campaign=?
-                AND ((status='running' AND started<=?)
-                OR (undo='running' AND undo_started<=?))
+        "SELECT host FROM targets WHERE campaign=?1 AND status='running' AND started<=?2
+                UNION SELECT host FROM targets WHERE campaign=?1 AND undo='running' AND undo_started<=?2
                 ORDER BY host",
     )?;
     let hosts = stmt
-        .query_map(params![c, cutoff, cutoff], |r| r.get::<_, String>(0))?
+        .query_map(params![c, cutoff], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for host in hosts {
         let n = tx.execute(
@@ -77,6 +78,7 @@ fn tick(tx: &Transaction<'_>, c: &str, now: i64) -> Result<()> {
 impl Store for SqliteStore {
     fn poll(&mut self, key: &str, now: i64) -> Result<Option<Job>> {
         self.check_credential(key, false, now)?;
+        let trust = self.trust.clone();
         self.write(now, "agent", "poll", "host", |tx| {
             let host = agent(tx, key)?;
             // Timeout observation and claiming the next job are serialized with reports.
@@ -142,6 +144,22 @@ impl Store for SqliteStore {
             if !dispatch {
                 return Ok(None);
             }
+            let (plan, changes, created, expires): (String, String, Option<i64>, Option<i64>) =
+                tx.query_row(
+                    "SELECT plan,undo_changes,undo_created,undo_expires FROM targets
+                     WHERE campaign=? AND host=?",
+                    params![c, host],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
+            let mut expected: PatchPlan = serde_json::from_str(&plan)?;
+            if job.undo {
+                let validity = Validity {
+                    created_at: (created.ok_or(Error::Conflict)? / 1000) as u64,
+                    expires_at: (expires.ok_or(Error::Conflict)? / 1000) as u64,
+                };
+                expected = expected.into_undo(&changes, validity)?;
+            }
+            verify_envelope(trust.as_ref(), &job.bytes, &expected, (now / 1000) as u64)?;
             let (kind, id, event) = if job.undo {
                 changed(tx.execute(
                     "UPDATE targets SET undo='running',undo_started=?
@@ -166,7 +184,51 @@ impl Store for SqliteStore {
             }))
         })
     }
+    fn acknowledge(&mut self, key: &str, plan: &str, kind: Kind, now: i64) -> Result<()> {
+        if !id(plan) {
+            return Err(Error::Invalid("plan ID"));
+        }
+        let (id, column, state) = match kind {
+            Kind::Apply => (plan, "received", "status"),
+            Kind::Undo => (
+                plan.strip_suffix("-undo")
+                    .ok_or(Error::Invalid("undo ID"))?,
+                "undo_received",
+                "undo",
+            ),
+        };
+        self.check_credential(key, false, now)?;
+        self.write(now, "agent", "receipt", plan, |tx| {
+            let host = agent(tx, key)?;
+            let sql = format!("SELECT {column},{state} FROM targets WHERE plan_id=? AND host=?");
+            let (received, status): (Option<i64>, String) = tx
+                .query_row(&sql, params![id, host], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+                .ok_or(Error::Conflict)?;
+            if received.is_some() {
+                return Ok(());
+            }
+            if status != "running" {
+                return Err(Error::Conflict);
+            }
+            tx.execute(
+                &format!("UPDATE targets SET {column}=? WHERE plan_id=? AND host=?"),
+                params![now, id, host],
+            )?;
+            audit::append(
+                tx,
+                now,
+                &format!("agent:{host}"),
+                "receipt",
+                plan,
+                "durably received",
+            )
+        })
+    }
     fn progress(&mut self, key: &str, plan: &str, percent: u8, now: i64) -> Result<()> {
+        if !id(plan) {
+            return Err(Error::Invalid("plan ID"));
+        }
         if percent > 100 {
             return Err(Error::Invalid("progress"));
         }
@@ -212,6 +274,9 @@ impl Store for SqliteStore {
         {
             return Err(Error::Invalid("transaction ID"));
         }
+        if !id(plan) {
+            return Err(Error::Invalid("plan ID"));
+        }
         let original = match kind {
             Kind::Apply => plan,
             Kind::Undo => plan
@@ -219,7 +284,8 @@ impl Store for SqliteStore {
                 .ok_or(Error::Invalid("undo ID"))?,
         };
         self.check_credential(key, false, now)?;
-        self.write(now, "agent", "report", plan, |tx| {
+        let actor = format!("agent:{}", agent(&self.db, key)?);
+        self.write(now, &actor, "report", plan, |tx| {
             let host = agent(tx, key)?;
             let actor = format!("agent:{host}");
             let (c, status, prev): (String, String, Option<String>) = tx
@@ -310,25 +376,30 @@ impl SqliteStore {
         if role(&self.db, &user)? == "operator" {
             host_scope(&self.db, &user, host)?;
         }
-        let (status, progress, result, undo, undo_result): (
-            String,
-            u8,
-            Option<String>,
-            String,
-            Option<String>,
-        ) = self.db.query_row(
-            "SELECT CASE WHEN undo='ok' THEN 'rolled_back' ELSE status END,progress,result,undo,undo_result
-                FROM targets WHERE campaign=? AND host=?",
+        let (mut state, result, undo_result) = self.db.query_row(
+            "SELECT CASE WHEN undo='ok' THEN 'rolled_back' ELSE status END,
+                progress,result,undo,undo_result,received,undo_received
+             FROM targets WHERE campaign=? AND host=?",
             params![c, host],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |row| {
+                Ok((
+                    HostState {
+                        status: row.get(0)?,
+                        progress: row.get(1)?,
+                        result: None,
+                        undo: row.get(3)?,
+                        undo_result: None,
+                        received: row.get(5)?,
+                        undo_received: row.get(6)?,
+                    },
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            },
         )?;
-        Ok(HostState {
-            status,
-            progress,
-            result: result.map(|s| serde_json::from_str(&s)).transpose()?,
-            undo,
-            undo_result: undo_result.map(|s| serde_json::from_str(&s)).transpose()?,
-        })
+        state.result = result.map(|s| serde_json::from_str(&s)).transpose()?;
+        state.undo_result = undo_result.map(|s| serde_json::from_str(&s)).transpose()?;
+        Ok(state)
     }
     /// Approved compensating transaction and inventory that informed a host's plan.
     pub fn review_undo(

@@ -40,14 +40,19 @@ impl Window {
 
 /// Secret bearer credential. Intentionally has no Debug, Display or Serialize implementation.
 pub struct Secret(pub(super) String);
+impl Drop for Secret {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
 impl Secret {
     pub fn expose(&self) -> &str {
         &self.0
     }
     pub(crate) fn generate() -> Result<Self> {
-        let mut bytes = [0; 32];
-        getrandom::getrandom(&mut bytes).map_err(|_| Error::Entropy)?;
-        Ok(Self(hex::encode(bytes)))
+        let mut bytes = zeroize::Zeroizing::new([0; 32]);
+        getrandom::getrandom(bytes.as_mut()).map_err(|_| Error::Entropy)?;
+        Ok(Self(hex::encode(bytes.as_slice())))
     }
 }
 
@@ -87,6 +92,18 @@ impl ChangeKind {
             Self::Obsoleted => "obsoleted",
             Self::Reinstall => "reinstall",
             Self::Reinstalled => "reinstalled",
+        }
+    }
+    pub(super) fn inverse(self) -> Self {
+        match self {
+            Self::Install | Self::Obsolete => Self::Remove,
+            Self::Remove | Self::Obsoleted => Self::Install,
+            Self::Upgrade => Self::Downgraded,
+            Self::Upgraded => Self::Downgrade,
+            Self::Downgrade => Self::Upgraded,
+            Self::Downgraded => Self::Upgrade,
+            Self::Reinstall => Self::Reinstalled,
+            Self::Reinstalled => Self::Reinstall,
         }
     }
     fn present(self) -> bool {
@@ -160,6 +177,18 @@ pub struct PatchPlan {
     pub snapshot_id: String,
     pub validity: Validity,
     pub action: HostPatchAction,
+}
+impl PatchPlan {
+    pub(super) fn into_undo(mut self, changes: &str, validity: Validity) -> Result<Self> {
+        self.action.operation = RpmOperation::Undo {
+            original_plan: self.plan_id.clone(),
+        };
+        self.plan_id.push_str("-undo");
+        self.action.changes = serde_json::from_str(changes)?;
+        self.action.dnf_preflight_hash = preflight_hash(&self.action.changes);
+        self.validity = validity;
+        Ok(self)
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CollectorPrivilege {
@@ -249,6 +278,8 @@ impl Outcome {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostState {
+    pub received: Option<i64>,
+    pub undo_received: Option<i64>,
     pub status: String,
     pub progress: u8,
     pub result: Option<Outcome>,

@@ -14,6 +14,11 @@ pub struct AdminStore {
     seq: Mutex<u64>,
 }
 
+impl Default for AdminStore {
+    fn default() -> Self {
+        Self::new_with_defaults()
+    }
+}
 impl AdminStore {
     pub fn new_with_defaults() -> Self {
         Self {

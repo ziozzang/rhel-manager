@@ -5,10 +5,24 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-pub trait PlanTrust {
+pub trait PlanTrust: Send + Sync {
+    fn ready(&self) -> Result<()> {
+        Ok(())
+    }
     /// Accept only the canonical, current root-authenticated policy and a live,
     /// non-revoked plan key in that policy at the supplied Unix second.
     fn authorize(&self, policy: &str, key: &[u8; 32], now: u64) -> Result<()>;
+}
+
+#[derive(Default)]
+pub struct DenyPlanTrust;
+impl PlanTrust for DenyPlanTrust {
+    fn ready(&self) -> Result<()> {
+        Err(Error::TrustUnavailable)
+    }
+    fn authorize(&self, _: &str, _: &[u8; 32], _: u64) -> Result<()> {
+        self.ready()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -23,7 +37,7 @@ struct Envelope<'a> {
 }
 
 pub fn verify_envelope(
-    trust: &impl PlanTrust,
+    trust: &dyn PlanTrust,
     bytes: &[u8],
     plan: &PatchPlan,
     now: u64,
@@ -31,14 +45,17 @@ pub fn verify_envelope(
     if bytes.len() > 1024 * 1024 {
         return Err(Error::Signing);
     }
-    let wire: Envelope = serde_json::from_slice(bytes).map_err(|_| Error::Signing)?;
+    let wire: Envelope =
+        serde_json::from_slice(bytes).map_err(|_| Error::Invalid("envelope format"))?;
+    if wire.payload != *plan {
+        return Err(Error::Invalid("signed payload"));
+    }
     if wire.schema_version != 1
-        || wire.payload != *plan
         || serde_json::to_vec(&wire)? != bytes
         || now < plan.validity.created_at
         || now >= plan.validity.expires_at
     {
-        return Err(Error::Signing);
+        return Err(Error::Invalid("envelope encoding or validity"));
     }
     let mut key = [0; 32];
     let mut signature = [0; 64];

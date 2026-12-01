@@ -40,7 +40,7 @@ impl AuthStore {
         label: &str,
         ttl_secs: u64,
         max_uses: u32,
-    ) -> (String, u64) {
+    ) -> Result<(String, u64), String> {
         self.create_enrollment_token_with_admin(label, ttl_secs, max_uses, "")
     }
 
@@ -51,11 +51,9 @@ impl AuthStore {
         ttl_secs: u64,
         max_uses: u32,
         default_admin: &str,
-    ) -> (String, u64) {
+    ) -> Result<(String, u64), String> {
         let now = unix_now();
-        let Ok(secret) = crate::control::Secret::generate() else {
-            return (String::new(), 0);
-        };
+        let secret = crate::control::Secret::generate().map_err(|e| e.to_string())?;
         let raw = format!("rhel_enroll_{}", secret.expose());
         let hash = sha256_hex(raw.as_bytes());
         let expires_at = now.saturating_add(ttl_secs.max(60));
@@ -71,7 +69,7 @@ impl AuthStore {
                 remaining_uses: max_uses.max(1),
             },
         );
-        (raw, expires_at)
+        Ok((raw, expires_at))
     }
 
     pub fn enroll_agent(
@@ -327,8 +325,9 @@ mod tests {
     #[test]
     fn test_enroll_assign_revoke_and_remove() {
         let store = AuthStore::new();
-        let (enroll_tok, _) =
-            store.create_enrollment_token_with_admin("prod-wave1", 3600, 1, "ziozzang");
+        let (enroll_tok, _) = store
+            .create_enrollment_token_with_admin("prod-wave1", 3600, 1, "ziozzang")
+            .unwrap();
         let (agent, bearer) = store
             .enroll_agent_ext(
                 &enroll_tok,

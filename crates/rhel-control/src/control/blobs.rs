@@ -17,6 +17,12 @@ fn directory(db: &Connection) -> Option<PathBuf> {
     })
 }
 pub(super) fn put(tx: &Transaction<'_>, digest: &str, body: &[u8]) -> Result<()> {
+    let over_limit: bool = tx.query_row(
+        "SELECT total + ?1 > 17179869184 AND NOT EXISTS(SELECT 1 FROM blobs WHERE digest=?2) FROM inventory_usage",
+        params![body.len() as i64,digest], |r|r.get(0))?;
+    if over_limit {
+        return Err(Error::Invalid("fleet inventory quota"));
+    }
     if let Some(dir) = directory(tx) {
         if !dir.is_dir() {
             fs::DirBuilder::new()
@@ -45,11 +51,14 @@ pub(super) fn put(tx: &Transaction<'_>, digest: &str, body: &[u8]) -> Result<()>
             tmp.persist(&dest).map_err(|e| e.error)?;
             fs::File::open(dir)?.sync_all()?;
         }
-        tx.execute("INSERT OR IGNORE INTO blobs VALUES(?,NULL)", [digest])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO blobs VALUES(?,NULL,?)",
+            params![digest, body.len() as i64],
+        )?;
     } else {
         tx.execute(
-            "INSERT OR IGNORE INTO blobs VALUES(?,?)",
-            params![digest, body],
+            "INSERT OR IGNORE INTO blobs VALUES(?,?,?)",
+            params![digest, body, body.len() as i64],
         )?;
     }
     Ok(())
