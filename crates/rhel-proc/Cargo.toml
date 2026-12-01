@@ -11,3 +11,6 @@ rustix = { version = "1", features = ["fs", "time"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[lints]
+workspace = true
