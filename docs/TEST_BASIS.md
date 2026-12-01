@@ -90,7 +90,7 @@
 9. **잠금 확인 방식** [C]: 현재는 `/proc/*/comm`이 `rpm|dnf|dnf5|yum|rpm-ostree`인지로 판단한다. `microdnf`, `packagekitd`, `dnf-automatic`, `rpmkeys`, `rpmdb`가 빠져 있고 이름 기반이라 우회된다. rpm이 실제로 쓰는 `.rpm.lock` 파일 잠금 상태를 조회하는 방식으로 바꾼다 [V: `rpmlock` 구현에서 잠금 종류(fcntl) 확인].
 10. **경로 후보**: `/var/lib/rpm`, `/usr/lib/sysimage/rpm`, `/usr/share/rpm`(rpm-ostree·이미지 모드 계열) [U: syft glob]. 심볼릭 링크로 서로 가리키는 경우가 있으므로 실경로 기준으로 중복 제거.
 11. **`gpg-pubkey`**: 아키텍처·소스 RPM이 없는 의사 패키지다. syft의 RPM cataloger에는 이를 걸러내는 코드가 없다 [U: 디렉터리 내 검색 결과 없음]. 따라서 SBOM에 포함하되 취약점 매칭 대상에서는 제외한다. [Measured on the pinned UBI 10 image: the active keyring is `rpmdb`; all three installed public keys appear in the RPM inventory. See §2.2.1.]
-12. **BerkeleyDB**: `bdb_ro.cc`가 다루는 범위(해시 DB, 바이트 순서 뒤집힘, 오버플로 페이지)를 그대로 테스트 범위로 삼는다 [U]. 해시 DB만 지원하면 되는지는 RHEL 8 실제 DB로 확인 [V].
+12. **BerkeleyDB**: `bdb_ro.cc`가 다루는 범위(해시 DB, 바이트 순서 뒤집힘, 오버플로 페이지)를 그대로 테스트 범위로 삼는다 [U]. [Measured: both pinned EL8 container inputs are Hash version 9; coverage of full RHEL 8 hosts remains [V].]
 
 ### 2.2.1 Container measurements (2026-12-01, linux/amd64)
 

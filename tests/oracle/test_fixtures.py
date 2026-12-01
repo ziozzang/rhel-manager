@@ -4,6 +4,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parents[1]
@@ -24,7 +25,7 @@ class Oracles(unittest.TestCase):
                 tags = (directory / 'tags.txt').read_text().splitlines()
                 self.assertEqual(packages, ['|'.join(row.split('|')[:6]) for row in tags])
                 if db.name == 'rpmdb.sqlite':
-                    with sqlite3.connect(db.as_uri() + '?immutable=1', uri=True) as con:
+                    with closing(sqlite3.connect(db.as_uri() + '?immutable=1', uri=True)) as con:
                         self.assertEqual(con.execute('select count(*) from Packages').fetchone()[0],
                                          len(packages))
                 else:
@@ -56,7 +57,7 @@ class Oracles(unittest.TestCase):
                 db = Path(tmp) / 'rpmdb.sqlite'
                 shutil.copyfile(source / db.name, db)
                 shutil.copyfile(source / (case + '.wal'), str(db) + '-wal')
-                with sqlite3.connect(db) as con:
+                with closing(sqlite3.connect(db)) as con:
                     count = con.execute('select count(*) from Packages').fetchone()[0]
                     self.assertEqual(count, len((source / answer).read_text().splitlines()))
                     self.assertEqual(con.execute('pragma integrity_check').fetchone(), ('ok',))
