@@ -372,8 +372,15 @@ fn poll_and_execute_single_job(
     exec_cfg: &ExecutionConfig,
 ) -> Result<bool, String> {
     let poll_path = format!("/api/v1/agents/{}/jobs/next", agent_id);
-    let (status, body_bytes) =
-        http_request_raw("GET", server_url, &poll_path, "application/json", &[], &[], bearer_token)?;
+    let (status, body_bytes) = http_request_raw(
+        "GET",
+        server_url,
+        &poll_path,
+        "application/json",
+        &[],
+        &[],
+        bearer_token,
+    )?;
     if status == 204 {
         return Ok(false);
     }
@@ -431,7 +438,8 @@ fn poll_and_execute_single_job(
                 b_status,
                 String::from_utf8_lossy(&b_bytes)
             );
-            let _ = report_job_failure(server_url, &job.job_id, bearer_token, "failed", 2, &err_msg);
+            let _ =
+                report_job_failure(server_url, &job.job_id, bearer_token, "failed", 2, &err_msg);
             return Ok(true);
         }
         Some(b_bytes)
@@ -801,8 +809,15 @@ fn http_post_text(
     extra_headers: &[(&str, String)],
     bearer: &str,
 ) -> Result<(u16, String), String> {
-    let (status, bytes) =
-        http_request_raw("POST", base_url, path, content_type, body, extra_headers, bearer)?;
+    let (status, bytes) = http_request_raw(
+        "POST",
+        base_url,
+        path,
+        content_type,
+        body,
+        extra_headers,
+        bearer,
+    )?;
     Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 

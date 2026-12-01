@@ -180,7 +180,10 @@ fn execute_upgrade(
     let verified_bundle = match unpack_and_verify_bundle(bundle_bytes, tmp_dir.path()) {
         Ok(b) => b,
         Err(e) => {
-            logs.push(format!("[bundle] SHA-256 / manifest verification FAILED: {}", e));
+            logs.push(format!(
+                "[bundle] SHA-256 / manifest verification FAILED: {}",
+                e
+            ));
             report.bundle_sha256_ok = false;
             report.summary = format!("Bundle integrity verification failed: {}", e);
             return ExecutionOutcome {
@@ -200,7 +203,8 @@ fn execute_upgrade(
         report.applied_ok = true;
         report.rpmdb_verified = true;
         report.services_healthy = true;
-        report.summary = "All requested packages are already at or above target EVR (0 RPMs needed)".to_string();
+        report.summary =
+            "All requested packages are already at or above target EVR (0 RPMs needed)".to_string();
         logs.push(format!("[bundle] {}", report.summary));
         return ExecutionOutcome {
             status: "succeeded".to_string(),
@@ -235,7 +239,10 @@ fn execute_upgrade(
         report.dry_run_ok = true;
     } else {
         if let Err((code, err_log)) = run_rpm_transaction(&regular_items, &kernel_items, true) {
-            logs.push(format!("[dry-run] rpm --test FAILED (exit {}): {}", code, err_log));
+            logs.push(format!(
+                "[dry-run] rpm --test FAILED (exit {}): {}",
+                code, err_log
+            ));
             report.dry_run_ok = false;
             report.summary = format!("RPM transaction dry-run failed: {}", err_log);
             return ExecutionOutcome {
@@ -290,7 +297,10 @@ fn execute_upgrade(
         report.applied_ok = true;
     } else {
         if let Err((code, err_log)) = run_rpm_transaction(&regular_items, &kernel_items, false) {
-            logs.push(format!("[apply] rpm apply FAILED (exit {}): {}", code, err_log));
+            logs.push(format!(
+                "[apply] rpm apply FAILED (exit {}): {}",
+                code, err_log
+            ));
             report.applied_ok = false;
             report.summary = format!("RPM transaction apply failed: {}", err_log);
             return ExecutionOutcome {
@@ -307,7 +317,11 @@ fn execute_upgrade(
     }
 
     // Step 4: System Lifecycle Handling (services + reboot detection)
-    let patched_names: Vec<String> = verified_bundle.items.iter().map(|i| i.name.clone()).collect();
+    let patched_names: Vec<String> = verified_bundle
+        .items
+        .iter()
+        .map(|i| i.name.clone())
+        .collect();
     report.reboot_required = needs_system_reboot(&patched_names);
     if report.reboot_required {
         logs.push(format!(
@@ -331,12 +345,14 @@ fn execute_upgrade(
             let _ = Command::new("shutdown")
                 .args(["-r", "+1", "RHEL Manager security update reboot"])
                 .status();
-            logs.push("[system] scheduled graceful reboot in 1 minute (`shutdown -r +1`)".to_string());
+            logs.push(
+                "[system] scheduled graceful reboot in 1 minute (`shutdown -r +1`)".to_string(),
+            );
         }
     }
 
     // Step 5: Build post-patch package inventory & run Closed-Loop Verification
-    let updated_scan = build_post_patch_scan(baseline_scan, &verified_bundle.items, & [], cfg);
+    let updated_scan = build_post_patch_scan(baseline_scan, &verified_bundle.items, &[], cfg);
     let post_packages: Vec<InstalledPackage> = updated_scan
         .as_ref()
         .map(|s| s.packages.clone())
@@ -375,7 +391,10 @@ fn execute_upgrade(
         }
     } else {
         report.summary = if !rpmdb_ok {
-            format!("Post-patch rpmdb verification failed: {}", verify_errs.join("; "))
+            format!(
+                "Post-patch rpmdb verification failed: {}",
+                verify_errs.join("; ")
+            )
         } else {
             format!(
                 "Service health verification failed after patch for: {}",
@@ -626,7 +645,8 @@ fn execute_reboot(
             .status();
         match status {
             Ok(s) if s.success() => {
-                report.summary = "Scheduled system reboot in 1 minute (`shutdown -r +1`)".to_string();
+                report.summary =
+                    "Scheduled system reboot in 1 minute (`shutdown -r +1`)".to_string();
                 logs.push(report.summary.clone());
             }
             other => {
@@ -798,7 +818,11 @@ mod tests {
         target_evr: &str,
         tamper_sha: bool,
     ) -> Vec<u8> {
-        let rpm_filename = format!("{}-{}.x86_64.rpm", pkg_name, target_evr.trim_start_matches("0:"));
+        let rpm_filename = format!(
+            "{}-{}.x86_64.rpm",
+            pkg_name,
+            target_evr.trim_start_matches("0:")
+        );
         let rpm_payload = format!("MOCK-RPM-BINARY-{}-{}", pkg_name, target_evr).into_bytes();
         let real_sha = sha256_hex(&rpm_payload);
         let declared_sha = if tamper_sha {
@@ -833,13 +857,14 @@ mod tests {
         let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
         {
             let mut tar = Builder::new(&mut gz);
-            let add_file = |tar: &mut Builder<&mut GzEncoder<Vec<u8>>>, path: &str, bytes: &[u8]| {
-                let mut h = Header::new_gnu();
-                h.set_size(bytes.len() as u64);
-                h.set_mode(0o644);
-                h.set_cksum();
-                tar.append_data(&mut h, path, bytes).unwrap();
-            };
+            let add_file =
+                |tar: &mut Builder<&mut GzEncoder<Vec<u8>>>, path: &str, bytes: &[u8]| {
+                    let mut h = Header::new_gnu();
+                    h.set_size(bytes.len() as u64);
+                    h.set_mode(0o644);
+                    h.set_cksum();
+                    tar.append_data(&mut h, path, bytes).unwrap();
+                };
             add_file(
                 &mut tar,
                 &format!("rhel-patch-bundle/rpms/{}", rpm_filename),
@@ -930,7 +955,8 @@ mod tests {
 
     #[test]
     fn test_tampered_bundle_sha256_rejected_before_apply() {
-        let bundle = make_test_bundle_tar_gz("openssl-libs", "1:3.0.7-24.el9", "1:3.0.7-28.el9_4", true);
+        let bundle =
+            make_test_bundle_tar_gz("openssl-libs", "1:3.0.7-24.el9", "1:3.0.7-28.el9_4", true);
         let scan = sample_host_scan();
         let job = sample_job("openssl-libs", false, "affected-services");
         let cfg = ExecutionConfig {
@@ -956,13 +982,10 @@ mod tests {
             "7f8a1000-7f8a9000 r-xp 00000000 fd:00 12345 /usr/lib64/libcrypto.so.3.0.7;66f012 (deleted)\n",
         )
         .unwrap();
-        fs::write(
-            pid_dir.join("cgroup"),
-            "0::/system.slice/sshd.service\n",
-        )
-        .unwrap();
+        fs::write(pid_dir.join("cgroup"), "0::/system.slice/sshd.service\n").unwrap();
 
-        let bundle = make_test_bundle_tar_gz("openssl-libs", "1:3.0.7-24.el9", "1:3.0.7-28.el9_4", false);
+        let bundle =
+            make_test_bundle_tar_gz("openssl-libs", "1:3.0.7-24.el9", "1:3.0.7-28.el9_4", false);
         let scan = sample_host_scan();
         let job = sample_job("openssl-libs", false, "affected-services");
         let cfg = ExecutionConfig {
@@ -981,8 +1004,14 @@ mod tests {
         assert!(out.verification.services_healthy);
         assert!(!out.verification.reboot_required);
         // Both `nginx.service` (from scan service binding) and `sshd.service` (from /proc/4242/maps) restarted!
-        assert!(out.verification.restarted_services.contains(&"nginx.service".to_string()));
-        assert!(out.verification.restarted_services.contains(&"sshd.service".to_string()));
+        assert!(out
+            .verification
+            .restarted_services
+            .contains(&"nginx.service".to_string()));
+        assert!(out
+            .verification
+            .restarted_services
+            .contains(&"sshd.service".to_string()));
 
         let post_scan = out.updated_scan.expect("updated scan returned");
         assert_eq!(post_scan.packages[0].evr(), "1:3.0.7-28.el9_4");
@@ -990,7 +1019,12 @@ mod tests {
 
     #[test]
     fn test_kernel_upgrade_flags_reboot_required_and_installs_side_by_side() {
-        let bundle = make_test_bundle_tar_gz("kernel-core", "0:5.14.0-427.el9", "0:5.14.0-427.42.1.el9_4", false);
+        let bundle = make_test_bundle_tar_gz(
+            "kernel-core",
+            "0:5.14.0-427.el9",
+            "0:5.14.0-427.42.1.el9_4",
+            false,
+        );
         let mut scan = sample_host_scan();
         scan.packages.push(InstalledPackage {
             name: "kernel-core".into(),

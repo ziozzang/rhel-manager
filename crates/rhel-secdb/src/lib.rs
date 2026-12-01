@@ -10,8 +10,8 @@ use rhel_core::rpmver::compare_evr;
 use rhel_secdb_core::archive::resolve_readable_db;
 use rhel_secdb_core::db::open_connection;
 use rhel_secdb_core::query::{
-    blast_radius_by_pkg_ids, check_package_cve, find_pkg_ids_by_cve,
-    find_pkg_ids_by_name_or_nevra, Verdict,
+    blast_radius_by_pkg_ids, check_package_cve, find_pkg_ids_by_cve, find_pkg_ids_by_name_or_nevra,
+    Verdict,
 };
 use rhel_secdb_core::rpmver::parse_nevra;
 use rusqlite::Connection;
@@ -58,8 +58,8 @@ impl Matcher {
     fn load_sqlite(path: &Path) -> Result<Self, String> {
         let (temp_guard, readable_path) =
             resolve_readable_db(path).map_err(|e| format!("resolve sqlite secdb: {}", e))?;
-        let conn =
-            open_connection(&readable_path, false).map_err(|e| format!("open sqlite secdb: {}", e))?;
+        let conn = open_connection(&readable_path, false)
+            .map_err(|e| format!("open sqlite secdb: {}", e))?;
 
         let cve_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM cves", [], |r| r.get(0))
@@ -122,7 +122,10 @@ impl Matcher {
         max_depth: Option<usize>,
     ) -> Result<JsonValue, String> {
         let SecDbBackend::Sqlite { conn, .. } = &self.backend else {
-            return Err("repository-wide SQLite blast-radius requires a .sqlite or .sqlite.zst Sec-DB".to_string());
+            return Err(
+                "repository-wide SQLite blast-radius requires a .sqlite or .sqlite.zst Sec-DB"
+                    .to_string(),
+            );
         };
         let guard = conn.lock().unwrap();
         let mut seed_ids = Vec::new();
@@ -144,9 +147,18 @@ impl Matcher {
 
         Ok(obj(vec![
             ("root_packages", str_array(&br.root_packages)),
-            ("total_impacted", JsonValue::Number(br.total_impacted as f64)),
-            ("max_depth_reached", JsonValue::Number(br.max_depth_reached as f64)),
-            ("elapsed_ms", JsonValue::Number((br.elapsed_ms * 100.0).round() / 100.0)),
+            (
+                "total_impacted",
+                JsonValue::Number(br.total_impacted as f64),
+            ),
+            (
+                "max_depth_reached",
+                JsonValue::Number(br.max_depth_reached as f64),
+            ),
+            (
+                "elapsed_ms",
+                JsonValue::Number((br.elapsed_ms * 100.0).round() / 100.0),
+            ),
             (
                 "impacted",
                 JsonValue::Array(
@@ -197,11 +209,18 @@ fn analyze_sqlite(conn: &Connection, scan: &HostScan) -> ScanSummary {
             &pkg.epoch
         };
         let arch = if pkg.arch.is_empty() {
-            if scan.arch.is_empty() { "x86_64" } else { &scan.arch }
+            if scan.arch.is_empty() {
+                "x86_64"
+            } else {
+                &scan.arch
+            }
         } else {
             &pkg.arch
         };
-        let nevra = format!("{}-{}:{}-{}.{}", pkg.name, ep, pkg.version, pkg.release, arch);
+        let nevra = format!(
+            "{}-{}:{}-{}.{}",
+            pkg.name, ep, pkg.version, pkg.release, arch
+        );
 
         let Ok(checks) = check_package_cve(conn, &nevra, None, None, None) else {
             continue;
@@ -428,8 +447,16 @@ fn sort_findings(findings: &mut [Finding]) {
     findings.sort_by(|a, b| {
         b.has_kev
             .cmp(&a.has_kev)
-            .then_with(|| b.risk_score.partial_cmp(&a.risk_score).unwrap_or(Ordering::Equal))
-            .then_with(|| b.max_cvss.partial_cmp(&a.max_cvss).unwrap_or(Ordering::Equal))
+            .then_with(|| {
+                b.risk_score
+                    .partial_cmp(&a.risk_score)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| {
+                b.max_cvss
+                    .partial_cmp(&a.max_cvss)
+                    .unwrap_or(Ordering::Equal)
+            })
             .then_with(|| a.package_name.cmp(&b.package_name))
     });
 }

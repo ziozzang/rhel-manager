@@ -1,6 +1,8 @@
 use rhel_secdb_builder::archive::{compress_to_zst_and_remove, resolve_readable_db};
 use rhel_secdb_builder::db::{finalize_for_archive, init_schema, open_connection, open_in_memory};
-use rhel_secdb_builder::ingest_repodata::{ingest_primary_xml, parse_modules_yaml, resolve_dependencies};
+use rhel_secdb_builder::ingest_repodata::{
+    ingest_primary_xml, parse_modules_yaml, resolve_dependencies,
+};
 use rhel_secdb_builder::query::{blast_radius_by_pkg_ids, find_pkg_ids_by_name_or_nevra};
 use std::io::Cursor;
 

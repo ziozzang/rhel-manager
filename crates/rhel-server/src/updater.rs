@@ -92,9 +92,16 @@ impl UpdaterConfig {
         };
         let timeout_secs = {
             let t = v.get_f64("timeout_secs") as u64;
-            if t == 0 { def.timeout_secs } else { t.clamp(3, 300) }
+            if t == 0 {
+                def.timeout_secs
+            } else {
+                t.clamp(3, 300)
+            }
         };
-        let verify_tls = v.get("verify_tls").and_then(|b| b.as_bool()).unwrap_or(true);
+        let verify_tls = v
+            .get("verify_tls")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(true);
 
         Self {
             mode,
@@ -120,10 +127,16 @@ impl UpdaterConfig {
         };
         obj(vec![
             ("mode", JsonValue::String(self.mode.clone())),
-            ("github_api_base", JsonValue::String(self.github_api_base.clone())),
+            (
+                "github_api_base",
+                JsonValue::String(self.github_api_base.clone()),
+            ),
             ("github_repo", JsonValue::String(self.github_repo.clone())),
             ("github_token", JsonValue::String(tok_out)),
-            ("has_github_token", JsonValue::Bool(!self.github_token.is_empty())),
+            (
+                "has_github_token",
+                JsonValue::Bool(!self.github_token.is_empty()),
+            ),
             (
                 "internal_manifest_url",
                 JsonValue::String(self.internal_manifest_url.clone()),
@@ -201,7 +214,10 @@ impl UpdateCheckResult {
             ),
             ("update_available", JsonValue::Bool(self.update_available)),
             ("published_at", JsonValue::String(self.published_at.clone())),
-            ("release_notes", JsonValue::String(self.release_notes.clone())),
+            (
+                "release_notes",
+                JsonValue::String(self.release_notes.clone()),
+            ),
             ("target_os", JsonValue::String(self.target_os.clone())),
             ("target_arch", JsonValue::String(self.target_arch.clone())),
             ("asset", asset_json),
@@ -301,7 +317,9 @@ fn build_http_client(cfg: &UpdaterConfig) -> Result<reqwest::blocking::Client, S
             .map_err(|e| format!("invalid proxy_url '{}': {}", cfg.proxy_url, e))?;
         builder = builder.proxy(proxy);
     }
-    builder.build().map_err(|e| format!("build http client: {}", e))
+    builder
+        .build()
+        .map_err(|e| format!("build http client: {}", e))
 }
 
 fn fetch_bytes_from_url_or_path(
@@ -343,7 +361,8 @@ fn fetch_bytes_from_url_or_path(
         } else {
             p.to_path_buf()
         };
-        fs::read(&resolved).map_err(|e| format!("read local release file {}: {}", resolved.display(), e))
+        fs::read(&resolved)
+            .map_err(|e| format!("read local release file {}: {}", resolved.display(), e))
     }
 }
 
@@ -441,7 +460,9 @@ pub fn check_for_updates_for_platform(
     // If `/releases` returned an array, select the first non-draft release matching `allow_prerelease`
     let rel_obj = if let Some(arr) = parsed.as_array() {
         arr.iter()
-            .find(|item| !item.get_bool("draft") && (cfg.allow_prerelease || !item.get_bool("prerelease")))
+            .find(|item| {
+                !item.get_bool("draft") && (cfg.allow_prerelease || !item.get_bool("prerelease"))
+            })
             .ok_or_else(|| "조건에 맞는 배포 릴리스가 없습니다".to_string())?
     } else {
         &parsed
@@ -529,7 +550,11 @@ fn select_matching_asset(
         if lower == "sha256sums" || lower == "checksums.txt" || lower.ends_with("sha256sums.txt") {
             let dl = {
                 let u = item.get_str("browser_download_url");
-                if !u.is_empty() { u } else { item.get_str("url") }
+                if !u.is_empty() {
+                    u
+                } else {
+                    item.get_str("url")
+                }
             };
             if !dl.is_empty() {
                 if let Ok(bytes) = fetch_bytes_from_url_or_path(&dl, cfg, None, base_dir) {
@@ -589,7 +614,11 @@ fn select_matching_asset(
         if score > best_score {
             let download_url = {
                 let u = item.get_str("browser_download_url");
-                if !u.is_empty() { u } else { item.get_str("url") }
+                if !u.is_empty() {
+                    u
+                } else {
+                    item.get_str("url")
+                }
             };
             if download_url.is_empty() {
                 continue;
@@ -609,7 +638,11 @@ fn select_matching_asset(
             }
             let size_bytes = {
                 let s = item.get_f64("size") as u64;
-                if s > 0 { s } else { item.get_f64("size_bytes") as u64 }
+                if s > 0 {
+                    s
+                } else {
+                    item.get_f64("size_bytes") as u64
+                }
             };
 
             best_score = score;
@@ -642,21 +675,23 @@ fn apply_update_internal(
     target_exe: &Path,
     allow_script_magic: bool,
 ) -> Result<UpdateApplyResult, String> {
-    let asset = check
-        .asset
-        .as_ref()
-        .ok_or_else(|| format!("현재 플랫폼({}/{})용 바이너리 에셋을 릴리스에서 찾지 못했습니다", check.target_os, check.target_arch))?;
+    let asset = check.asset.as_ref().ok_or_else(|| {
+        format!(
+            "현재 플랫폼({}/{})용 바이너리 에셋을 릴리스에서 찾지 못했습니다",
+            check.target_os, check.target_arch
+        )
+    })?;
 
-    let base_dir = if !check.endpoint.starts_with("http://") && !check.endpoint.starts_with("https://")
-    {
-        let clean = check
-            .endpoint
-            .strip_prefix("file://")
-            .unwrap_or(&check.endpoint);
-        Path::new(clean).parent().map(|p| p.to_path_buf())
-    } else {
-        None
-    };
+    let base_dir =
+        if !check.endpoint.starts_with("http://") && !check.endpoint.starts_with("https://") {
+            let clean = check
+                .endpoint
+                .strip_prefix("file://")
+                .unwrap_or(&check.endpoint);
+            Path::new(clean).parent().map(|p| p.to_path_buf())
+        } else {
+            None
+        };
 
     let raw_asset_bytes = fetch_bytes_from_url_or_path(
         &asset.download_url,
@@ -906,10 +941,7 @@ mod tests {
                         JsonValue::String(archive_name.to_string()),
                     ),
                     ("sha256", JsonValue::String(archive_sha.clone())),
-                    (
-                        "size",
-                        JsonValue::Number(tar_gz_bytes.len() as f64),
-                    ),
+                    ("size", JsonValue::Number(tar_gz_bytes.len() as f64)),
                 ])]),
             ),
         ]);

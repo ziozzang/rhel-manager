@@ -157,7 +157,10 @@ pub fn probe_repo_source(
             "primary_open_size_bytes",
             JsonValue::Number(info.primary_open_size as f64),
         ),
-        ("primary_timestamp", JsonValue::String(info.primary_timestamp)),
+        (
+            "primary_timestamp",
+            JsonValue::String(info.primary_timestamp),
+        ),
     ]))
 }
 
@@ -244,7 +247,9 @@ fn parse_repomd_detailed(bytes: &[u8]) -> Result<RepomdDetailed> {
     }
 
     if out.primary_href.is_empty() {
-        return Err(anyhow!("repomd.xml missing <data type=\"primary\"> location"));
+        return Err(anyhow!(
+            "repomd.xml missing <data type=\"primary\"> location"
+        ));
     }
     Ok(out)
 }
@@ -432,7 +437,10 @@ fn resolve_local_repodata(source_url: &str, raw_repo_dir: &Path) -> Result<Resol
     let clean = source_url.strip_prefix("file://").unwrap_or(source_url);
     let root = Path::new(clean);
     if !root.exists() {
-        return Err(anyhow!("local repo directory does not exist: {}", root.display()));
+        return Err(anyhow!(
+            "local repo directory does not exist: {}",
+            root.display()
+        ));
     }
     let repodata = root.join("repodata");
     if !repodata.is_dir() {

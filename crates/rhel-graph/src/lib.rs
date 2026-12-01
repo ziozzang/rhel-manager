@@ -30,7 +30,10 @@ pub fn build_dependency_graph(scan: &HostScan, summary: &ScanSummary) -> Depende
 
     let mut pkg_findings: HashMap<&str, Vec<&Finding>> = HashMap::new();
     for f in &summary.findings {
-        pkg_findings.entry(f.package_name.as_str()).or_default().push(f);
+        pkg_findings
+            .entry(f.package_name.as_str())
+            .or_default()
+            .push(f);
     }
 
     let mut pkg_services: HashMap<&str, BTreeSet<String>> = HashMap::new();
@@ -138,11 +141,7 @@ pub fn build_dependency_graph(scan: &HostScan, summary: &ScanSummary) -> Depende
 }
 
 /// Calculates blast radius (required deps, reverse dependents, impacted services, upgrade order).
-pub fn analyze_impact(
-    g: &DependencyGraph,
-    scan: &HostScan,
-    targets: &[String],
-) -> ImpactAnalysis {
+pub fn analyze_impact(g: &DependencyGraph, scan: &HostScan, targets: &[String]) -> ImpactAnalysis {
     let node_map: HashMap<&str, &GraphNode> = g.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut target_set = BTreeSet::new();
     for t in targets {
@@ -229,7 +228,10 @@ pub fn analyze_impact(
 }
 
 /// Identifies leaf packages (no other package depends on them and no running service uses them).
-pub fn find_unused_leaf_packages(g: &DependencyGraph, scan: &HostScan) -> Vec<UnusedPackageCandidate> {
+pub fn find_unused_leaf_packages(
+    g: &DependencyGraph,
+    scan: &HostScan,
+) -> Vec<UnusedPackageCandidate> {
     let mut service_pkgs = BTreeSet::new();
     for svc in &scan.services {
         for p in &svc.packages {
@@ -249,9 +251,11 @@ pub fn find_unused_leaf_packages(g: &DependencyGraph, scan: &HostScan) -> Vec<Un
             continue;
         }
         let reason = if n.has_kev {
-            "역의존 0 · 실행 서비스 미연결 · CISA KEV 취약점 포함 (제거 시 공격면 즉시 축소)".to_string()
+            "역의존 0 · 실행 서비스 미연결 · CISA KEV 취약점 포함 (제거 시 공격면 즉시 축소)"
+                .to_string()
         } else if n.advisory_count > 0 {
-            "역의존 0 · 실행 서비스 미연결 · 취약 패키지 (업그레이드 대신 제거 검토 가능)".to_string()
+            "역의존 0 · 실행 서비스 미연결 · 취약 패키지 (업그레이드 대신 제거 검토 가능)"
+                .to_string()
         } else {
             "역의존 0 · 실행 서비스 미연결 리프(Leaf) 패키지".to_string()
         };
@@ -393,7 +397,13 @@ fn compute_layers(
     }
 
     for p in pkgs {
-        dfs(&p.name, direct_deps, &mut layers, &mut visiting, &mut visited);
+        dfs(
+            &p.name,
+            direct_deps,
+            &mut layers,
+            &mut visiting,
+            &mut visited,
+        );
     }
     layers
 }
@@ -428,7 +438,14 @@ fn topo_order(sub_nodes: &BTreeSet<String>, node_map: &HashMap<&str, &GraphNode>
     }
 
     for k in sub_nodes {
-        visit(k, sub_nodes, node_map, &mut visited, &mut visiting, &mut order);
+        visit(
+            k,
+            sub_nodes,
+            node_map,
+            &mut visited,
+            &mut visiting,
+            &mut order,
+        );
     }
     order
 }

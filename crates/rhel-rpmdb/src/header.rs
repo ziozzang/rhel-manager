@@ -160,23 +160,28 @@ pub fn build_rpm_header_blob(pkg: &InstalledPackage) -> Vec<u8> {
     let mut entries: Vec<(u32, u32, u32, u32)> = Vec::new();
     let mut store: Vec<u8> = Vec::new();
 
-    let push_str = |tag: u32, s: &str, entries: &mut Vec<(u32, u32, u32, u32)>, store: &mut Vec<u8>| {
-        let off = store.len() as u32;
-        store.extend_from_slice(s.as_bytes());
-        store.push(0);
-        entries.push((tag, RPM_STRING_TYPE, off, 1));
-    };
-
-    let push_u32 = |tag: u32, val: u32, entries: &mut Vec<(u32, u32, u32, u32)>, store: &mut Vec<u8>| {
-        while store.len() % 4 != 0 {
+    let push_str =
+        |tag: u32, s: &str, entries: &mut Vec<(u32, u32, u32, u32)>, store: &mut Vec<u8>| {
+            let off = store.len() as u32;
+            store.extend_from_slice(s.as_bytes());
             store.push(0);
-        }
-        let off = store.len() as u32;
-        store.extend_from_slice(&val.to_be_bytes());
-        entries.push((tag, RPM_INT32_TYPE, off, 1));
-    };
+            entries.push((tag, RPM_STRING_TYPE, off, 1));
+        };
 
-    let push_str_arr = |tag: u32, list: &[String], entries: &mut Vec<(u32, u32, u32, u32)>, store: &mut Vec<u8>| {
+    let push_u32 =
+        |tag: u32, val: u32, entries: &mut Vec<(u32, u32, u32, u32)>, store: &mut Vec<u8>| {
+            while store.len() % 4 != 0 {
+                store.push(0);
+            }
+            let off = store.len() as u32;
+            store.extend_from_slice(&val.to_be_bytes());
+            entries.push((tag, RPM_INT32_TYPE, off, 1));
+        };
+
+    let push_str_arr = |tag: u32,
+                        list: &[String],
+                        entries: &mut Vec<(u32, u32, u32, u32)>,
+                        store: &mut Vec<u8>| {
         if list.is_empty() {
             return;
         }
@@ -241,7 +246,12 @@ fn read_u32_be(buf: &[u8], off: usize) -> Result<u32, String> {
     if off + 4 > buf.len() {
         return Err("u32 out of bounds".to_string());
     }
-    Ok(u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]))
+    Ok(u32::from_be_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+    ]))
 }
 
 fn read_cstr(store: &[u8], off: usize) -> String {
@@ -287,7 +297,10 @@ mod tests {
             release: "17.el9_2".to_string(),
             arch: "x86_64".to_string(),
             install_time: String::new(),
-            provides: vec!["libcrypto.so.3()(64bit)".to_string(), "openssl-libs".to_string()],
+            provides: vec![
+                "libcrypto.so.3()(64bit)".to_string(),
+                "openssl-libs".to_string(),
+            ],
             requires: vec!["libc.so.6()(64bit)".to_string()],
         };
         let blob = build_rpm_header_blob(&orig);

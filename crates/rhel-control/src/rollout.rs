@@ -60,17 +60,29 @@ pub struct RolloutCampaign {
 
 impl RolloutCampaign {
     pub fn to_json(&self) -> JsonValue {
-        let succeeded = self.targets.iter().filter(|t| t.status == "succeeded").count();
+        let succeeded = self
+            .targets
+            .iter()
+            .filter(|t| t.status == "succeeded")
+            .count();
         let failed = self
             .targets
             .iter()
-            .filter(|t| matches!(t.status.as_str(), "failed" | "verification_failed" | "blocked"))
+            .filter(|t| {
+                matches!(
+                    t.status.as_str(),
+                    "failed" | "verification_failed" | "blocked"
+                )
+            })
             .count();
         obj(vec![
             ("campaign_id", JsonValue::String(self.campaign_id.clone())),
             ("name", JsonValue::String(self.name.clone())),
             ("packages", str_array(&self.packages)),
-            ("restart_policy", JsonValue::String(self.restart_policy.clone())),
+            (
+                "restart_policy",
+                JsonValue::String(self.restart_policy.clone()),
+            ),
             ("dry_run", JsonValue::Bool(self.dry_run)),
             ("auto_advance", JsonValue::Bool(self.auto_advance)),
             ("current_wave", JsonValue::Number(self.current_wave as f64)),
@@ -79,7 +91,10 @@ impl RolloutCampaign {
             ("created_by", JsonValue::String(self.created_by.clone())),
             ("created_at", JsonValue::Number(self.created_at as f64)),
             ("updated_at", JsonValue::Number(self.updated_at as f64)),
-            ("total_targets", JsonValue::Number(self.targets.len() as f64)),
+            (
+                "total_targets",
+                JsonValue::Number(self.targets.len() as f64),
+            ),
             ("succeeded_targets", JsonValue::Number(succeeded as f64)),
             ("failed_targets", JsonValue::Number(failed as f64)),
             (
@@ -291,7 +306,11 @@ impl RolloutManager {
         Ok((camp.clone(), dispatched))
     }
 
-    pub fn set_pause_state(&self, campaign_id: &str, pause: bool) -> Result<RolloutCampaign, String> {
+    pub fn set_pause_state(
+        &self,
+        campaign_id: &str,
+        pause: bool,
+    ) -> Result<RolloutCampaign, String> {
         let mut guard = self.campaigns.lock().unwrap();
         let camp = guard
             .get_mut(campaign_id)

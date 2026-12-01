@@ -53,7 +53,10 @@ mod tests {
                 release: "17.el9_2".to_string(),
                 arch: "x86_64".to_string(),
                 install_time: String::new(),
-                provides: vec!["libcrypto.so.3()(64bit)".to_string(), "openssl-libs".to_string()],
+                provides: vec![
+                    "libcrypto.so.3()(64bit)".to_string(),
+                    "openssl-libs".to_string(),
+                ],
                 requires: vec!["libc.so.6()(64bit)".to_string()],
             },
         ];
@@ -61,7 +64,8 @@ mod tests {
         let tmp_db = std::env::temp_dir().join(format!("test-rpmdb-{}.sqlite", std::process::id()));
         let _ = fs::remove_file(&tmp_db);
 
-        let mut sql = String::from("CREATE TABLE Packages (hnum INTEGER PRIMARY KEY, blob BLOB NOT NULL);\n");
+        let mut sql =
+            String::from("CREATE TABLE Packages (hnum INTEGER PRIMARY KEY, blob BLOB NOT NULL);\n");
         for (idx, p) in sample_pkgs.iter().enumerate() {
             let blob = header::build_rpm_header_blob(p);
             let hex: String = blob.iter().map(|b| format!("{:02x}", b)).collect();
@@ -87,6 +91,8 @@ mod tests {
         assert_eq!(parsed[0].evr(), "0:8.7p1-34.el9");
         assert_eq!(parsed[1].name, "openssl-libs");
         assert_eq!(parsed[1].evr(), "1:3.0.7-17.el9_2");
-        assert!(parsed[1].provides.contains(&"libcrypto.so.3()(64bit)".to_string()));
+        assert!(parsed[1]
+            .provides
+            .contains(&"libcrypto.so.3()(64bit)".to_string()));
     }
 }

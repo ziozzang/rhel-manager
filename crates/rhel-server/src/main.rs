@@ -170,62 +170,63 @@ impl AppState {
     ) -> Result<(Vec<String>, usize), String> {
         let settings = self.repo_config.read().unwrap().settings.clone();
 
-        let specs: Vec<RepoSourceSpec> = if let Some(srcs) = explicit_sources.filter(|s| !s.is_empty()) {
-            srcs.iter()
-                .enumerate()
-                .map(|(idx, (rid, path))| RepoSourceSpec {
-                    repo_id: rid.clone(),
-                    source_url: path.to_string_lossy().to_string(),
-                    priority: 10 + idx as i32 * 10,
-                    enabled: true,
-                })
-                .collect()
-        } else {
-            let target_dir = match new_dir.filter(|s| !s.trim().is_empty()) {
-                Some(d) => {
-                    let s = d.trim().to_string();
-                    *self.repo_dir.write().unwrap() = s.clone();
-                    s
-                }
-                None => self.repo_dir.read().unwrap().clone(),
-            };
+        let specs: Vec<RepoSourceSpec> =
+            if let Some(srcs) = explicit_sources.filter(|s| !s.is_empty()) {
+                srcs.iter()
+                    .enumerate()
+                    .map(|(idx, (rid, path))| RepoSourceSpec {
+                        repo_id: rid.clone(),
+                        source_url: path.to_string_lossy().to_string(),
+                        priority: 10 + idx as i32 * 10,
+                        enabled: true,
+                    })
+                    .collect()
+            } else {
+                let target_dir = match new_dir.filter(|s| !s.trim().is_empty()) {
+                    Some(d) => {
+                        let s = d.trim().to_string();
+                        *self.repo_dir.write().unwrap() = s.clone();
+                        s
+                    }
+                    None => self.repo_dir.read().unwrap().clone(),
+                };
 
-            let mut cfg = self.repo_config.write().unwrap();
-            if let Ok(entries) = fs::read_dir(&target_dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if p.is_dir() && !name.starts_with('.') {
-                        let exists = cfg.repositories.iter().any(|r| r.repo_id == name);
-                        if !exists {
-                            let prio = if name.eq_ignore_ascii_case("BaseOS") {
-                                10
-                            } else if name.eq_ignore_ascii_case("AppStream") {
-                                20
-                            } else {
-                                30
-                            };
-                            cfg.upsert_repo(RepoEntryConfig {
-                                repo_id: name.clone(),
-                                name: format!("Local {} Repository", name),
-                                source_url: p.to_string_lossy().to_string(),
-                                priority: prio,
-                                enabled: true,
-                            });
+                let mut cfg = self.repo_config.write().unwrap();
+                if let Ok(entries) = fs::read_dir(&target_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if p.is_dir() && !name.starts_with('.') {
+                            let exists = cfg.repositories.iter().any(|r| r.repo_id == name);
+                            if !exists {
+                                let prio = if name.eq_ignore_ascii_case("BaseOS") {
+                                    10
+                                } else if name.eq_ignore_ascii_case("AppStream") {
+                                    20
+                                } else {
+                                    30
+                                };
+                                cfg.upsert_repo(RepoEntryConfig {
+                                    repo_id: name.clone(),
+                                    name: format!("Local {} Repository", name),
+                                    source_url: p.to_string_lossy().to_string(),
+                                    priority: prio,
+                                    enabled: true,
+                                });
+                            }
                         }
                     }
                 }
-            }
 
-            cfg.to_sync_specs(true, &[])
-                .into_iter()
-                .filter(|s| {
-                    let is_http =
-                        s.source_url.starts_with("http://") || s.source_url.starts_with("https://");
-                    !is_http || cfg.settings.auto_sync_on_startup
-                })
-                .collect()
-        };
+                cfg.to_sync_specs(true, &[])
+                    .into_iter()
+                    .filter(|s| {
+                        let is_http = s.source_url.starts_with("http://")
+                            || s.source_url.starts_with("https://");
+                        !is_http || cfg.settings.auto_sync_on_startup
+                    })
+                    .collect()
+            };
 
         if !specs.is_empty() {
             self.repocache
@@ -432,9 +433,12 @@ impl AppState {
             .jobs
             .get(job_id)
             .ok_or_else(|| format!("job not found: {}", job_id))?;
-        let scan = self
-            .find_scan_for_job(&job)
-            .ok_or_else(|| format!("host scan not found for job {} ({})", job.job_id, job.hostname))?;
+        let scan = self.find_scan_for_job(&job).ok_or_else(|| {
+            format!(
+                "host scan not found for job {} ({})",
+                job.job_id, job.hostname
+            )
+        })?;
 
         let settings = self.repo_config.read().unwrap().settings.clone();
         let plan = self
@@ -466,9 +470,13 @@ impl AppState {
             }
         }
 
-        let job = self
-            .jobs
-            .report_result_ext(job_id, status, exit_code, result_log, verification.clone())?;
+        let job = self.jobs.report_result_ext(
+            job_id,
+            status,
+            exit_code,
+            result_log,
+            verification.clone(),
+        )?;
 
         if let Some(ref ver) = job.verification {
             let _ = self.auth.update_system_state(
@@ -493,8 +501,14 @@ impl AppState {
                 job.job_id,
                 exit_code,
                 job.packages,
-                job.verification.as_ref().map(|v| v.rpmdb_verified).unwrap_or(false),
-                job.verification.as_ref().map(|v| v.post_vuln_count).unwrap_or(-1)
+                job.verification
+                    .as_ref()
+                    .map(|v| v.rpmdb_verified)
+                    .unwrap_or(false),
+                job.verification
+                    .as_ref()
+                    .map(|v| v.post_vuln_count)
+                    .unwrap_or(-1)
             ),
         );
 
@@ -543,12 +557,7 @@ impl AppState {
             proc_root: PathBuf::from("/nonexistent-sim-proc"),
         };
 
-        let mut outcome = execute_patch_job(
-            &job,
-            bundle_bytes.as_deref(),
-            baseline.as_ref(),
-            &cfg,
-        );
+        let mut outcome = execute_patch_job(&job, bundle_bytes.as_deref(), baseline.as_ref(), &cfg);
 
         if let Some(mut new_scan) = outcome.updated_scan.take() {
             if !job.scan_id.is_empty() {
@@ -648,7 +657,10 @@ impl AppState {
                 camp.name,
                 camp.targets.len(),
                 camp.total_waves,
-                camp.targets.first().map(|t| t.hostname.as_str()).unwrap_or("-"),
+                camp.targets
+                    .first()
+                    .map(|t| t.hostname.as_str())
+                    .unwrap_or("-"),
                 packages
             ),
         );
@@ -663,8 +675,8 @@ fn main() {
     let mut repo_dir = "data/repos".to_string();
     let mut repo_config_path =
         env::var("RHEL_REPO_CONFIG").unwrap_or_else(|_| "data/config/repos.json".to_string());
-    let mut updater_config_path = env::var("RHEL_UPDATER_CONFIG")
-        .unwrap_or_else(|_| DEFAULT_UPDATER_CONFIG_PATH.to_string());
+    let mut updater_config_path =
+        env::var("RHEL_UPDATER_CONFIG").unwrap_or_else(|_| DEFAULT_UPDATER_CONFIG_PATH.to_string());
     let mut repocache_dir = "data/repocache".to_string();
     let mut scan_dir = "data/uploads".to_string();
     let mut audit_path = "data/audit/audit.jsonl".to_string();
@@ -960,9 +972,8 @@ fn main() {
 
     // 4. One-shot `--check-update` or `--self-update`
     if cli_check_update || cli_self_update {
-        let chk =
-            match check_for_updates(&updater_cfg, CURRENT_SERVER_VERSION, skip_update_check) {
-                Ok(c) => c,
+        let chk = match check_for_updates(&updater_cfg, CURRENT_SERVER_VERSION, skip_update_check) {
+            Ok(c) => c,
             Err(e) => {
                 eprintln!("[updater] update check failed: {}", e);
                 std::process::exit(1);
@@ -1011,13 +1022,14 @@ fn main() {
                 );
                 // If an active server is currently running (or `--restart` was passed), seamlessly
                 // stop the old server and launch the newly upgraded binary as a non-root detached daemon!
-                let was_running = detect_existing_server(&pid_path, &addr)
-                    .ok()
-                    .flatten()
-                    .map(|srv| {
-                        let _ = stop_server_process(srv.pid, Some(&pid_path), stop_timeout_ms);
-                        srv.pid
-                    });
+                let was_running =
+                    detect_existing_server(&pid_path, &addr)
+                        .ok()
+                        .flatten()
+                        .map(|srv| {
+                            let _ = stop_server_process(srv.pid, Some(&pid_path), stop_timeout_ms);
+                            srv.pid
+                        });
 
                 let mut out_fields = vec![("update", applied.to_json())];
                 if was_running.is_some() || daemon_mode {
@@ -1043,7 +1055,12 @@ fn main() {
                                 obj(vec![
                                     ("pid", JsonValue::Number(rec.pid as f64)),
                                     ("uid", JsonValue::Number(uid as f64)),
-                                    ("replaced_pid", was_running.map(|p| JsonValue::Number(p as f64)).unwrap_or(JsonValue::Null)),
+                                    (
+                                        "replaced_pid",
+                                        was_running
+                                            .map(|p| JsonValue::Number(p as f64))
+                                            .unwrap_or(JsonValue::Null),
+                                    ),
                                 ]),
                             ));
                         }
@@ -1063,14 +1080,15 @@ fn main() {
         }
     }
 
-    let repo_cfg = RepoServerConfig::load_or_init(
-        Path::new(&repo_config_path),
-        Some(Path::new(&repo_dir)),
-    )
-    .unwrap_or_else(|e| {
-        eprintln!("[server] warning: repo config load failed ({}), using defaults", e);
-        RepoServerConfig::default_with_local_and_presets(Some(Path::new(&repo_dir)))
-    });
+    let repo_cfg =
+        RepoServerConfig::load_or_init(Path::new(&repo_config_path), Some(Path::new(&repo_dir)))
+            .unwrap_or_else(|e| {
+                eprintln!(
+                    "[server] warning: repo config load failed ({}), using defaults",
+                    e
+                );
+                RepoServerConfig::default_with_local_and_presets(Some(Path::new(&repo_dir)))
+            });
 
     // 5. Execute one-shot CLI repo probe / sync / query without disturbing any running HTTP server
     if !cli_repo_probe.is_empty() || !cli_repo_sync.is_empty() || !cli_repo_query.is_empty() {
@@ -1270,20 +1288,20 @@ fn main() {
     }
 
     // 9. Enforce non-root execution & SIGHUP immunity in the active server process!
-    let privilege =
-        enforce_non_root_in_current_process(&run_user, allow_root, &writable_dirs).unwrap_or_else(
-            |e| {
-                eprintln!("[security] {}", e);
-                std::process::exit(1);
-            },
-        );
+    let privilege = enforce_non_root_in_current_process(&run_user, allow_root, &writable_dirs)
+        .unwrap_or_else(|e| {
+            eprintln!("[security] {}", e);
+            std::process::exit(1);
+        });
 
     let repocache = RepoCacheStore::open(&repocache_dir).unwrap_or_else(|e| {
         eprintln!("[server] failed to open repocache {}: {}", repocache_dir, e);
         std::process::exit(1);
     });
 
-    let secdb_sha = fs::read(&secdb_path).map(|b| sha256_hex(&b)).unwrap_or_default();
+    let secdb_sha = fs::read(&secdb_path)
+        .map(|b| sha256_hex(&b))
+        .unwrap_or_default();
     let matcher = Matcher::load_from_file(&secdb_path).unwrap_or_else(|e| {
         eprintln!("[server] failed to load sec-db: {}", e);
         std::process::exit(1);
@@ -1384,22 +1402,30 @@ fn main() {
         eprintln!("[server] {}", e);
         std::process::exit(1);
     });
-    let (pid_rec, _pid_guard) =
-        write_pid_file(&pid_path, &addr, CURRENT_SERVER_VERSION).unwrap_or_else(|e| {
-            eprintln!("[server] failed to write pid file {}: {}", pid_path.display(), e);
+    let (pid_rec, _pid_guard) = write_pid_file(&pid_path, &addr, CURRENT_SERVER_VERSION)
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "[server] failed to write pid file {}: {}",
+                pid_path.display(),
+                e
+            );
             std::process::exit(1);
         });
 
     let _ = state.reload_repos(None, None);
     {
-        let rstats = state.repocache.catalog_stats().unwrap_or(rhel_repocache::query::RepoCatalogStats {
-            enabled_repos: Vec::new(),
-            total_packages: 0,
-            capability_count: 0,
-            resolved_edges: 0,
-            missing_deps: 0,
-            db_size_bytes: 0,
-        });
+        let rstats =
+            state
+                .repocache
+                .catalog_stats()
+                .unwrap_or(rhel_repocache::query::RepoCatalogStats {
+                    enabled_repos: Vec::new(),
+                    total_packages: 0,
+                    capability_count: 0,
+                    resolved_edges: 0,
+                    missing_deps: 0,
+                    db_size_bytes: 0,
+                });
         let m = state.matcher.read().unwrap();
         let sc = state.scans.read().map(|s| s.len()).unwrap_or(0);
         println!(
@@ -1469,7 +1495,9 @@ fn load_single_scan(path: &str, scans: &mut BTreeMap<String, HostScan>) {
 }
 
 fn load_scans_from_dir(dir: &str, scans: &mut BTreeMap<String, HostScan>) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let p = e.path();
         if p.extension().and_then(|s| s.to_str()) != Some("json") {
@@ -1672,21 +1700,26 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let scan_cnt = state.scans.read().map(|s| s.len()).unwrap_or(0);
             let (chain_valid, audit_cnt) = state.audit.verify_chain();
             let matcher = state.matcher.read().unwrap();
-            let rstats = state.repocache.catalog_stats().unwrap_or(rhel_repocache::query::RepoCatalogStats {
-                enabled_repos: Vec::new(),
-                total_packages: 0,
-                capability_count: 0,
-                resolved_edges: 0,
-                missing_deps: 0,
-                db_size_bytes: 0,
-            });
+            let rstats = state.repocache.catalog_stats().unwrap_or(
+                rhel_repocache::query::RepoCatalogStats {
+                    enabled_repos: Vec::new(),
+                    total_packages: 0,
+                    capability_count: 0,
+                    resolved_edges: 0,
+                    missing_deps: 0,
+                    db_size_bytes: 0,
+                },
+            );
             let secdb_path = state.secdb_path.read().unwrap().clone();
             let secdb_sha = state.secdb_sha256.read().unwrap().clone();
             let repo_dir = state.repo_dir.read().unwrap().clone();
             let upd_mode = state.updater_config.read().unwrap().mode.clone();
             let live_priv = current_privilege_status(state.privilege.dropped_from_root);
             let agents = state.auth.list_agents();
-            let reboot_pending = agents.iter().filter(|a| !a.revoked && a.reboot_required).count();
+            let reboot_pending = agents
+                .iter()
+                .filter(|a| !a.revoked && a.reboot_required)
+                .count();
             let res = obj(vec![
                 ("status", JsonValue::String("ok".to_string())),
                 (
@@ -1706,10 +1739,16 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 ),
                 ("update_mode", JsonValue::String(upd_mode)),
                 ("secdb_version", JsonValue::String(matcher.version.clone())),
-                ("secdb_backend", JsonValue::String(matcher.backend_kind.clone())),
+                (
+                    "secdb_backend",
+                    JsonValue::String(matcher.backend_kind.clone()),
+                ),
                 ("secdb_path", JsonValue::String(secdb_path)),
                 ("secdb_sha256", JsonValue::String(secdb_sha)),
-                ("advisory_count", JsonValue::Number(matcher.advisory_count as f64)),
+                (
+                    "advisory_count",
+                    JsonValue::Number(matcher.advisory_count as f64),
+                ),
                 ("repo_dir", JsonValue::String(repo_dir)),
                 (
                     "repo_config_path",
@@ -1717,15 +1756,36 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 ),
                 ("repo_engine", JsonValue::String("sqlite-v2".to_string())),
                 ("repos", str_array(&rstats.enabled_repos)),
-                ("repo_packages", JsonValue::Number(rstats.total_packages as f64)),
-                ("repo_capabilities", JsonValue::Number(rstats.capability_count as f64)),
-                ("repo_resolved_edges", JsonValue::Number(rstats.resolved_edges as f64)),
-                ("repocache_sqlite_bytes", JsonValue::Number(rstats.db_size_bytes as f64)),
+                (
+                    "repo_packages",
+                    JsonValue::Number(rstats.total_packages as f64),
+                ),
+                (
+                    "repo_capabilities",
+                    JsonValue::Number(rstats.capability_count as f64),
+                ),
+                (
+                    "repo_resolved_edges",
+                    JsonValue::Number(rstats.resolved_edges as f64),
+                ),
+                (
+                    "repocache_sqlite_bytes",
+                    JsonValue::Number(rstats.db_size_bytes as f64),
+                ),
                 ("loaded_scans", JsonValue::Number(scan_cnt as f64)),
                 ("enrolled_agents", JsonValue::Number(agents.len() as f64)),
-                ("reboot_required_hosts", JsonValue::Number(reboot_pending as f64)),
-                ("admins_count", JsonValue::Number(state.admins.list_admins().len() as f64)),
-                ("campaigns_count", JsonValue::Number(state.rollouts.list().len() as f64)),
+                (
+                    "reboot_required_hosts",
+                    JsonValue::Number(reboot_pending as f64),
+                ),
+                (
+                    "admins_count",
+                    JsonValue::Number(state.admins.list_admins().len() as f64),
+                ),
+                (
+                    "campaigns_count",
+                    JsonValue::Number(state.rollouts.list().len() as f64),
+                ),
                 ("audit_entries", JsonValue::Number(audit_cnt as f64)),
                 ("audit_chain_valid", JsonValue::Bool(chain_valid)),
             ]);
@@ -1754,7 +1814,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 send_json(
                     &mut stream,
                     400,
-                    &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("invalid json".to_string()),
+                    )]),
                 );
                 return;
             };
@@ -1792,7 +1855,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     );
                     send_json(&mut stream, 200, &state.get_system_status_view());
                 }
-                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+                Err(e) => send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String(e))]),
+                ),
             }
         }
         ("POST", "/api/v1/system/update/check") => {
@@ -1827,10 +1894,18 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     send_json(&mut stream, 200, &chk.to_json());
                 }
                 Err(e) => {
-                    state
-                        .audit
-                        .record(&admin_actor, "system.update.check", &cfg.mode, "failed", &e);
-                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                    state.audit.record(
+                        &admin_actor,
+                        "system.update.check",
+                        &cfg.mode,
+                        "failed",
+                        &e,
+                    );
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![("error", JsonValue::String(e))]),
+                    );
                 }
             }
         }
@@ -1839,7 +1914,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
             let db_path = v.get_str("db_path");
             let expected_sha = v.get_str("sha256");
-            let new_path = if db_path.is_empty() { None } else { Some(db_path.as_str()) };
+            let new_path = if db_path.is_empty() {
+                None
+            } else {
+                Some(db_path.as_str())
+            };
             let exp_sha = if expected_sha.is_empty() {
                 None
             } else {
@@ -1859,7 +1938,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         "secdb.reload",
                         &ver,
                         "ok",
-                        &format!("backend={}, entries={}, sha256={}", kind, cnt, &sha[..16.min(sha.len())]),
+                        &format!(
+                            "backend={}, entries={}, sha256={}",
+                            kind,
+                            cnt,
+                            &sha[..16.min(sha.len())]
+                        ),
                     );
                     send_json(
                         &mut stream,
@@ -1874,8 +1958,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     );
                 }
                 Err(e) => {
-                    state.audit.record(&admin_actor, "secdb.reload", "secdb", "failed", &e);
-                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                    state
+                        .audit
+                        .record(&admin_actor, "secdb.reload", "secdb", "failed", &e);
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![("error", JsonValue::String(e))]),
+                    );
                 }
             }
         }
@@ -1910,7 +2000,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         &mut stream,
                         200,
                         &obj(vec![
-                            ("status", JsonValue::String("uploaded_and_reloaded".to_string())),
+                            (
+                                "status",
+                                JsonValue::String("uploaded_and_reloaded".to_string()),
+                            ),
                             ("secdb_version", JsonValue::String(ver)),
                             ("secdb_backend", JsonValue::String(kind)),
                             ("advisory_count", JsonValue::Number(cnt as f64)),
@@ -1920,8 +2013,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     );
                 }
                 Err(e) => {
-                    state.audit.record(&admin_actor, "secdb.upload", "secdb", "failed", &e);
-                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                    state
+                        .audit
+                        .record(&admin_actor, "secdb.upload", "secdb", "failed", &e);
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![("error", JsonValue::String(e))]),
+                    );
                 }
             }
         }
@@ -1929,9 +2028,18 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let pkg = query.get("pkg").map(|s| s.as_str());
             let cve = query.get("cve").map(|s| s.as_str());
             let max_depth = query.get("max_depth").and_then(|s| s.parse::<usize>().ok());
-            match state.matcher.read().unwrap().repo_blast_radius(pkg, cve, max_depth) {
+            match state
+                .matcher
+                .read()
+                .unwrap()
+                .repo_blast_radius(pkg, cve, max_depth)
+            {
                 Ok(res) => send_json(&mut stream, 200, &res),
-                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+                Err(e) => send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String(e))]),
+                ),
             }
         }
         // --- Configurable External & Local Repo Server Endpoints ---
@@ -1943,7 +2051,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 send_json(
                     &mut stream,
                     400,
-                    &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("invalid json".to_string()),
+                    )]),
                 );
                 return;
             };
@@ -1952,7 +2063,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 let mut cfg = state.repo_config.write().unwrap();
                 if let Some(sv) = v.get("settings") {
                     cfg.settings = RepoConnectionSettings::from_json(sv);
-                } else if !v.get_str("default_base_url").is_empty() || v.get("timeout_secs").is_some() {
+                } else if !v.get_str("default_base_url").is_empty()
+                    || v.get("timeout_secs").is_some()
+                {
                     cfg.settings = RepoConnectionSettings::from_json(&v);
                 }
 
@@ -1993,7 +2106,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     );
                     send_json(&mut stream, 200, &state.get_repo_config_view());
                 }
-                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+                Err(e) => send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String(e))]),
+                ),
             }
         }
         ("POST", "/api/v1/repocache/probe") => {
@@ -2023,7 +2140,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     400,
                     &obj(vec![(
                         "error",
-                        JsonValue::String("source_url or registered repo_id is required".to_string()),
+                        JsonValue::String(
+                            "source_url or registered repo_id is required".to_string(),
+                        ),
                     )]),
                 );
                 return;
@@ -2042,23 +2161,36 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         &format!(
                             "latency={}ms, sha256={}",
                             res.get_f64("latency_ms") as u64,
-                            &res.get_str("primary_sha256")[..16.min(res.get_str("primary_sha256").len())]
+                            &res.get_str("primary_sha256")
+                                [..16.min(res.get_str("primary_sha256").len())]
                         ),
                     );
                     send_json(&mut stream, 200, &res);
                 }
                 Err(e) => {
-                    state
-                        .audit
-                        .record(&admin_actor, "repocache.probe", &resolved_url, "failed", &e);
-                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                    state.audit.record(
+                        &admin_actor,
+                        "repocache.probe",
+                        &resolved_url,
+                        "failed",
+                        &e,
+                    );
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![("error", JsonValue::String(e))]),
+                    );
                 }
             }
         }
         ("POST", "/api/v1/repos/reload") => {
             let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
             let rdir = v.get_str("repo_dir");
-            let new_dir = if rdir.is_empty() { None } else { Some(rdir.as_str()) };
+            let new_dir = if rdir.is_empty() {
+                None
+            } else {
+                Some(rdir.as_str())
+            };
             let sources: Vec<(String, PathBuf)> = v
                 .get("sources")
                 .and_then(|a| a.as_array())
@@ -2103,8 +2235,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     );
                 }
                 Err(e) => {
-                    state.audit.record(&admin_actor, "repos.reload", "repos", "failed", &e);
-                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                    state
+                        .audit
+                        .record(&admin_actor, "repos.reload", "repos", "failed", &e);
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![("error", JsonValue::String(e))]),
+                    );
                 }
             }
         }
@@ -2114,12 +2252,20 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let arch = v.get_str("arch");
             match state.repocache.plan(&pkgs, &arch) {
                 Ok(res) => send_json(&mut stream, 200, &res),
-                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+                Err(e) => send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String(e))]),
+                ),
             }
         }
         ("GET", "/api/v1/repocache/sources") => match state.repocache.list_sources() {
             Ok(res) => send_json(&mut stream, 200, &res),
-            Err(e) => send_json(&mut stream, 500, &obj(vec![("error", JsonValue::String(e))])),
+            Err(e) => send_json(
+                &mut stream,
+                500,
+                &obj(vec![("error", JsonValue::String(e))]),
+            ),
         },
         ("POST", "/api/v1/repocache/sync") => {
             let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
@@ -2173,10 +2319,18 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     send_json(&mut stream, 200, &res);
                 }
                 Err(e) => {
-                    state
-                        .audit
-                        .record(&admin_actor, "repocache.sync", "repocache.sqlite", "failed", &e);
-                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                    state.audit.record(
+                        &admin_actor,
+                        "repocache.sync",
+                        "repocache.sqlite",
+                        "failed",
+                        &e,
+                    );
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![("error", JsonValue::String(e))]),
+                    );
                 }
             }
         }
@@ -2190,7 +2344,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 .unwrap_or(100);
             match state.repocache.search_packages(q, repo, arch, limit) {
                 Ok(res) => send_json(&mut stream, 200, &res),
-                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+                Err(e) => send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String(e))]),
+                ),
             }
         }
         ("POST", "/api/v1/repocache/plan") => {
@@ -2199,7 +2357,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let arch = v.get_str("arch");
             match state.repocache.plan(&pkgs, &arch) {
                 Ok(res) => send_json(&mut stream, 200, &res),
-                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+                Err(e) => send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String(e))]),
+                ),
             }
         }
         ("GET", "/api/v1/repos") => {
@@ -2210,7 +2372,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 .unwrap_or(2000);
             match state.repocache.repos_overview(&repo_dir, limit) {
                 Ok(res) => send_json(&mut stream, 200, &res),
-                Err(e) => send_json(&mut stream, 500, &obj(vec![("error", JsonValue::String(e))])),
+                Err(e) => send_json(
+                    &mut stream,
+                    500,
+                    &obj(vec![("error", JsonValue::String(e))]),
+                ),
             }
         }
         // --- Administrators RBAC ---
@@ -2228,7 +2394,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 send_json(
                     &mut stream,
                     400,
-                    &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("invalid json".to_string()),
+                    )]),
                 );
                 return;
             };
@@ -2236,7 +2405,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let display_name = v.get_str("display_name");
             let email = v.get_str("email");
             let role = v.get_str("role");
-            match state.admins.create_admin(&username, &display_name, &email, &role) {
+            match state
+                .admins
+                .create_admin(&username, &display_name, &email, &role)
+            {
                 Ok((adm, api_key)) => {
                     state.audit.record(
                         &admin_actor,
@@ -2254,7 +2426,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         ]),
                     );
                 }
-                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+                Err(e) => send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String(e))]),
+                ),
             }
         }
         // --- Scans & Host Inventory ---
@@ -2263,7 +2439,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let list: Vec<JsonValue> = state
                 .scans
                 .read()
-                .map(|m| m.values().map(|scan| matcher.analyze(scan).to_json(false)).collect())
+                .map(|m| {
+                    m.values()
+                        .map(|scan| matcher.analyze(scan).to_json(false))
+                        .collect()
+                })
                 .unwrap_or_default();
             send_json(&mut stream, 200, &JsonValue::Array(list));
         }
@@ -2307,7 +2487,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     if scan.meta.assigned_admin.is_empty() {
                         scan.meta.assigned_admin = state.admins.get_assigned_admin(&scan.hostname);
                     } else {
-                        let _ = state.admins.assign_host(&scan.hostname, &scan.meta.assigned_admin);
+                        let _ = state
+                            .admins
+                            .assign_host(&scan.hostname, &scan.meta.assigned_admin);
                     }
 
                     let persist_path = state.scan_dir.join(format!("{}.json", scan.scan_id));
@@ -2333,7 +2515,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     send_json(&mut stream, 201, &summary.to_json(true));
                 }
                 Err(e) => {
-                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![("error", JsonValue::String(e))]),
+                    );
                 }
             }
         }
@@ -2404,7 +2590,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         .unwrap_or_default();
 
                     let scan_id = format!("{}-rpmdb-{}", hostname, ts);
-                    let _ = fs::write(state.scan_dir.join(format!("{}.rpmdb.sqlite", scan_id)), &body);
+                    let _ = fs::write(
+                        state.scan_dir.join(format!("{}.rpmdb.sqlite", scan_id)),
+                        &body,
+                    );
 
                     let scan = HostScan {
                         scan_id: scan_id.clone(),
@@ -2449,8 +2638,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     send_json(&mut stream, 201, &summary.to_json(true));
                 }
                 Err(e) => {
-                    state.audit.record(&actor, "rpmdb.upload", "unknown", "failed", &e);
-                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                    state
+                        .audit
+                        .record(&actor, "rpmdb.upload", "unknown", "failed", &e);
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![("error", JsonValue::String(e))]),
+                    );
                 }
             }
         }
@@ -2471,15 +2666,21 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let max_uses = v.get_f64("max_uses") as u32;
             let max_uses = if max_uses == 0 { 5 } else { max_uses };
 
-            let (token, expires_at) = state
-                .auth
-                .create_enrollment_token_with_admin(&label, ttl, max_uses, &default_admin);
+            let (token, expires_at) = state.auth.create_enrollment_token_with_admin(
+                &label,
+                ttl,
+                max_uses,
+                &default_admin,
+            );
             state.audit.record(
                 &admin_actor,
                 "token.enrollment.create",
                 &label,
                 "ok",
-                &format!("ttl={}s, max_uses={}, default_admin={}", ttl, max_uses, default_admin),
+                &format!(
+                    "ttl={}s, max_uses={}, default_admin={}",
+                    ttl, max_uses, default_admin
+                ),
             );
             send_json(
                 &mut stream,
@@ -2498,7 +2699,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 send_json(
                     &mut stream,
                     400,
-                    &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("invalid json".to_string()),
+                    )]),
                 );
                 return;
             };
@@ -2507,7 +2711,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let os_version = v.get_str("os_version");
             let arch = v.get_str("arch");
             let assigned_admin = v.get_str("assigned_admin");
-            let root_capable = v.get("root_capable").and_then(|b| b.as_bool()).unwrap_or(true);
+            let root_capable = v
+                .get("root_capable")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(true);
             let mut meta = v.get("meta").map(TargetMeta::from_json).unwrap_or_default();
             let ip_list = v.get_string_vec("ip_addrs");
             if !ip_list.is_empty() {
@@ -2518,7 +2725,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 meta.tags = tags_list;
             }
 
-            if !assigned_admin.is_empty() && state.admins.find_active_admin(&assigned_admin).is_none() {
+            if !assigned_admin.is_empty()
+                && state.admins.find_active_admin(&assigned_admin).is_none()
+            {
                 send_json(
                     &mut stream,
                     400,
@@ -2567,7 +2776,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         ]),
                     );
                 }
-                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+                Err(e) => send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String(e))]),
+                ),
             }
         }
         ("POST", "/api/v1/agents/enroll") => {
@@ -2575,7 +2788,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 send_json(
                     &mut stream,
                     400,
-                    &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("invalid json".to_string()),
+                    )]),
                 );
                 return;
             };
@@ -2632,7 +2848,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     state
                         .audit
                         .record("anonymous", "agent.enroll", &hostname, "denied", &e);
-                    send_json(&mut stream, 401, &obj(vec![("error", JsonValue::String(e))]));
+                    send_json(
+                        &mut stream,
+                        401,
+                        &obj(vec![("error", JsonValue::String(e))]),
+                    );
                 }
             }
         }
@@ -2655,7 +2875,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 send_json(
                     &mut stream,
                     400,
-                    &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("invalid json".to_string()),
+                    )]),
                 );
                 return;
             };
@@ -2693,7 +2916,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             "blocked",
                             &msg,
                         );
-                        send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(msg))]));
+                        send_json(
+                            &mut stream,
+                            400,
+                            &obj(vec![("error", JsonValue::String(msg))]),
+                        );
                         return;
                     }
                 }
@@ -2752,7 +2979,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     send_json(&mut stream, 201, &job.to_json());
                 }
                 Err(e) => {
-                    send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))]));
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![("error", JsonValue::String(e))]),
+                    );
                 }
             }
         }
@@ -2770,7 +3001,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 send_json(
                     &mut stream,
                     400,
-                    &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("invalid json".to_string()),
+                    )]),
                 );
                 return;
             };
@@ -2803,7 +3037,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         ),
                     ]),
                 ),
-                Err(e) => send_json(&mut stream, 400, &obj(vec![("error", JsonValue::String(e))])),
+                Err(e) => send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String(e))]),
+                ),
             }
         }
         ("GET", "/api/v1/audit") => {
@@ -2825,7 +3063,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             );
         }
         _ if path.starts_with("/api/v1/repocache/sources/") => {
-            handle_repocache_source_action(&mut stream, method, path, &body_str, &admin_actor, &state);
+            handle_repocache_source_action(
+                &mut stream,
+                method,
+                path,
+                &body_str,
+                &admin_actor,
+                &state,
+            );
         }
         _ if path.starts_with("/api/v1/admins/") => {
             handle_admin_action(&mut stream, method, path, &admin_actor, &state);
@@ -2885,7 +3130,10 @@ fn handle_repocache_source_action(
         send_json(
             stream,
             404,
-            &obj(vec![("error", JsonValue::String("invalid repo source endpoint".to_string()))]),
+            &obj(vec![(
+                "error",
+                JsonValue::String("invalid repo source endpoint".to_string()),
+            )]),
         );
         return;
     }
@@ -2933,7 +3181,10 @@ fn handle_repocache_source_action(
     send_json(
         stream,
         404,
-        &obj(vec![("error", JsonValue::String("unknown repo source action".to_string()))]),
+        &obj(vec![(
+            "error",
+            JsonValue::String("unknown repo source action".to_string()),
+        )]),
     );
 }
 
@@ -2964,7 +3215,10 @@ fn handle_admin_action(
         send_json(
             stream,
             404,
-            &obj(vec![("error", JsonValue::String("unknown admin endpoint".to_string()))]),
+            &obj(vec![(
+                "error",
+                JsonValue::String("unknown admin endpoint".to_string()),
+            )]),
         );
     }
 }
@@ -2986,7 +3240,10 @@ fn handle_agent_action(
         send_json(
             stream,
             404,
-            &obj(vec![("error", JsonValue::String("invalid agent endpoint".to_string()))]),
+            &obj(vec![(
+                "error",
+                JsonValue::String("invalid agent endpoint".to_string()),
+            )]),
         );
         return;
     }
@@ -2998,7 +3255,10 @@ fn handle_agent_action(
     };
 
     if (method == "DELETE" && action.is_empty()) || (method == "POST" && action == "remove") {
-        let remove_scans = query.get("remove_scans").map(|v| v == "true").unwrap_or(false);
+        let remove_scans = query
+            .get("remove_scans")
+            .map(|v| v == "true")
+            .unwrap_or(false);
         match state.auth.remove_agent(agent_id) {
             Ok(removed) => {
                 if remove_scans {
@@ -3019,7 +3279,10 @@ fn handle_agent_action(
                     "host.remove",
                     &removed.hostname,
                     "ok",
-                    &format!("agent_id={}, remove_scans={}", removed.agent_id, remove_scans),
+                    &format!(
+                        "agent_id={}, remove_scans={}",
+                        removed.agent_id, remove_scans
+                    ),
                 );
                 send_json(
                     stream,
@@ -3082,7 +3345,10 @@ fn handle_agent_action(
                 send_json(
                     stream,
                     401,
-                    &obj(vec![("error", JsonValue::String("unauthorized".to_string()))]),
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("unauthorized".to_string()),
+                    )]),
                 );
                 return;
             }
@@ -3094,7 +3360,10 @@ fn handle_agent_action(
         _ => send_json(
             stream,
             404,
-            &obj(vec![("error", JsonValue::String("unknown agent action".to_string()))]),
+            &obj(vec![(
+                "error",
+                JsonValue::String("unknown agent action".to_string()),
+            )]),
         ),
     }
 }
@@ -3114,7 +3383,10 @@ fn handle_job_action(
         send_json(
             stream,
             404,
-            &obj(vec![("error", JsonValue::String("unknown job action".to_string()))]),
+            &obj(vec![(
+                "error",
+                JsonValue::String("unknown job action".to_string()),
+            )]),
         );
         return;
     }
@@ -3129,7 +3401,10 @@ fn handle_job_action(
                 send_json(
                     stream,
                     401,
-                    &obj(vec![("error", JsonValue::String("unauthorized".to_string()))]),
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("unauthorized".to_string()),
+                    )]),
                 );
                 return;
             }
@@ -3140,7 +3415,12 @@ fn handle_job_action(
                         "job.bundle.fetch",
                         &job.hostname,
                         "ok",
-                        &format!("job_id={}, rpms={}, bytes={}", job.job_id, rpm_count, bytes.len()),
+                        &format!(
+                            "job_id={}, rpms={}, bytes={}",
+                            job.job_id,
+                            rpm_count,
+                            bytes.len()
+                        ),
                     );
                     let cd = format!("attachment; filename=\"job-{}.tar.gz\"", job.job_id);
                     send_response(stream, 200, "application/gzip", &bytes, Some(&cd));
@@ -3162,7 +3442,10 @@ fn handle_job_action(
                 send_json(
                     stream,
                     400,
-                    &obj(vec![("error", JsonValue::String("invalid json".to_string()))]),
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("invalid json".to_string()),
+                    )]),
                 );
                 return;
             };
@@ -3200,7 +3483,10 @@ fn handle_job_action(
         }
         "simulate-agent" => {
             let v = json::parse(body_str).unwrap_or(JsonValue::Null);
-            let sim_root = v.get("simulate_root").and_then(|b| b.as_bool()).unwrap_or(true);
+            let sim_root = v
+                .get("simulate_root")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(true);
             match state.simulate_agent_execution(admin_actor, job_id, sim_root) {
                 Ok((job, camp)) => send_json(
                     stream,
@@ -3219,7 +3505,10 @@ fn handle_job_action(
         _ => send_json(
             stream,
             404,
-            &obj(vec![("error", JsonValue::String("unknown job action".to_string()))]),
+            &obj(vec![(
+                "error",
+                JsonValue::String("unknown job action".to_string()),
+            )]),
         ),
     }
 }
@@ -3231,13 +3520,18 @@ fn handle_campaign_action(
     admin_actor: &str,
     state: &AppState,
 ) {
-    let trimmed = path.trim_start_matches("/api/v1/campaigns/").trim_matches('/');
+    let trimmed = path
+        .trim_start_matches("/api/v1/campaigns/")
+        .trim_matches('/');
     let parts: Vec<&str> = trimmed.split('/').collect();
     if parts.len() != 2 || method != "POST" {
         send_json(
             stream,
             404,
-            &obj(vec![("error", JsonValue::String("invalid campaign action".to_string()))]),
+            &obj(vec![(
+                "error",
+                JsonValue::String("invalid campaign action".to_string()),
+            )]),
         );
         return;
     }
@@ -3273,16 +3567,26 @@ fn handle_campaign_action(
         },
         "pause" => match state.rollouts.set_pause_state(cid, true) {
             Ok(camp) => {
-                state.audit.record(admin_actor, "campaign.pause", cid, "ok", "paused by operator");
+                state.audit.record(
+                    admin_actor,
+                    "campaign.pause",
+                    cid,
+                    "ok",
+                    "paused by operator",
+                );
                 send_json(stream, 200, &camp.to_json());
             }
             Err(e) => send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))])),
         },
         "resume" => match state.rollouts.set_pause_state(cid, false) {
             Ok(camp) => {
-                state
-                    .audit
-                    .record(admin_actor, "campaign.resume", cid, "ok", "resumed by operator");
+                state.audit.record(
+                    admin_actor,
+                    "campaign.resume",
+                    cid,
+                    "ok",
+                    "resumed by operator",
+                );
                 send_json(stream, 200, &camp.to_json());
             }
             Err(e) => send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))])),
@@ -3290,7 +3594,10 @@ fn handle_campaign_action(
         _ => send_json(
             stream,
             404,
-            &obj(vec![("error", JsonValue::String("unknown campaign action".to_string()))]),
+            &obj(vec![(
+                "error",
+                JsonValue::String("unknown campaign action".to_string()),
+            )]),
         ),
     }
 }
@@ -3309,7 +3616,10 @@ fn handle_scan_action(
         send_json(
             stream,
             404,
-            &obj(vec![("error", JsonValue::String("invalid endpoint".to_string()))]),
+            &obj(vec![(
+                "error",
+                JsonValue::String("invalid endpoint".to_string()),
+            )]),
         );
         return;
     }
@@ -3345,7 +3655,10 @@ fn handle_scan_action(
             None => send_json(
                 stream,
                 404,
-                &obj(vec![("error", JsonValue::String(format!("scan not found: {}", scan_id)))]),
+                &obj(vec![(
+                    "error",
+                    JsonValue::String(format!("scan not found: {}", scan_id)),
+                )]),
             ),
         }
         return;
@@ -3356,7 +3669,11 @@ fn handle_scan_action(
         let admin_username = v.get_str("admin_username");
         match state.assign_admin_everywhere(None, Some(scan_id), None, &admin_username) {
             Ok(canonical) => {
-                let scan = state.scans.read().ok().and_then(|m| m.get(scan_id).cloned());
+                let scan = state
+                    .scans
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(scan_id).cloned());
                 let host = scan
                     .as_ref()
                     .map(|s| s.hostname.clone())
@@ -3382,13 +3699,21 @@ fn handle_scan_action(
         return;
     }
 
-    let scan = match state.scans.read().ok().and_then(|m| m.get(scan_id).cloned()) {
+    let scan = match state
+        .scans
+        .read()
+        .ok()
+        .and_then(|m| m.get(scan_id).cloned())
+    {
         Some(s) => s,
         None => {
             send_json(
                 stream,
                 404,
-                &obj(vec![("error", JsonValue::String(format!("scan not found: {}", scan_id)))]),
+                &obj(vec![(
+                    "error",
+                    JsonValue::String(format!("scan not found: {}", scan_id)),
+                )]),
             );
             return;
         }
@@ -3443,7 +3768,10 @@ fn handle_scan_action(
         ("POST", "bundle/plan") => {
             let pkgs = parse_packages_array(body_str);
             let settings = state.repo_config.read().unwrap().settings.clone();
-            match state.repocache.plan_host_bundle(&scan, &pkgs, false, &settings) {
+            match state
+                .repocache
+                .plan_host_bundle(&scan, &pkgs, false, &settings)
+            {
                 Ok(plan) => send_json(stream, 200, &plan.to_json()),
                 Err(e) => send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))])),
             }
@@ -3451,7 +3779,10 @@ fn handle_scan_action(
         ("POST", "bundle/download") => {
             let pkgs = parse_packages_array(body_str);
             let settings = state.repo_config.read().unwrap().settings.clone();
-            let plan = match state.repocache.plan_host_bundle(&scan, &pkgs, true, &settings) {
+            let plan = match state
+                .repocache
+                .plan_host_bundle(&scan, &pkgs, true, &settings)
+            {
                 Ok(p) => p,
                 Err(e) => {
                     send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))]));
@@ -3480,7 +3811,10 @@ fn handle_scan_action(
                         "ok",
                         &format!("rpms={}, bytes={}", plan.resolved_items.len(), bytes.len()),
                     );
-                    let cd = format!("attachment; filename=\"rhel-patch-{}.tar.gz\"", scan.hostname);
+                    let cd = format!(
+                        "attachment; filename=\"rhel-patch-{}.tar.gz\"",
+                        scan.hostname
+                    );
                     send_response(stream, 200, "application/gzip", &bytes, Some(&cd));
                 }
                 Err(e) => {
@@ -3492,7 +3826,10 @@ fn handle_scan_action(
             send_json(
                 stream,
                 404,
-                &obj(vec![("error", JsonValue::String(format!("unknown action: {}", action)))]),
+                &obj(vec![(
+                    "error",
+                    JsonValue::String(format!("unknown action: {}", action)),
+                )]),
             );
         }
     }
@@ -3652,10 +3989,7 @@ mod tests {
         assert!(pkg_cnt >= 10);
 
         let sys_view = state.get_system_status_view();
-        assert!(sys_view
-            .get("privilege")
-            .unwrap()
-            .get_bool("is_non_root"));
+        assert!(sys_view.get("privilege").unwrap().get_bool("is_non_root"));
     }
 
     #[test]
@@ -3696,8 +4030,11 @@ mod tests {
         let zst_bytes = fs::read(&zst_path).unwrap();
         let zst_sha = sha256_hex(&zst_bytes);
 
-        *state.secdb_path.write().unwrap() =
-            tmp.path().join("active.sqlite.zst").to_string_lossy().to_string();
+        *state.secdb_path.write().unwrap() = tmp
+            .path()
+            .join("active.sqlite.zst")
+            .to_string_lossy()
+            .to_string();
 
         state.secdb_verifier = Some(Box::new(FixtureVerifier(zst_sha.clone())));
         let (_, kind, cnt, _, _) = state
@@ -3765,9 +4102,13 @@ mod tests {
             .create_admin("infra-ops", "Infra Operator", "infra@local", "operator")
             .expect("create admin");
         assert!(state.admins.verify_api_key(&adm_key).is_some());
-        state
-            .audit
-            .record("admin:ziozzang", "admin.create", &adm.username, "ok", "test");
+        state.audit.record(
+            "admin:ziozzang",
+            "admin.create",
+            &adm.username,
+            "ok",
+            "test",
+        );
 
         let template_scan = state
             .scans
@@ -3815,7 +4156,14 @@ mod tests {
             "infra-ops"
         );
         assert_eq!(
-            state.scans.read().unwrap().get(&scan_ids[0]).unwrap().meta.assigned_admin,
+            state
+                .scans
+                .read()
+                .unwrap()
+                .get(&scan_ids[0])
+                .unwrap()
+                .meta
+                .assigned_admin,
             "infra-ops"
         );
 
@@ -3847,7 +4195,9 @@ mod tests {
             .simulate_agent_execution("admin:infra-ops", &wave0_jobs[0].job_id, true)
             .expect("execute canary patch");
         assert_eq!(canary_job.status, "succeeded");
-        let ver = canary_job.verification.expect("verification report present");
+        let ver = canary_job
+            .verification
+            .expect("verification report present");
         assert!(ver.is_root);
         assert!(ver.bundle_sha256_ok);
         assert!(ver.dry_run_ok);
@@ -3875,7 +4225,14 @@ mod tests {
 
         let final_camp = state.rollouts.get(&camp.campaign_id).unwrap();
         assert_eq!(final_camp.status, "completed");
-        assert_eq!(final_camp.targets.iter().filter(|t| t.status == "succeeded").count(), 3);
+        assert_eq!(
+            final_camp
+                .targets
+                .iter()
+                .filter(|t| t.status == "succeeded")
+                .count(),
+            3
+        );
 
         let removed_agt = state.auth.remove_agent(&agent_ids[2]).expect("remove host");
         assert_eq!(removed_agt.hostname, "prod-web03");

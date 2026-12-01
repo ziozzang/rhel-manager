@@ -169,7 +169,12 @@ pub fn detect_deleted_lib_pids_in_proc(proc_root: &Path) -> Vec<(u32, Vec<String
 }
 
 fn is_shared_lib_or_bin(path: &str) -> bool {
-    if path.starts_with("/dev/") || path.starts_with("/SYSV") || path.starts_with("/memfd:") || path.starts_with("/tmp/") || path.starts_with("/run/") {
+    if path.starts_with("/dev/")
+        || path.starts_with("/SYSV")
+        || path.starts_with("/memfd:")
+        || path.starts_with("/tmp/")
+        || path.starts_with("/run/")
+    {
         return false;
     }
     path.contains(".so")

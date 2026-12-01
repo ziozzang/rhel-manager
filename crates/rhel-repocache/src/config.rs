@@ -47,8 +47,15 @@ impl RepoConnectionSettings {
             } else {
                 base.trim().trim_end_matches('/').to_string()
             },
-            timeout_secs: if timeout == 0 { def.timeout_secs } else { timeout.max(3) },
-            verify_tls: v.get("verify_tls").and_then(|b| b.as_bool()).unwrap_or(true),
+            timeout_secs: if timeout == 0 {
+                def.timeout_secs
+            } else {
+                timeout.max(3)
+            },
+            verify_tls: v
+                .get("verify_tls")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(true),
             proxy_url: v.get_str("proxy_url").trim().to_string(),
             user_agent: if ua.trim().is_empty() {
                 def.user_agent
@@ -61,12 +68,18 @@ impl RepoConnectionSettings {
 
     pub fn to_json(&self) -> JsonValue {
         obj(vec![
-            ("default_base_url", JsonValue::String(self.default_base_url.clone())),
+            (
+                "default_base_url",
+                JsonValue::String(self.default_base_url.clone()),
+            ),
             ("timeout_secs", JsonValue::Number(self.timeout_secs as f64)),
             ("verify_tls", JsonValue::Bool(self.verify_tls)),
             ("proxy_url", JsonValue::String(self.proxy_url.clone())),
             ("user_agent", JsonValue::String(self.user_agent.clone())),
-            ("auto_sync_on_startup", JsonValue::Bool(self.auto_sync_on_startup)),
+            (
+                "auto_sync_on_startup",
+                JsonValue::Bool(self.auto_sync_on_startup),
+            ),
         ])
     }
 }
@@ -85,7 +98,11 @@ impl RepoEntryConfig {
         let repo_id = v.get_str("repo_id").trim().to_string();
         let source_url = {
             let s = v.get_str("source_url");
-            if s.is_empty() { v.get_str("url") } else { s }
+            if s.is_empty() {
+                v.get_str("url")
+            } else {
+                s
+            }
         }
         .trim()
         .to_string();
@@ -157,7 +174,11 @@ impl RepoServerConfig {
                 }
             }
         }
-        repos.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.repo_id.cmp(&b.repo_id)));
+        repos.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.repo_id.cmp(&b.repo_id))
+        });
 
         // Pre-configured external RHEL 9 / UBI 9 / 3rd-party repositories using `{default_base_url}`
         repos.push(RepoEntryConfig {
@@ -260,8 +281,11 @@ impl RepoServerConfig {
         } else {
             self.repositories.push(entry);
         }
-        self.repositories
-            .sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.repo_id.cmp(&b.repo_id)));
+        self.repositories.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.repo_id.cmp(&b.repo_id))
+        });
     }
 
     pub fn set_enabled(&mut self, repo_id: &str, enabled: bool) -> bool {

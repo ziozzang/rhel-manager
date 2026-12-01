@@ -20,7 +20,11 @@ pub fn read_packages_blobs(db: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     }
 
     let raw_page_size = u16::from_be_bytes([db[16], db[17]]) as usize;
-    let page_size = if raw_page_size == 1 { 65536 } else { raw_page_size };
+    let page_size = if raw_page_size == 1 {
+        65536
+    } else {
+        raw_page_size
+    };
     if page_size < 512 || page_size > 65536 || !page_size.is_power_of_two() {
         return Err(format!("invalid SQLite page size: {}", page_size));
     }
@@ -104,10 +108,9 @@ fn read_table_rows(
                 let ptr_start = hdr_off + 12;
                 let mut children = Vec::with_capacity(cell_count + 1);
                 for i in 0..cell_count {
-                    let cp = u16::from_be_bytes([
-                        page[ptr_start + i * 2],
-                        page[ptr_start + i * 2 + 1],
-                    ]) as usize;
+                    let cp =
+                        u16::from_be_bytes([page[ptr_start + i * 2], page[ptr_start + i * 2 + 1]])
+                            as usize;
                     if cp + 4 <= page.len() {
                         let child = u32::from_be_bytes([
                             page[cp],
@@ -127,10 +130,9 @@ fn read_table_rows(
                 // Leaf Table B-Tree Page (8-byte header)
                 let ptr_start = hdr_off + 8;
                 for i in 0..cell_count {
-                    let cp = u16::from_be_bytes([
-                        page[ptr_start + i * 2],
-                        page[ptr_start + i * 2 + 1],
-                    ]) as usize;
+                    let cp =
+                        u16::from_be_bytes([page[ptr_start + i * 2], page[ptr_start + i * 2 + 1]])
+                            as usize;
                     if let Ok(row) = parse_table_leaf_cell(db, page, cp, page_size, usable_size) {
                         out.push(row);
                     }

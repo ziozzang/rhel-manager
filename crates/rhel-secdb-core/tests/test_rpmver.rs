@@ -1,4 +1,6 @@
-use rhel_secdb_core::rpmver::{check_evr_match, evr_compare, label_compare, parse_nevra, rpmvercmp};
+use rhel_secdb_core::rpmver::{
+    check_evr_match, evr_compare, label_compare, parse_nevra, rpmvercmp,
+};
 use std::cmp::Ordering;
 
 #[test]
@@ -63,8 +65,16 @@ fn test_parse_nevra_and_evr_match() {
     assert_eq!(n2.release, "100.el9_4.2");
     assert_eq!(n2.arch, "x86_64");
 
-    assert!(check_evr_match("1:3.0.7-27.el9_4", Some("GE"), "1:3.0.7-20.el9"));
-    assert!(!check_evr_match("1:3.0.7-19.el9", Some("GE"), "1:3.0.7-20.el9"));
+    assert!(check_evr_match(
+        "1:3.0.7-27.el9_4",
+        Some("GE"),
+        "1:3.0.7-20.el9"
+    ));
+    assert!(!check_evr_match(
+        "1:3.0.7-19.el9",
+        Some("GE"),
+        "1:3.0.7-20.el9"
+    ));
     assert!(check_evr_match("0:2.34-100.el9", Some("GE"), "0:2.34"));
     assert!(check_evr_match("", None, ""));
 }
