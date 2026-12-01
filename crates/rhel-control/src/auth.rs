@@ -53,13 +53,12 @@ impl AuthStore {
         default_admin: &str,
     ) -> (String, u64) {
         let now = unix_now();
-        let seq = self.next_seq();
-        let raw = format!(
-            "rhel_enroll_{}",
-            &sha256_hex(format!("enroll|{}|{}|{}", now, seq, label).as_bytes())[..28]
-        );
+        let Ok(secret) = crate::control::Secret::generate() else {
+            return (String::new(), 0);
+        };
+        let raw = format!("rhel_enroll_{}", secret.expose());
         let hash = sha256_hex(raw.as_bytes());
-        let expires_at = now + ttl_secs.max(60);
+        let expires_at = now.saturating_add(ttl_secs.max(60));
 
         let mut guard = self.enroll_tokens.lock().unwrap();
         guard.insert(
@@ -111,6 +110,7 @@ impl AuthStore {
         let now = unix_now();
         let e_hash = sha256_hex(enrollment_token.as_bytes());
 
+        let secret = crate::control::Secret::generate().map_err(|e| e.to_string())?;
         let inherited_admin = {
             let mut tokens = self.enroll_tokens.lock().unwrap();
             let tok = tokens
@@ -135,11 +135,7 @@ impl AuthStore {
 
         let seq = self.next_seq();
         let agent_id = format!("agt-{}-{}", sanitize(hostname), seq);
-        let plain_agent_token = format!(
-            "rhel_agt_{}",
-            &sha256_hex(format!("agent|{}|{}|{}|{}", agent_id, hostname, now, seq).as_bytes())
-                [..36]
-        );
+        let plain_agent_token = format!("rhel_agt_{}", secret.expose());
         let token_hash = sha256_hex(plain_agent_token.as_bytes());
 
         let record = AgentRecord {
@@ -182,11 +178,8 @@ impl AuthStore {
         let now = unix_now();
         let seq = self.next_seq();
         let agent_id = format!("agt-{}-{}", sanitize(hostname), seq);
-        let plain_agent_token = format!(
-            "rhel_agt_{}",
-            &sha256_hex(format!("direct|{}|{}|{}|{}", agent_id, hostname, now, seq).as_bytes())
-                [..36]
-        );
+        let secret = crate::control::Secret::generate().map_err(|e| e.to_string())?;
+        let plain_agent_token = format!("rhel_agt_{}", secret.expose());
         let token_hash = sha256_hex(plain_agent_token.as_bytes());
         meta.assigned_admin = assigned_admin.trim().to_string();
 

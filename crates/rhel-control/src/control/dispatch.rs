@@ -42,6 +42,7 @@ fn group_slot(tx: &Transaction<'_>, group: &str, limit: u32) -> Result<(u32, u32
 
 fn tick(tx: &Transaction<'_>, c: &str, now: i64) -> Result<()> {
     let s = state(tx, c)?;
+    tx.execute("UPDATE targets SET undo='requested',undo_envelope=NULL WHERE campaign=? AND undo='ready' AND undo_expires<=?",params![c,now])?;
     let cutoff = now.saturating_sub(s.policy.timeout_ms);
     let mut stmt = tx.prepare(
         "SELECT host FROM targets WHERE campaign=?
@@ -75,6 +76,7 @@ fn tick(tx: &Transaction<'_>, c: &str, now: i64) -> Result<()> {
 
 impl Store for SqliteStore {
     fn poll(&mut self, key: &str, now: i64) -> Result<Option<Job>> {
+        self.check_credential(key, false, now)?;
         self.write(now, "agent", "poll", "host", |tx| {
             let host = agent(tx, key)?;
             // Timeout observation and claiming the next job are serialized with reports.
@@ -82,7 +84,7 @@ impl Store for SqliteStore {
                 .query_row(
                     "SELECT t.campaign FROM targets t JOIN campaigns c
                 ON c.id=t.campaign WHERE t.host=? AND (c.phase IN
-                ('active','paused','tripped') OR t.undo='ready')
+                ('active','paused','tripped') AND t.status NOT IN ('resolved','excluded') OR t.undo='ready')
                 ORDER BY c.created LIMIT 1",
                     [&host],
                     |r| r.get(0),
@@ -98,10 +100,10 @@ impl Store for SqliteStore {
                 FROM targets t JOIN campaigns c ON c.id=t.campaign
                 JOIN hosts h ON h.id=t.host JOIN groups_ g
                 ON g.id=h.grp WHERE t.host=?2 AND c.id=?3
-                AND c.created<=?1 AND c.expires>?1 AND ((c.phase='active'
+                AND ((c.created<=?1 AND c.expires>?1 AND c.phase='active'
                 AND t.status='waiting' AND c.ring=t.ring
                 AND t.inventory=h.inventory AND t.envelope IS NOT NULL)
-                OR (t.undo='ready' AND t.undo_envelope IS NOT NULL))",
+                OR (t.undo='ready' AND t.undo_created<=?1 AND t.undo_expires>?1 AND t.undo_envelope IS NOT NULL))",
                     params![now, host, c],
                     |r| {
                         Ok(Candidate {
@@ -168,11 +170,22 @@ impl Store for SqliteStore {
         if percent > 100 {
             return Err(Error::Invalid("progress"));
         }
+        self.check_credential(key, false, now)?;
         self.write(now, "agent", "progress", plan, |tx| {
             let host = agent(tx, key)?;
+            let previous: Option<u8> = tx
+                .query_row(
+                    "SELECT progress FROM targets WHERE plan_id=? AND host=? AND status='running'",
+                    params![plan, host],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if previous == Some(percent) {
+                return Ok(());
+            }
             changed(tx.execute(
                 "UPDATE targets SET progress=?1 WHERE plan_id=?2
-                AND host=?3 AND status='running' AND progress<=?1",
+                AND host=?3 AND status='running' AND progress<?1",
                 params![percent, plan, host],
             )?)?;
             audit::append(
@@ -205,6 +218,7 @@ impl Store for SqliteStore {
                 .strip_suffix("-undo")
                 .ok_or(Error::Invalid("undo ID"))?,
         };
+        self.check_credential(key, false, now)?;
         self.write(now, "agent", "report", plan, |tx| {
             let host = agent(tx, key)?;
             let actor = format!("agent:{host}");
@@ -224,9 +238,8 @@ impl Store for SqliteStore {
                 [original],
                 |r| r.get(0),
             )?;
-            if kind == Kind::Apply
-                && ((dry_run && result.dnf_history_id.is_some())
-                    || (!dry_run && result.success() && result.dnf_history_id.is_none()))
+            if (dry_run && result.dnf_history_id.is_some())
+                || (!dry_run && result.success() && result.dnf_history_id.is_none())
             {
                 return Err(Error::Invalid("transaction evidence"));
             }
@@ -285,8 +298,12 @@ impl Store for SqliteStore {
 }
 impl SqliteStore {
     /// Run periodically even when no agent polls, so silent hosts become unknown.
-    pub fn tick(&mut self, c: &str, now: i64) -> Result<()> {
-        self.write(now, "scheduler", "tick", c, |tx| tick(tx, c, now))
+    pub fn tick(&mut self, user: &str, c: &str, now: i64) -> Result<()> {
+        let user = email(user)?;
+        self.write(now, &user, "tick", c, |tx| {
+            campaign_scope(tx, &user, c)?;
+            tick(tx, c, now)
+        })
     }
     pub fn host_state(&self, user: &str, c: &str, host: &str) -> Result<HostState> {
         let user = email(user)?;
@@ -300,7 +317,7 @@ impl SqliteStore {
             String,
             Option<String>,
         ) = self.db.query_row(
-            "SELECT status,progress,result,undo,undo_result
+            "SELECT CASE WHEN undo='ok' THEN 'rolled_back' ELSE status END,progress,result,undo,undo_result
                 FROM targets WHERE campaign=? AND host=?",
             params![c, host],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),

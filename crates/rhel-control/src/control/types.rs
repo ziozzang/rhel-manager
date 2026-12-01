@@ -44,7 +44,7 @@ impl Secret {
     pub fn expose(&self) -> &str {
         &self.0
     }
-    pub(super) fn generate() -> Result<Self> {
+    pub(crate) fn generate() -> Result<Self> {
         let mut bytes = [0; 32];
         getrandom::getrandom(&mut bytes).map_err(|_| Error::Entropy)?;
         Ok(Self(hex::encode(bytes)))
@@ -160,6 +160,12 @@ pub struct PatchPlan {
     pub snapshot_id: String,
     pub validity: Validity,
     pub action: HostPatchAction,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CollectorPrivilege {
+    Root,
+    NonRootWithCaps,
+    NonRoot,
 }
 pub struct Target {
     pub inventory_digest: String,

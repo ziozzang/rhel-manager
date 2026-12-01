@@ -35,13 +35,13 @@ pub(super) fn state(db: &Connection, c: &str) -> Result<State> {
         "active" => Phase::Running,
         "paused" => Phase::Paused,
         "tripped" => Phase::Tripped,
-        "done" => Phase::Done,
+        "done" | "partial" => Phase::Done,
         "aborted" => Phase::Aborted,
         _ => return Err(Error::Conflict),
     };
     let (outstanding, verified, failed) = db.query_row(
         "SELECT count(*) FILTER(WHERE status IN ('waiting','running')),count(*)
-                FILTER(WHERE status='ok'),count(*) FILTER(WHERE status IN
+                FILTER(WHERE status='ok' AND undo='none'),count(*) FILTER(WHERE status IN
                 ('failed','unknown')) FROM targets WHERE campaign=?
                 AND ring=?",
         params![c, ring],
@@ -58,7 +58,7 @@ pub(super) fn state(db: &Connection, c: &str) -> Result<State> {
     })
 }
 /// An undo request remains inert until a signer binds the verified host and its
-/// actual dnf history transaction to a separate envelope. Late results of work
+/// original plan ID to a separate envelope. The executor looks up the local transaction. Late results of work
 /// already in flight at a trip must also enter this queue.
 pub(super) fn request_undo(tx: &Transaction<'_>, c: &str) -> Result<()> {
     tx.execute(
@@ -84,7 +84,7 @@ pub(super) fn transition(
         let stale: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM targets t
                 JOIN hosts h ON h.id=t.host WHERE campaign=?
-                AND ring=? AND status='ok' AND (seen IS NULL
+                AND ring=? AND status='ok' AND undo='none' AND (seen IS NULL
                 OR seen<=?))",
             params![c, s.ring, now.saturating_sub(s.policy.timeout_ms)],
             |r| r.get(0),
@@ -108,8 +108,14 @@ pub(super) fn transition(
                 "next_ring"
             }
             Command::Finish => {
-                tx.execute("UPDATE campaigns SET phase='done' WHERE id=?", [c])?;
-                "finish"
+                let partial: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM targets WHERE campaign=? AND (status!='ok' OR undo!='none'))", [c], |r| r.get(0))?;
+                let phase = if partial { "partial" } else { "done" };
+                tx.execute("UPDATE campaigns SET phase=? WHERE id=?", params![phase, c])?;
+                if partial {
+                    "finish_partial"
+                } else {
+                    "finish"
+                }
             }
             Command::TripAndRequestUndo => {
                 tx.execute(
@@ -135,8 +141,7 @@ pub(super) fn transition(
                 let unresolved: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM targets WHERE campaign=?
                 AND (status='unknown' OR (compensate=1
-                AND status='running') OR undo IN
-                ('requested','ready','running','unknown','failed')))",
+                AND status='running') OR undo != 'none'))",
                     [c],
                     |r| r.get(0),
                 )?;
@@ -279,7 +284,14 @@ impl SqliteStore {
     }
     /// Sign outside the write transaction. No poll can observe a partial set.
     /// An adapter may be called more than once after a crash or simultaneous requests.
-    pub fn sign(&mut self, user: &str, c: &str, signer: &impl Signer, now: i64) -> Result<()> {
+    pub fn sign(
+        &mut self,
+        user: &str,
+        c: &str,
+        signer: &impl Signer,
+        trust: &impl PlanTrust,
+        now: i64,
+    ) -> Result<()> {
         let user = email(user)?;
         let plans = self.write(now, &user, "sign", c, |tx| {
             signing_allowed(tx, &user, c, now)?;
@@ -292,7 +304,7 @@ impl SqliteStore {
         let mut size = 0;
         for plan in plans {
             let envelope = signer.sign(&plan)?;
-            check_envelope(&envelope)?;
+            verify_envelope(trust, &envelope, &plan, (now / 1000) as u64)?;
             size += envelope.len();
             if size > 128 * 1024 * 1024 {
                 return Err(Error::Invalid("campaign envelope size"));
@@ -317,6 +329,7 @@ impl SqliteStore {
         c: &str,
         host: &str,
         signer: &impl Signer,
+        trust: &impl PlanTrust,
         now: i64,
     ) -> Result<()> {
         let user = email(user)?;
@@ -332,9 +345,8 @@ impl SqliteStore {
             let (plan, changes): (String, String) = tx.query_row(
                 "SELECT plan,undo_changes FROM targets
                 JOIN campaigns ON campaigns.id=campaign
-                WHERE campaign=? AND host=? AND undo='requested'
-                AND expires>?",
-                params![c, host, now],
+                WHERE campaign=? AND host=? AND undo='requested'",
+                params![c, host],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let mut undo: PatchPlan = serde_json::from_str(&plan)?;
@@ -342,18 +354,38 @@ impl SqliteStore {
                 original_plan: undo.plan_id.clone(),
             };
             undo.plan_id.push_str("-undo");
+            let expires = now
+                .checked_add(3_600_000)
+                .ok_or(Error::Invalid("undo deadline"))?;
+            undo.validity = Validity {
+                created_at: (now / 1000) as u64,
+                expires_at: (expires / 1000) as u64,
+            };
             undo.action.changes = serde_json::from_str(&changes)?;
             undo.action.dnf_preflight_hash = preflight_hash(&undo.action.changes);
             Ok(undo)
         })?;
         let envelope = signer.sign(&undo)?;
-        check_envelope(&envelope)?;
+        verify_envelope(trust, &envelope, &undo, (now / 1000) as u64)?;
         self.write(now, &user, "sign_undo", c, |tx| {
             host_scope(tx, &user, host)?;
+            let approved: String =
+                tx.query_row("SELECT approved_hash FROM campaigns WHERE id=?", [c], |r| {
+                    r.get(0)
+                })?;
+            if approved != review_hash(tx, c)? {
+                return Err(Error::Conflict);
+            }
             changed(tx.execute(
-                "UPDATE targets SET undo='ready',undo_envelope=?
+                "UPDATE targets SET undo='ready',undo_envelope=?,undo_created=?,undo_expires=?
                 WHERE campaign=? AND host=? AND undo='requested'",
-                params![envelope, c, host],
+                params![
+                    envelope,
+                    undo.validity.created_at as i64 * 1000,
+                    undo.validity.expires_at as i64 * 1000,
+                    c,
+                    host
+                ],
             )?)?;
             audit::append(tx, now, &user, "signed_undo", host, &undo.plan_id)
         })
@@ -374,12 +406,42 @@ impl SqliteStore {
             campaign_scope(tx, &user, c)?;
             changed(tx.execute(
                 "UPDATE targets SET status='excluded'
-                WHERE campaign=? AND host=? AND ring>0
+                WHERE campaign=? AND host=?
                 AND status='waiting' AND EXISTS(SELECT 1
                 FROM campaigns WHERE id=campaign AND phase IN ('active','paused','tripped'))",
                 params![c, host],
             )?)?;
+            let ring: u8 = tx.query_row(
+                "SELECT ring FROM targets WHERE campaign=? AND host=?",
+                params![c, host],
+                |r| r.get(0),
+            )?;
+            if ring == 0 {
+                transition(tx, c, Event::Abort, &user, now)?;
+            }
             audit::append(tx, now, &user, "exclude", host, c)
+        })
+    }
+    /// Record manual reconciliation after checking the machine or fencing its executor.
+    pub fn resolve_host(
+        &mut self,
+        user: &str,
+        c: &str,
+        host: &str,
+        reason: &str,
+        now: i64,
+    ) -> Result<()> {
+        if reason.trim().is_empty() || reason.len() > 512 {
+            return Err(Error::Invalid("resolution reason"));
+        }
+        let user = email(user)?;
+        self.write(now,&user,"resolve_host",host,|tx| {
+            host_scope(tx,&user,host)?;
+            changed(tx.execute("UPDATE targets SET status='resolved',undo='resolved' WHERE campaign=? AND host=?
+                AND (status='unknown' OR undo IN ('unknown','failed','requested','ready') OR
+                (EXISTS(SELECT 1 FROM hosts WHERE id=host AND credential IS NULL) AND (status='running' OR undo='running')))",
+                params![c,host])?)?;
+            audit::append(tx,now,&user,"resolve_host",host,&format!("{c} {reason}"))
         })
     }
     pub fn campaign_status(&self, user: &str, c: &str) -> Result<(String, u8)> {
@@ -441,7 +503,7 @@ fn signing_allowed(db: &Connection, user: &str, c: &str, now: i64) -> Result<()>
         "SELECT EXISTS(SELECT 1 FROM targets a
                 JOIN targets b ON b.host=a.host AND b.campaign!=a.campaign
                 JOIN campaigns other ON other.id=b.campaign
-                WHERE a.campaign=? AND (other.phase IN ('active','paused','tripped')
+                WHERE a.campaign=? AND ((other.phase IN ('active','paused','tripped') AND b.status NOT IN ('resolved','excluded'))
                 OR b.status IN ('running','unknown')
                 OR b.undo IN ('requested','ready','running','unknown','failed')))",
         [c],
@@ -449,13 +511,6 @@ fn signing_allowed(db: &Connection, user: &str, c: &str, now: i64) -> Result<()>
     )?;
     if overlapping {
         Err(Error::Conflict)
-    } else {
-        Ok(())
-    }
-}
-fn check_envelope(v: &[u8]) -> Result<()> {
-    if v.is_empty() || v.len() > 1024 * 1024 {
-        Err(Error::Signing)
     } else {
         Ok(())
     }
@@ -554,6 +609,7 @@ impl SqliteStore {
                 "pause" => phase = Some("paused"),
                 "abort" => phase = Some("aborted"),
                 "breaker_rollback" => phase = Some("tripped"),
+                "finish_partial" => phase = Some("partial"),
                 "finish" => phase = Some("done"),
                 "next_ring" => {
                     ring = ring

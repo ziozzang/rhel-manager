@@ -82,5 +82,5 @@ CREATE TABLE audit(
 CREATE TABLE approval_policy(
     required INTEGER NOT NULL
 );
-INSERT INTO approval_policy VALUES(0);
+INSERT INTO approval_policy VALUES(1);
 PRAGMA user_version=1;

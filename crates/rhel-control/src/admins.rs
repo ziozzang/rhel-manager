@@ -55,10 +55,8 @@ impl AdminStore {
         }
 
         let admin_id = format!("adm-{}-{}", sanitize(uname), n);
-        let raw_key = format!(
-            "rhel_adm_{}",
-            &sha256_hex(format!("admin|{}|{}|{}", admin_id, now, n).as_bytes())[..32]
-        );
+        let secret = crate::control::Secret::generate().map_err(|e| e.to_string())?;
+        let raw_key = format!("rhel_adm_{}", secret.expose());
         let api_key_hash = sha256_hex(raw_key.as_bytes());
 
         let user = AdminUser {

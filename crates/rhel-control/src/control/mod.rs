@@ -4,6 +4,8 @@ mod audit;
 mod blobs;
 mod campaigns;
 mod dispatch;
+mod envelope;
+pub use envelope::{verify_envelope, PlanTrust};
 mod types;
 pub use audit::{Anchor, Request};
 pub use campaigns::{Draft, OperatorEvent, Review};
@@ -132,11 +134,90 @@ impl SqliteStore {
                 tx.execute("INSERT INTO accounts VALUES(?,'super_admin')", [&user])?;
                 audit::append(&tx, now, &user, "bootstrap", &user, "super_admin")?;
             }
-            1 => {}
+            1 | 2 => {}
             n => return Err(Error::Version(n)),
+        }
+        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 1 {
+            tx.execute_batch(include_str!("upgrade-v2.sql"))?;
+            let mut live = tx
+                .prepare("SELECT id FROM campaigns WHERE phase IN ('active','tripped','paused')")?;
+            let stopped = live
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for c in stopped {
+                tx.execute("UPDATE campaigns SET phase='aborted' WHERE id=?", [&c])?;
+                audit::append(
+                    &tx,
+                    now,
+                    "migration",
+                    "abort",
+                    &c,
+                    "v1 envelopes require fresh review",
+                )?;
+            }
+            let mut stmt = tx.prepare("SELECT id FROM campaigns WHERE phase='done' AND EXISTS(SELECT 1 FROM targets WHERE campaign=id AND (undo!='none' OR status!='ok'))")?;
+            let corrected = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for c in corrected {
+                tx.execute("UPDATE campaigns SET phase='partial' WHERE id=?", [&c])?;
+                audit::append(
+                    &tx,
+                    now,
+                    "migration",
+                    "finish_partial",
+                    &c,
+                    "recounted outcomes",
+                )?;
+            }
+        }
+        let pending = {
+            let mut stmt = tx.prepare("SELECT digest FROM inventory_reclaims")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for digest in pending {
+            blobs::reclaim(&tx, &digest)?;
         }
         tx.commit()?;
         Ok(Self { db, origin: None })
+    }
+    // Reject repeated invalid credentials before acquiring a database write lock.
+    // The indexed audit marker is shared by all server connections.
+    fn check_credential(&mut self, key: &str, enrollment: bool, now: i64) -> Result<()> {
+        let valid = digest(key)
+            && if enrollment {
+                self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM hosts WHERE enroll=? AND deadline>?)",
+                    params![hash(key.as_bytes()), now],
+                    |r| r.get(0),
+                )?
+            } else {
+                self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM hosts WHERE credential=?)",
+                    [hash(key.as_bytes())],
+                    |r| r.get(0),
+                )?
+            };
+        if valid {
+            return Ok(());
+        }
+        let recent = |db: &Connection| -> Result<bool> {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM audit WHERE event='credential_rejected' AND at>?)",
+                [now.saturating_sub(60_000)],
+                |r| r.get(0),
+            )?)
+        };
+        if !recent(&self.db)? {
+            self.write(now, "anonymous", "credential_rejected", "fleet", |tx| {
+                if !recent(tx)? {
+                    audit::denied(tx, now, "anonymous", "credential_rejected", "fleet")?;
+                }
+                Ok(())
+            })?;
+        }
+        Err(Error::Unauthorized)
     }
     fn write<T>(
         &mut self,
@@ -165,7 +246,7 @@ impl SqliteStore {
                 tx.commit()?;
                 Ok(value)
             }
-            Err(e @ (Error::Forbidden | Error::Unauthorized)) => {
+            Err(e @ Error::Forbidden) => {
                 tx.rollback()?;
                 let log = self
                     .db
@@ -199,7 +280,7 @@ impl SqliteStore {
         self.write(now, &user, "revoke_host", host, |tx| {
             allow(tx, &user, &[])?;
             changed(tx.execute(
-                "UPDATE hosts SET credential=NULL,enroll=NULL WHERE id=?",
+                "UPDATE hosts SET credential=NULL,privilege=NULL,enroll=NULL WHERE id=?",
                 [host],
             )?)?;
             audit::append(
@@ -211,6 +292,74 @@ impl SqliteStore {
                 "enrollment and credential revoked",
             )
         })
+    }
+    pub fn rotate_host(
+        &mut self,
+        user: &str,
+        host: &str,
+        deadline: i64,
+        now: i64,
+    ) -> Result<Secret> {
+        if deadline <= now {
+            return Err(Error::Invalid("enrollment deadline"));
+        }
+        let user = email(user)?;
+        self.write(now, &user, "rotate_host", host, |tx| {
+            allow(tx, &user, &[])?;
+            let token = Secret::generate()?;
+            changed(tx.execute(
+                "UPDATE hosts SET credential=NULL,privilege=NULL,enroll=?,deadline=? WHERE id=?",
+                params![hash(token.expose().as_bytes()), deadline, host],
+            )?)?;
+            audit::append(
+                tx,
+                now,
+                &user,
+                "rotate_host",
+                host,
+                "one-use enrollment issued",
+            )?;
+            Ok(token)
+        })
+    }
+    /// Self-reported privilege of the collecting process. Missing means unreported.
+    pub fn report_privilege(
+        &mut self,
+        key: &str,
+        privilege: CollectorPrivilege,
+        now: i64,
+    ) -> Result<()> {
+        self.check_credential(key, false, now)?;
+        self.write(now, "agent", "privilege", "host", |tx| {
+            let host = agent(tx, key)?;
+            if tx.execute(
+                "UPDATE hosts SET privilege=?1 WHERE id=?2 AND privilege IS NOT ?1",
+                params![serde_json::to_string(&privilege)?, host],
+            )? != 0
+            {
+                audit::append(
+                    tx,
+                    now,
+                    &format!("agent:{host}"),
+                    "privilege",
+                    &host,
+                    &serde_json::to_string(&privilege)?,
+                )?;
+            }
+            Ok(())
+        })
+    }
+    pub fn host_privilege(&self, user: &str, host: &str) -> Result<Option<CollectorPrivilege>> {
+        let user = email(user)?;
+        if role(&self.db, &user)? == "operator" {
+            host_scope(&self.db, &user, host)?;
+        }
+        let value: Option<String> =
+            self.db
+                .query_row("SELECT privilege FROM hosts WHERE id=?", [host], |r| {
+                    r.get(0)
+                })?;
+        Ok(value.map(|s| serde_json::from_str(&s)).transpose()?)
     }
     pub fn require_two_people(&mut self, user: &str, required: bool, now: i64) -> Result<()> {
         let user = email(user)?;
@@ -311,6 +460,7 @@ impl SqliteStore {
         })
     }
     pub fn enroll(&mut self, token: &str, now: i64) -> Result<Secret> {
+        self.check_credential(token, true, now)?;
         self.write(now, "enrollment", "enroll", "host", |tx| {
             if !digest(token) {
                 return Err(Error::Unauthorized);
@@ -345,6 +495,7 @@ impl SqliteStore {
         if !digest(state_hash) {
             return Err(Error::Invalid("state_hash"));
         }
+        self.check_credential(key, false, now)?;
         self.write(now, "agent", "heartbeat", "host", |tx| {
             let host = agent(tx, key)?;
             tx.execute(
@@ -362,10 +513,35 @@ impl SqliteStore {
         if body.is_empty() || body.len() > 16 * 1024 * 1024 {
             return Err(Error::Invalid("inventory size"));
         }
+        self.check_credential(key, false, now)?;
         self.write(now, "agent", "inventory", "host", |tx| {
             let host = agent(tx, key)?;
             let digest = hex::encode(hash(body));
+            let existing: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM inventories WHERE host=? AND digest=?)",
+                params![host, digest],
+                |r| r.get(0),
+            )?;
+            if !existing {
+                let count: u32 = tx.query_row(
+                    "SELECT count(*) FROM inventories WHERE host=?",
+                    [&host],
+                    |r| r.get(0),
+                )?;
+                if count >= 64 {
+                    return Err(Error::Invalid("inventory quota"));
+                }
+            }
             blobs::put(tx, &digest, body)?;
+            if existing
+                && tx.query_row(
+                    "SELECT inventory IS ? FROM hosts WHERE id=?",
+                    params![digest, host],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Ok(digest);
+            }
             tx.execute(
                 "INSERT OR IGNORE INTO inventories VALUES(?,?,?)",
                 params![host, digest, now],
@@ -383,6 +559,39 @@ impl SqliteStore {
                 &digest,
             )?;
             Ok(digest)
+        })
+    }
+    /// Retire an archived observation after an operator has retained any required copy.
+    /// Never discard current inventory or the input to a reviewed plan.
+    pub fn retire_inventory(
+        &mut self,
+        user: &str,
+        host: &str,
+        digest: &str,
+        now: i64,
+    ) -> Result<()> {
+        if !types::digest(digest) {
+            return Err(Error::Invalid("inventory digest"));
+        }
+        let user = email(user)?;
+        self.write(now, &user, "retire_inventory", host, |tx| {
+            host_scope(tx, &user, host)?;
+            changed(tx.execute(
+                "DELETE FROM inventories WHERE host=?1 AND digest=?2
+                AND NOT EXISTS(SELECT 1 FROM hosts WHERE id=?1 AND inventory=?2)
+                AND NOT EXISTS(SELECT 1 FROM targets WHERE host=?1 AND inventory=?2)",
+                params![host, digest],
+            )?)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO inventory_reclaims VALUES(?)",
+                [digest],
+            )?;
+            audit::append(tx, now, &user, "retire_inventory", host, digest)
+        })?;
+        // Only unlink after the index deletion commits. A writer holding this
+        // second transaction cannot race with a new reference or publication.
+        self.write(now, &user, "reclaim_inventory", host, |tx| {
+            blobs::reclaim(tx, digest)
         })
     }
     pub fn read_inventory(&self, user: &str, host: &str, digest: &str) -> Result<Vec<u8>> {

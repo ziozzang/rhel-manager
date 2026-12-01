@@ -34,7 +34,7 @@ proptest! {
     #[test]
     fn breaker_at_first_crossing(r in 0u8..4,ok in 0u32..10000,fail in 0u32..10000,threshold in 0u8..=100){
         let mut s=initial();s.ring=r;s.verified=ok;s.failed=fail;s.policy.failure_percent=threshold;
-        prop_assert_eq!(step(s,Event::Failure,0).contains(&Command::TripAndRequestUndo), fail>0 && (r==0 || fail*100>(ok+fail)*u32::from(threshold)));
+        prop_assert_eq!(step(s,Event::Failure,0).contains(&Command::TripAndRequestUndo), fail>0 && (r==0 || f64::from(fail)/f64::from(ok+fail)>f64::from(threshold)/100.0));
     }
 }
 
@@ -117,10 +117,7 @@ fn ten_thousand_seeded_fleets_obey_dispatch_invariants() {
                         status[i] = 3;
                         let tripped =
                             step(s, Event::Failure, now).contains(&Command::TripAndRequestUndo);
-                        assert_eq!(
-                            tripped,
-                            s.ring == 0 || s.failed * 100 > 25 * (s.failed + s.verified)
-                        );
+                        assert_eq!(tripped, s.ring == 0 || s.verified < 3 * s.failed);
                         if tripped {
                             s.phase = Phase::Tripped;
                             break;
@@ -170,5 +167,25 @@ fn ten_thousand_seeded_fleets_obey_dispatch_invariants() {
                 s.ring += 1;
             }
         }
+    }
+}
+
+#[test]
+fn breaker_at_quarter_has_an_open_upper_boundary() {
+    for (ok, failed, trips) in [
+        (4, 1, false),
+        (3, 1, false),
+        (2, 1, true),
+        (0, 0, false),
+        (0, 1, true),
+    ] {
+        let mut s = initial();
+        s.ring = 1;
+        s.verified = ok;
+        s.failed = failed;
+        assert_eq!(
+            step(s, Event::Failure, 0).contains(&Command::TripAndRequestUndo),
+            trips
+        );
     }
 }

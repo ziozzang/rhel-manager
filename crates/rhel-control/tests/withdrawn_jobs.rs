@@ -8,5 +8,5 @@ fn withdrawn_actions_cannot_be_scheduled() {
         let result = queue.enqueue("agent", "host", action, vec![], false, false, "operator");
         assert!(result.is_err(), "{action} was accepted");
     }
-    assert!(queue.poll_next("agent").is_none());
+    assert!(queue.poll_next("agent").is_err());
 }

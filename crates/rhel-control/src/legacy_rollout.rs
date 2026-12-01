@@ -118,8 +118,8 @@ impl RolloutManager {
         &self,
         _jobs: &JobQueue,
         _job: &PackageJob,
-    ) -> Option<(RolloutCampaign, Vec<PackageJob>)> {
-        None
+    ) -> Result<Option<(RolloutCampaign, Vec<PackageJob>)>, String> {
+        Err("unsigned dispatch disabled; migrate the server adapter".into())
     }
     pub fn advance_next_wave(
         &self,
@@ -135,11 +135,11 @@ impl RolloutManager {
     ) -> Result<RolloutCampaign, String> {
         Err("unsigned campaign not found".into())
     }
-    pub fn list(&self) -> Vec<RolloutCampaign> {
-        Vec::new()
+    pub fn list(&self) -> Result<Vec<RolloutCampaign>, String> {
+        Err("unsigned dispatch disabled; migrate the server adapter".into())
     }
-    pub fn get(&self, _campaign_id: &str) -> Option<RolloutCampaign> {
-        None
+    pub fn get(&self, _campaign_id: &str) -> Result<Option<RolloutCampaign>, String> {
+        Err("unsigned dispatch disabled; migrate the server adapter".into())
     }
 }
 
@@ -162,6 +162,6 @@ mod tests {
             "operator",
         );
         assert!(result.is_err());
-        assert!(jobs.list().is_empty());
+        assert!(jobs.list().is_err());
     }
 }

@@ -39,11 +39,11 @@ impl JobQueue {
     ) -> Result<PackageJob, String> {
         Err("unsigned jobs are disabled; submit an approved host-bound plan".into())
     }
-    pub fn poll_next(&self, _agent_id: &str) -> Option<PackageJob> {
-        None
+    pub fn poll_next(&self, _agent_id: &str) -> Result<Option<PackageJob>, String> {
+        Err("unsigned dispatch disabled; migrate the server adapter".into())
     }
-    pub fn get(&self, _job_id: &str) -> Option<PackageJob> {
-        None
+    pub fn get(&self, _job_id: &str) -> Result<Option<PackageJob>, String> {
+        Err("unsigned dispatch disabled; migrate the server adapter".into())
     }
     pub fn report_result(
         &self,
@@ -64,7 +64,7 @@ impl JobQueue {
     ) -> Result<PackageJob, String> {
         Err("unsigned job not found".into())
     }
-    pub fn list(&self) -> Vec<PackageJob> {
-        Vec::new()
+    pub fn list(&self) -> Result<Vec<PackageJob>, String> {
+        Err("unsigned dispatch disabled; migrate the server adapter".into())
     }
 }

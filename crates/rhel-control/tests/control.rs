@@ -12,11 +12,50 @@ const C: &str = "security-release";
 const START: i64 = 1000;
 const EXP: i64 = 1000000;
 
+use ed25519_dalek::{Signer as _, SigningKey};
+use serde::Serialize;
+const LOCAL_POLICY: &str = r#"{"test":"independent trust checkpoint"}"#;
+struct Trust;
+impl PlanTrust for Trust {
+    fn authorize(&self, policy: &str, key: &[u8; 32], _now: u64) -> Result<()> {
+        if policy == LOCAL_POLICY
+            && key == SigningKey::from_bytes(&[2; 32]).verifying_key().as_bytes()
+        {
+            Ok(())
+        } else {
+            Err(Error::Signing)
+        }
+    }
+}
 struct TestSigner;
 impl Signer for TestSigner {
     fn sign(&self, plan: &PatchPlan) -> Result<Vec<u8>> {
-        Ok(serde_json::to_vec(plan)?)
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            schema_version: u8,
+            policy: &'a serde_json::value::RawValue,
+            key_id: String,
+            payload: &'a PatchPlan,
+            signature: String,
+        }
+        let key = SigningKey::from_bytes(&[2; 32]);
+        let key_id = hex::encode(key.verifying_key().as_bytes());
+        let policy = serde_json::from_str(LOCAL_POLICY)?;
+        let msg = serde_json::to_vec(&("rhel-manager/patch-plan/v1", &key_id, policy, plan))?;
+        Ok(serde_json::to_vec(&Wire {
+            schema_version: 1,
+            policy,
+            key_id,
+            payload: plan,
+            signature: hex::encode(key.sign(&msg).to_bytes()),
+        })?)
     }
+}
+fn delivered(job: &Job, now: i64) -> PatchPlan {
+    let wire: serde_json::Value = serde_json::from_slice(&job.envelope).unwrap();
+    let plan: PatchPlan = serde_json::from_value(wire["payload"].clone()).unwrap();
+    verify_envelope(&Trust, &job.envelope, &plan, (now / 1000) as u64).unwrap();
+    plan
 }
 struct FailOnSecond;
 impl Signer for FailOnSecond {
@@ -124,7 +163,7 @@ fn draft(targets: Vec<Target>, p: Policy) -> Draft<'static> {
 fn activate(s: &mut SqliteStore, t: Vec<Target>, p: Policy) {
     s.create_plan(OP, draft(t, p), START).unwrap();
     s.approve(APPROVER, C, START).unwrap();
-    s.sign(OP, C, &TestSigner, START).unwrap();
+    s.sign(OP, C, &TestSigner, &Trust, START).unwrap();
 }
 fn outcome(ok: bool) -> Outcome {
     Outcome {
@@ -136,7 +175,7 @@ fn outcome(ok: bool) -> Outcome {
 }
 fn run(s: &mut SqliteStore, key: &Secret, ok: bool, now: i64) -> Job {
     let job = s.poll(key.expose(), now).unwrap().unwrap();
-    let p: PatchPlan = serde_json::from_slice(&job.envelope).unwrap();
+    let p: PatchPlan = delivered(&job, now);
     assert_eq!(p.plan_id, job.plan_id);
     assert_eq!(
         p.action.dnf_preflight_hash,
@@ -150,15 +189,15 @@ fn run(s: &mut SqliteStore, key: &Secret, ok: bool, now: i64) -> Job {
     job
 }
 #[test]
-fn two_thousand_agents_trip_compensate_resume_and_finish_all_rings() {
+fn two_thousand_agents_trip_and_require_fresh_approval_after_compensation() {
     let (mut s, keys, t) = setup(Connection::open_in_memory().unwrap(), 2000);
     activate(&mut s, t, policy());
     let mut now = START;
     assert!(s.poll(keys[1].expose(), now).unwrap().is_none());
     run(&mut s, &keys[0], true, now);
-    s.tick(C, now).unwrap();
+    s.tick(OP, C, now).unwrap();
     now += 5;
-    s.tick(C, now).unwrap();
+    s.tick(OP, C, now).unwrap();
     for (i, key) in keys.iter().enumerate().take(4).skip(1) {
         run(&mut s, key, i != 3, now);
     }
@@ -167,10 +206,15 @@ fn two_thousand_agents_trip_compensate_resume_and_finish_all_rings() {
     assert!(s.operate(OP, C, OperatorEvent::Resume, now).is_err());
     for (i, key) in keys.iter().enumerate().take(4) {
         assert_eq!(s.host_state(VIEW, C, &host(i)).unwrap().undo, "requested");
-        s.sign_undo(OP, C, &host(i), &TestSigner, now).unwrap();
+        s.sign_undo(OP, C, &host(i), &TestSigner, &Trust, now)
+            .unwrap();
         let job = run(&mut s, key, true, now);
         assert_eq!(job.kind, Kind::Undo);
-        let p: PatchPlan = serde_json::from_slice(&job.envelope).unwrap();
+        assert_eq!(
+            s.host_state(VIEW, C, &host(i)).unwrap().status,
+            "rolled_back"
+        );
+        let p = delivered(&job, now);
         assert_eq!(
             p.action.operation,
             RpmOperation::Undo {
@@ -178,24 +222,12 @@ fn two_thousand_agents_trip_compensate_resume_and_finish_all_rings() {
             }
         );
     }
-    s.operate(OP, C, OperatorEvent::Resume, now).unwrap();
-    let mut applied = 4;
-    for (ring, limit) in [(1, 200), (2, 1000), (3, 2000)] {
-        assert_eq!(s.campaign_status(VIEW, C).unwrap().1, ring);
-        if limit < keys.len() {
-            assert!(s.poll(keys[limit].expose(), now).unwrap().is_none())
-        }
-        for key in &keys[applied..limit] {
-            run(&mut s, key, true, now);
-        }
-        applied = limit;
-        s.tick(C, now).unwrap();
-        now += 5;
-        s.tick(C, now).unwrap();
-    }
-    assert_eq!(s.campaign_status(VIEW, C).unwrap(), ("done".into(), 3));
-    assert_eq!(s.host_state(VIEW, C, &host(3)).unwrap().undo, "ok");
-    assert!(s.verify_chain(ROOT, None).unwrap().sequence > 12000);
+    assert!(s.operate(OP, C, OperatorEvent::Resume, now).is_err());
+    assert_eq!(s.campaign_status(VIEW, C).unwrap(), ("tripped".into(), 1));
+    s.operate(OP, C, OperatorEvent::Abort, now).unwrap();
+    assert!(s.poll(keys[4].expose(), now).unwrap().is_none());
+    assert_eq!(s.replay_status(VIEW, C).unwrap(), ("aborted".into(), 1));
+    assert!(s.verify_chain(ROOT, None).is_ok());
 }
 #[test]
 fn identity_scope_approval_and_atomic_signing() {
@@ -224,14 +256,14 @@ fn identity_scope_approval_and_atomic_signing() {
     for user in [VIEW, OP, ROOT, "unregistered@example.org"] {
         assert!(matches!(s.approve(user, C, START), Err(Error::Forbidden)));
     }
-    assert!(s.sign(OP, C, &TestSigner, START).is_err());
+    assert!(s.sign(OP, C, &TestSigner, &Trust, START).is_err());
     s.approve(APPROVER, C, START).unwrap();
     assert!(matches!(
-        s.sign(OP, C, &FailOnSecond, START),
+        s.sign(OP, C, &FailOnSecond, &Trust, START),
         Err(Error::Signing)
     ));
     assert!(s.poll(keys[0].expose(), START).unwrap().is_none());
-    s.sign(OP, C, &TestSigner, START).unwrap();
+    s.sign(OP, C, &TestSigner, &Trust, START).unwrap();
     let job = s.poll(keys[0].expose(), START).unwrap().unwrap();
     assert!(s
         .report(
@@ -302,7 +334,7 @@ fn simultaneous_polls_across_connections_and_restart() {
     let mut s = SqliteStore::open(&path, "other@example.org", START).unwrap();
     assert!(s.campaign_status("other@example.org", C).is_err());
     assert!(s.poll(keys[0].expose(), START + 1).unwrap().is_none());
-    s.tick(C, START + policy().timeout_ms).unwrap();
+    s.tick(OP, C, START + policy().timeout_ms).unwrap();
     assert_eq!(s.campaign_status(ROOT, C).unwrap().0, "tripped");
     assert_eq!(s.host_state(ROOT, C, &host(0)).unwrap().status, "unknown");
     s.report(
@@ -435,7 +467,7 @@ fn legacy_unsigned_queue_rejects_every_action() {
             )
             .is_err());
     }
-    assert!(q.poll_next("host").is_none());
+    assert!(q.poll_next("host").is_err());
 }
 #[test]
 fn unsupported_schema_and_modified_approved_plan_fail_closed() {
@@ -449,7 +481,7 @@ fn unsupported_schema_and_modified_approved_plan_fail_closed() {
         .execute("UPDATE targets SET undo_changes='[]'", [])
         .unwrap();
     assert!(matches!(
-        s.sign(OP, C, &TestSigner, START),
+        s.sign(OP, C, &TestSigner, &Trust, START),
         Err(Error::Conflict)
     ));
     local.execute_batch("PRAGMA user_version=999").unwrap();
@@ -514,14 +546,14 @@ fn manual_bake_health_and_pause_preserve_failures() {
     );
     let digest = s.review_undo(APPROVER, C, &host(0)).unwrap().0;
     run(&mut s, &keys[0], true, START);
-    s.tick(C, START + 1).unwrap();
+    s.tick(OP, C, START + 1).unwrap();
     assert!(s
         .operate(OP, C, OperatorEvent::ApproveRing, START + 4)
         .is_err());
-    s.tick(C, START + 12).unwrap();
+    s.tick(OP, C, START + 12).unwrap();
     assert!(s.poll(keys[1].expose(), START + 12).unwrap().is_none());
     s.heartbeat(keys[0].expose(), &digest, START + 12).unwrap();
-    s.tick(C, START + 12).unwrap();
+    s.tick(OP, C, START + 12).unwrap();
     s.operate(OP, C, OperatorEvent::ApproveRing, START + 17)
         .unwrap();
     let one = s.poll(keys[1].expose(), START + 17).unwrap().unwrap();
@@ -544,11 +576,24 @@ fn manual_bake_health_and_pause_preserve_failures() {
 
 #[test]
 fn crypto_v1_reference_payload_round_trips_with_the_executor_hash() {
-    // Extracted from the independently signed plan vector in crypto PR #11.
-    let vector: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/signed-plan-payload-v1.json")).unwrap();
-    let plan: PatchPlan = serde_json::from_value(vector.clone()).unwrap();
-    assert_eq!(serde_json::to_value(&plan).unwrap(), vector);
+    struct ReferenceTrust;
+    impl PlanTrust for ReferenceTrust {
+        fn authorize(&self, policy: &str, key: &[u8; 32], now: u64) -> Result<()> {
+            if policy == include_str!("fixtures/policy-v1.json")
+                && hex::encode(key)
+                    == "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
+                && (10..100).contains(&now)
+            {
+                Ok(())
+            } else {
+                Err(Error::Signing)
+            }
+        }
+    }
+    let bytes = include_bytes!("fixtures/signed-plan-v1.json");
+    let vector: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    let plan: PatchPlan = serde_json::from_value(vector["payload"].clone()).unwrap();
+    verify_envelope(&ReferenceTrust, bytes, &plan, 20).unwrap();
     assert_eq!(
         preflight_hash(&plan.action.changes),
         plan.action.dnf_preflight_hash
@@ -575,10 +620,12 @@ fn separate_campaigns_share_the_group_limit_and_cannot_reserve_the_same_host() {
         store.approve(APPROVER, c, START).unwrap();
     }
     assert!(matches!(
-        store.sign(OP, "overlap", &TestSigner, START),
+        store.sign(OP, "overlap", &TestSigner, &Trust, START),
         Err(Error::Conflict)
     ));
-    store.sign(OP, "second", &TestSigner, START).unwrap();
+    store
+        .sign(OP, "second", &TestSigner, &Trust, START)
+        .unwrap();
     let first = store.poll(keys[0].expose(), START).unwrap().unwrap();
     assert!(store.poll(keys[50].expose(), START).unwrap().is_none());
     store
@@ -591,4 +638,312 @@ fn separate_campaigns_share_the_group_limit_and_cannot_reserve_the_same_host() {
         )
         .unwrap();
     assert!(store.poll(keys[50].expose(), START).unwrap().is_some());
+}
+
+#[test]
+fn repeated_rejections_progress_and_inventories_are_bounded() {
+    let (mut s, keys, t) = setup(Connection::open_in_memory().unwrap(), 1);
+    let key = keys[0].expose();
+    let before = s.verify_chain(ROOT, None).unwrap().sequence;
+    for _ in 0..10 {
+        assert!(s.poll("bad", 10).is_err());
+        assert!(s.enroll("bad", 10).is_err());
+    }
+    assert_eq!(s.verify_chain(ROOT, None).unwrap().sequence, before + 1);
+    assert!(s.poll("bad", 60_010).is_err());
+    assert_eq!(s.verify_chain(ROOT, None).unwrap().sequence, before + 2);
+    activate(&mut s, t, policy());
+    let job = s.poll(key, START).unwrap().unwrap();
+    s.progress(key, &job.plan_id, 41, START).unwrap();
+    let before = s.verify_chain(ROOT, None).unwrap().sequence;
+    s.progress(key, &job.plan_id, 41, START).unwrap();
+    assert_eq!(s.verify_chain(ROOT, None).unwrap().sequence, before);
+    let obsolete = s.inventory(key, &[1], START).unwrap();
+    for i in 1..64 {
+        s.inventory(key, &[i], START).unwrap();
+    }
+    assert!(s.inventory(key, &[64], START).is_err());
+    let current = s.inventory(key, &[63], START).unwrap();
+    assert!(s.retire_inventory(OP, &host(0), &current, START).is_err());
+    assert!(s
+        .retire_inventory(VIEW, &host(0), &obsolete, START)
+        .is_err());
+    s.retire_inventory(OP, &host(0), &obsolete, START).unwrap();
+    assert!(s.read_inventory(ROOT, &host(0), &obsolete).is_err());
+    s.inventory(key, &[64], START).unwrap();
+}
+
+#[test]
+fn privilege_rotation_blob_repair_and_canary_replacement() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fleet.db");
+    let (mut s, keys, t) = setup(Connection::open(&path).unwrap(), 2);
+    let key = keys[0].expose();
+    let h = host(0);
+    let digest = t[0].inventory_digest.clone();
+    let cas = dir.path().join("fleet.db.inventory");
+    assert_eq!(
+        std::fs::metadata(&cas).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    std::fs::write(cas.join(&digest), b"damaged").unwrap();
+    s.inventory(key, b"observed inventory", 3).unwrap();
+    assert_eq!(
+        s.read_inventory(ROOT, &h, &digest).unwrap(),
+        b"observed inventory"
+    );
+    assert_eq!(s.host_privilege(VIEW, &h).unwrap(), None);
+    for privilege in [
+        CollectorPrivilege::Root,
+        CollectorPrivilege::NonRootWithCaps,
+        CollectorPrivilege::NonRoot,
+    ] {
+        s.report_privilege(key, privilege, 3).unwrap();
+        assert_eq!(s.host_privilege(VIEW, &h).unwrap(), Some(privilege));
+    }
+    activate(&mut s, t, policy());
+    assert!(matches!(s.tick(VIEW, C, START), Err(Error::Forbidden)));
+    s.inventory(key, b"changed", START).unwrap();
+    assert!(s.poll(key, START).unwrap().is_none());
+    s.exclude(OP, C, &h, START).unwrap();
+    assert_eq!(s.replay_status(ROOT, C).unwrap().0, "aborted");
+    assert!(s.poll(keys[1].expose(), START).unwrap().is_none());
+    s.revoke_host(ROOT, &h, START).unwrap();
+    assert!(s.rotate_host(OP, &h, EXP, START).is_err());
+    let enroll = s.rotate_host(ROOT, &h, EXP, START).unwrap();
+    assert!(s.poll(key, START).is_err());
+    let new = s.enroll(enroll.expose(), START).unwrap();
+    assert!(s.enroll(enroll.expose(), START).is_err());
+    assert_eq!(s.host_privilege(OP, &h).unwrap(), None);
+    s.report_privilege(new.expose(), CollectorPrivilege::NonRoot, START)
+        .unwrap();
+}
+
+#[test]
+fn malformed_wrong_key_wrong_plan_and_modified_signature_never_publish() {
+    struct Bad(u8);
+    impl Signer for Bad {
+        fn sign(&self, plan: &PatchPlan) -> Result<Vec<u8>> {
+            let mut p = plan.clone();
+            match self.0 {
+                0 => serde_json::to_vec(plan).map_err(Error::from),
+                1 => {
+                    p.snapshot_id.push('x');
+                    TestSigner.sign(&p)
+                }
+                2 => {
+                    let mut b = TestSigner.sign(plan)?;
+                    let i = b.len() - 3;
+                    b[i] = if b[i] == b'0' { b'1' } else { b'0' };
+                    Ok(b)
+                }
+                _ => Ok(TestSigner.sign(plan)?.into_iter().chain([32]).collect()),
+            }
+        }
+    }
+    struct Distrust;
+    impl PlanTrust for Distrust {
+        fn authorize(&self, _: &str, _: &[u8; 32], _: u64) -> Result<()> {
+            Err(Error::Signing)
+        }
+    }
+    let (mut s, keys, t) = setup(Connection::open_in_memory().unwrap(), 1);
+    s.create_plan(OP, draft(t, policy()), START).unwrap();
+    s.approve(APPROVER, C, START).unwrap();
+    for mode in 0..4 {
+        assert!(s.sign(OP, C, &Bad(mode), &Trust, START).is_err());
+        assert!(s.poll(keys[0].expose(), START).unwrap().is_none());
+    }
+    assert!(s.sign(OP, C, &TestSigner, &Distrust, START).is_err());
+    s.sign(OP, C, &TestSigner, &Trust, START).unwrap();
+    run(&mut s, &keys[0], false, START);
+    for mode in 0..4 {
+        assert!(s
+            .sign_undo(OP, C, &host(0), &Bad(mode), &Trust, EXP)
+            .is_err());
+        assert!(s.poll(keys[0].expose(), EXP).unwrap().is_none());
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(32))]
+    #[test]
+    fn recovery_state_machine_after_expiry(delay in 0i64..5000, path in 0u8..6) {
+        exercise_recovery(delay,path);
+    }
+}
+
+#[test]
+fn every_reconciliation_path_releases_the_reservation() {
+    for path in 0..6 {
+        exercise_recovery(0, path);
+    }
+}
+
+fn exercise_recovery(delay: i64, path: u8) {
+    let (mut s, keys, t) = setup(Connection::open_in_memory().unwrap(), 1);
+    let h = host(0);
+    let key = keys[0].expose();
+    let fresh = Target {
+        inventory_digest: t[0].inventory_digest.clone(),
+        action: t[0].action.clone(),
+        undo_changes: t[0].undo_changes.clone(),
+    };
+    activate(&mut s, t, policy());
+    let apply = s.poll(key, EXP - 1).unwrap().unwrap();
+    let mut now = EXP + delay;
+    if path == 0 {
+        now += policy().timeout_ms;
+        s.tick(OP, C, now).unwrap();
+        assert_eq!(s.host_state(OP, C, &h).unwrap().status, "unknown");
+    } else {
+        s.report(key, &apply.plan_id, Kind::Apply, &outcome(false), now)
+            .unwrap();
+        assert_eq!(s.pending_undos(OP, C, 1).unwrap(), std::slice::from_ref(&h));
+        if path >= 2 {
+            s.sign_undo(OP, C, &h, &TestSigner, &Trust, now).unwrap();
+            if path >= 3 {
+                now = (now / 1000) * 1000 + 3_600_000;
+                assert!(s.poll(key, now).unwrap().is_none());
+                s.sign_undo(OP, C, &h, &TestSigner, &Trust, now).unwrap();
+                let undo = s.poll(key, now).unwrap().unwrap();
+                let p = delivered(&undo, now);
+                assert_eq!(p.snapshot_id, "snapshot-42");
+                assert_eq!(p.validity.created_at, (now / 1000) as u64);
+                let mut no_evidence = outcome(true);
+                no_evidence.dnf_history_id = None;
+                assert!(s
+                    .report(key, &undo.plan_id, Kind::Undo, &no_evidence, now)
+                    .is_err());
+                if path == 3 {
+                    s.report(key, &undo.plan_id, Kind::Undo, &outcome(false), now)
+                        .unwrap();
+                }
+                if path == 4 {
+                    now += policy().timeout_ms;
+                    s.tick(OP, C, now).unwrap();
+                }
+                if path == 5 {
+                    s.revoke_host(ROOT, &h, now).unwrap();
+                }
+            }
+        }
+    }
+    assert!(s.operate(OP, C, OperatorEvent::Resume, now).is_err());
+    assert!(s.resolve_host(VIEW, C, &h, "checked", now).is_err());
+    assert!(s.resolve_host(OP, C, &h, " ", now).is_err());
+    s.resolve_host(OP, C, &h, "executor fenced and package state checked", now)
+        .unwrap();
+    assert_eq!(s.host_state(OP, C, &h).unwrap().status, "resolved");
+    assert!(s.resolve_host(OP, C, &h, "duplicate", now).is_err());
+    if path == 5 {
+        let token = s.rotate_host(ROOT, &h, now + 1000, now).unwrap();
+        s.enroll(token.expose(), now).unwrap();
+    }
+    let mut next = draft(vec![fresh], policy());
+    next.campaign = "recovery";
+    next.expires_ms = (now / 1000 + 300) * 1000;
+    s.create_plan(OP, next, now).unwrap();
+    s.approve(APPROVER, "recovery", now).unwrap();
+    s.sign(OP, "recovery", &TestSigner, &Trust, now).unwrap();
+    if path != 5 {
+        assert_eq!(s.poll(key, now).unwrap().unwrap().campaign, "recovery");
+    }
+    assert!(s.verify_chain(ROOT, None).is_ok());
+}
+
+#[test]
+fn historical_false_completion_is_corrected_and_v1_delivery_is_retired() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("../src/control/schema.sql"))
+        .unwrap();
+    db.execute_batch("INSERT INTO accounts VALUES('admin@example.org','super_admin');
+        INSERT INTO groups_ VALUES('g','admin@example.org',0,1000000);
+        INSERT INTO hosts(id,grp,opens,closes,deadline) VALUES('h','g',0,1000000,1000);
+        INSERT INTO blobs VALUES('digest',NULL);
+        INSERT INTO campaigns(id,author,policy,phase,created,expires) VALUES
+        ('old','admin@example.org','{}','done',0,1000000),
+        ('live','admin@example.org','{}','active',0,1000000);
+        INSERT INTO targets(campaign,host,ring,plan_id,plan,inventory,status,undo,undo_changes,envelope)
+        VALUES('old','h',0,'old-0','{}','digest','ok','ok','[]',x'01'),
+        ('live','h',0,'live-0','{}','digest','waiting','none','[]',x'01');").unwrap();
+    let s = SqliteStore::from_connection(db, ROOT, 123).unwrap();
+    for (campaign, phase) in [("old", "partial"), ("live", "aborted")] {
+        assert_eq!(s.campaign_status(ROOT, campaign).unwrap().0, phase);
+        assert_eq!(s.replay_status(ROOT, campaign).unwrap().0, phase);
+    }
+    assert_eq!(s.host_state(ROOT, "live", "h").unwrap().status, "excluded");
+    assert_eq!(
+        s.host_state(ROOT, "old", "h").unwrap().status,
+        "rolled_back"
+    );
+}
+
+#[test]
+fn excluded_target_finishes_partial_and_all_verified_targets_finish_done() {
+    for excluded in [true, false] {
+        let (mut s, keys, t) = setup(Connection::open_in_memory().unwrap(), 2);
+        activate(&mut s, t, policy());
+        if excluded {
+            s.exclude(OP, C, &host(1), START).unwrap();
+        }
+        run(&mut s, &keys[0], true, START);
+        let mut now = START;
+        for ring in 0..4 {
+            if ring == 3 && !excluded {
+                run(&mut s, &keys[1], true, now);
+            }
+            s.tick(OP, C, now).unwrap();
+            now += 5;
+            s.tick(OP, C, now).unwrap();
+        }
+        let phase = if excluded { "partial" } else { "done" };
+        assert_eq!(s.campaign_status(VIEW, C).unwrap(), (phase.into(), 3));
+        assert_eq!(s.replay_status(VIEW, C).unwrap(), (phase.into(), 3));
+    }
+}
+
+#[test]
+fn legacy_interfaces_explain_disabled_dispatch_and_require_explicit_admin() {
+    use rhel_control::{
+        admins::AdminStore, auth::AuthStore, jobs::JobQueue, rollout::RolloutManager,
+    };
+    let jobs = JobQueue::new();
+    let manager = RolloutManager::new();
+    for err in [
+        jobs.list().unwrap_err(),
+        jobs.get("j").unwrap_err(),
+        jobs.poll_next("h").unwrap_err(),
+        manager.list().unwrap_err(),
+        manager.get("c").unwrap_err(),
+    ] {
+        assert!(err.contains("disabled"));
+    }
+    assert!(AdminStore::new_with_defaults().list_admins().is_empty());
+    let one = AuthStore::new().create_enrollment_token("same", 60, 1);
+    let two = AuthStore::new().create_enrollment_token("same", 60, 1);
+    assert_ne!(one.0, two.0);
+    let (mut s, _, t) = setup(Connection::open_in_memory().unwrap(), 1);
+    let mut p = policy();
+    p.two_person = false;
+    s.create_plan(ROOT, draft(t, p), START).unwrap();
+    assert!(matches!(s.approve(ROOT, C, START), Err(Error::Forbidden)));
+}
+
+#[test]
+fn maintenance_interval_includes_start_and_excludes_end() {
+    for (now, can_start) in [
+        (START + 19, false),
+        (START + 20, true),
+        (START + 29, true),
+        (START + 30, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("windows");
+        let (mut s, keys, t) = setup(Connection::open(&path).unwrap(), 1);
+        activate(&mut s, t, policy());
+        Connection::open(&path).unwrap().execute_batch("UPDATE groups_ SET opens=1010,closes=1030;UPDATE hosts SET opens=1020,closes=1040;").unwrap();
+        assert_eq!(s.poll(keys[0].expose(), now).unwrap().is_some(), can_start);
+    }
 }

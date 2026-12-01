@@ -9,7 +9,8 @@ getrandom = "0.2"
 hex = "0.4"
 rusqlite.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+ed25519-dalek = "2.2"
 sha2 = "0.10"
 thiserror = "2"
 
