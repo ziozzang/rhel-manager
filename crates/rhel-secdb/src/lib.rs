@@ -111,21 +111,6 @@ impl Matcher {
         })
     }
 
-    /// Creates a standalone `Matcher` loaded with built-in multi-ecosystem & runtime CVE advisories.
-    pub fn empty_with_builtins() -> Self {
-        Self {
-            version: "builtin-external-v1".to_string(),
-            advisory_count: 0,
-            backend_kind: "json".to_string(),
-            backend: SecDbBackend::Json(SecDB {
-                version: "builtin-external-v1".to_string(),
-                updated_at: String::new(),
-                advisories: Vec::new(),
-            }),
-            external_advisories: builtin_external_advisories(),
-        }
-    }
-
     pub fn analyze(&self, scan: &HostScan) -> ScanSummary {
         let mut summary = match &self.backend {
             SecDbBackend::Json(db) => analyze_json(db, scan),

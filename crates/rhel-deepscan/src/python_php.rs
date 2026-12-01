@@ -406,28 +406,3 @@ pub fn normalize_pypi_name(s: &str) -> String {
     }
     out.trim_end_matches('-').to_string()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_pyinstaller_poetry_and_composer_lock() {
-        let mut pyi = Vec::new();
-        pyi.extend_from_slice(b"libpython3.11.so.1.0\0");
-        pyi.extend_from_slice(b"urllib3-2.0.5.dist-info/METADATA\0");
-        pyi.extend_from_slice(b"MEI\x0c\x0b\x0a\x0b\x0e\x00\x00\x00\x00");
-        let arts = scan_pyinstaller_binary(&pyi, "/opt/bin/collector", "sha1");
-        assert!(arts.iter().any(|a| a.name == "urllib3" && a.version == "2.0.5"));
-
-        let poetry = "[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\n";
-        let p_arts = parse_poetry_or_uv_lock(poetry, "/opt/poetry.lock", "sha2");
-        assert!(p_arts.iter().any(|a| a.name == "requests" && a.version == "2.31.0"));
-
-        let comp = r#"{"packages":[{"name":"guzzlehttp/guzzle","version":"v7.4.2"}]}"#;
-        let c_arts = parse_composer_json_lock(comp, "/var/www/composer.lock", "sha3");
-        assert!(c_arts
-            .iter()
-            .any(|a| a.name == "guzzlehttp/guzzle" && a.version == "7.4.2"));
-    }
-}

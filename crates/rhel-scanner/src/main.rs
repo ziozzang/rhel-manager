@@ -208,7 +208,7 @@ fn main() {
                         process::exit(1);
                     }
                 } else {
-                    let _ = writeln!(std::io::stdout(), "{}", payload);
+                    println!("{}", payload);
                 }
                 return;
             }
@@ -586,7 +586,7 @@ fn main() {
     }
 
     if out_path.is_empty() && server_url.is_empty() {
-        let _ = writeln!(std::io::stdout(), "{}", primary_payload);
+        println!("{}", primary_payload);
     }
 }
 

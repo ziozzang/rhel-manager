@@ -1015,9 +1015,7 @@ dependencies = [
  "flate2",
  "rhel-core",
  "rhel-deepscan",
- "rhel-graph",
  "rhel-rpmdb",
- "rhel-secdb",
  "tar",
  "tempfile",
 ]
