@@ -217,6 +217,13 @@ fn offline_install_from_verified_snapshot() {
         .any(|w| w.package.starts_with("which-") && w.requirement.contains("libc.so")));
     let stage = t.store.channels().join("stage").canonicalize().unwrap();
     assert!(stage.ends_with(&result.snapshot_id));
+    let metadata = fs::read_to_string(stage.join("repodata/repomd.xml")).unwrap();
+    assert!(metadata.contains("repodata/updateinfo.xml.gz"));
+    let compressed = stage.join("repodata/updateinfo.xml.gz");
+    assert_eq!(
+        command("gzip", &["-cd", compressed.to_str().unwrap()]).as_bytes(),
+        fs::read(t.tmp.path().join("updateinfo.xml")).unwrap()
+    );
     let location = format!("--repofrompath=sealed,file://{}", stage.display());
     let root = t.tmp.path().join("installroot");
     let root_opt = format!("--installroot={}", root.display());
