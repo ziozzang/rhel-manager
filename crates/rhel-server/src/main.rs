@@ -973,8 +973,9 @@ fn main() {
 
     // 4. One-shot `--check-update` or `--self-update`
     if cli_check_update || cli_self_update {
-        let chk = match check_for_updates(&updater_cfg, CURRENT_SERVER_VERSION, false) {
-            Ok(c) => c,
+        let chk =
+            match check_for_updates(&updater_cfg, CURRENT_SERVER_VERSION, skip_update_check) {
+                Ok(c) => c,
             Err(e) => {
                 eprintln!("[updater] update check failed: {}", e);
                 std::process::exit(1);
