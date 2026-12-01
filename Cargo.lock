@@ -1956,7 +1956,6 @@ dependencies = [
  "csv",
  "flate2",
  "jiff",
- "mvn_version",
  "pep440_rs",
  "percent-encoding",
  "proptest",
