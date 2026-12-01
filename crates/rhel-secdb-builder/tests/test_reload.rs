@@ -1,7 +1,7 @@
 use rhel_secdb_builder::notify::{
     compute_file_sha256, notify_server_reload, write_sha256_sidecar, ReloadPayload,
 };
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
 use std::thread;
@@ -52,20 +52,42 @@ fn test_server_reload_http_trigger() {
 
     let handle = thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
-            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
-            let _ = tx.send(req_text);
-            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"reloaded\": true}";
-            let _ = stream.write_all(resp.as_bytes());
+            let mut reader = BufReader::new(&stream);
+            let mut request = String::new();
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                request.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(':') {
+                    if key.eq_ignore_ascii_case("content-length") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            request.push_str(std::str::from_utf8(&body).unwrap());
+            tx.send(request).unwrap();
+            let body = r#"{"reloaded": true}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         }
     });
 
     let client = reqwest::blocking::Client::new();
     let url = format!("http://{addr}/api/v1/secdb/reload");
-    let resp_body =
-        notify_server_reload(&client, &url, Some("secret-token-123"), &fake_db, size, &digest)
-            .unwrap();
+    let resp_body = notify_server_reload(
+        &client,
+        &url,
+        Some("secret-token-123"),
+        &fake_db,
+        size,
+        &digest,
+    )
+    .unwrap();
     assert!(resp_body.contains("\"reloaded\": true"));
 
     let captured = rx.recv().unwrap();
