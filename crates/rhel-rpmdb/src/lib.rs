@@ -24,16 +24,18 @@ use std::{
 
 /// Read all intact packages and count unreadable RPM headers.
 pub fn parse_rpmdb_file_report(path: impl AsRef<Path>) -> Result<PackageReport, Error> {
-    let snapshot = read_live_with(path.as_ref(), live::open_regular)?;
-    let mut packages: Vec<_> = snapshot
-        .packages
-        .into_iter()
-        .map(Package::into_installed)
-        .collect();
-    packages.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(PackageReport {
-        packages,
-        bad_blobs: snapshot.bad_blobs,
+    live::with_stable_pair(path.as_ref(), live::open_regular, |db, wal| {
+        let mut packages = Vec::new();
+        let mut bad_blobs = 0;
+        visit_snapshot(db, wal, |row| match row {
+            Ok(p) => packages.push(p.into_installed()),
+            Err(_) => bad_blobs += 1,
+        })?;
+        packages.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(PackageReport {
+            packages,
+            bad_blobs,
+        })
     })
 }
 

@@ -71,6 +71,14 @@ pub fn read_live_with(
     path: &Path,
     open: impl Fn(&Path) -> io::Result<File>,
 ) -> Result<Snapshot, Error> {
+    with_stable_pair(path, open, |db, wal| crate::read_snapshot(db, wal))
+}
+
+pub(crate) fn with_stable_pair<T>(
+    path: &Path,
+    open: impl Fn(&Path) -> io::Result<File>,
+    read: impl FnOnce(&mut File, Option<&mut dyn ReadSeek>) -> Result<T, Error>,
+) -> Result<T, Error> {
     let observed = |path: &Path| match open(path) {
         Ok(file) => Ok(Some(stamp(
             path,
@@ -97,7 +105,7 @@ pub fn read_live_with(
         .map(|f| generation::<32>(&log, f))
         .transpose()?;
     // Defer publishing both the rows and parse errors until the generation is checked.
-    let result = crate::read_snapshot(&mut db, wal.as_mut().map(|f| f as &mut dyn ReadSeek));
+    let result = read(&mut db, wal.as_mut().map(|f| f as &mut dyn ReadSeek));
     if wal
         .as_mut()
         .map(|f| generation::<32>(&log, f))

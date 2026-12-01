@@ -1,5 +1,5 @@
 //! One connected Unix stream per systemd Accept=yes service instance.
-use crate::{Delivery, Executor, PlanVerifier, MAX_FRAME};
+use crate::{Delivery, DesiredPlan, Executor, NodeReconciler, PlanVerifier, MAX_FRAME};
 use std::{
     io::{self, Read, Write},
     os::{fd::AsFd, unix::net::UnixStream},
@@ -33,7 +33,13 @@ pub fn serve_connection<V: PlanVerifier>(
     }
     let mut bytes = vec![0; size];
     stream.read_exact(&mut bytes)?;
-    let result = executor.execute(Delivery::LocalSocket, &bytes);
+    let result = executor
+        .reconcile(DesiredPlan {
+            resource_version: "",
+            delivery: Delivery::LocalSocket,
+            envelope: &bytes,
+        })
+        .execution;
     let response = serde_json::to_vec(&result)?;
     let len = u32::try_from(response.len()).map_err(io::Error::other)?;
     stream.write_all(&len.to_be_bytes())?;
