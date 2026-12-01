@@ -9,7 +9,7 @@ links = "rhel_solv_preview"
 
 [dependencies]
 sha2 = "0.10.9"
-quick-xml = "0.37"
+quick-xml.workspace = true
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"

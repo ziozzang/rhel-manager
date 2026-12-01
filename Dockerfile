@@ -16,6 +16,7 @@ WORKDIR /app
 COPY --from=builder /src/target/release/rhel-sec-server /src/target/release/rhel-node-server /src/target/release/rhel-repository-plan /src/target/release/rhel-solv-worker /usr/local/bin/
 COPY --from=builder /src/target/release/rhel-sec-scanner /app/dist/rhel-sec-scanner-linux
 COPY --from=builder /src/target/release/rhel-agent-exec /app/dist/rhel-agent-exec-linux
+COPY licenses /app/dist/licenses
 COPY data /app/data
 EXPOSE 8080
 ENTRYPOINT ["rhel-sec-server"]

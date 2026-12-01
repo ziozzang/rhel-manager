@@ -1,0 +1,9 @@
+pathrs 0.2.7
+Copyright (C) 2019–2025 SUSE LLC
+Copyright (C) 2026 Aleksa Sarai and contributors
+
+The Rust library is used under the Mozilla Public License, version 2.0.
+The license is included in pathrs-MPL-2.0.txt.
+The corresponding unmodified source, including individual copyright notices,
+is available from https://crates.io/api/v1/crates/pathrs/0.2.7/download
+and https://github.com/cyphar/libpathrs

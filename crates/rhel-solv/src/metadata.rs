@@ -86,7 +86,9 @@ pub(crate) fn inspect(
                     if i >= 32 || a.value.len() > 8192 {
                         return Err(Error::Limit);
                     }
-                    let v = a.unescape_value().map_err(|_| invalid())?;
+                    let v = a
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .map_err(|_| invalid())?;
                     let key = a.key.as_ref();
                     if depth == 0 && key == b"xmlns" && v == ns {
                         xmlns = true;
@@ -148,7 +150,29 @@ pub(crate) fn inspect(
                     } else {
                         &mut identity.arch
                     };
-                    dst.push_str(&t.unescape().map_err(|_| invalid())?);
+                    dst.push_str(&t.decode().map_err(|_| invalid())?);
+                    if dst.len() > 255 {
+                        return Err(invalid());
+                    }
+                }
+            }
+            Event::GeneralRef(entity) if depth > 0 => {
+                let value = entity.decode().map_err(|_| invalid())?;
+                let scalar = entity.resolve_char_ref().map_err(|_| invalid())?;
+                let mut buffer = [0u8; 4];
+                let value = match scalar {
+                    Some(c) => c.encode_utf8(&mut buffer),
+                    None => {
+                        quick_xml::escape::resolve_predefined_entity(&value).ok_or_else(invalid)?
+                    }
+                };
+                if let Some(name) = field {
+                    let dst = if name {
+                        &mut identity.name
+                    } else {
+                        &mut identity.arch
+                    };
+                    dst.push_str(value);
                     if dst.len() > 255 {
                         return Err(invalid());
                     }

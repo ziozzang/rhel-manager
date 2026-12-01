@@ -7,7 +7,7 @@ license = "Apache-2.0"
 description = "Authenticated RPM patch plans, bundle inventories and offline key delegations"
 
 [dependencies]
-ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize"] }
+ed25519-dalek = { workspace = true, features = ["zeroize"] }
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
