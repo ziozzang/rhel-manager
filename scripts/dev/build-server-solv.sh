@@ -15,7 +15,7 @@ for name in libexpat.a libz.a; do
     test -f "$lib"
     cp "$lib" "$prefix/lib/$name"
 done
-cmake -S "$build/libsolv-0.7.24" -B "$build/build" -DCMAKE_INSTALL_PREFIX="$prefix" \
+cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -S "$build/libsolv-0.7.24" -B "$build/build" -DCMAKE_INSTALL_PREFIX="$prefix" \
     -DCMAKE_INSTALL_LIBDIR=lib -DENABLE_STATIC=ON -DDISABLE_SHARED=ON -DENABLE_RPMMD=ON \
     -DENABLE_COMPLEX_DEPS=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build "$build/build" -j 4

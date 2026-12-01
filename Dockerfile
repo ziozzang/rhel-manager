@@ -11,7 +11,7 @@ COPY tests ./tests
 RUN cargo build --release --locked -p rhel-server -p rhel-solv -p rhel-scanner -p rhel-agent-exec
 
 FROM quay.io/rockylinux/rockylinux:9
-RUN dnf -y install python3-solv ca-certificates tzdata && dnf clean all
+RUN dnf -y --enablerepo=crb install python3-solv ca-certificates tzdata && dnf clean all
 WORKDIR /app
 COPY --from=builder /src/target/release/rhel-sec-server /src/target/release/rhel-node-server /src/target/release/rhel-repository-plan /src/target/release/rhel-solv-worker /usr/local/bin/
 COPY --from=builder /src/target/release/rhel-sec-scanner /app/dist/rhel-sec-scanner-linux

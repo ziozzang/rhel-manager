@@ -15,7 +15,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 export RHM_TEST_CONTAINER
 RHM_TEST_CONTAINER=$(docker run -d -v "$root:$root:ro" quay.io/rockylinux/rockylinux:9 sleep infinity)
 trap 'docker rm -f "$RHM_TEST_CONTAINER" >/dev/null' EXIT
-docker exec "$RHM_TEST_CONTAINER" sh -ec 'dnf -y install dnf-plugins-core python3-solv createrepo_c rpm-sign gnupg2 && mkdir /tmp/pkgs && dnf download --destdir /tmp/pkgs which tzdata'
+docker exec "$RHM_TEST_CONTAINER" sh -ec 'dnf -y --enablerepo=crb install dnf-plugins-core python3-solv createrepo_c rpm-sign gnupg2 && mkdir /tmp/pkgs && dnf download --destdir /tmp/pkgs which tzdata'
 cd "$root"
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$root/scripts/dev/test-workspace-el.sh"
 cargo test --workspace --locked "$@"
