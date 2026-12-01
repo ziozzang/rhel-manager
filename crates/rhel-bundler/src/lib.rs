@@ -12,9 +12,9 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use rhel_core::json::{obj, str_array, JsonValue};
 use rhel_core::model::{BundlePackageItem, BundlePlan, HostScan, InstalledPackage, RepoPackage};
-use rhel_core::repodata_text::element;
 use rhel_core::rpmver::compare_evr;
 use rhel_core::sha256::sha256_hex;
+use rhel_repodata::element;
 
 pub struct RepoIndex {
     pub root_dir: String,

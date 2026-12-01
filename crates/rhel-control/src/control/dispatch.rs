@@ -444,8 +444,8 @@ impl SqliteStore {
                 CASE WHEN t.undo='running' THEN t.undo_envelope ELSE t.envelope END
              FROM targets t JOIN campaigns c ON c.id=t.campaign JOIN hosts h ON h.id=t.host
              JOIN groups_ g ON g.id=h.grp WHERE t.host=?1 AND h.opens<=?2 AND h.closes>?2
-             AND g.opens<=?2 AND g.closes>?2 AND ((t.undo='running' AND t.undo_started>?2-json_extract(c.policy,'$.timeout_ms'))
-             OR (t.status='running' AND c.phase='active' AND h.inventory=t.inventory AND t.started>?2-json_extract(c.policy,'$.timeout_ms')))
+             AND g.opens<=?2 AND g.closes>?2 AND ((t.undo='running' AND t.undo_created<=?2 AND t.undo_expires>?2 AND t.undo_started>?2-json_extract(c.policy,'$.timeout_ms'))
+             OR (t.status='running' AND c.phase='active' AND c.created<=?2 AND c.expires>?2 AND h.inventory=t.inventory AND t.started>?2-json_extract(c.policy,'$.timeout_ms')))
              ORDER BY c.created LIMIT 1",
             params![host,now], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
             r.get::<_,Option<i64>>(3)?,r.get::<_,Option<i64>>(4)?,r.get::<_,bool>(5)?,r.get::<_,Vec<u8>>(6)?))

@@ -286,13 +286,26 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
         timeout: Duration::from_secs(120),
         protected_packages: Default::default(),
     };
+    fs::write(
+        d.join("executor.json"),
+        serde_json::to_vec(&json!({
+            "host_id":host, "snapshot_id":"fixture", "repo":repo, "repomd_sha256":exec.repomd_sha256
+        }))?,
+    )?;
+    let executor_bin = std::env::var_os("RHM_EXECUTOR").context("missing RHM_EXECUTOR")?;
     let listener = UnixListener::bind(d.join("exec.sock"))?;
     listener.set_nonblocking(true)?;
     let mut poll = node("poll")?.spawn()?;
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         if let Ok((socket, _)) = listener.accept() {
-            rhel_agent_exec::socket::serve_connection(&exec, &socket)?;
+            let fd: std::os::fd::OwnedFd = socket.into();
+            let status = Command::new(&executor_bin)
+                .env("CONFIGURATION_DIRECTORY", d)
+                .env("STATE_DIRECTORY", &exec.state_dir)
+                .stdin(std::process::Stdio::from(fd))
+                .status()?;
+            ensure!(status.success(), "activated executor failed");
             break;
         }
         if let Some(status) = poll.try_wait()? {

@@ -149,16 +149,18 @@ pub fn revisions(
         let mut groups: BTreeMap<String, Vec<&Group>> = BTreeMap::new();
         let mut links = 0usize;
         for group in &r.facts {
+            let mut seen = std::collections::BTreeSet::new();
             for id in &group.vulnerabilities {
                 links += 1;
                 ensure!(
                     links <= 65536 && id.len() <= 512,
                     "oversized alias projection"
                 );
-                groups
-                    .entry(evidence::vulnerability_key(id).into_owned())
-                    .or_default()
-                    .push(group);
+                let id = evidence::vulnerability_key(id);
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                groups.entry(id.into_owned()).or_default().push(group);
             }
         }
         ensure!(

@@ -18,6 +18,7 @@ members = [
     "crates/rhel-nodelink",
     "crates/rhel-proc",
     "crates/rhel-repocache",
+    "crates/rhel-repodata",
     "crates/rhel-rpmdb",
     "crates/rhel-rpmdb-files",
     "crates/rhel-sbom",

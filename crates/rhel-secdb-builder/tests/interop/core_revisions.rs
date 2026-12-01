@@ -3,6 +3,7 @@ use super::*;
 use rhel_secdb_core::{db, evidence, vendor};
 use rusqlite::Connection;
 
+#[allow(clippy::panic)] // Unknown statuses in this fixed oracle are test failures.
 fn apply(db: &mut Connection, row: &Value, source: evidence::Source) {
     let group = &row["facts"][0];
     assert_eq!(source.as_str(), row["source"]);

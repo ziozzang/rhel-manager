@@ -882,3 +882,66 @@ fn bare_deployment_uses_working_directory_for_input_only() {
     }
     assert!(Path::new(&*state.secdb_path.read().unwrap()).starts_with(state.scan_dir.join("secdb")));
 }
+
+#[test]
+fn signed_database_survives_restart_and_rejects_replay_or_changed_bytes() {
+    use rhel_crypto::{self as crypto, Document};
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let mut state = configured(dir);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let validity = crypto::Validity {
+        created_at: now - 1,
+        expires_at: now + 600,
+    };
+    let fresh = || {
+        let mut buf = [0; 32];
+        fs::File::open("/dev/urandom")
+            .unwrap()
+            .read_exact(&mut buf)
+            .unwrap();
+        crypto::SigningKey::from_bytes(&buf)
+    };
+    let root = fresh();
+    let release = fresh();
+    let policy = crypto::KeyPolicy {
+        generation: 1,
+        validity,
+        active: [(crypto::key_id(&release), crypto::Role::Bundle)].into(),
+        revoked: Default::default(),
+    }
+    .sign(&root)
+    .unwrap();
+    let root_hex = serde_json::to_value(crypto::key_id(&root)).unwrap();
+    fs::write(dir.join("root.pub"), root_hex.as_str().unwrap()).unwrap();
+    fs::write(dir.join("policy.json"), crypto::encode(&policy).unwrap()).unwrap();
+    let bytes = fs::read(&state.secdb_source).unwrap();
+    let manifest = crypto::BundleManifest {
+        snapshot_id: "secdb".into(),
+        sequence_number: 3,
+        validity,
+        blobs: [(crypto::sha256(&bytes), bytes.len() as u64)].into(),
+    }
+    .sign(&release, policy)
+    .unwrap();
+    let wire = String::from_utf8(crypto::encode(&manifest).unwrap()).unwrap();
+    state.secdb_verifier = Some(Box::new(rhel_trust_store::LocalPolicy::open(dir).unwrap()));
+    state.upload_and_reload_secdb(&bytes, None, &wire).unwrap();
+    let scans = state.scan_dir.clone();
+    let source = state.secdb_source.clone();
+    drop(state);
+    let (published, digest) = secdb_import::restore(&scans, &source).unwrap();
+    assert_ne!(published, source);
+    assert_eq!(digest, sha256_hex(&bytes));
+    let mut restarted = make_test_state(dir);
+    restarted.secdb_verifier = Some(Box::new(rhel_trust_store::LocalPolicy::open(dir).unwrap()));
+    assert!(matches!(
+        restarted.upload_and_reload_secdb(&bytes, None, &wire),
+        Err(secdb_import::ImportError::Signature(_))
+    ));
+    fs::write(published, b"changed after publication").unwrap();
+    assert!(secdb_import::restore(&scans, &source).is_err());
+}

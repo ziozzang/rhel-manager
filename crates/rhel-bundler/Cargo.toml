@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-rhel-core = { path = "../rhel-core", features = ["quick-xml"] }
+rhel-core = { path = "../rhel-core" }
+rhel-repodata = { path = "../rhel-repodata" }
 flate2 = { workspace = true }
 quick-xml = { workspace = true }
 zstd = { workspace = true }

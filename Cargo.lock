@@ -2209,6 +2209,7 @@ dependencies = [
  "quick-xml 0.41.0",
  "rhel-cas",
  "rhel-core",
+ "rhel-repodata",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2273,7 +2274,6 @@ name = "rhel-core"
 version = "0.1.0"
 dependencies = [
  "proptest",
- "quick-xml 0.41.0",
 ]
 
 [[package]]
@@ -2377,10 +2377,18 @@ dependencies = [
  "quick-xml 0.41.0",
  "reqwest",
  "rhel-core",
+ "rhel-repodata",
  "rhel-secdb-core",
  "rusqlite",
  "tempfile",
  "zstd",
+]
+
+[[package]]
+name = "rhel-repodata"
+version = "0.1.0"
+dependencies = [
+ "quick-xml 0.41.0",
 ]
 
 [[package]]
@@ -2471,6 +2479,7 @@ dependencies = [
  "rhel-core",
  "rhel-crypto",
  "rhel-nodelink",
+ "rhel-repodata",
  "rhel-secdb-core",
  "rhel-trust-store",
  "rusqlite",

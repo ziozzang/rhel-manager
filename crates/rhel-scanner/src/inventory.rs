@@ -279,7 +279,7 @@ fn host(db: &Path, format: Option<Format>) -> Result<Vec<u8>> {
             let mut by_pid = BTreeMap::new();
             for p in &proc.processes {
                 if let Some(owner) = &p.owner_pkg {
-                    by_pid.insert(p.id.clone(), owner);
+                    by_pid.insert(p.id, owner);
                     let entry = runtime.entry(owner.clone()).or_default();
                     entry.pids.insert(p.id.pid);
                     entry.running = Some(true);

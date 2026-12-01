@@ -14,9 +14,9 @@ use jiff::Timestamp;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use rhel_core::json::{obj, str_array, JsonValue};
-use rhel_core::repodata_text::element;
 use rhel_core::rpmver::compare_evr;
 use rhel_core::sha256::sha256_hex;
+use rhel_repodata::element;
 use rhel_secdb_core::rpmver::{check_evr_match, normalize_evr, parse_nevra};
 use rusqlite::{params, Connection};
 

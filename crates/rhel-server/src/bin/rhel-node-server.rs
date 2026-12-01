@@ -100,7 +100,7 @@ impl Service {
             NodeCall::Receipt {
                 credential,
                 assignment,
-            } => self.record(&mut control, peer, &host, &credential, assignment, None, at),
+            } => self.record(&mut control, peer, &credential, assignment, None, at),
             NodeCall::Result {
                 credential,
                 assignment,
@@ -108,7 +108,6 @@ impl Service {
             } => self.record(
                 &mut control,
                 peer,
-                &host,
                 &credential,
                 assignment,
                 Some(outcome),
@@ -120,18 +119,23 @@ impl Service {
         &self,
         control: &mut SqliteStore,
         peer: &Peer,
-        host: &HostId,
         key: &str,
         r: Receipt,
         outcome: Option<NodeOutcome>,
         at: i64,
     ) -> Result<NodeReply> {
+        let host = self.nodes.identify(peer, at)?;
         control.authorize_peer(key, host.as_str())?;
         let Response::State(current) = self.nodes.handle(peer, Request::List, at)? else {
             return Ok(NodeReply::Denied);
         };
+        let current_assignment =
+            current.generation == r.generation && current.desired.plan_sha256 == Some(r.digest);
+        // A delayed result may complete its original rollout after a newer assignment.
+        // The control store validates the original target and rejects changed or unissued results.
         ensure!(
-            current.generation == r.generation && current.desired.plan_sha256 == Some(r.digest),
+            current_assignment
+                || (outcome.is_some() && r.generation > 0 && r.generation < current.generation),
             "stale assignment"
         );
         let kind = if r.undo { Kind::Undo } else { Kind::Apply };
@@ -149,6 +153,9 @@ impl Service {
                 },
                 at,
             )?;
+            if !current_assignment {
+                return Ok(NodeReply::Accepted);
+            }
             if o.verified && o.exit_code == 0 && o.units_healthy {
                 if o.transaction_id.is_some() {
                     Phase::Applied

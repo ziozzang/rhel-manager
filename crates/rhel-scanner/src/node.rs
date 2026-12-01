@@ -218,45 +218,54 @@ pub fn run() -> Result<()> {
     }
     ensure!(cmd == "poll" && args.next().is_none(), "expected poll");
     let path = cfg.state_dir.join("pending.json");
-    let mut job: Pending = if path.try_exists()? {
-        load(&path)?
+    let prior: Option<Pending> = if path.try_exists()? {
+        Some(load(&path)?)
     } else {
-        match call(NodeCall::Poll {
+        None
+    };
+    let mut job = if prior.as_ref().is_some_and(|job| job.outcome.is_some()) {
+        prior.context("missing completed result")?
+    } else {
+        let response = call(NodeCall::Poll {
             credential: key.clone(),
-        })? {
-            NodeReply::Idle => return Ok(()),
+        })?;
+        let assignment = match response {
+            NodeReply::Idle => None,
             NodeReply::Assignment {
                 state,
                 receipt,
                 envelope,
             } => {
                 receipt.check(&cfg.host, &state, envelope.as_bytes())?;
-                let job = Pending {
+                Some(Pending {
                     receipt,
                     envelope,
                     outcome: None,
-                };
-                save(&cfg.state_dir, "pending.json", &job)?;
-                job
+                })
             }
             _ => return Err(anyhow!("assignment denied")),
+        };
+        if let Some(old) = prior {
+            if !assignment.as_ref().is_some_and(|new| {
+                new.receipt.generation == old.receipt.generation
+                    && new.receipt.digest == old.receipt.digest
+            }) {
+                // Keep the receipt for reconciliation with the executor's durable journal.
+                fs::rename(
+                    &path,
+                    cfg.state_dir
+                        .join(format!("superseded-{}.json", old.receipt.generation)),
+                )?;
+                fs::File::open(&cfg.state_dir)?.sync_all()?;
+            }
         }
+        let Some(job) = assignment else {
+            return Ok(());
+        };
+        save(&cfg.state_dir, "pending.json", &job)?;
+        job
     };
     if job.outcome.is_none() {
-        // Re-obtain the current assignment before executing even when resuming a durable receipt.
-        let NodeReply::Assignment {
-            state,
-            receipt,
-            envelope,
-        } = call(NodeCall::Poll {
-            credential: key.clone(),
-        })?
-        else {
-            return Err(anyhow!("stored assignment is no longer active"));
-        };
-        receipt.check(&cfg.host, &state, envelope.as_bytes())?;
-        job.receipt
-            .check(&cfg.host, &state, job.envelope.as_bytes())?;
         ensure!(
             matches!(
                 call(NodeCall::Receipt {

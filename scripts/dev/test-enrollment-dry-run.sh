@@ -16,14 +16,14 @@ docker exec "$builder" sh -ec 'dnf -y install rpm-build rpm-sign gnupg2 createre
 docker cp "$builder:/fixture" "$work/"
 target=x86_64-unknown-linux-musl
 # The EL-side control test includes SQLite. Supply musl toolchain and a musl LIBSOLV_PREFIX.
-cargo build --locked --release --target "$target" -p rhel-scanner -p rhel-server --bin rhel-sec-scanner --bin rhel-node-server
+cargo build --locked --release --target "$target" -p rhel-scanner -p rhel-server -p rhel-agent-exec --bin rhel-agent-exec --bin rhel-sec-scanner --bin rhel-node-server
 bin=$(cargo test --locked --target "$target" -p rhel-secdb-builder --test el_delivery --no-run --message-format=json |
     python3 -c 'import json,sys; print(next(t["executable"] for t in map(json.loads,sys.stdin) if t.get("executable") and t["target"]["name"]=="el_delivery"))')
 target_dir=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
 for image in registry.access.redhat.com/ubi8/ubi registry.access.redhat.com/ubi9/ubi quay.io/rockylinux/rockylinux:9; do
     c=$(docker run -d --network none -v "$bin:/test:ro" -v "$target_dir/$target/release:/dist:ro" -v "$work/fixture:/fixture:ro" "$image" sleep infinity)
     containers+=("$c")
-    docker exec -e RHM_NODE_SERVER=/dist/rhel-node-server -e RHM_SCANNER=/dist/rhel-sec-scanner "$c" sh -ec '
+    docker exec -e RHM_EXECUTOR=/dist/rhel-agent-exec -e RHM_NODE_SERVER=/dist/rhel-node-server -e RHM_SCANNER=/dist/rhel-sec-scanner "$c" sh -ec '
         mkdir -m 755 /verified-repo
         cp -R /fixture/. /verified-repo/
         chmod -R go-w /verified-repo
