@@ -765,3 +765,125 @@ fn completed_time_bound_ids_can_be_retired_without_allowing_replay() {
         Err(Error::TimeRollback)
     ));
 }
+
+#[test]
+fn repeated_policy_install_is_idempotent_and_overlapping_keys_are_rejected() {
+    let current = trust();
+    assert_eq!(
+        current.update(cert(), 20).unwrap().checkpoint(),
+        current.checkpoint()
+    );
+    let mut p = cert().policy;
+    p.revoked.insert(key_id(&signer(2)));
+    assert!(matches!(
+        Root::from_public(key_id(&signer(1)))
+            .unwrap()
+            .restore(p.sign(&signer(1)).unwrap()),
+        Err(Error::Field(_))
+    ));
+}
+
+#[test]
+fn malformed_plan_identifiers_packages_and_oversized_sets_are_rejected() {
+    let base = plan_body();
+    for invalid in [
+        "01@x".to_owned(),
+        format!("15@{}", "a".repeat(255)),
+        "a".repeat(256),
+    ] {
+        let mut p = base.clone();
+        p.plan_id = invalid;
+        assert!(p.validate_fields().is_err());
+    }
+    let mut p = base.clone();
+    p.snapshot_id.clear();
+    assert!(p.validate_fields().is_err());
+    let mut p = base.clone();
+    p.action.host_id.clear();
+    assert!(p.validate_fields().is_err());
+    let valid_change = base.action.changes.first().unwrap();
+    for field in ["name", "arch", "version", "release"] {
+        let mut change = valid_change.clone();
+        let pkg = &mut change.package;
+        match field {
+            "name" => pkg.name.clear(),
+            "arch" => pkg.arch.clear(),
+            "version" => pkg.version.clear(),
+            _ => pkg.release.clear(),
+        }
+        let mut p = base.clone();
+        p.action.changes = [change.clone()].into();
+        assert!(p.validate_fields().is_err());
+        p.action.changes = base.action.changes.clone();
+        p.action.operation = RpmOperation::Install([change.package].into());
+        assert!(p.validate_fields().is_err());
+    }
+    let mut p = base.clone();
+    p.action.changes = (0..2049)
+        .map(|n| {
+            let mut change = valid_change.clone();
+            change.package.epoch = n;
+            change
+        })
+        .collect();
+    assert!(p.validate_fields().is_err());
+    let many = p.action.changes.iter().map(|c| c.package.clone()).collect();
+    p.action.changes = base.action.changes.clone();
+    p.action.operation = RpmOperation::Downgrade(many);
+    assert!(p.validate_fields().is_err());
+    let mut p = base.clone();
+    p.action.services = (0..257).map(|n| format!("unit-{n}.service")).collect();
+    assert!(p.validate_fields().is_err());
+    for (id, valid) in [("15@old", true), ("bad@old", false)] {
+        let mut p = base.clone();
+        p.action.operation = RpmOperation::Undo {
+            original_plan: id.into(),
+        };
+        assert_eq!(p.validate_fields().is_ok(), valid);
+    }
+}
+
+#[test]
+fn restored_journal_membership_and_signed_document_boundaries() {
+    for wire in [
+        r#"{"schema_version":1,"consumed":[],"completed":["missing"],"created_at":12}"#,
+        r#"{"schema_version":1,"consumed":["13@future"],"created_at":12}"#,
+    ] {
+        assert!(PlanHistory::restore(wire.as_bytes()).is_err());
+    }
+    let signed = plan();
+    let t = trust();
+    let mut first = PlanHistory::default();
+    let claim = signed
+        .claim_plan(
+            &t,
+            20,
+            "host-1",
+            "snap-1",
+            plan_body().action.dnf_preflight_hash,
+            &mut first,
+        )
+        .unwrap();
+    assert!(matches!(
+        PlanHistory::default().mark_completed(claim),
+        Err(Error::UnknownUndo)
+    ));
+    let mut p = plan_body();
+    p.validity.created_at = 9;
+    assert!(matches!(
+        p.sign(&signer(2), cert())
+            .unwrap()
+            .verify_plan(&t, 20, "host-1", "snap-1", &first),
+        Err(Error::Field(_))
+    ));
+    let mut m = bundle_body();
+    m.snapshot_id.clear();
+    assert!(matches!(
+        verify(&raw_bundle(&m, BundleManifest::DOMAIN), &t),
+        Err(Error::Field(_))
+    ));
+    let mut spaced = BUNDLE.to_vec();
+    spaced.push(b' ');
+    assert!(matches!(decode_bundle(&spaced), Err(Error::Encoding)));
+    assert!(encode(&String::from("short")).is_ok());
+}
