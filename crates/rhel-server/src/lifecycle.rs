@@ -1,3 +1,4 @@
+#![allow(unsafe_code)] // POSIX process control is isolated in this module.
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;

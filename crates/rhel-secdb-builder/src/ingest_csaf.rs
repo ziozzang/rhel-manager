@@ -3,7 +3,7 @@
 
 use crate::ingest_cpe::is_rhel_cpe_for_versions;
 use anyhow::{anyhow, Context, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use rhel_secdb_core::rpmver::parse_nevra;
 use rusqlite::{params, Connection};
 use serde::Deserialize;
@@ -227,7 +227,7 @@ pub fn ingest_csaf_feed_remote(
 
     // Derive archive snapshot timestamp from archive filename (e.g. csaf_vex_2026-11-30.tar.zst -> 2026-11-30T00:00:00+00:00)
     let archive_ts =
-        extract_archive_date_iso(&archive_name).unwrap_or_else(|| Utc::now().to_rfc3339());
+        extract_archive_date_iso(&archive_name).unwrap_or_else(|| Timestamp::now().to_string());
     record_sync_meta(conn, source_name, &archive_ts, &archive_name)?;
 
     // Catch up any delta published after the archive snapshot was cut
@@ -537,7 +537,7 @@ pub fn apply_remote_delta_plan(
                         }
                     }
                     let finished = done_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    if finished % 250 == 0 || finished == plan.pending_changes.len() {
+                    if finished.is_multiple_of(250) || finished == plan.pending_changes.len() {
                         eprintln!(
                             "      -> [{source_name}] fetched {finished}/{} changed files",
                             plan.pending_changes.len()
@@ -554,7 +554,7 @@ pub fn apply_remote_delta_plan(
     };
 
     let tx = conn.transaction()?;
-    for ((rel_path, _ts), maybe_bytes) in plan.pending_changes.iter().zip(downloaded.into_iter()) {
+    for ((rel_path, _ts), maybe_bytes) in plan.pending_changes.iter().zip(downloaded) {
         total.files_scanned += 1;
         let Some(bytes) = maybe_bytes else {
             continue;
@@ -620,7 +620,7 @@ fn record_sync_meta(
     last_ts: &str,
     last_file: &str,
 ) -> Result<()> {
-    let now = Utc::now().to_rfc3339();
+    let now = Timestamp::now().to_string();
     conn.execute(
         "INSERT INTO sync_meta (source_name, last_sync_timestamp, last_file, updated_at)
          VALUES (?1, ?2, ?3, ?4)

@@ -14,21 +14,20 @@ pub struct AdminStore {
     seq: Mutex<u64>,
 }
 
-impl AdminStore {
-    pub fn new_with_defaults() -> Self {
-        let store = Self {
+impl Default for AdminStore {
+    fn default() -> Self {
+        Self {
             admins: Mutex::new(BTreeMap::new()),
             host_assignments: Mutex::new(BTreeMap::new()),
             seq: Mutex::new(1),
-        };
-        let _ = store.create_admin("ziozzang", "Jioh Jung", "ziozzang@gmail.com", "super_admin");
-        let _ = store.create_admin(
-            "secops-lead",
-            "SecOps Lead",
-            "secops@internal.local",
-            "operator",
-        );
-        store
+        }
+    }
+}
+
+impl AdminStore {
+    /// Compatibility constructor. New stores have no provisioned accounts.
+    pub fn new_with_defaults() -> Self {
+        Self::default()
     }
 
     pub fn create_admin(
@@ -185,8 +184,8 @@ mod tests {
 
     #[test]
     fn test_admin_create_assign_and_deactivate() {
-        let store = AdminStore::new_with_defaults();
-        assert!(store.list_admins().len() >= 2);
+        let store = AdminStore::default();
+        assert!(store.list_admins().is_empty()); // AUTH-05
 
         let (op, key) = store
             .create_admin("infra-kim", "Kim Infra", "kim@internal", "operator")

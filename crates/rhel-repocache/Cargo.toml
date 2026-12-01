@@ -2,17 +2,21 @@
 name = "rhel-repocache"
 version.workspace = true
 edition.workspace = true
+license = "MIT"
 
 [dependencies]
 anyhow = { workspace = true }
-chrono = { workspace = true }
+jiff = { workspace = true }
 flate2 = { workspace = true }
 quick-xml = { workspace = true }
 reqwest = { workspace = true }
-rhel-core = { path = "../rhel-core" }
+rhel-core = { path = "../rhel-core", features = ["quick-xml"] }
 rhel-secdb-core = { path = "../rhel-secdb-core" }
 rusqlite = { workspace = true }
 zstd = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[lints]
+workspace = true

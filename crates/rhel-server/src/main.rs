@@ -85,9 +85,8 @@ impl AppState {
             if let Some(adm) = self.admins.find_active_admin(uname) {
                 return format!("admin:{}", adm.username);
             }
-            return format!("admin:{}", uname.trim());
         }
-        "admin:ziozzang".to_string()
+        "anonymous".to_string()
     }
 
     fn reload_secdb(
@@ -449,6 +448,10 @@ impl AppState {
         Ok((job, bytes, rpm_count))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preserve the existing control-plane call contract"
+    )]
     fn process_job_report(
         &self,
         actor: &str,
@@ -1330,12 +1333,9 @@ fn main() {
         }
     }
 
-    let admins = AdminStore::new_with_defaults();
+    let admins = AdminStore::default();
     let auth = AuthStore::new();
     for s in scans.values_mut() {
-        if s.meta.assigned_admin.is_empty() {
-            s.meta.assigned_admin = "ziozzang".to_string();
-        }
         let _ = admins.assign_host(&s.hostname, &s.meta.assigned_admin);
         if s.meta.target_type == "host" {
             let _ = auth.register_host_direct(
@@ -2638,6 +2638,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     send_json(&mut stream, 201, &summary.to_json(true));
                 }
                 Err(e) => {
+                    let e = e.to_string();
                     state
                         .audit
                         .record(&actor, "rpmdb.upload", "unknown", "failed", &e);
@@ -3952,7 +3953,7 @@ mod tests {
             repocache,
             maintenance: Credentials::new("", "", ""),
             secdb_verifier: None,
-            admins: AdminStore::new_with_defaults(),
+            admins: AdminStore::default(),
             auth: AuthStore::new(),
             jobs: JobQueue::new(),
             rollouts: RolloutManager::new(),

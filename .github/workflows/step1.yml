@@ -1,0 +1,32 @@
+name: Step 1 verification
+on: [push, pull_request]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: 6
+jobs:
+  workspace:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: python3 -m unittest discover -s tests/tdd -v
+  rpm-oracle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable && rustup target add x86_64-unknown-linux-musl
+      - run: scripts/dev/check-versions.sh
+      - run: for major in 8 9 10; do scripts/dev/check-repo-order.sh "$major"; done
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - run: cargo install --locked cargo-audit cargo-deny
+      - run: cargo audit && cargo deny check advisories licenses sources
+      - run: cargo deny --exclude-dev --manifest-path crates/rhel-scanner/Cargo.toml --target x86_64-unknown-linux-musl check bans
+      - run: cargo deny --exclude-dev --manifest-path crates/rhel-scanner/Cargo.toml --target aarch64-unknown-linux-musl check bans

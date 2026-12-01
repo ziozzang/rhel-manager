@@ -17,6 +17,10 @@ impl JobQueue {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preserve the existing control-plane call contract"
+    )]
     pub fn enqueue(
         &self,
         agent_id: &str,
@@ -164,6 +168,12 @@ impl JobQueue {
                 .then_with(|| b.job_id.cmp(&a.job_id))
         });
         list
+    }
+}
+
+impl Default for JobQueue {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

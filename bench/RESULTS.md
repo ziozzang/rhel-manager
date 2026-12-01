@@ -25,3 +25,19 @@ report the candidate/oracle ratio. For provisional upper limits, record the
 stricter of the first measurement plus 20% and the provisional limit. Until
 confirmed, flag provisional limits as warnings. Link confirmed rows from
 ACCEPTANCE. Gate increases over 10% against the previous comparable release.
+
+## Step 1 measurements
+
+Measured on 2026-12-01 from the Step 1 changes to base 890e649, on x86_64 Linux with an AMD Ryzen 7 8745HS. The reference UBI image digests are in `tests/fixtures/rpmdb/ubi*/image.txt`.
+
+| Criterion | Command | Result |
+| --- | --- | --- |
+| VER-02/03 | `scripts/dev/check-versions.sh` | UBI 9 rpm 4.16.1.3-43.el9_9. All 50,000 random and 200 distinct fixed pairs agreed. |
+| VER-T01 | Compare the three columns of `rpmvercmp.tsv` against rpm-oracle | All 103 upstream expectations agreed, including the 12 disabled examples. |
+| VER-05 | `cargo test -p rhel-core --test versions segment_order_axioms` | 100,000 triples. Reflexivity, antisymmetry and transitivity passed. |
+| VER-06 | `cargo bench -p rhel-core --bench rpmver` | Rust 1.100.0, optimized build, median of 51 comparisons of alternating alphabetic and numeric segments with a final difference. For 4, 16 and 64 KiB per string the medians were 41.206, 156.761 and 885.814 µs. The comparator borrows slices throughout. |
+| VER branch probe | `scripts/dev/measure-branches.sh` | Nightly 1.102.0 (9c5648833) with llvm-tools-preview, seed 0x52504D. The tokenizer and comparator reached all 18 instrumented branch outcomes at random pair 7,474. |
+| VER-T11 | `scripts/dev/check-repo-order.sh 8`, then 9 and 10 | Public UBI BaseOS + AppStream produced 2,817, 2,067 and 1,635 rows respectively. All three sorted outputs agreed with librpm. VER-04 on the full subscription repositories remains open. |
+| RPMDB-13/15 | `cargo test -p rhel-rpmdb` | UBI 9 and 10 returned all 188 and 176 rows respectively with identical six-column values and zero damaged headers. UBI 8 supplied a 185-row oracle and Hash v9 database. |
+
+All ordinary Rust tests read fixtures locally. Only the development oracle and fixture regeneration require containers.

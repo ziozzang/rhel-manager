@@ -91,6 +91,10 @@ impl AuthStore {
 
     /// Enrolls a host or container agent using a valid bootstrap token, recording root capability
     /// and inheriting any pre-assigned administrator from the enrollment token or metadata.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preserve the existing control-plane call contract"
+    )]
     pub fn enroll_agent_ext(
         &self,
         enrollment_token: &str,
@@ -158,6 +162,10 @@ impl AuthStore {
     }
 
     /// Direct admin-initiated host registration without requiring a separate enrollment token step.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preserve the existing control-plane call contract"
+    )]
     pub fn register_host_direct(
         &self,
         hostname: &str,
@@ -296,6 +304,12 @@ impl AuthStore {
         let v = *c;
         *c += 1;
         v
+    }
+}
+
+impl Default for AuthStore {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

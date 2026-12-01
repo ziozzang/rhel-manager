@@ -1,12 +1,12 @@
-# Multi-stage static Rust build (zero external crates, musl static linking)
-FROM rust:1.83-alpine AS builder
-RUN apk add --no-cache musl-dev
+# Multi-stage musl build using the workspace lockfile.
+FROM rust:1.100-alpine AS builder
+RUN apk add --no-cache build-base
 WORKDIR /src
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY web ./web
 
-RUN cargo build --release --workspace
+RUN cargo build --locked --release --workspace -j 6
 
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates tzdata
