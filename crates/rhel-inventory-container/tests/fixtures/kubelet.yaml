@@ -1,0 +1,9 @@
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+staticPodPath: manifests
+cgroupDriver: systemd
+port: 10250
+readOnlyPort: 0
+authentication:
+  webhook:
+    enabled: true

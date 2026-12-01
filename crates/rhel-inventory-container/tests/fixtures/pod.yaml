@@ -1,0 +1,24 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+  namespace: kube-system
+  annotations:
+    private-value: SENTINEL_DO_NOT_REPORT
+spec:
+  initContainers:
+    - name: prepare
+      image: example/init:v1
+  containers:
+    - name: server
+      image: example/api:v1
+      args: [--private=SENTINEL_DO_NOT_REPORT]
+      env:
+        - name: BEARER
+          value: SENTINEL_DO_NOT_REPORT
+status:
+  phase: Running
+  containerStatuses:
+    - name: server
+      containerID: containerd://abc
+      imageID: example/api@sha256:123
