@@ -1,19 +1,17 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
-use flate2::write::GzEncoder;
-use flate2::Compression;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use rhel_core::json::{obj, str_array, JsonValue};
 use rhel_core::model::{BundlePackageItem, BundlePlan, HostScan, InstalledPackage, RepoPackage};
 use rhel_core::rpmver::compare_evr;
-use rhel_core::sha256::{sha256_hex, Sha256Hasher};
+use rhel_core::sha256::sha256_hex;
 
 pub struct RepoIndex {
     pub root_dir: String,
@@ -338,109 +336,59 @@ impl RepoIndex {
 }
 
 /// Builds a self-contained offline `.tar.gz` patch bundle (`rpms/*.rpm`, `manifest.json`,
-/// `SHA256SUMS`, `install.sh`) via single-pass streaming into stored-block gzip (`Compression::none()`),
-/// avoiding double memory allocation, bit-by-bit software CRC32, and redundant SHA-256 rehashing.
+/// `SHA256SUMS`, `install.sh`) directly from any `BundlePlan` (including SQLite-planned bundles).
 pub fn build_tar_gz_from_plan(plan: &BundlePlan) -> Result<Vec<u8>, String> {
-    let est_cap = (plan.total_size_bytes as usize)
-        .saturating_add(65536)
-        .min(512 * 1024 * 1024);
-    let out_vec = Vec::with_capacity(est_cap);
-    let mut gz = GzEncoder::new(out_vec, Compression::none());
+    let mut tar_buf = Vec::new();
     let prefix = "rhel-patch-bundle";
     let mtime = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let mut sha_lines = Vec::with_capacity(plan.resolved_items.len());
-    let mut io_buf = vec![0u8; 256 * 1024];
-
+    let mut sha_lines = Vec::new();
     for item in &plan.resolved_items {
-        let mut file = File::open(&item.full_path)
-            .map_err(|e| format!("open rpm {}: {}", item.full_path, e))?;
-        let file_len = file
-            .metadata()
-            .map_err(|e| format!("stat rpm {}: {}", item.full_path, e))?
-            .len();
-
-        let header = build_tar_header(
+        let data = fs::read(&item.full_path)
+            .map_err(|e| format!("read rpm {}: {}", item.full_path, e))?;
+        let digest = sha256_hex(&data);
+        sha_lines.push(format!("{}  rpms/{}", digest, item.filename));
+        append_tar_entry(
+            &mut tar_buf,
             &format!("{}/rpms/{}", prefix, item.filename),
-            file_len,
+            &data,
             0o644,
             mtime,
         );
-        gz.write_all(&header).map_err(|e| e.to_string())?;
-
-        let need_hash = item.sha256.len() != 64;
-        let mut hasher = if need_hash {
-            Some(Sha256Hasher::new())
-        } else {
-            None
-        };
-        let mut written: u64 = 0;
-        loop {
-            let n = file
-                .read(&mut io_buf)
-                .map_err(|e| format!("read rpm {}: {}", item.full_path, e))?;
-            if n == 0 {
-                break;
-            }
-            if let Some(ref mut h) = hasher {
-                h.update(&io_buf[..n]);
-            }
-            gz.write_all(&io_buf[..n]).map_err(|e| e.to_string())?;
-            written += n as u64;
-        }
-        if written != file_len {
-            return Err(format!(
-                "short read on {}: expected {}, got {}",
-                item.full_path,
-                file_len,
-                written
-            ));
-        }
-        let rem = (file_len % 512) as usize;
-        if rem != 0 {
-            let pad = [0u8; 512];
-            gz.write_all(&pad[..512 - rem]).map_err(|e| e.to_string())?;
-        }
-
-        let digest = match hasher {
-            Some(h) => h.finalize_hex(),
-            None => item.sha256.clone(),
-        };
-        sha_lines.push(format!("{}  rpms/{}", digest, item.filename));
     }
 
     let manifest = plan.to_json().to_json_pretty();
-    write_tar_slice(
-        &mut gz,
+    append_tar_entry(
+        &mut tar_buf,
         &format!("{}/manifest.json", prefix),
         manifest.as_bytes(),
         0o644,
         mtime,
-    )?;
+    );
 
     let sha_content = format!("{}\n", sha_lines.join("\n"));
-    write_tar_slice(
-        &mut gz,
+    append_tar_entry(
+        &mut tar_buf,
         &format!("{}/SHA256SUMS", prefix),
         sha_content.as_bytes(),
         0o644,
         mtime,
-    )?;
+    );
 
     let install_sh = generate_install_script(plan);
-    write_tar_slice(
-        &mut gz,
+    append_tar_entry(
+        &mut tar_buf,
         &format!("{}/install.sh", prefix),
         install_sh.as_bytes(),
         0o755,
         mtime,
-    )?;
+    );
 
-    gz.write_all(&[0u8; 1024]).map_err(|e| e.to_string())?;
-    gz.finish().map_err(|e| format!("finalize tar.gz: {}", e))
+    tar_buf.extend_from_slice(&[0u8; 1024]);
+    Ok(gzip_wrap_stored(&tar_buf))
 }
 
 /// Loads `repodata/repomd.xml` (verifying `<checksum type="sha256">` when present)
@@ -762,78 +710,50 @@ fn format_xml_entry(e: &BytesStart<'_>) -> Option<String> {
 }
 
 fn generate_install_script(plan: &BundlePlan) -> String {
-    let install_cnt = plan
-        .resolved_items
-        .iter()
-        .filter(|i| i.action == "install")
-        .count();
-    let upgrade_cnt = plan.resolved_items.len().saturating_sub(install_cnt);
     format!(
         r#"#!/usr/bin/env bash
 set -euo pipefail
 
-# RHEL Offline Package & Security Patch Bundle Installer
-# Target: {host} (Context: {scan_id})
-# Requested: {req}
-# Total RPMs: {count} (install: {install_cnt}, upgrade: {upgrade_cnt})
+# RHEL Offline Security Patch Installer
+# Target Host: {host} (Scan ID: {scan_id})
+# Packages: {count}
 
 DRY_RUN=0
-USE_DNF=0
-for arg in "$@"; do
-  case "$arg" in
-    --dry-run|--test) DRY_RUN=1 ;;
-    --dnf) USE_DNF=1 ;;
-  esac
-done
+if [[ "${{1:-}}" == "--dry-run" || "${{1:-}}" == "--test" ]]; then
+  DRY_RUN=1
+fi
 
 echo "[1/3] Verifying SHA256 checksums..."
 sha256sum -c SHA256SUMS
 
-echo "[2/3] Checking offline RPM transaction (dry-run)..."
-rpm -Uvh --replacepkgs --test rpms/*.rpm
+echo "[2/3] Checking RPM transaction (dry-run)..."
+rpm -Uvh --test rpms/*.rpm
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "Dry-run succeeded ({count} RPMs verified). Re-run without --dry-run to apply."
+  echo "Dry-run succeeded. Re-run without --dry-run to apply updates."
   exit 0
 fi
 
-echo "[3/3] Applying offline RPM bundle..."
-if [[ "$USE_DNF" -eq 1 ]] && command -v dnf >/dev/null 2>&1; then
-  dnf install -y --disablerepo='*' rpms/*.rpm
-else
-  rpm -Uvh --replacepkgs rpms/*.rpm
-fi
+echo "[3/3] Applying offline RPM updates..."
+rpm -Uvh rpms/*.rpm
 echo "Done. Review impacted services (systemctl status / needs-restarting -s)."
 "#,
         host = plan.hostname,
         scan_id = plan.scan_id,
-        req = plan.requested_packages.join(", "),
-        count = plan.resolved_items.len(),
-        install_cnt = install_cnt,
-        upgrade_cnt = upgrade_cnt,
+        count = plan.resolved_items.len()
     )
 }
 
-fn build_tar_header(name: &str, size: u64, mode: u32, mtime: u64) -> [u8; 512] {
+fn append_tar_entry(buf: &mut Vec<u8>, name: &str, data: &[u8], mode: u32, mtime: u64) {
     let mut header = [0u8; 512];
     let name_bytes = name.as_bytes();
-    if name_bytes.len() <= 100 {
-        header[..name_bytes.len()].copy_from_slice(name_bytes);
-    } else if let Some(slash_pos) = name[..name.len().saturating_sub(1)].rfind('/') {
-        let prefix_part = &name_bytes[..slash_pos];
-        let file_part = &name_bytes[slash_pos + 1..];
-        let p_len = prefix_part.len().min(155);
-        let f_len = file_part.len().min(100);
-        header[..f_len].copy_from_slice(&file_part[..f_len]);
-        header[345..345 + p_len].copy_from_slice(&prefix_part[..p_len]);
-    } else {
-        header[..100].copy_from_slice(&name_bytes[..100]);
-    }
+    let copy_len = name_bytes.len().min(100);
+    header[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
 
     write_octal(&mut header[100..108], mode as u64);
     write_octal(&mut header[108..116], 0);
     write_octal(&mut header[116..124], 0);
-    write_octal(&mut header[124..136], size);
+    write_octal(&mut header[124..136], data.len() as u64);
     write_octal(&mut header[136..148], mtime);
 
     header[148..156].fill(b' ');
@@ -844,25 +764,13 @@ fn build_tar_header(name: &str, size: u64, mode: u32, mtime: u64) -> [u8; 512] {
     let checksum: u32 = header.iter().map(|&b| b as u32).sum();
     let chk = format!("{:06o}\0 ", checksum);
     header[148..156].copy_from_slice(&chk.as_bytes()[..8]);
-    header
-}
 
-fn write_tar_slice<W: Write>(
-    w: &mut W,
-    name: &str,
-    data: &[u8],
-    mode: u32,
-    mtime: u64,
-) -> Result<(), String> {
-    let header = build_tar_header(name, data.len() as u64, mode, mtime);
-    w.write_all(&header).map_err(|e| e.to_string())?;
-    w.write_all(data).map_err(|e| e.to_string())?;
+    buf.extend_from_slice(&header);
+    buf.extend_from_slice(data);
     let rem = data.len() % 512;
     if rem != 0 {
-        let pad = [0u8; 512];
-        w.write_all(&pad[..512 - rem]).map_err(|e| e.to_string())?;
+        buf.extend(std::iter::repeat(0u8).take(512 - rem));
     }
-    Ok(())
 }
 
 fn write_octal(slot: &mut [u8], val: u64) {
@@ -872,6 +780,48 @@ fn write_octal(slot: &mut [u8], val: u64) {
     let start = bytes.len().saturating_sub(width);
     slot[..width].copy_from_slice(&bytes[start..]);
     slot[width] = 0;
+}
+
+fn gzip_wrap_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 64);
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03]);
+
+    let mut offset = 0usize;
+    if data.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+    } else {
+        while offset < data.len() {
+            let chunk_len = (data.len() - offset).min(65535);
+            let is_final = offset + chunk_len >= data.len();
+            out.push(if is_final { 0x01 } else { 0x00 });
+            let len16 = chunk_len as u16;
+            let nlen16 = !len16;
+            out.extend_from_slice(&len16.to_le_bytes());
+            out.extend_from_slice(&nlen16.to_le_bytes());
+            out.extend_from_slice(&data[offset..offset + chunk_len]);
+            offset += chunk_len;
+        }
+    }
+
+    let crc = crc32_ieee(data);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
 }
 
 fn scan_rpm_fallback(repo_name: &str, repo_dir: &Path) -> Vec<RepoPackage> {
