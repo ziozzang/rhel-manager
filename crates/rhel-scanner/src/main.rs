@@ -23,7 +23,10 @@ const DEFAULT_RPMDB_SQLITE: &str = "/var/lib/rpm/rpmdb.sqlite";
 
 fn main() {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("node")) {
-        if let Err(e) = node::run() { eprintln!("[node] {e:#}"); process::exit(1); }
+        if let Err(e) = node::run() {
+            eprintln!("[node] {e:#}");
+            process::exit(1);
+        }
         return;
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("inventory")) {
@@ -621,7 +624,7 @@ fn print_usage() {
     println!(
         "rhel-sec-scanner {}\nUsage:\n  \
         rhel-sec-scanner --rust-artifact <ELF>\n  \
-        rhel-sec-scanner --server http://host:8080 --enroll <enrollment_token> [--assigned-admin ziozzang] [--simulate-root]\n  \
+        rhel-sec-scanner --server http://host:8080 --enroll <enrollment_token> [--assigned-admin <account>] [--simulate-root]\n  \
         rhel-sec-scanner --server http://host:8080 --agent-id <agent_id> [--token <agent_token>] --run-once [--mock-file host.json] [--simulate-root]\n  \
         rhel-sec-scanner --server http://host:8080 --agent-id <agent_id> [--token <agent_token>] --daemon 10\n  \
         rhel-sec-scanner --server http://host:8080 --rpmdb /var/lib/rpm/rpmdb.sqlite --upload-raw-rpmdb [--token <agent_token>]\n  \

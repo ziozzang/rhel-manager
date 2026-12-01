@@ -1,7 +1,7 @@
 //! Deep inventory runs only on explicit request. The legacy fast scan stays lean.
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use rhel_container::{scan_identified_archive, ArchiveFormat, Limits};
+use rhel_container::{scan_archive_ids, ArchiveFormat, Limits};
 use rhel_inventory_container::{Asset, EngineKind, Inventory as Containers};
 use rhel_inventory_host::Ownership;
 use rhel_rpmdb::{ReadSeek, Snapshot};
@@ -37,6 +37,12 @@ enum Mode {
     },
     /// Read immutable OCI or Docker-save archives, grouping by verified digest.
     Images {
+        /// Compare archive identities with running containers from this engine socket.
+        #[arg(long)]
+        docker_socket: Option<PathBuf>,
+        /// Include a standards-format software bill of materials for each distinct image.
+        #[arg(long, value_enum)]
+        sbom: Option<Format>,
         #[arg(required = true)]
         archives: Vec<PathBuf>,
     },
@@ -68,17 +74,18 @@ fn running(root: &rhel_inventory_container::Rootfs) -> Result<Value> {
     }
     anyhow::bail!("RPM database unavailable")
 }
-fn images(paths: Vec<PathBuf>) -> Result<Value> {
+fn images(paths: Vec<PathBuf>, socket: Option<&Path>, format: Option<Format>) -> Result<Value> {
+    let live = socket.map(containers).transpose()?;
     let mut images = BTreeMap::new();
     for path in paths {
-        let (digest, mut files) = scan_identified_archive(
+        let (digest, config_id, mut files) = scan_archive_ids(
             &mut File::open(&path)?,
             ArchiveFormat::Auto,
             Limits::default(),
         )?;
         let entry = images
-            .entry(digest)
-            .or_insert_with(|| (Vec::new(), Value::Null));
+            .entry(digest.clone())
+            .or_insert_with(|| (Vec::new(), Value::Null, config_id, Value::Null));
         entry.0.push(path);
         if !entry.1.is_null() {
             continue;
@@ -88,10 +95,48 @@ fn images(paths: Vec<PathBuf>) -> Result<Value> {
                 let path = Path::new(dir).join(name);
                 if let Some(db) = files.remove(&path) {
                     let mut wal = files.remove(&path.with_file_name(format!("{name}-wal")));
-                    entry.1 = packages(rhel_rpmdb::read_snapshot(
+                    let snapshot = rhel_rpmdb::read_snapshot(
                         db,
                         wal.as_mut().map(|f| f as &mut dyn ReadSeek),
-                    )?);
+                    )?;
+                    if let Some(format) = format {
+                        let mut gaps = BTreeMap::from([
+                            ("runtime".into(), "immutable image".into()),
+                            ("os-release".into(), "not collected from image".into()),
+                        ]);
+                        if snapshot.bad_blobs != 0 {
+                            gaps.insert(
+                                "rpmdb".into(),
+                                format!("{} damaged headers", snapshot.bad_blobs),
+                            );
+                        }
+                        let at = jiff::Timestamp::now();
+                        let inv = Inventory {
+                            target: Target::ImageDigest(digest.clone()),
+                            distro: String::new(),
+                            distro_version: String::new(),
+                            rpmdb_path: path.display().to_string(),
+                            packages: snapshot
+                                .packages
+                                .into_iter()
+                                .map(|p| bill_rpm(p, None))
+                                .collect(),
+                            artifacts: vec![],
+                            coverage_gaps: gaps,
+                            captured_at: at,
+                        };
+                        entry.1 =
+                            json!({"packages":inv.packages.len(),"bad_headers":snapshot.bad_blobs});
+                        entry.3 = serde_json::from_slice(&rhel_sbom::encode(
+                            &inv,
+                            format,
+                            Options::default(),
+                            at,
+                            uuid::Uuid::new_v4(),
+                        )?)?;
+                    } else {
+                        entry.1 = packages(snapshot);
+                    }
                     break;
                 }
             }
@@ -103,7 +148,37 @@ fn images(paths: Vec<PathBuf>) -> Result<Value> {
             entry.1 = json!({"unavailable":"RPM database absent"});
         }
     }
-    Ok(json!(images.into_iter().map(|(digest,(archives,inventory))|json!({"digest":digest,"archives":archives,"inventory":inventory})).collect::<Vec<_>>()))
+    let mut rows = Vec::new();
+    for (digest, (archives, inventory, config_id, sbom)) in images {
+        let running = live
+            .as_ref()
+            .and_then(|v| v["running_roots"].as_object())
+            .map(|all| {
+                all.iter()
+                    .filter_map(|(id, v)| {
+                        let matches = v["image_digest"]
+                            .as_str()
+                            .and_then(|s| s.rsplit('@').next())
+                            == Some(digest.as_str())
+                            || v["image_id"].as_str() == Some(config_id.as_str());
+                        matches.then_some(id)
+                    })
+                    .collect::<Vec<_>>()
+            });
+        let mut row = json!({"digest":digest,"config_digest":config_id,"archives":archives,"inventory":inventory});
+        if let Some(running) = running {
+            row["running_instances"] = json!(running);
+        }
+        if !sbom.is_null() {
+            row["sbom"] = sbom;
+        }
+        rows.push(row);
+    }
+    if let Some(live) = live {
+        Ok(json!({"images":rows,"runtime":live}))
+    } else {
+        Ok(json!(rows))
+    }
 }
 fn containers(socket: &Path) -> Result<Value> {
     let mut inventory = Containers::default();
@@ -114,9 +189,11 @@ fn containers(socket: &Path) -> Result<Value> {
         let Asset::Container(c) = &row.asset else {
             continue;
         };
-        let Some(locator) = &c.rootfs else { continue };
-        let packages =
-            running(locator.root()).unwrap_or_else(|e| json!({"unavailable":e.to_string()}));
+        let packages = c
+            .rootfs
+            .as_ref()
+            .map(|loc| running(loc.root()).unwrap_or_else(|e| json!({"unavailable":e.to_string()})))
+            .unwrap_or_else(|| json!({"unavailable":"root handle unavailable"}));
         let observed = proc.as_ref().map(|p| {
             let matched: Vec<_> = p.processes.iter().filter(|p| p.cgroup.container_id.as_ref() == Some(&c.container_id)).collect();
             let namespaces: BTreeSet<_> = matched.iter().filter_map(|p| p.network_namespace).collect();
@@ -128,12 +205,27 @@ fn containers(socket: &Path) -> Result<Value> {
         }).unwrap_or_else(|e|json!({"unavailable":e.to_string()}));
         roots.insert(
             &c.container_id,
-            json!({"image_digest":c.image_digest,"root":packages,"runtime":observed}),
+            json!({"image_id":c.image_id,"image_digest":c.image_digest,"root":packages,"runtime":observed}),
         );
     }
     Ok(json!({"runtime":inventory,"running_roots":roots}))
 }
 
+fn bill_rpm(mut p: rhel_rpmdb::Package, observed: Option<Runtime>) -> Rpm {
+    let explicit_epoch = p.epoch.is_some();
+    let repo_id = p.repo_id.take();
+    let license = p.license.take();
+    let vendor = p.vendor.take();
+    let installed = p.into_installed();
+    let source_rpm = installed.source_rpm.clone();
+    let mut rpm = Rpm::new(installed, explicit_epoch);
+    rpm.runtime = observed;
+    rpm.source_rpm = source_rpm;
+    rpm.repo_id = repo_id;
+    rpm.license = license;
+    rpm.vendor = vendor;
+    rpm
+}
 fn host(db: &Path, format: Option<Format>) -> Result<Vec<u8>> {
     let snapshot = rhel_rpmdb::read_live_with(db, |path| {
         use rustix::fs::{open, Mode, OFlags};
@@ -229,21 +321,9 @@ fn host(db: &Path, format: Option<Format>) -> Result<Vec<u8>> {
     let packages = snapshot
         .packages
         .into_iter()
-        .map(|mut p| {
-            let explicit_epoch = p.epoch.is_some();
+        .map(|p| {
             let observed = runtime.get(&p.name).cloned();
-            let repo_id = p.repo_id.take();
-            let license = p.license.take();
-            let vendor = p.vendor.take();
-            let installed = p.into_installed();
-            let source_rpm = installed.source_rpm.clone();
-            let mut rpm = Rpm::new(installed, explicit_epoch);
-            rpm.runtime = observed;
-            rpm.source_rpm = source_rpm;
-            rpm.repo_id = repo_id;
-            rpm.license = license;
-            rpm.vendor = vendor;
-            rpm
+            bill_rpm(p, observed)
         })
         .collect();
     let release = std::fs::read_to_string("/etc/os-release")?;
@@ -279,7 +359,11 @@ pub fn run() -> Result<()> {
     let bytes = match args.target {
         Mode::Host { rpmdb, sbom } => host(&rpmdb, sbom).context("host inventory")?,
         Mode::Containers { docker_socket } => serde_json::to_vec(&containers(&docker_socket)?)?,
-        Mode::Images { archives } => serde_json::to_vec(&images(archives)?)?,
+        Mode::Images {
+            archives,
+            docker_socket,
+            sbom,
+        } => serde_json::to_vec(&images(archives, docker_socket.as_deref(), sbom)?)?,
     };
     let mut out = io::stdout().lock();
     out.write_all(&bytes)?;
