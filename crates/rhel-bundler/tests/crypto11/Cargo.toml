@@ -3,6 +3,7 @@ name = "rhel-airgap-interop-test"
 version = "0.0.0"
 edition = "2021"
 publish = false
+license.workspace = true
 
 [dev-dependencies]
 rhel-crypto = { path = "../../../rhel-crypto" }

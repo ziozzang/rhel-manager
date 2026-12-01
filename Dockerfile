@@ -4,7 +4,10 @@ WORKDIR /src
 COPY scripts/dev/build-server-solv.sh /usr/local/bin/build-server-solv
 ENV LIBSOLV_PREFIX=/opt/solv
 RUN build-server-solv "$LIBSOLV_PREFIX"
-COPY . .
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY web ./web
+COPY tests ./tests
 RUN cargo build --release --locked -p rhel-server -p rhel-solv -p rhel-scanner -p rhel-agent-exec
 
 FROM quay.io/rockylinux/rockylinux:9
