@@ -1,0 +1,188 @@
+use crate::sources::{decode, field, instant, list, Document, Source};
+use anyhow::{ensure, Context, Result};
+use percent_encoding::percent_decode_str;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+type Nodes<'a> = BTreeMap<&'a str, &'a Value>;
+
+fn branches<'a>(node: &'a Value, products: &mut Nodes<'a>) -> Result<()> {
+    for branch in list(node, "branches")? {
+        if let Some(p) = branch.get("product") {
+            let id = field(p, "product_id")?;
+            if let Some(old) = products.insert(id, p) {
+                ensure!(old == p, "conflicting CSAF product {id}");
+            }
+        }
+        branches(branch, products)?;
+    }
+    Ok(())
+}
+
+struct Rpm {
+    package: String,
+    arch: Option<String>,
+    stream: String,
+    nevra: Option<String>,
+}
+
+fn rpm(purl: &str, component: &str) -> Result<Option<Rpm>> {
+    ensure!(purl.len() <= 4096, "oversized RPM identifier");
+    let Some(path) = purl.strip_prefix("pkg:rpm/") else {
+        return Ok(None);
+    };
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let nv = path.rsplit('/').next().context("empty RPM purl")?;
+    let (name, version) = nv.split_once('@').map_or((nv, None), |(n, v)| (n, Some(v)));
+    let package = percent_decode_str(name).decode_utf8()?.into_owned();
+    ensure!(!package.is_empty(), "empty RPM name");
+    let q: BTreeMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+    let arch = q.get("arch").map(|v| v.to_string());
+    let module = q
+        .get("rpmmod")
+        .map(|v| v.as_ref())
+        .or_else(|| component.split_once('/').map(|(m, _)| m));
+    let stream = module
+        .and_then(|m| m.split_once(':'))
+        .map(|(name, tail)| format!("{name}:{}", tail.split(':').next().unwrap_or(tail)))
+        .unwrap_or_default();
+    let mut nevra = None;
+    if let (Some(v), Some(a)) = (version, arch.as_deref()) {
+        let evr = percent_decode_str(v).decode_utf8()?;
+        let (epoch, vr) = evr
+            .split_once(':')
+            .unwrap_or((q.get("epoch").map_or("0", |v| v.as_ref()), &evr));
+        ensure!(
+            epoch.parse::<u32>().is_ok()
+                && vr
+                    .rsplit_once('-')
+                    .is_some_and(|(v, r)| !v.is_empty() && !r.is_empty()),
+            "invalid versioned RPM"
+        );
+        nevra = Some(format!("{package}-{epoch}:{vr}.{a}"));
+    }
+    Ok(Some(Rpm {
+        package,
+        arch,
+        stream,
+        nevra,
+    }))
+}
+
+pub fn parse_csaf(bytes: &[u8]) -> Result<Document> {
+    let d = decode(bytes)?;
+    let tracking = d
+        .pointer("/document/tracking")
+        .context("missing CSAF tracking")?;
+    let id = field(tracking, "id")?;
+    let tree = d.get("product_tree").context("missing product tree")?;
+    let mut products = Nodes::new();
+    branches(tree, &mut products)?;
+    let mut relationships = Nodes::new();
+    for rel in list(tree, "relationships")? {
+        let id = field(
+            rel.get("full_product_name")
+                .context("missing relationship name")?,
+            "product_id",
+        )?;
+        ensure!(
+            relationships.insert(id, rel).is_none(),
+            "duplicate relationship"
+        );
+    }
+    let mut facts = BTreeMap::new();
+    let mut budget = 32 * super::MIB;
+    for vuln in list(&d, "vulnerabilities")? {
+        let Some(cve) = vuln.get("cve").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut actions: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+        for r in list(vuln, "remediations")? {
+            for p in list(r, "product_ids")? {
+                actions
+                    .entry(p.as_str().context("invalid remediation product")?)
+                    .or_default()
+                    .push(r);
+            }
+        }
+        let mut rows = Vec::new();
+        if let Some(statuses) = vuln.get("product_status") {
+            for status in [
+                "fixed",
+                "known_affected",
+                "known_not_affected",
+                "under_investigation",
+            ] {
+                for pid in list(statuses, status)? {
+                    let pid = pid.as_str().context("invalid status product")?;
+                    let Some(rel) = relationships.get(pid) else {
+                        ensure!(
+                            products.contains_key(pid),
+                            "unresolved status product {pid}"
+                        );
+                        continue;
+                    };
+                    if field(rel, "category")? != "default_component_of" {
+                        continue;
+                    }
+                    let component = field(rel, "product_reference")?;
+                    let parent = field(rel, "relates_to_product_reference")?;
+                    let prod = products.get(component).context("missing CSAF component")?;
+                    let parent = products.get(parent).context("missing CSAF parent")?;
+                    let (Some(purl), Some(cpe)) = (
+                        prod.pointer("/product_identification_helper/purl")
+                            .and_then(Value::as_str),
+                        parent
+                            .pointer("/product_identification_helper/cpe")
+                            .and_then(Value::as_str),
+                    ) else {
+                        continue;
+                    };
+                    ensure!(cpe.len() <= 2048, "oversized CPE");
+                    let Some(rpm) = rpm(purl, component)? else {
+                        continue;
+                    };
+                    let mut append = |r: Option<&&Value>| -> Result<()> {
+                        ensure!(rows.len() < 100_000, "too many product projections");
+                        let category = r.map(|r| field(r, "category")).transpose()?;
+                        let action =
+                            category.map(|s| if s == "no_fix_planned" { "wont_fix" } else { s });
+                        let erratum = r
+                            .and_then(|v| v.get("url"))
+                            .and_then(Value::as_str)
+                            .and_then(|url| url.rsplit('/').next())
+                            .filter(|id| id.starts_with("RHSA-"));
+                        super::push_fact(
+                            &mut rows,
+                            &mut budget,
+                            json!({"package":rpm.package,"cpe":cpe,"module_stream":rpm.stream,"arch":rpm.arch,"status":status,"action":action,
+                            "fixed_nevra":if status=="fixed" && !matches!(rpm.arch.as_deref(),Some("src"|"nosrc")){rpm.nevra.as_ref()}else{None},"erratum":erratum}),
+                        )?;
+                        Ok(())
+                    };
+                    if let Some(rs) = actions.get(pid) {
+                        for r in rs {
+                            append(Some(r))?
+                        }
+                    } else {
+                        append(None)?
+                    }
+                }
+            }
+        }
+        ensure!(
+            facts
+                .insert(cve, json!({"products":rows,"scores":list(vuln,"scores")?}))
+                .is_none(),
+            "duplicate vulnerability"
+        );
+    }
+    Document::new(
+        Source::Csaf,
+        id,
+        instant(field(tracking, "current_release_date")?)?,
+        false,
+        bytes,
+        json!(facts),
+    )
+}

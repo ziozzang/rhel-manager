@@ -20,11 +20,25 @@ rhel-core = { path = "../rhel-core", features = ["quick-xml"] }
 rhel-secdb-core = { path = "../rhel-secdb-core" }
 rusqlite.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 serde-saphyr.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 zstd.workspace = true
+
+csv = "1"
+percent-encoding = "2"
+url = "2"
+zip = { version = "9.3", default-features = false, features = ["deflate-flate2"] }
+semver = "1"
+pep440_rs = "0.7"
+mvn_version = "=0.1.0"
+
+[dev-dependencies]
+proptest = "1"
+
+[features]
+fuzzing = []
 
 [lints]
 workspace = true
