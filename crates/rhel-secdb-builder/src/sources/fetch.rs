@@ -703,10 +703,8 @@ fn github(get: &impl Get, stage: &mut Stage, window: Window) -> Result<()> {
         "https://api.github.com/advisories?type=reviewed&sort=published&direction=asc&per_page=100",
     )?;
     if let Some((since, until)) = window {
-        url.query_pairs_mut().append_pair(
-            "updated",
-            &format!("{}..{}", format!("{since:.0}"), format!("{until:.0}")),
-        );
+        url.query_pairs_mut()
+            .append_pair("updated", &format!("{since:.0}..{until:.0}"));
     }
     let mut visited = BTreeSet::new();
     loop {
