@@ -1,6 +1,6 @@
 //! Run in an isolated EL container with the signed fixture repository mounted at /fixture.
 use anyhow::{ensure, Context, Result};
-use ctl::Store;
+
 use rhel_control::{control as ctl, rollout::Policy};
 use rhel_crypto as crypto;
 use rhel_crypto::Document;
@@ -90,7 +90,74 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
     control.register_group(admin, "lab", admin, ctl::Window::ALWAYS, ms)?;
     let invitation =
         control.register_host(admin, host, "lab", ctl::Window::ALWAYS, ms + 60000, ms)?;
-    let credential = control.enroll(invitation.expose(), ms)?;
+    use std::net::TcpListener;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::UnixListener;
+    let d = dir.path();
+    fs::DirBuilder::new().mode(0o700).create(d.join("client"))?;
+    let a = TcpListener::bind("127.0.0.1:0")?;
+    let b = TcpListener::bind("127.0.0.1:0")?;
+    let boot = a.local_addr()?;
+    let mutual = b.local_addr()?;
+    let (ca, key) = rhel_nodelink::Authority::generate("integration", ms - 1000, 7200)?;
+    fs::write(d.join("ca.der"), ca.der())?;
+    fs::write(d.join("ca.key"), key)?;
+    fs::write(d.join("pepper"), fresh()?.to_bytes())?;
+    fs::write(d.join("control-token"), invitation.expose())?;
+    let server_cfg = d.join("server.json");
+    fs::write(
+        &server_cfg,
+        serde_json::to_vec(
+            &json!({"bootstrap_address":boot,"node_address":mutual,"dns":"localhost","trust_dir":d,"registry":d.join("registry.db"),"control_db":d.join("control.db"),"administrator":admin,"ca_der":d.join("ca.der"),"ca_key":d.join("ca.key"),"pepper":d.join("pepper"),"certificate_seconds":3600}),
+        )?,
+    )?;
+    let node_cfg = d.join("node.json");
+    fs::write(
+        &node_cfg,
+        serde_json::to_vec(
+            &json!({"host":host,"dns":"localhost","bootstrap_address":boot,"node_address":mutual,"ca":d.join("ca.der"),"pin":ca.pin(),"state_dir":d.join("client"),"executor_socket":d.join("exec.sock")}),
+        )?,
+    )?;
+    let server_path = std::env::var_os("RHM_NODE_SERVER").context("RHM_NODE_SERVER")?;
+    let server = || {
+        let mut c = Command::new(&server_path);
+        c.arg(&server_cfg);
+        c
+    };
+    ensure!(server().arg("activate-ca").status()?.success());
+    ensure!(server()
+        .args(["invite", host])
+        .arg(d.join("invitation"))
+        .status()?
+        .success());
+    drop((a, b));
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _server = Running(server().spawn()?);
+    for _ in 0..100 {
+        if std::net::TcpStream::connect(boot).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let node = |verb: &str| -> Result<Command> {
+        let mut cmd = Command::new(std::env::var_os("RHM_SCANNER").context("RHM_SCANNER")?);
+        cmd.args(["node", verb]).arg(&node_cfg);
+        Ok(cmd)
+    };
+    ensure!(
+        node("enroll")?
+            .arg(d.join("invitation"))
+            .arg(d.join("control-token"))
+            .status()?
+            .success(),
+        "node enrollment failed"
+    );
     ensure!(control.enroll(invitation.expose(), ms).is_err());
     let dbpath = [
         "/var/lib/rpm/rpmdb.sqlite",
@@ -123,7 +190,15 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
         p["release"].as_str().unwrap(),
         p["arch"].as_str().unwrap()
     );
-    let inventory_digest = control.inventory(credential.expose(), &snapshot.stdout, ms)?;
+    fs::write(d.join("inventory.json"), &snapshot.stdout)?;
+    let published = node("inventory")?.arg(d.join("inventory.json")).output()?;
+    ensure!(
+        published.status.success(),
+        "inventory: {}",
+        String::from_utf8_lossy(&published.stderr)
+    );
+    let inventory_digest = String::from_utf8(published.stdout)?.trim().to_owned();
+    ensure!(control.read_inventory(admin, host, &inventory_digest)? == snapshot.stdout);
     let cpe = "cpe:/o:example:el:fixture";
     let issue = "CVE-2099-10001";
     let header = json!({"schema_version":1,"schema":"rhel-manager/source-revisions/v1","publisher":"CSAF","collected_us":ms*1000,"count":1});
@@ -193,11 +268,10 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
     )?;
     control.approve(reviewer, campaign, ms)?;
     control.sign(admin, campaign, &TestSigner(plan_key, policy.clone()), ms)?;
-    let job = control.poll(credential.expose(), ms)?.context("no job")?;
-    control.acknowledge(credential.expose(), &job.plan_id, job.kind, ms)?;
     let repo = Path::new("/verified-repo");
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new().mode(0o700).create(dir.path().join("exec"))?;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir.path().join("exec"))?;
     let exec = rhel_agent_exec::Executor {
         verifier: rhel_agent_exec::LocalPlanVerifier {
             policy: trust()?,
@@ -212,35 +286,43 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
         timeout: Duration::from_secs(120),
         protected_packages: Default::default(),
     };
-    use std::io::Write;
-    use std::os::unix::net::UnixStream;
-    let (mut client, server) = UnixStream::pair()?;
-    let report: rhel_agent_exec::ExecutionReport = std::thread::scope(|scope| -> Result<_> {
-        let worker = scope.spawn(|| rhel_agent_exec::socket::serve_connection(&exec, &server));
-        client.write_all(&u32::try_from(job.envelope.len())?.to_be_bytes())?;
-        client.write_all(&job.envelope)?;
-        let mut len = [0; 4];
-        client.read_exact(&mut len)?;
-        let mut bytes = vec![0; u32::from_be_bytes(len) as usize];
-        client.read_exact(&mut bytes)?;
-        worker.join().unwrap()?;
-        Ok(serde_json::from_slice(&bytes)?)
-    })?;
+    let listener = UnixListener::bind(d.join("exec.sock"))?;
+    listener.set_nonblocking(true)?;
+    let mut poll = node("poll")?.spawn()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok((socket, _)) = listener.accept() {
+            rhel_agent_exec::socket::serve_connection(&exec, &socket)?;
+            break;
+        }
+        if let Some(status) = poll.try_wait()? {
+            anyhow::bail!("node poll exited before calling executor: {status}");
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = poll.kill();
+            let _ = poll.wait();
+            anyhow::bail!("executor socket timed out");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ensure!(poll.wait()?.success(), "node status publication failed");
+    ensure!(node("poll")?.status()?.success(), "repeat poll failed");
+    let report = exec
+        .status("fixture-0")?
+        .context("missing durable result")?;
     ensure!(
         report.status == rhel_agent_exec::Status::Previewed,
         "{report:?}"
     );
     ensure!(report.observed_hash.as_ref() == Some(&expected) && report.transaction_id.is_none());
     ensure!(fs::read_to_string("/usr/share/rhm-exec-probe/version")?.trim() == "1");
-    let outcome = ctl::Outcome {
-        verified: true,
-        units_healthy: true,
-        dnf_history_id: None,
-        exit_code: 0,
-    };
-    for _ in 0..2 {
-        control.report(credential.expose(), &job.plan_id, job.kind, &outcome, ms)?;
-    }
+    let state = control.host_state(admin, campaign, host)?;
+    ensure!(
+        state.received.is_some()
+            && state
+                .result
+                .is_some_and(|o| o.verified && o.exit_code == 0 && o.dnf_history_id.is_none())
+    );
     eprintln!("enrolled {host}, scanned {} packages, {issue} {}, signed DNF preview {expected}, fixture v1 retained", inv["rpm"]["packages"].as_array().unwrap().len(), finding.verdict);
     Ok(())
 }
