@@ -1,5 +1,6 @@
 mod artifact;
 mod inventory;
+mod node;
 
 use std::collections::BTreeSet;
 use std::env;
@@ -21,6 +22,10 @@ const SCANNER_VERSION: &str = "0.4.0-agent-patch-exec";
 const DEFAULT_RPMDB_SQLITE: &str = "/var/lib/rpm/rpmdb.sqlite";
 
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("node")) {
+        if let Err(e) = node::run() { eprintln!("[node] {e:#}"); process::exit(1); }
+        return;
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("inventory")) {
         if let Err(e) = inventory::run() {
             eprintln!("[inventory] {e:#}");

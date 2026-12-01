@@ -530,6 +530,19 @@ impl SqliteStore {
         })
     }
     pub fn enroll(&mut self, token: &str, now: i64) -> Result<Secret> {
+        self.enroll_bound(token, None, now)
+    }
+    /// Redeem only the invitation for the peer already authenticated by mutual TLS.
+    pub fn enroll_peer(&mut self, token: &str, peer: &str, now: i64) -> Result<Secret> {
+        self.enroll_bound(token, Some(peer), now)
+    }
+    pub fn authorize_peer(&self, credential: &str, peer: &str) -> Result<()> {
+        if agent(&self.db, credential)? != peer {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+    fn enroll_bound(&mut self, token: &str, peer: Option<&str>, now: i64) -> Result<Secret> {
         self.check_credential(token, true, now)?;
         self.write(now, "enrollment", "enroll", "host", |tx| {
             if !digest(token) {
@@ -544,6 +557,9 @@ impl SqliteStore {
                 )
                 .optional()?
                 .ok_or(Error::Unauthorized)?;
+            if peer.is_some_and(|p| p != host) {
+                return Err(Error::Unauthorized);
+            }
             let key = Secret::generate()?;
             changed(tx.execute(
                 "UPDATE hosts SET enroll=NULL,credential=? WHERE id=?",

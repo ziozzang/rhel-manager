@@ -9,6 +9,10 @@ name = "rhel-sec-scanner"
 path = "src/main.rs"
 
 [dependencies]
+rhel-nodelink = { path = "../rhel-nodelink" }
+rhel-trust-store = { path = "../rhel-trust-store" }
+rustls = { version = "0.23", default-features = false, features = ["std","ring"] }
+tempfile.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 jiff.workspace = true

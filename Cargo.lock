@@ -2430,12 +2430,16 @@ dependencies = [
  "rhel-core",
  "rhel-inventory-container",
  "rhel-inventory-host",
+ "rhel-nodelink",
  "rhel-proc",
  "rhel-rpmdb",
  "rhel-sbom",
+ "rhel-trust-store",
  "rustix",
+ "rustls",
  "serde",
  "serde_json",
+ "tempfile",
  "uuid",
 ]
 
@@ -2505,6 +2509,7 @@ dependencies = [
 name = "rhel-server"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "flate2",
  "reqwest",
  "rhel-agent-exec",
@@ -2513,12 +2518,14 @@ dependencies = [
  "rhel-core",
  "rhel-crypto",
  "rhel-graph",
+ "rhel-nodelink",
  "rhel-repocache",
  "rhel-rpmdb",
  "rhel-secdb",
  "rhel-secdb-core",
  "rhel-trust-store",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "tar",

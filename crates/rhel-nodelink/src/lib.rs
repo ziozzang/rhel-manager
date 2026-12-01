@@ -8,6 +8,8 @@
     clippy::indexing_slicing
 )]
 
+mod assignment;
+pub use assignment::*;
 mod client;
 mod wire;
 pub use client::*;

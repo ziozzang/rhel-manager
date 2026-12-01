@@ -1,0 +1,279 @@
+//! The node endpoint accepts one typed request per connection. The bootstrap listener can only enroll.
+use anyhow::{anyhow, ensure, Context, Result};
+use rhel_control::control::{Kind, Outcome, SqliteStore, Store};
+use rhel_nodelink::*;
+use rhel_trust_store::{bounded_file, LocalPolicy};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use serde::Deserialize;
+use std::os::unix::fs::OpenOptionsExt;
+use std::{
+    fs,
+    net::{SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    bootstrap_address: SocketAddr,
+    node_address: SocketAddr,
+    dns: String,
+    trust_dir: PathBuf,
+    registry: PathBuf,
+    control_db: PathBuf,
+    administrator: String,
+    ca_der: PathBuf,
+    ca_key: PathBuf,
+    pepper: PathBuf,
+    certificate_seconds: u32,
+}
+fn now() -> Result<i64> {
+    Ok(i64::try_from(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
+    )?)
+}
+struct Service {
+    nodes: Server,
+    registry: Arc<Registry>,
+    control: Mutex<SqliteStore>,
+}
+
+impl Service {
+    fn call(&self, peer: &Peer, request: NodeCall) -> Result<NodeReply> {
+        let mut control = self
+            .control
+            .lock()
+            .map_err(|_| anyhow!("store unavailable"))?;
+        let at = now()?;
+        let host = self.nodes.identify(peer, at)?;
+        match request {
+            NodeCall::Activate { token } => Ok(NodeReply::Credential(
+                control
+                    .enroll_peer(&token, host.as_str(), at)?
+                    .expose()
+                    .to_owned(),
+            )),
+            NodeCall::Protocol(Request::Status(_)) => Ok(NodeReply::Denied),
+            NodeCall::Protocol(req) => Ok(NodeReply::Protocol(self.nodes.handle(peer, req, at)?)),
+            NodeCall::Inventory {
+                credential,
+                inventory,
+            } => {
+                control.authorize_peer(&credential, host.as_str())?;
+                Ok(NodeReply::InventoryDigest(control.inventory(
+                    &credential,
+                    inventory.as_bytes(),
+                    at,
+                )?))
+            }
+            NodeCall::Poll { credential } => {
+                control.authorize_peer(&credential, host.as_str())?;
+                let job = match control.resume_job(&credential, at)? {
+                    Some(job) => Some(job),
+                    None => control.poll(&credential, at)?,
+                };
+                let Some(job) = job else {
+                    return Ok(NodeReply::Idle);
+                };
+                let digest = rhel_crypto::sha256(&job.envelope).0;
+                let state = self.registry.set_desired(
+                    &host,
+                    Desired {
+                        plan_sha256: Some(digest),
+                    },
+                )?;
+                let receipt = Receipt {
+                    generation: state.generation,
+                    digest,
+                    plan_id: job.plan_id,
+                    undo: job.kind == Kind::Undo,
+                };
+                Ok(NodeReply::Assignment {
+                    state,
+                    receipt,
+                    envelope: String::from_utf8(job.envelope)?,
+                })
+            }
+            NodeCall::Receipt {
+                credential,
+                assignment,
+            } => self.record(&mut control, peer, &host, &credential, assignment, None, at),
+            NodeCall::Result {
+                credential,
+                assignment,
+                outcome,
+            } => self.record(
+                &mut control,
+                peer,
+                &host,
+                &credential,
+                assignment,
+                Some(outcome),
+                at,
+            ),
+        }
+    }
+    fn record(
+        &self,
+        control: &mut SqliteStore,
+        peer: &Peer,
+        host: &HostId,
+        key: &str,
+        r: Receipt,
+        outcome: Option<NodeOutcome>,
+        at: i64,
+    ) -> Result<NodeReply> {
+        control.authorize_peer(key, host.as_str())?;
+        let Response::State(current) = self.nodes.handle(peer, Request::List, at)? else {
+            return Ok(NodeReply::Denied);
+        };
+        ensure!(
+            current.generation == r.generation && current.desired.plan_sha256 == Some(r.digest),
+            "stale assignment"
+        );
+        let kind = if r.undo { Kind::Undo } else { Kind::Apply };
+        control.assignment_matches(key, &r.plan_id, kind, &r.digest)?;
+        let phase = if let Some(o) = outcome {
+            control.report(
+                key,
+                &r.plan_id,
+                kind,
+                &Outcome {
+                    verified: o.verified,
+                    units_healthy: o.units_healthy,
+                    dnf_history_id: o.transaction_id,
+                    exit_code: o.exit_code,
+                },
+                at,
+            )?;
+            if o.verified && o.exit_code == 0 && o.units_healthy {
+                if o.transaction_id.is_some() {
+                    Phase::Applied
+                } else {
+                    Phase::Verified
+                }
+            } else {
+                Phase::Rejected
+            }
+        } else {
+            control.acknowledge(key, &r.plan_id, kind, at)?;
+            if matches!(
+                current.status.phase,
+                Phase::Applied | Phase::Verified | Phase::Rejected
+            ) && current.status.observed_generation == r.generation
+            {
+                return Ok(NodeReply::Accepted);
+            }
+            Phase::Received
+        };
+        self.nodes.handle(
+            peer,
+            Request::Status(Status {
+                observed_generation: r.generation,
+                phase,
+            }),
+            at,
+        )?;
+        Ok(NodeReply::Accepted)
+    }
+}
+
+fn session(
+    sock: TcpStream,
+    tls: Arc<ServerConfig>,
+    service: &Service,
+    bootstrap: bool,
+) -> Result<()> {
+    let timeout = Some(Duration::from_secs(15));
+    sock.set_read_timeout(timeout)?;
+    sock.set_write_timeout(timeout)?;
+    let mut wire = StreamOwned::new(ServerConnection::new(tls)?, sock);
+    while wire.conn.is_handshaking() {
+        wire.conn.complete_io(&mut wire.sock)?;
+    }
+    if bootstrap {
+        let req: Enrollment = read_frame(&mut wire)?;
+        let cert = service.nodes.enroll(&wire.conn, &req, now()?)?;
+        write_frame(&Response::Certificate(cert), &mut wire)?;
+    } else {
+        let peer = Peer::from_tls(&wire.conn)?;
+        let request = read_frame(&mut wire)?;
+        write_frame(
+            &service.call(&peer, request).unwrap_or(NodeReply::Denied),
+            &mut wire,
+        )?;
+    }
+    Ok(())
+}
+fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let config = args
+        .next()
+        .context("usage: rhel-node-server CONFIG [invite HOST OUTPUT]")?;
+    let cfg: Config = serde_json::from_slice(&bounded_file(Path::new(&config), 65536)?)?;
+    let pepper: [u8; 32] = bounded_file(&cfg.pepper, 32)?
+        .try_into()
+        .map_err(|_| anyhow!("expected 32-byte pepper"))?;
+    let registry = Registry::new(rusqlite::Connection::open(cfg.registry)?, &pepper)?;
+    let ca = Authority::restore(
+        bounded_file(&cfg.ca_der, 8192)?,
+        &bounded_file(&cfg.ca_key, 8192)?,
+    )?;
+    let at = now()?;
+    let identity = ca.server_identity(&cfg.dns, at, cfg.certificate_seconds)?;
+    // CA activation/rotation is an explicit provisioning step. Restart never restores a retired signer.
+    if let Some(cmd) = args.next() {
+        if cmd == "activate-ca" && args.next().is_none() {
+            registry.activate_ca(&ca, at)?;
+            return Ok(());
+        }
+        ensure!(cmd == "invite", "unknown command");
+        let host = args
+            .next()
+            .and_then(|v| v.into_string().ok())
+            .context("expected host")?
+            .try_into()?;
+        let path = args.next().context("expected new invitation file")?;
+        ensure!(args.next().is_none(), "unexpected arguments");
+        let mut output = fs::OpenOptions::new()
+            .mode(0o600)
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        let nodes = Server::new(registry, ca, cfg.certificate_seconds)?;
+        serde_json::to_writer(&mut output, &nodes.invite(host, at, None)?)?;
+        output.sync_all()?;
+        return Ok(());
+    }
+    let nodes = Server::new(registry.clone(), ca, cfg.certificate_seconds)?;
+    let boot = Arc::new(nodes.bootstrap_listener(&identity)?);
+    let mutual = Arc::new(nodes.node_listener(&identity)?);
+    let control = SqliteStore::open(cfg.control_db, &cfg.administrator, at)?
+        .with_plan_trust(LocalPolicy::open(&cfg.trust_dir)?);
+    let service = Arc::new(Service {
+        nodes,
+        registry,
+        control: Mutex::new(control),
+    });
+    let sockets = [
+        (TcpListener::bind(cfg.bootstrap_address)?, boot, true),
+        (TcpListener::bind(cfg.node_address)?, mutual, false),
+    ];
+    // Fixed independent pools bound open connections and isolate registration from the work endpoint.
+    thread::scope(|scope| {
+        for (listener, tls, bootstrap) in &sockets {
+            for _ in 0..8 {
+                let service = service.clone();
+                scope.spawn(move || {
+                    for sock in listener.incoming().flatten() {
+                        let _ = session(sock, tls.clone(), &service, *bootstrap);
+                    }
+                });
+            }
+        }
+    });
+    Ok(())
+}

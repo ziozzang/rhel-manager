@@ -433,3 +433,80 @@ impl SqliteStore {
         Ok(serde_json::from_str(&plan)?)
     }
 }
+
+impl SqliteStore {
+    /// Re-deliver only an authenticated outstanding assignment still permitted by the
+    /// campaign, host inventory, maintenance windows, deadline and current trust policy.
+    pub fn resume_job(&self, key: &str, now: i64) -> Result<Option<Job>> {
+        let host = agent(&self.db, key)?;
+        let job = self.db.query_row(
+            "SELECT c.id,t.plan,t.undo_changes,t.undo_created,t.undo_expires,t.undo='running',
+                CASE WHEN t.undo='running' THEN t.undo_envelope ELSE t.envelope END
+             FROM targets t JOIN campaigns c ON c.id=t.campaign JOIN hosts h ON h.id=t.host
+             JOIN groups_ g ON g.id=h.grp WHERE t.host=?1 AND h.opens<=?2 AND h.closes>?2
+             AND g.opens<=?2 AND g.closes>?2 AND ((t.undo='running' AND t.undo_started>?2-json_extract(c.policy,'$.timeout_ms'))
+             OR (t.status='running' AND c.phase='active' AND h.inventory=t.inventory AND t.started>?2-json_extract(c.policy,'$.timeout_ms')))
+             ORDER BY c.created LIMIT 1",
+            params![host,now], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,Option<i64>>(3)?,r.get::<_,Option<i64>>(4)?,r.get::<_,bool>(5)?,r.get::<_,Vec<u8>>(6)?))
+        ).optional()?;
+        let Some((campaign, plan, changes, start, end, undo, envelope)) = job else {
+            return Ok(None);
+        };
+        let mut plan: PatchPlan = serde_json::from_str(&plan)?;
+        if undo {
+            plan = plan.into_undo(
+                &changes,
+                Validity {
+                    created_at: u64::try_from(start.ok_or(Error::Conflict)? / 1000)
+                        .map_err(|_| Error::Conflict)?,
+                    expires_at: u64::try_from(end.ok_or(Error::Conflict)? / 1000)
+                        .map_err(|_| Error::Conflict)?,
+                },
+            )?;
+        }
+        verify_envelope(
+            self.trust.as_ref(),
+            &envelope,
+            &plan,
+            u64::try_from(now / 1000).map_err(|_| Error::Conflict)?,
+        )?;
+        Ok(Some(Job {
+            campaign,
+            plan_id: plan.plan_id,
+            kind: if undo { Kind::Undo } else { Kind::Apply },
+            envelope,
+        }))
+    }
+}
+
+impl SqliteStore {
+    /// Bind a retryable receipt to its exact saved envelope, including after the report is stored.
+    pub fn assignment_matches(
+        &self,
+        key: &str,
+        plan_id: &str,
+        kind: Kind,
+        digest: &[u8; 32],
+    ) -> Result<()> {
+        let host = agent(&self.db, key)?;
+        let (id, column) = match kind {
+            Kind::Apply => (plan_id, "envelope"),
+            Kind::Undo => (
+                plan_id.strip_suffix("-undo").ok_or(Error::Conflict)?,
+                "undo_envelope",
+            ),
+        };
+        let sql = format!("SELECT {column} FROM targets WHERE host=? AND plan_id=?");
+        let envelope = self
+            .db
+            .query_row(&sql, params![host, id], |r| r.get::<_, Option<Vec<u8>>>(0))
+            .optional()?
+            .flatten()
+            .ok_or(Error::Conflict)?;
+        if hash(&envelope).as_slice() != digest {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+}
