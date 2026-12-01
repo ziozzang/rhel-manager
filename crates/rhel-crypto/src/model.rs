@@ -33,9 +33,9 @@ impl<const N: usize> Serialize for Bytes<N> {
 
 impl<'de, const N: usize> Deserialize<'de> for Bytes<N> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let s = <&str>::deserialize(d)?;
+        let s = <std::borrow::Cow<str>>::deserialize(d)?;
         let mut bytes = [0; N];
-        hex::decode_to_slice(s, &mut bytes).map_err(serde::de::Error::custom)?;
+        hex::decode_to_slice(s.as_bytes(), &mut bytes).map_err(serde::de::Error::custom)?;
         Ok(Self(bytes))
     }
 }

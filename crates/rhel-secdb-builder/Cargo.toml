@@ -37,6 +37,8 @@ semver = "1"
 pep440_rs = "0.7"
 
 [dev-dependencies]
+rhel-control = { path = "../rhel-control" }
+rhel-agent-exec = { path = "../rhel-agent-exec" }
 proptest = "1"
 
 [features]
