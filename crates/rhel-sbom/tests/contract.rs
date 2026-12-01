@@ -458,6 +458,26 @@ fn target_split_and_invalid_inputs() {
         assert!(!std::str::from_utf8(&docs[&image.target])
             .unwrap()
             .contains("host-only"));
+        let mut replica = image.clone();
+        replica.captured_at += chrono::Duration::seconds(5);
+        replica.packages[0].runtime = Some(Runtime {
+            pids: BTreeSet::from([78231]),
+            ..Default::default()
+        });
+        replica
+            .coverage_gaps
+            .insert("proc_maps".into(), "EACCES".into());
+        let mut other = image.clone();
+        other.packages[0].runtime = Some(Runtime {
+            pids: BTreeSet::from([78232]),
+            ..Default::default()
+        });
+        let merged = encode(&[replica.clone(), other.clone()]).unwrap();
+        assert_eq!(merged, encode(&[other, replica]).unwrap());
+        let bytes = std::str::from_utf8(&merged[&image.target]).unwrap();
+        for observation in ["78231", "78232", "EACCES"] {
+            assert!(bytes.contains(observation));
+        }
         let mut conflicting = image.clone();
         conflicting.packages.clear();
         assert!(matches!(

@@ -146,8 +146,10 @@ pub fn encode(
     document::encode(inventory, format, options, generated_at, generation_id)
 }
 
-/// SBOM-11. Multiple sightings of an identical image produce one document.
-/// Conflicting observations must be reconciled by the collector.
+/// SBOM-11. Group observations of a host or image before export. Runtime
+/// observations and coverage gaps may vary across containers using one image.
+/// Reject contradictory package inventories instead of arbitrarily choosing a
+/// container's writable filesystem as the image.
 pub fn encode_split(
     inventories: &[Inventory],
     format: Format,
@@ -155,16 +157,99 @@ pub fn encode_split(
     generated_at: DateTime<Utc>,
     generation_id: Uuid,
 ) -> Result<BTreeMap<Target, Vec<u8>>, Error> {
-    let mut documents = BTreeMap::new();
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
     for inventory in inventories {
-        let bytes = encode(inventory, format, options, generated_at, generation_id)?;
-        if documents
-            .get(&inventory.target)
-            .is_some_and(|previous| previous != &bytes)
-        {
-            return Err(Error::ConflictingTarget(inventory.target.clone()));
-        }
-        documents.insert(inventory.target.clone(), bytes);
+        groups
+            .entry(inventory.target.clone())
+            .or_default()
+            .push(inventory);
+    }
+    let mut documents = BTreeMap::new();
+    for (target, group) in groups {
+        let Some((&first, rest)) = group.split_first() else {
+            continue;
+        };
+        let combined;
+        let inventory = if rest.is_empty() {
+            first
+        } else {
+            combined = combine_observations(first, rest, generated_at, generation_id)?;
+            &combined
+        };
+        documents.insert(
+            target,
+            encode(inventory, format, options, generated_at, generation_id)?,
+        );
     }
     Ok(documents)
+}
+
+fn combine_observations(
+    first: &Inventory,
+    rest: &[&Inventory],
+    generated_at: DateTime<Utc>,
+    id: Uuid,
+) -> Result<Inventory, Error> {
+    let mut combined = first.clone();
+    let mut gaps: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    let mut observed = BTreeMap::<String, Runtime>::new();
+    let mut reference = None;
+    for inv in std::iter::once(first).chain(rest.iter().copied()) {
+        combined.captured_at = combined.captured_at.max(inv.captured_at);
+        for (area, reason) in &inv.coverage_gaps {
+            gaps.entry(area.clone())
+                .or_default()
+                .insert(reason.as_str());
+        }
+        let mut snapshot = inv.clone();
+        snapshot.coverage_gaps.clear();
+        // Compare the canonical static manifest, independent of discovery order,
+        // requested format, capture time and runtime privacy settings.
+        let bytes = encode(
+            &snapshot,
+            Format::SpdxJson,
+            Options {
+                purl_style: PurlStyle::Both,
+                no_runtime: true,
+            },
+            generated_at,
+            id,
+        )?;
+        if let Some(previous) = &reference {
+            if previous != &bytes {
+                return Err(Error::ConflictingTarget(inv.target.clone()));
+            }
+        } else {
+            reference = Some(bytes);
+        }
+        for rpm in &inv.packages {
+            if let Some(runtime) = &rpm.runtime {
+                let key = identity::coordinates(inv, rpm, PurlStyle::Syft)?.syft;
+                observed
+                    .entry(key)
+                    .and_modify(|total| {
+                        total.pids.extend(&runtime.pids);
+                        total.listeners.extend(runtime.listeners.iter().cloned());
+                        total
+                            .deleted_libraries
+                            .extend(runtime.deleted_libraries.iter().cloned());
+                        total.running = match (total.running, runtime.running) {
+                            (Some(true), _) | (_, Some(true)) => Some(true),
+                            (Some(false), Some(false)) => Some(false),
+                            _ => None,
+                        };
+                    })
+                    .or_insert_with(|| runtime.clone());
+            }
+        }
+    }
+    for rpm in &mut combined.packages {
+        let key = identity::coordinates(first, rpm, PurlStyle::Syft)?.syft;
+        rpm.runtime = observed.remove(&key);
+    }
+    combined.coverage_gaps = gaps
+        .into_iter()
+        .map(|(k, reasons)| (k, reasons.into_iter().collect::<Vec<_>>().join("; ")))
+        .collect();
+    Ok(combined)
 }

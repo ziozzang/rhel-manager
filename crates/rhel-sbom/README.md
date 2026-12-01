@@ -4,8 +4,9 @@
 The caller supplies the target identity, os-release ID and version, snapshot
 time, document generation time, and a fresh UUID. The encoder reads no files,
 starts no processes and makes no network requests. `encode_split` returns
-documents keyed by host ID or immutable image digest. Reconcile conflicting
-observations of an image in the collector before export.
+documents keyed by host ID or immutable image digest. It combines runtime
+observations and coverage gaps across instances of the same image. Conflicting
+installed package sets require the collector to reconcile writable-layer changes.
 
 Construct each RPM with `Rpm::new(InstalledPackage, has_explicit_epoch)`. Read
 the boolean from the header. The v1 core model normalizes missing epochs to
