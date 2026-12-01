@@ -284,7 +284,11 @@ fn release_tag(release: &str, key: &str) -> String {
 fn host(db: &Path, format: Option<Format>, options: Options) -> Result<Vec<u8>> {
     let mut snapshot = live(db, rhel_rpmdb::open_regular)?;
     let mut gaps = BTreeMap::new();
-    if format.is_some() {
+    if format.is_some()
+        && DIRS
+            .iter()
+            .any(|dir| db.parent() == Some(Path::new("/").join(dir).as_path()))
+    {
         if let Err(e) =
             rhel_rpmdb::read_origins_file(&mut snapshot, Path::new("/var/lib/dnf/history.sqlite"))
         {
@@ -308,6 +312,11 @@ fn host(db: &Path, format: Option<Format>, options: Options) -> Result<Vec<u8>> 
         }
     }
     let Some(format) = format else {
+        if options.no_runtime {
+            return Ok(serde_json::to_vec(
+                &json!({"host":null,"coverage_gap":"runtime disabled","rpm":packages(snapshot)}),
+            )?);
+        }
         let host = rhel_inventory_host::collect_with_ownership(|p| {
             if owners.contains_key(p) {
                 Ownership::Rpm
@@ -436,6 +445,27 @@ pub fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn newest_supported_database_wins_across_directories() {
+        let epoch = std::time::UNIX_EPOCH;
+        let winner = Path::new(DIRS[2]).join("Packages");
+        let selected = select_db(|path| {
+            Ok(if path == winner {
+                Some(epoch + std::time::Duration::from_secs(1))
+            } else if path.ends_with("rpmdb.sqlite") {
+                Some(epoch)
+            } else {
+                None
+            })
+        })
+        .unwrap();
+        assert_eq!(selected, Some((winner, true)));
+        assert_eq!(
+            select_db(|path| Ok(path.ends_with("Packages.db").then_some(epoch))).unwrap(),
+            None
+        );
+    }
+
     #[test]
     fn shared_sbom_flags_reach_both_inventory_modes() {
         for args in [vec!["host", "--rpmdb", "db"], vec!["images", "image.tar"]] {

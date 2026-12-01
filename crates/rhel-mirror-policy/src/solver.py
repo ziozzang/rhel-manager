@@ -3,6 +3,8 @@ import signal
 import tempfile
 import resource
 import gzip
+import os
+from contextlib import contextmanager
 import json
 import xml.etree.ElementTree as ET
 import sys
@@ -50,6 +52,23 @@ def solve_root(pool, solv, root, weak):
     return dict(status="solved", root=root, decisions=decisions)
 
 
+@contextmanager
+def decoded_file(path):
+    opener = gzip.open if path.endswith(".gz") else open
+    with opener(path, "rb") as source, tempfile.NamedTemporaryFile() as decoded:
+        total = 0
+        while True:
+            chunk = source.read(1 << 20)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 256 << 20:
+                raise ValueError("repository XML exceeds decompression limit")
+            decoded.write(chunk)
+        decoded.flush()
+        yield decoded.name
+
+
 def main():
     signal.alarm(120)
     resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))
@@ -65,22 +84,31 @@ def main():
         repo = pool.add_repo(src["id"])
         # Parse exactly the bytes counted here; the native reader never opens
         # the compressed input or a path that might be replaced after checking.
-        opener = gzip.open if src["primary"].endswith(".gz") else open
-        with opener(src["primary"], "rb") as source, tempfile.NamedTemporaryFile() as decoded:
-            total = 0
-            while True:
-                chunk = source.read(1 << 20)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > 256 << 20:
-                    raise ValueError("primary XML exceeds decompression limit")
-                decoded.write(chunk)
-            decoded.flush()
-            count = primary_count(decoded.name)
-            fp = solv.xfopen(decoded.name)
+        extra = sources["metadata"].get(src["id"], {})
+        mask = extra.get("visible_checksums")
+        if mask is not None:
+            mask = set(mask)
+        repomd = os.path.join(os.path.dirname(src["primary"]), "repomd.xml")
+        if os.path.isfile(repomd):
+            with open(repomd, "rb") as index:
+                raw = index.read((4 << 20) + 1)
+            if len(raw) > 4 << 20:
+                raise ValueError("repomd exceeds size limit")
+            types = {item.get("type") for item in ET.fromstring(raw) if item.tag.rsplit("}", 1)[-1] == "data"}
+            if "modules" in types and mask is None:
+                raise ValueError("modular repository requires target DNF visibility")
+            if "filelists" in types and not extra.get("filelists"):
+                raise ValueError("authenticated filelists required")
+        with decoded_file(src["primary"]) as primary:
+            count = primary_count(primary)
+            fp = solv.xfopen(primary)
             if not fp or not repo.add_rpmmd(fp, None):
                 raise ValueError(f"cannot load {repo.name}: {pool.errstr}")
+        if extra.get("filelists"):
+            with decoded_file(extra["filelists"]) as path:
+                fp = solv.xfopen(path)
+                if not fp or not repo.add_rpmmd(fp, None, solv.Repo.REPO_EXTEND_SOLVABLES):
+                    raise ValueError(f"cannot extend filelists for {repo.name}")
         if repo.nsolvables != count:
             raise ValueError(f"incomplete primary metadata for {repo.name}")
         for pkg in repo.solvables_iter():
@@ -88,6 +116,10 @@ def main():
             checksum = pkg.lookup_checksum(solv.SOLVABLE_CHECKSUM)
             if not all((pkg.name, pkg.evr, pkg.arch, location and location[0], checksum)):
                 raise ValueError(f"incomplete package identity in {repo.name}: {pkg}")
+            if mask is None and not os.path.isfile(repomd) and ".module" in pkg.evr:
+                raise ValueError("modular RPM requires target DNF visibility")
+            if mask is not None and str(checksum) not in mask:
+                continue
             catalog[pkg.id] = dict(repository=repo.name, name=pkg.name, arch=pkg.arch,
                                    evr=pkg.evr, location=location[0], checksum=str(checksum))
     emit(value=catalog)

@@ -1,8 +1,0 @@
-running 1 test
-curl-minimal-0:7.76.1-19.el9_1.2.x86_64 CVE-2023-38545 VULNERABLE
-libcurl-minimal-0:7.76.1-19.el9_1.2.x86_64 CVE-2023-38545 VULNERABLE
-curl-minimal-0:7.76.1-19.el9_1.2.x86_64 CVE-2023-38545 VULNERABLE
-libcurl-minimal-0:7.76.1-19.el9_1.2.x86_64 CVE-2023-38545 VULNERABLE
-test installed_ubi9_packages_are_vulnerable ... ok
-
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.27s

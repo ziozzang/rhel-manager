@@ -183,3 +183,42 @@ fn legacy_bundle_has_only_an_inert_installer() {
     }
     panic!("missing legacy compatibility notice");
 }
+
+#[test]
+fn modular_rpm_name_survives_extended_tar_header() {
+    use rhel_core::model::{BundlePackageItem, BundlePlan};
+    let name = format!(
+        "long-component-1:2-{}.module_el9.noarch.rpm",
+        "0123456789".repeat(12)
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join(&name);
+    std::fs::write(&path, b"fixture").unwrap();
+    let plan = BundlePlan {
+        scan_id: "scan".into(),
+        hostname: "host".into(),
+        requested_packages: vec![],
+        missing_deps: vec![],
+        install_command: String::new(),
+        dry_run_command: String::new(),
+        total_size_bytes: 7,
+        resolved_items: vec![BundlePackageItem {
+            name: "long-component".into(),
+            repo_name: "lab".into(),
+            action: "upgrade".into(),
+            installed_evr: "1".into(),
+            target_evr: "2".into(),
+            reason: "test".into(),
+            filename: name.clone(),
+            size_bytes: 7,
+            sha256: String::new(),
+            full_path: path.display().to_string(),
+        }],
+    };
+    let bytes = rhel_bundler::build_tar_gz_from_plan(&plan).unwrap();
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+    assert!(tar
+        .entries()
+        .unwrap()
+        .any(|entry| entry.unwrap().path().unwrap().ends_with(&name)));
+}

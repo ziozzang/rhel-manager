@@ -102,9 +102,19 @@ impl Plan {
     }
 }
 
+/// Metadata from the same authenticated snapshot as primary. For modular
+/// repositories the caller supplies the checksums visible in the target DNF
+/// sack after applying module defaults, enabled streams and dependencies.
+#[derive(Default, Serialize)]
+pub struct RepositoryMetadata {
+    pub filelists: Option<PathBuf>,
+    pub visible_checksums: Option<BTreeSet<String>>,
+}
+
 #[derive(Serialize)]
 struct Sources<'a> {
     repositories: &'a [Repository],
+    metadata: &'a BTreeMap<String, RepositoryMetadata>,
     architecture: &'a str,
 }
 
@@ -148,7 +158,12 @@ fn receive<T: DeserializeOwned>(pipe: &mut BufReader<ChildStdout>) -> Result<T, 
     }
 }
 
-fn run(child: &mut Child, policy: &Policy, repositories: &[Repository]) -> Result<Plan, Error> {
+fn run(
+    child: &mut Child,
+    policy: &Policy,
+    repositories: &[Repository],
+    metadata: &BTreeMap<String, RepositoryMetadata>,
+) -> Result<Plan, Error> {
     let mut input = child
         .stdin
         .take()
@@ -163,6 +178,7 @@ fn run(child: &mut Child, policy: &Policy, repositories: &[Repository]) -> Resul
         &mut input,
         &Sources {
             repositories,
+            metadata,
             architecture: &policy.architecture,
         },
     )?;
@@ -227,6 +243,22 @@ fn run(child: &mut Child, policy: &Policy, repositories: &[Repository]) -> Resul
 /// An unsatisfiable transaction is a reportable result; inspect `Plan::is_complete`
 /// before publishing. Invalid policy/metadata and backend failures return `Err`.
 pub fn resolve(policy: &Policy, repositories: &[Repository]) -> Result<Plan, Error> {
+    resolve_with_metadata(policy, repositories, &BTreeMap::new())
+}
+
+/// Use authenticated full file lists and the target's module visibility when
+/// present. Unconfigured modular repositories cannot return a complete plan.
+pub fn resolve_with_metadata(
+    policy: &Policy,
+    repositories: &[Repository],
+    metadata: &BTreeMap<String, RepositoryMetadata>,
+) -> Result<Plan, Error> {
+    if metadata
+        .keys()
+        .any(|id| !repositories.iter().any(|r| &r.id == id))
+    {
+        return Err(Error::Policy("metadata for unknown repository".into()));
+    }
     let mut ids = BTreeSet::new();
     if repositories.is_empty()
         || repositories
@@ -256,7 +288,7 @@ pub fn resolve(policy: &Policy, repositories: &[Repository]) -> Result<Plan, Err
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .spawn()?;
-    let result = run(&mut child, policy, repositories);
+    let result = run(&mut child, policy, repositories, metadata);
     if result.is_err() {
         let _ = child.kill();
     }

@@ -380,7 +380,9 @@ fn shared_dependencies_are_visited_once() -> Result<(), Box<dyn Error>> {
 #[test]
 fn rejects_newer_audit_schemas() -> Result<(), Box<dyn Error>> {
     let mut doc: serde_json::Value = serde_json::from_slice(JSON)?;
-    doc["format"] = 1.into();
+    doc.as_object_mut()
+        .ok_or("invalid fixture")?
+        .insert("format".into(), 1.into());
     let elf = with_payload(&compress_to_vec_zlib(&serde_json::to_vec(&doc)?, 1))?;
     assert!(matches!(
         rust_metadata(Cursor::new(elf)),

@@ -782,7 +782,7 @@ fn malformed_wrong_key_wrong_plan_and_modified_signature_never_publish() {
             Err(Error::Signing)
         }
     }
-    let (mut s, keys, t) = setup(Connection::open_in_memory().unwrap(), 2);
+    let (mut s, keys, t) = setup(Connection::open_in_memory().unwrap(), 11);
     s.create_plan(OP, draft(t, policy()), START).unwrap();
     s.approve(APPROVER, C, START).unwrap();
     for mode in 0..4 {
@@ -826,7 +826,7 @@ fn trip_after_success(s: &mut SqliteStore, keys: &[Secret], now: i64) {
 }
 
 fn exercise_recovery(delay: i64, path: u8) {
-    let (mut s, keys, t) = setup(Connection::open_in_memory().unwrap(), 2);
+    let (mut s, keys, t) = setup(Connection::open_in_memory().unwrap(), 11);
     let h = host(0);
     let key = keys[0].expose();
     let fresh = Target {
@@ -1128,7 +1128,7 @@ fn dispatch_rechecks_expired_policy_for_apply_and_undo() {
             Trust.authorize(p, k, now)
         }
     }
-    let (s, keys, t) = setup(Connection::open_in_memory().unwrap(), 2);
+    let (s, keys, t) = setup(Connection::open_in_memory().unwrap(), 11);
     let mut s = s.with_plan_trust(Deadline(2));
     let key = keys[0].expose();
     activate(&mut s, t, policy());
@@ -1165,4 +1165,24 @@ fn fleet_inventory_budget_and_database_file_permissions() {
             .unwrap(),
         targets[0].inventory_digest
     );
+}
+
+#[test]
+fn kernel_pruning_cannot_be_approved_by_control() {
+    let (mut store, _, mut targets) = setup(Connection::open_in_memory().unwrap(), 1);
+    let target = &mut targets[0];
+    let mut old = target.action.changes.first().unwrap().package.clone();
+    old.name = "kernel-core".into();
+    target.action.changes.insert(PkgTransition {
+        kind: ChangeKind::Remove,
+        package: old.clone(),
+    });
+    target.undo_changes.insert(PkgTransition {
+        kind: ChangeKind::Install,
+        package: old,
+    });
+    target.action.dnf_preflight_hash = preflight_hash(&target.action.changes);
+    assert!(store
+        .create_plan(OP, draft(targets, policy()), START)
+        .is_err());
 }

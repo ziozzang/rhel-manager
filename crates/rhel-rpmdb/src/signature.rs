@@ -79,13 +79,12 @@ pub(crate) fn issuer(packet: &[u8]) -> Result<Option<u64>, Error> {
 mod tests {
     #[test]
     fn fingerprint_precedes_unhashed_key_id() {
-        let mut packet = vec![0xc2, 40, 4, 0, 1, 8, 0, 23, 22, 33, 4];
+        let mut packet = vec![0xc2, 41, 4, 0, 1, 8, 0, 23, 22, 33, 4];
         packet.extend([1; 20]);
         packet.extend([0, 10, 9, 16]);
         packet.extend([2; 8]);
-        packet[1] = (packet.len() - 2) as u8;
         assert_eq!(
-            super::issuer(&packet).unwrap(),
+            super::issuer(&packet).ok().flatten(),
             Some(u64::from_be_bytes([1; 8]))
         );
     }

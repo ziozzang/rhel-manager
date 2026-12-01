@@ -19,6 +19,7 @@ Read field coverage alongside empty values. Each area counts successes and
 failed operations by reason. Records from disappearing PIDs are discarded.
 Partial snapshots and collectors lacking the required capabilities (including UID 0) have status 3. Private collector
 namespaces are flagged because they can hide host PIDs and cgroup paths.
+Process inventory retains only the value-free flags `--debug`, `--verbose` and `--quiet`. The executable name comes from procfs.
 Argv over 256 KiB or 8,192 arguments is omitted with a metadata failure.
 Each maps, socket, mountinfo or stat stream has limits of 128 KiB per line,
 16 MiB total and 131,072 rows. Oversized tables reduce field coverage. Procfs

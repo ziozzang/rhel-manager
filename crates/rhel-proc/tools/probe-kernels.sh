@@ -42,6 +42,13 @@ chmod +x "$tree/init"
 for major in 8 9 10; do
     base="https://dl.rockylinux.org/pub/rocky/$major/BaseOS/x86_64/os/images/pxeboot"
     curl --fail --silent --show-error --location --retry 2 "$base/vmlinuz" -o "$tmp/kernel"
+    # SHA-256 from the respective Rocky BaseOS installation tree (.treeinfo).
+    case "$major" in
+        8) expected=4df48703b86574bb20576b14f9c209e6149aabe6ad06ccb709131fee48b46fed ;;
+        9) expected=d527e7002f40dfcf56e5e87481e8bed3439343e74a509aa68e9e78c248665a9a ;;
+        10) expected=5145d92a92ffcb35f3b4396bc34c043b9f7b639309956faffacc3952db47d014 ;;
+    esac
+    echo "$expected  $tmp/kernel" | sha256sum --check --status
     timeout 120 qemu-system-x86_64 -accel tcg -cpu max -smp 1 -m 512M -nographic -no-reboot -nic none -monitor none \
         -kernel "$tmp/kernel" -initrd "$tmp/initramfs.gz" -append 'console=ttyS0 quiet panic=1 rdinit=/init' > "$tmp/boot.log" 2>&1 || true
     if ! grep -ao 'RHM_EXE_PASS kernel=[^[:space:]]* linked=1 unlinked=0' "$tmp/boot.log"; then

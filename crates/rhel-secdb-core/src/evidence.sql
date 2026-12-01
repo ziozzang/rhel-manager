@@ -57,7 +57,9 @@ AND NOT EXISTS (SELECT 1 FROM observed_revision n
 CREATE VIEW IF NOT EXISTS current_revision AS
 SELECT r.* FROM latest_revision r WHERE NOT EXISTS (SELECT 1 FROM source_document_raw d
     WHERE d.source=r.source AND d.advisory=r.advisory AND d.modified_us=r.modified_us
-    AND (d.raw_hash<>r.raw_hash OR d.withdrawn<>r.withdrawn))
+    AND (d.raw_hash<>r.raw_hash OR (d.withdrawn=1 AND r.withdrawn=0)
+        OR EXISTS (SELECT 1 FROM source_document_raw v WHERE v.source=d.source AND v.advisory=d.advisory
+            AND v.modified_us=d.modified_us AND v.withdrawn<>d.withdrawn)))
 AND NOT EXISTS (SELECT 1 FROM observed_revision peer
     WHERE peer.source=r.source AND peer.advisory=r.advisory AND peer.vulnerability=r.vulnerability
     AND peer.modified_us=r.modified_us AND peer.id<>r.id);

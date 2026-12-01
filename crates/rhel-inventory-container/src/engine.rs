@@ -369,6 +369,15 @@ fn port_mappings(v: &Value) -> Result<Vec<PortMapping>> {
 mod tests {
     use super::*;
     #[test]
+    fn empty_podman_bind_address_is_wildcard() -> Result<()> {
+        let v = serde_json::json!({"80/tcp":[{"HostIp":"","HostPort":"8080"}]});
+        let ports = port_mappings(&v)?;
+        assert!(ports
+            .first()
+            .is_some_and(|p| p.host_ip.is_unspecified() && p.published_port == 8080));
+        Ok(())
+    }
+    #[test]
     fn fixed_inspect_projects_only_inventory_fields() -> Result<()> {
         let v = json(include_bytes!("../tests/fixtures/inspect.json"))?;
         let mut out = Inventory::default();

@@ -410,6 +410,28 @@ fn native_file_whiteout_and_opaque_x_preserve_siblings() {
     assert_eq!(content(out, WAL), b"log");
 }
 #[test]
+fn spool_budget_includes_database_and_wal_and_accepts_a_selected_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = save(
+        vec![tar(&[(DB, b"data", F), (WAL, b"wal", F)])],
+        None,
+        false,
+    );
+    for budget in [6, 7] {
+        let limits = Limits {
+            temporary_directory: Some(dir.path()),
+            database_total_bytes: budget,
+            ..Limits::default()
+        };
+        let result = scan_archive(&mut Cursor::new(&bytes), ArchiveFormat::Auto, limits);
+        if budget == 6 {
+            assert!(matches!(result, Err(Error::Limit(_))));
+        } else {
+            assert_eq!(result.unwrap().len(), 2);
+        }
+    }
+}
+#[test]
 fn limits_do_not_spool_a_hidden_old_database() {
     let low = Limits {
         database_bytes: 3,
@@ -525,4 +547,23 @@ fn overlay2_image_chain_matches_config_order_and_validates_cache_ids() {
         b"../wrong",
     );
     assert!(scan().is_err());
+}
+
+#[test]
+fn image_inventory_reads_release_from_visible_top_layer() {
+    let old = tar(&[("usr/lib/os-release", b"ID=old", F), (DB, b"rpm", F)]);
+    let new = tar(&[("usr/lib/os-release", b"ID=rhel\nVERSION_ID=9", F)]);
+    let (_, _, mut files) = rhel_container::scan_image_inventory(
+        &mut Cursor::new(save(vec![old, new], None, false)),
+        ArchiveFormat::Auto,
+        Limits::default(),
+    )
+    .unwrap();
+    let mut release = String::new();
+    files
+        .remove(Path::new("usr/lib/os-release"))
+        .unwrap()
+        .read_to_string(&mut release)
+        .unwrap();
+    assert_eq!(release, "ID=rhel\nVERSION_ID=9");
 }

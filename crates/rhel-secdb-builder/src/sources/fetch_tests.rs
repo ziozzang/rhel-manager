@@ -453,8 +453,23 @@ fn csaf_skips_nonsecurity_and_quarantines_one_bad_document_in_a_small_batch() {
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("delta");
     let changes=b"2024/cve-2024-3094.json,2026-12-01T00:00:00Z\n2024/cve-2024-3095.json,2026-12-01T00:00:00Z\n";
-    let pages = Replay::new(vec![changes.to_vec(), vec![], good.to_vec(), good.to_vec()]);
+    let stale = Replay::new(vec![changes.to_vec(), vec![], good.to_vec(), good.to_vec()]);
+    let mut latest: serde_json::Value = serde_json::from_slice(good).unwrap();
+    latest["document"]["tracking"]["current_release_date"] = "2026-12-01T00:00:00Z".into();
+    let good = serde_json::to_vec(&latest).unwrap();
+    let pages = Replay::new(vec![changes.to_vec(), vec![], good.clone(), good.clone()]);
     let since = ts() - jiff::SignedDuration::from_hours(1);
+    assert!(run(
+        &stale,
+        Feed::CsafChanges {
+            advisories: false,
+            since
+        },
+        ts(),
+        &dest
+    )
+    .is_err());
+    assert!(!dest.exists());
     assert_eq!(
         run(
             &pages,
@@ -471,7 +486,7 @@ fn csaf_skips_nonsecurity_and_quarantines_one_bad_document_in_a_small_batch() {
     assert_eq!(read(&dest)[0]["rejected"][0][0], "2024/cve-2024-3095.json");
     assert_eq!(
         read(&dest)[1]["modified_us"],
-        parse_csaf(good).unwrap().modified_us
+        parse_csaf(&good).unwrap().modified_us
     );
     let pages = Replay::new(vec![
         b"2024/rhba-2024_1234.json,2026-12-01T00:00:00Z\n".to_vec(),

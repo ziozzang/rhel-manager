@@ -78,6 +78,64 @@ pub fn authenticate_manifest(wire: &[u8], trust: &LocalPolicy) -> Result<()> {
     Ok(())
 }
 
+/// An older document can introduce an alias after its replacement (or
+/// withdrawal) has already arrived. Attach the latest authenticated notice to
+/// that alias, retaining the notice's own receipt and publisher timestamp.
+fn link_late_aliases(
+    tx: &rusqlite::Transaction<'_>,
+    source: Source,
+    advisory: &str,
+    older: i64,
+) -> Result<()> {
+    let mut notices = tx.prepare(
+        "SELECT d.modified_us,d.raw_hash,d.raw,max(s.collected_us)
+      FROM source_document_raw d JOIN source_document head USING(source,advisory,modified_us)
+      JOIN source_document_receipt s USING(source,advisory,modified_us,raw_hash)
+      WHERE d.source=? AND d.advisory=? AND d.modified_us>? GROUP BY d.modified_us,d.raw_hash",
+    )?;
+    let mut aliases = tx.prepare(
+        "SELECT DISTINCT p.vulnerability FROM observed_revision p
+      WHERE p.source=?1 AND p.advisory=?2 AND p.modified_us=?3 AND NOT EXISTS
+      (SELECT 1 FROM observed_revision n WHERE n.source=p.source AND n.advisory=p.advisory
+       AND n.vulnerability=p.vulnerability AND n.modified_us=?4 AND n.raw_hash=?5) LIMIT 65537",
+    )?;
+    let mut rows = notices.query(params![source.as_str(), advisory, older])?;
+    let mut expanded = 0usize;
+    while let Some(notice) = rows.next()? {
+        let latest: i64 = notice.get(0)?;
+        let digest: String = notice.get(1)?;
+        let raw = notice.get_ref(2)?.as_blob()?;
+        let collected_us = notice.get(3)?;
+        let ids = aliases
+            .query_map(
+                params![source.as_str(), advisory, older, latest, digest],
+                |r| r.get::<_, String>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        expanded = expanded.saturating_add(ids.len().saturating_mul(raw.len()));
+        ensure!(
+            ids.len() <= 65536 && expanded <= 512 << 20,
+            "oversized late alias projection"
+        );
+        for id in ids {
+            evidence::record_in(
+                tx,
+                Revision {
+                    source,
+                    advisory,
+                    vulnerability: &id,
+                    modified_us: latest,
+                    collected_us,
+                    withdrawn: true,
+                    raw,
+                },
+                Facts::default(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 pub fn revisions(
     conn: &mut Connection,
     input: &Path,
@@ -188,8 +246,8 @@ pub fn revisions(
                 groups.entry(id.into_owned()).or_default().push(group);
             }
         }
-        if r.withdrawn {
-            let mut stmt = tx.prepare("SELECT DISTINCT vulnerability FROM observed_revision WHERE source=? AND advisory=? AND modified_us<=? LIMIT 65537")?;
+        {
+            let mut stmt = tx.prepare("SELECT DISTINCT vulnerability FROM observed_revision WHERE source=? AND advisory=? AND modified_us<? LIMIT 65537")?;
             for alias in stmt.query_map(
                 params![source.as_str(), r.advisory.trim(), r.modified_us],
                 |row| row.get::<_, String>(0),
@@ -203,6 +261,7 @@ pub fn revisions(
             "oversized raw evidence expansion"
         );
         for (id, group_list) in groups {
+            let withdrawn = r.withdrawn || group_list.is_empty();
             let mut facts = Facts::default();
             for group in group_list {
                 facts.products.extend_from_slice(&group.products);
@@ -217,7 +276,7 @@ pub fn revisions(
                     vulnerability: &id,
                     modified_us: r.modified_us,
                     collected_us: h.collected_us,
-                    withdrawn: r.withdrawn,
+                    withdrawn,
                     raw: r.raw.as_bytes(),
                 },
                 facts,
@@ -225,6 +284,7 @@ pub fn revisions(
         }
         tx.execute("INSERT INTO source_document VALUES (?1,?2,?3) ON CONFLICT(source,advisory) DO UPDATE SET modified_us=max(modified_us,excluded.modified_us)",
             params![source.as_str(), r.advisory.trim(), r.modified_us])?;
+        link_late_aliases(&tx, source, r.advisory.trim(), r.modified_us)?;
     }
     ensure!(reader.fill_buf()?.is_empty(), "extra source rows");
     let clock = now()?;

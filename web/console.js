@@ -1,0 +1,1 @@
+../crates/rhel-server/web/console.js

@@ -63,15 +63,8 @@ fn generation<const N: usize>(path: &Path, file: &mut File) -> Result<(Stamp, [u
     let meta = stamp(path, file.metadata().map_err(|e| io_err(path, e))?)?;
     let mut buf = [0; N];
     let take = meta.len.min(N as u64) as usize;
-    file.rewind()
-        .and_then(|()| file.read_exact(&mut buf[..take]))
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::UnexpectedEof {
-                Error::SnapshotChanged
-            } else {
-                io_err(path, e)
-            }
-        })?;
+    file.rewind().map_err(|e| io_err(path, e))?;
+    read_generation(path, file, &mut buf[..take])?;
     Ok((meta, buf))
 }
 
@@ -120,4 +113,22 @@ pub fn with_stable_pair<T>(
         return Err(Error::SnapshotChanged);
     }
     Ok(result)
+}
+
+fn read_generation(path: &Path, reader: &mut impl Read, header: &mut [u8]) -> Result<(), Error> {
+    reader.read_exact(header).map_err(|e| match e.kind() {
+        io::ErrorKind::UnexpectedEof => Error::SnapshotChanged,
+        _ => io_err(path, e),
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn short_wal_generation_is_retryable() {
+        assert!(matches!(
+            read_generation(Path::new("test-wal"), &mut &[0u8; 3][..], &mut [0; 32]),
+            Err(Error::SnapshotChanged)
+        ));
+    }
 }

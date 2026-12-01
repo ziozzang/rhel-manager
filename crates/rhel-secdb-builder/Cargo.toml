@@ -1,4 +1,5 @@
 [package]
+rust-version.workspace = true
 name = "rhel-secdb-builder"
 version.workspace = true
 edition.workspace = true

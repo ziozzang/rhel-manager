@@ -54,12 +54,22 @@ impl Fixture {
         }
     }
     fn query(&self, target: Upgrade<'_>) -> Result<Preview, Error> {
+        self.query_with_worker(
+            std::path::Path::new(env!("CARGO_BIN_EXE_rhel-solv-worker")),
+            target,
+        )
+    }
+    fn query_with_worker(
+        &self,
+        path: &std::path::Path,
+        target: Upgrade<'_>,
+    ) -> Result<Preview, Error> {
         let md = |primary| RpmMd {
             primary,
             filelists: None,
         };
         preview_with_worker(
-            std::path::Path::new(env!("CARGO_BIN_EXE_rhel-solv-worker")),
+            path,
             &HostSnapshot {
                 id: "a",
                 architecture: "x86_64",
@@ -329,4 +339,13 @@ fn worker_is_a_fully_static_elf() {
             .unwrap()
             .contains(forbidden));
     }
+}
+
+#[test]
+fn missing_worker_reports_operating_system_reason() {
+    let missing = std::path::Path::new("/nonexistent/rhel-manager-worker");
+    assert!(matches!(
+        Fixture::new().query_with_worker(missing, Upgrade::Package("app")),
+        Err(Error::WorkerStart(2))
+    ));
 }

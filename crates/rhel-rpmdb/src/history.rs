@@ -65,6 +65,14 @@ impl Snapshot {
         history: impl Read + Seek,
         wal: Option<&mut dyn ReadSeek>,
     ) -> Result<Vec<Option<String>>, Error> {
+        self.origins_with_budget(history, wal, crate::MAX_RETAINED)
+    }
+    fn origins_with_budget(
+        &self,
+        history: impl Read + Seek,
+        wal: Option<&mut dyn ReadSeek>,
+        limit: usize,
+    ) -> Result<Vec<Option<String>>, Error> {
         let mut db = Database::with_wal(history, wal)?;
         let [Some(rpm), Some(repo), Some(items)] = db.roots(&[b"rpm", b"repo", b"trans_item"])?
         else {
@@ -73,7 +81,13 @@ impl Snapshot {
         let mut retained = 0usize;
         let mut reserve = |bytes: usize| {
             retained = retained.saturating_add(bytes);
-            crate::retained_limit(retained)
+            if retained > limit {
+                return Err(Error::Limit {
+                    field: "retained history data",
+                    value: retained as u64,
+                });
+            }
+            Ok(())
         };
         let mut positions = HashMap::new();
         let mut groups = Vec::new();
@@ -119,7 +133,7 @@ impl Snapshot {
             repos.insert(id, name.to_owned());
             Ok(())
         })?;
-        let mut latest = vec![None; self.packages.len()];
+        let mut latest = vec![None; groups.len()];
         db.table(items, |row, record| {
             let [_, _, item, repo, action] = fields(record)?;
             if matches!(action.number()?, 3 | 5 | 7 | 10) || repo.kind == 0 {
@@ -128,32 +142,47 @@ impl Snapshot {
             if let (Some(indices), Some(name)) =
                 (installed.get(&item.number()?), repos.get(&repo.number()?))
             {
-                for &i in groups
-                    .get(*indices)
-                    .ok_or_else(|| invalid("history group"))?
-                {
-                    let entry = latest
-                        .get_mut(i)
-                        .ok_or_else(|| invalid("history package index"))?;
-                    if entry.is_none_or(|(id, _)| row > id) {
-                        *entry = Some((row, name.as_str()));
-                    }
+                let entry = latest
+                    .get_mut(*indices)
+                    .ok_or_else(|| invalid("history package group"))?;
+                if entry.is_none_or(|(id, _)| row > id) {
+                    *entry = Some((row, name.as_str()));
                 }
             }
             Ok(())
         })?;
         db.check_boundary()?;
-        for (_, name) in latest.iter().flatten() {
-            reserve(name.len())?;
+        let mut result = vec![None; self.packages.len()];
+        for (entry, group) in latest.into_iter().zip(groups) {
+            if let Some((_, name)) = entry.filter(|(_, s)| !s.is_empty()) {
+                reserve(group.len().saturating_mul(name.len()))?;
+                for index in group {
+                    *result
+                        .get_mut(index)
+                        .ok_or_else(|| invalid("history package index"))? = Some(name.to_owned());
+                }
+            }
         }
-        Ok(latest
-            .into_iter()
-            .map(|entry| {
-                entry
-                    .map(|(_, s)| s)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn even_unmatched_repository_strings_are_budgeted() {
+        let input = std::io::Cursor::new(include_bytes!("../tests/data/ubi9-history"));
+        let snapshot = crate::Snapshot {
+            backend: crate::Backend::Sqlite,
+            packages: vec![],
+            bad_blobs: 0,
+        };
+        assert!(matches!(
+            snapshot.origins_with_budget(input, None, 1),
+            Err(crate::Error::Limit {
+                field: "retained history data",
+                ..
             })
-            .collect())
+        ));
     }
 }

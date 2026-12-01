@@ -23,14 +23,9 @@ impl Cri<'_> {
         let (verb, options) = args
             .split_first()
             .ok_or_else(|| invalid("missing CRI operation"))?;
-        let program = trusted_path(self.program)?;
-        // Pin the checked inode across exec. Keep descriptor available to script interpreters.
-        use std::os::fd::AsRawFd;
-        let checked = Path::new("/proc")
-            .join(std::process::id().to_string())
-            .join("fd")
-            .join(program.as_raw_fd().to_string());
-        let mut child = Command::new(checked)
+        // The executable and every directory controlling its name are trusted.
+        trusted_path(self.program)?;
+        let mut child = Command::new(self.program)
             .env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .args([

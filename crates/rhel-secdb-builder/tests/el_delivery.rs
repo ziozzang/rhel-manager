@@ -221,6 +221,10 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
     };
     ensure!(ingest(&mut db, &signed)? == 1);
     ensure!(ingest(&mut db, &signed).is_err());
+    for id in [issue, "CVE-2099-10002"] {
+        db.execute("INSERT INTO cves(cve_id) VALUES (?)", [id])?;
+        db.execute("INSERT INTO vuln_status(cve_id,cpe,pkg_name,status,fixed_nevra) VALUES (?,?,'rhm-exec-probe','fixed','rhm-exec-probe-0:2-1.noarch')",[id,cpe])?;
+    }
     let get = |id: &str| vendor::assess(&db, &installed, id, cpe, "");
     let finding = get(issue)?;
     ensure!(
@@ -362,6 +366,8 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
             .to_string()
             == "UNKNOWN"
     );
+    let retired = rhel_secdb_core::evidence::current(&db, "CVE-2099-10002")?;
+    ensure!(retired.iter().any(|r| r.withdrawn && !r.conflicting));
     let mut withdrawn = replacement;
     withdrawn["modified_us"] = json!(ms * 1000);
     withdrawn["withdrawn"] = json!(true);
@@ -379,6 +385,87 @@ fn enrolled_host_previews_only_the_assessed_signed_upgrade() -> Result<()> {
     ensure!(rhel_secdb_core::evidence::current(&db, issue)?
         .iter()
         .any(|citation| citation.withdrawn));
+    for id in [issue, "CVE-2099-10002"] {
+        let rows = rhel_secdb_core::query::check_package_cve(
+            &db,
+            "rhm-exec-probe-1-1.noarch",
+            Some(id),
+            Some(cpe),
+            Some(""),
+        )?;
+        ensure!(
+            rows.iter()
+                .all(|row| row.verdict.to_string() != "VULNERABLE"),
+            "withdrawn legacy match"
+        );
+    }
+    let mut late = row;
+    late["modified_us"] = json!(ms * 1000 - 3);
+    late["facts"][0]["vulnerabilities"] = json!(["CVE-2099-10003"]);
+    let next = format!("{header}\n{late}\n");
+    fs::write(&path, &next)?;
+    ensure!(ingest(&mut db, &sign_data(&next, 4)?)? == 1);
+    let evidence = rhel_secdb_core::evidence::current(&db, "CVE-2099-10003")?;
+    ensure!(evidence
+        .iter()
+        .any(|r| r.withdrawn && r.modified_us == ms * 1000));
     eprintln!("enrolled {host}, scanned {} packages, {issue} {}, signed DNF preview {expected}, fixture v1 retained", inv["rpm"]["packages"].as_array().unwrap().len(), finding.verdict);
+    Ok(())
+}
+
+#[test]
+fn authenticated_batch_keeps_valid_evidence_and_persists_policy_generation() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let dir = directory.path();
+    let root = fresh()?;
+    let key = fresh()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let validity = crypto::Validity {
+        created_at: now - 1,
+        expires_at: now + 600,
+    };
+    let sign_policy = |generation| {
+        crypto::KeyPolicy {
+            generation,
+            validity,
+            active: [(crypto::key_id(&key), crypto::Role::Bundle)].into(),
+            revoked: Default::default(),
+        }
+        .sign(&root)
+    };
+    let original = sign_policy(1)?;
+    fs::write(
+        dir.join("root.pub"),
+        serde_json::from_value::<String>(serde_json::to_value(crypto::key_id(&root))?)?,
+    )?;
+    fs::write(dir.join("policy.json"), crypto::encode(&original)?)?;
+    let data = dir.join("feed");
+    let metric = |score: &str| json!({"kind":"CVSS","issuer":"NVD","version":"3.1","vector":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H","value":score});
+    let header = json!({"schema_version":1,"schema":"rhel-manager/source-revisions/v1","publisher":"NVD","collected_us":now*1_000_000,"count":1});
+    let row = json!({"source":"NVD","publisher":"NVD","advisory":"NVD-1","modified_us":1,"withdrawn":false,"raw":"public test advisory","facts":[{"vulnerabilities":["CVE-2099-1"],"products":[],"ranges":[],"metrics":[metric("1"),metric("9.8")]}]});
+    let raw = format!("{header}\n{row}\n");
+    fs::write(&data, &raw)?;
+    let bundle = crypto::BundleManifest {
+        snapshot_id: "source-revisions-NVD".into(),
+        sequence_number: 1,
+        validity,
+        blobs: [(crypto::sha256(raw.as_bytes()), raw.len() as u64)].into(),
+    }
+    .sign(&key, original.clone())?;
+    let wire = crypto::encode(&bundle)?;
+    let mut db = db::open_in_memory()?;
+    let trust = LocalPolicy::open(dir)?;
+    ensure!(rhel_secdb_builder::import::revisions(&mut db, &data, &wire, &trust)? == 1);
+    for table in ["source_metric", "rejected_metric"] {
+        let count: i64 =
+            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+        ensure!(count == 1);
+    }
+    ensure!(rhel_secdb_builder::import::revisions(&mut db, &data, &wire, &trust).is_err());
+    fs::write(dir.join("policy.json"), crypto::encode(&sign_policy(2)?)?)?;
+    trust.current(now)?;
+    drop(trust);
+    fs::write(dir.join("policy.json"), crypto::encode(&original)?)?;
+    ensure!(LocalPolicy::open(dir)?.current(now).is_err());
     Ok(())
 }

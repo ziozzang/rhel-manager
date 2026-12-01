@@ -3321,11 +3321,16 @@ fn handle_agent_action(
                 );
                 return;
             }
-            match state.jobs.poll_next(agent_id) {
-                Err(e) => send_json(stream, 410, &obj(vec![("error", JsonValue::String(e))])),
-                Ok(Some(job)) => send_json(stream, 200, &job.to_json()),
-                Ok(None) => send_response(stream, 204, "application/json", &[], None),
-            }
+            send_json(
+                stream,
+                410,
+                &obj(vec![(
+                    "error",
+                    JsonValue::String(
+                        "unsigned job dispatch retired; use the authenticated node endpoint".into(),
+                    ),
+                )]),
+            );
         }
         _ => send_json(
             stream,

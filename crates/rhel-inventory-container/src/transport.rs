@@ -119,3 +119,17 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod peer_tests {
+    #[test]
+    fn rootless_endpoint_requires_socket_peer_to_match_its_user_directory() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("podman.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path)?;
+        let wrong = rustix::process::geteuid().as_raw() ^ 1;
+        let error = super::get(&path, "/version", Some(wrong)).err();
+        assert!(error.is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied));
+        Ok(())
+    }
+}

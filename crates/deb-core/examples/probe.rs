@@ -82,9 +82,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .indexes
                 .get("main/binary-amd64/Packages")
                 .ok_or("missing index hash")?;
-            if hash.size != bytes.len() as u64 {
-                return Err("Packages size mismatch".into());
-            }
+            release.verify_index("main/binary-amd64/Packages", &bytes)?;
             let count =
                 apt::parse_packages(&bytes).try_fold(0usize, |n, record| record.map(|_| n + 1))?;
             println!(

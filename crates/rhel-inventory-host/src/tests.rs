@@ -190,9 +190,13 @@ fn listeners_join_on_process_lifetime_and_keep_all_owners() -> Result<(), Box<dy
     );
     let s = r.section("listeners");
     assert_eq!(s.records.len(), 3);
-    assert!(s.records[0].value["published_endpoints"].is_null());
-    assert!(s.records[0].value["publication_gap"].is_string());
-    assert_eq!(s.records[2].value["published_endpoints"], json!([]));
+    let field = |i: usize, key: &str| s.records.get(i).and_then(|r| r.value.get(key));
+    assert_eq!(
+        field(0, "published_endpoints"),
+        Some(&serde_json::Value::Null)
+    );
+    assert!(field(0, "publication_gap").is_some_and(serde_json::Value::is_string));
+    assert_eq!(field(2, "published_endpoints"), Some(&json!([])));
     assert_eq!(s.coverage, Coverage::Partial);
     assert_eq!(
         s.records

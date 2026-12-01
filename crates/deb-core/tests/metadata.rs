@@ -239,3 +239,12 @@ fn tracker_source_and_suite_keep_fix_evidence_distinct() {
     assert_eq!(fixed("CVE-2005-0403"), Some("0"));
     assert_eq!(fixed("CVE-2010-4756"), None);
 }
+
+#[test]
+fn authenticated_release_rejects_same_length_substitution_and_truncation() {
+    let release=parse_release(b"Suite: test\nSHA256:\n ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad 3 Packages\n").unwrap();
+    assert!(release.verify_index("Packages", b"abc").is_ok());
+    for data in [b"abd".as_slice(), b"ab"] {
+        assert!(release.verify_index("Packages", data).is_err());
+    }
+}

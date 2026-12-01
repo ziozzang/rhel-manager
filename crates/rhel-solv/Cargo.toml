@@ -2,7 +2,7 @@
 name = "rhel-solv"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.83"
+rust-version.workspace = true
 license = "Apache-2.0"
 description = "Read-only server-side preview of pinned RPM snapshot transactions"
 links = "rhel_solv_preview"

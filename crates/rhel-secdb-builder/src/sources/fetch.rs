@@ -828,6 +828,7 @@ fn csaf_changes(
             match parse_csaf(&body) {
                 Ok(d) if d.advisory.eq_ignore_ascii_case(&id) => {
                     // The index selects downloads; only the publisher document dates revisions.
+                    ensure!(d.modified_us >= modified.as_microsecond(), "CSAF document predates its change index; retry before advancing the checkpoint: {id}");
                     stage.push(d)?
                 }
                 Ok(_) => stage.rejected.push((path, "CSAF identity mismatch".into())),

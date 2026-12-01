@@ -88,8 +88,10 @@ fn address(raw: &str, v6: bool) -> io::Result<SocketAddr> {
     let mut octets = [0u8; 16];
     for (src, dst) in addr
         .as_bytes()
-        .chunks_exact(8)
-        .zip(octets.chunks_exact_mut(4))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(octets.as_chunks_mut::<4>().0.iter_mut())
     {
         let word = std::str::from_utf8(src)
             .ok()

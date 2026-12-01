@@ -42,12 +42,11 @@ transaction to trace providers. A solver choice with no single parent retains
 its decision text and transaction root. Unresolved roots carry the solver's
 problem descriptions and remain visible as requested roots. The union contains
 dependencies from successful transactions only. An unmatched include is reported
-in `unmatched_rules`. Publish a mirror only after checking `Plan::is_complete()`.
+in `unmatched_rules`. `Plan::is_complete()` measures closure for the supplied repository metadata. Validate the staged mirror with the target DNF module configuration before publication.
 
 The caller validates the snapshot, resolves download locations against the repository
 base and verifies package digests. Planning assumes the target RPM engine supports
-the metadata's RPM features. Primary-only planning has no module-stream selection
-or full filelists. Hardware, package scripts, disk capacity and RPM signatures
+the metadata's RPM features. For full file dependencies supply the authenticated filelists path to `resolve_with_metadata`. For a modular repository also supply the package checksums visible in the target DNF sack with its active module streams and defaults. The planner rejects a declared modular repository without this input. Hardware, package scripts, disk capacity and RPM signatures
 require separate installation checks.
 
 ## Replaying the tests

@@ -195,3 +195,21 @@ mod corruption_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod file_trust_tests {
+    use super::*;
+    #[test]
+    fn world_writable_config_or_executable_is_refused() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir()?;
+        let p = d.path().join("reader");
+        fs::write(&p, b"fixture")?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o777))?;
+        assert_eq!(
+            trusted_path(&p).err().map(|e| e.kind()),
+            Some(io::ErrorKind::PermissionDenied)
+        );
+        Ok(())
+    }
+}

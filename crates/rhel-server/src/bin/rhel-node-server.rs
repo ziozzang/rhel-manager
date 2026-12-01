@@ -428,3 +428,22 @@ fn main() -> Result<()> {
     });
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn readable_peer_does_not_extend_session_past_deadline() -> std::io::Result<()> {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut peer = TcpStream::connect(listener.local_addr()?)?;
+        let (sock, _) = listener.accept()?;
+        peer.write_all(b"x")?;
+        let mut socket = TimedSocket(sock, std::time::Instant::now());
+        assert_eq!(
+            socket.read(&mut [0; 1]).unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        Ok(())
+    }
+}

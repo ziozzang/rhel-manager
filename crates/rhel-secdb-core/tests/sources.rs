@@ -966,12 +966,12 @@ fn future_withdrawal_cannot_hide_vendor_revision() {
 #[test]
 fn newer_schema_is_preserved() {
     let db = open_in_memory().unwrap();
-    db.execute_batch("PRAGMA user_version=4").unwrap();
+    db.execute_batch("PRAGMA user_version=5").unwrap();
     assert!(init_schema(&db).is_err());
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i32>(0))
             .unwrap(),
-        4
+        5
     );
 }
 
@@ -1100,4 +1100,20 @@ fn oversized_query_results_report_an_error() {
             .to_string()
             .contains("too many legacy rows")
     );
+}
+
+#[test]
+fn go_toolchain_and_module_versions_share_the_publishers_order() {
+    for (input, expected) in [
+        ("go1.22.1", "1.22.1"),
+        ("go1.21rc1", "1.21.0-rc.1"),
+        ("v2+incompatible", "2.0.0+incompatible"),
+    ] {
+        assert_eq!(
+            rhel_secdb_core::unmanaged::go_version(input)
+                .unwrap()
+                .to_string(),
+            expected
+        );
+    }
 }

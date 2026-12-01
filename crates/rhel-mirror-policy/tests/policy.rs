@@ -184,3 +184,81 @@ fn yaml_uses_the_same_rules() {
     assert_eq!(r.selected.len(), 1);
     assert_eq!(r.selected.values().next().unwrap().rules, ["chosen"]);
 }
+
+#[test]
+fn modular_repository_needs_target_visibility_even_when_a_root_matches() {
+    use rhel_mirror_policy::{resolve_with_metadata, RepositoryMetadata};
+    let temp = tempfile::tempdir().unwrap();
+    let mut repo = repository();
+    let primary = temp.path().join("primary.xml");
+    std::fs::copy(&repo.primary, &primary).unwrap();
+    repo.primary = primary;
+    std::fs::write(
+        temp.path().join("repomd.xml"),
+        "<repomd><data type='modules'/></repomd>",
+    )
+    .unwrap();
+    let policy = Policy::from_toml(
+        &("architecture='x86_64'\n".to_owned() + &rule("include", "app", "app", "kind='all'")),
+    )
+    .unwrap();
+    let repos = [repo];
+    assert!(resolve(&policy, &repos)
+        .unwrap_err()
+        .to_string()
+        .contains("DNF visibility"));
+    let mask = [(
+        "test".into(),
+        RepositoryMetadata {
+            visible_checksums: Some(Default::default()),
+            ..Default::default()
+        },
+    )]
+    .into();
+    assert!(!resolve_with_metadata(&policy, &repos, &mask)
+        .unwrap()
+        .is_complete());
+}
+
+#[test]
+fn file_dependency_from_supplemental_metadata_reaches_solver() {
+    use rhel_mirror_policy::{resolve_with_metadata, RepositoryMetadata};
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = repository();
+    let source = std::fs::read_to_string(&repo.primary).unwrap();
+    let id = source
+        .split("<name>file-owner</name>")
+        .nth(1)
+        .unwrap()
+        .split("pkgid=\"YES\">")
+        .nth(1)
+        .unwrap()
+        .split('<')
+        .next()
+        .unwrap();
+    let filelists = dir.path().join("filelists.xml");
+    std::fs::write(&filelists,format!(r#"<filelists xmlns="http://linux.duke.edu/metadata/filelists" packages="1"><package pkgid="{id}" name="file-owner" arch="x86_64"><version epoch="0" ver="1" rel="1"/><file>/opt/test/data</file></package></filelists>"#)).unwrap();
+    repo.primary = dir.path().join("primary.xml");
+    std::fs::write(
+        &repo.primary,
+        source.replace("name=\"/usr/bin/tool\"", "name=\"/opt/test/data\""),
+    )
+    .unwrap();
+    let policy = Policy::from_toml(
+        &("architecture='x86_64'\n".to_owned() + &rule("include", "app", "app", "kind='all'")),
+    )
+    .unwrap();
+    let repos = [repo];
+    assert!(!resolve(&policy, &repos).unwrap().is_complete());
+    let meta = [(
+        "test".into(),
+        RepositoryMetadata {
+            filelists: Some(filelists),
+            ..Default::default()
+        },
+    )]
+    .into();
+    assert!(resolve_with_metadata(&policy, &repos, &meta)
+        .unwrap()
+        .is_complete());
+}
