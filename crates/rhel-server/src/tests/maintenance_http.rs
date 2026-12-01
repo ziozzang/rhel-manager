@@ -5,30 +5,46 @@ const RELOAD: &str = "Authorization: Bearer fixture-reload\r\n";
 const ADMIN: &str = "Authorization: Bearer fixture-admin\r\n";
 
 fn request(state: &Arc<AppState>, method: &str, path: &str, headers: &str, body: &[u8]) -> u16 {
-    let response = request_response(state, method, path, headers, body);
-    response.split_whitespace().nth(1).unwrap().parse().unwrap()
+    let full_path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/api/v1/{path}")
+    };
+    response(state, method, &full_path, headers, body).0
 }
 
-fn request_response(
+pub(super) fn response(
     state: &Arc<AppState>,
     method: &str,
     path: &str,
     headers: &str,
     body: &[u8],
-) -> String {
+) -> (u16, String) {
+    let mut wire = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    wire.extend_from_slice(body);
+    exchange(state, &wire)
+}
+
+fn exchange(state: &Arc<AppState>, wire: &[u8]) -> (u16, String) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     let state = Arc::clone(state);
     let worker = thread::spawn(move || handle_client(listener.accept().unwrap().0, state));
     let mut client = TcpStream::connect(addr).unwrap();
-    let mut wire = format!("{method} /api/v1/{path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n", body.len()).into_bytes();
-    wire.extend_from_slice(body);
-    client.write_all(&wire).unwrap();
+    client.write_all(wire).unwrap();
     client.shutdown(Shutdown::Write).unwrap();
     let mut response = String::new();
     client.read_to_string(&mut response).unwrap();
     worker.join().unwrap();
-    response
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    (
+        head.split_whitespace().nth(1).unwrap().parse().unwrap(),
+        body.to_owned(),
+    )
 }
 
 fn configured(dir: &Path) -> AppState {
@@ -94,15 +110,28 @@ fn unset_whitespace_duplicate_and_shared_credentials_fail_closed() {
             "system/update/apply",
             "system/update/rollback",
         ] {
-            assert_eq!(request(&state, "POST", path, "", b""), 401, "{path}");
+            for header in ["", "Authorization: Bearer   \r\n", RELOAD] {
+                assert_eq!(request(&state, "POST", path, header, b""), 401, "{path}");
+            }
         }
     }
     let mut state = configured(tmp.path());
-    state.maintenance = Credentials::new("fixture-reload", "fixture-reload", "release-manager");
+    state.maintenance = Credentials::new("fixture-reload\n", " fixture-reload ", "release-manager");
+    let shared = Arc::new(state);
+    for path in ["repos/reload", "system/update/apply"] {
+        assert_eq!(request(&shared, "POST", path, RELOAD, b""), 401);
+    }
+    let mut state = Arc::into_inner(shared).unwrap();
+    state.maintenance = Credentials::new(
+        " fixture-reload\n",
+        "\tfixture-admin ",
+        " release-manager\n",
+    );
     let state = Arc::new(state);
+    assert_eq!(request(&state, "POST", "secdb/upload", RELOAD, b""), 503);
     assert_eq!(
-        request(&state, "POST", "system/update/apply", RELOAD, b""),
-        403
+        request(&state, "POST", "system/update/apply", ADMIN, b""),
+        503
     );
     let headers = format!("{RELOAD}aUtHoRiZaTiOn: Bearer unknown\r\n");
     assert_eq!(request(&state, "POST", "repos/reload", &headers, b""), 401);
@@ -169,7 +198,7 @@ fn deployment_token_must_belong_to_an_active_super_admin() {
         .admins
         .create_admin("reader", "", "", "auditor")
         .unwrap();
-    for account in ["", "unknown-admin", "reader"] {
+    for account in ["", "  \n", "unknown-admin", "reader"] {
         state.maintenance = Credentials::new("fixture-reload", "fixture-admin", account);
         let shared = Arc::new(state);
         assert_eq!(
@@ -237,6 +266,7 @@ fn upload_and_path_reload_require_verification_before_publication() {
     state = Arc::into_inner(shared).unwrap();
     state.secdb_verifier = Some(Box::new(FixtureVerifier(digest.clone())));
     shared = Arc::new(state);
+    assert_eq!(shared.audit.list(1)[0].status, "failed");
     let hash_only = format!("{RELOAD}X-SHA256: {digest}\r\n");
     let forged = format!("{hash_only}X-SecDB-Manifest: untrusted\r\n");
     let before = fs::read_dir(tmp.path()).unwrap().count();
@@ -279,15 +309,15 @@ fn rpmdb_upload_retains_partial_inventory() {
     let tmp = tempfile::tempdir().unwrap();
     let state = Arc::new(configured(tmp.path()));
     let database = include_bytes!("../../../rhel-rpmdb/tests/fixtures/partial.sqlite");
-    let response = request_response(
+    let (status, response_body) = response(
         &state,
         "POST",
-        "scans/rpmdb",
+        "/api/v1/scans/rpmdb",
         "X-Hostname: partial-host\r\n",
         database,
     );
-    assert!(response.starts_with("HTTP/1.1 201"));
-    let body = json::parse(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(status, 201);
+    let body = json::parse(&response_body).unwrap();
     let meta = body.get("meta").unwrap();
     assert_eq!(meta.get_str("rpmdb_coverage"), "partial");
     assert_eq!(meta.get_f64("rpmdb_bad_blobs"), 1.0);
@@ -305,4 +335,550 @@ fn rpmdb_upload_retains_partial_inventory() {
         "partial"
     );
     assert_eq!(state.audit.list(1)[0].status, "partial");
+}
+
+#[test]
+fn authenticated_rejections_preserve_actor_and_signature_failure_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = configured(tmp.path());
+    let bytes = fs::read(state.secdb_path.read().unwrap().as_str()).unwrap();
+    state.secdb_verifier = Some(Box::new(FixtureVerifier(sha256_hex(&bytes))));
+    let state = Arc::new(state);
+    for endpoint in ["reload", "upload"] {
+        let path = format!("secdb/{endpoint}");
+        assert_eq!(request(&state, "POST", &path, ADMIN, b""), 403);
+        for (header, reason) in [
+            ("X-SHA256: fixture\r\n", "signed manifest required"),
+            (
+                "X-SecDB-Manifest: a\r\nx-secdb-manifest: b\r\n",
+                "duplicate signed manifest",
+            ),
+            ("X-SecDB-Manifest: forged\r\n", "invalid artifact signature"),
+        ] {
+            let headers = format!("{RELOAD}{header}");
+            assert_eq!(request(&state, "POST", &path, &headers, b"{}"), 400);
+            let entry = &AuditLog::open(tmp.path().join("audit.jsonl")).list(1)[0];
+            assert_eq!(entry.action, format!("secdb.{endpoint}"));
+            assert_eq!(entry.actor, "service:reload");
+            assert_eq!(entry.status, "denied");
+            assert_eq!(entry.detail, reason);
+        }
+    }
+    assert_eq!(
+        request(
+            &state,
+            "POST",
+            "secdb/upload",
+            &format!("{RELOAD}X-SecDB-Manifest: fixture\r\n"),
+            b"changed"
+        ),
+        400
+    );
+    assert_eq!(state.audit.list(1)[0].detail, "invalid artifact signature");
+    assert_eq!(
+        request(&state, "POST", "system/update/check", RELOAD, b""),
+        403
+    );
+    for path in [
+        "/api/v1/secdb/reload/",
+        "//api/v1/secdb/reload",
+        "/api/v1/SECDB/reload",
+    ] {
+        assert_eq!(request(&state, "POST", path, "", b""), 404);
+    }
+}
+
+#[test]
+fn account_changes_require_verified_super_admin_and_settings_hide_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(configured(tmp.path()));
+    let create = br#"{"username":"new-reader","role":"auditor"}"#;
+    for (path, body) in [
+        ("admins", create.as_slice()),
+        ("admins/release-manager/deactivate", b""),
+    ] {
+        assert_eq!(
+            request(
+                &state,
+                "POST",
+                path,
+                "X-Admin-User: release-manager\r\n",
+                body
+            ),
+            401
+        );
+        assert_eq!(state.audit.list(1)[0].actor, "unverified");
+        assert_eq!(
+            request(
+                &state,
+                "POST",
+                path,
+                &format!("{RELOAD}X-Admin-User: release-manager\r\n"),
+                body
+            ),
+            403
+        );
+        let event = &state.audit.list(1)[0];
+        assert_eq!(
+            (&*event.actor, &*event.status),
+            ("service:reload", "denied")
+        );
+    }
+    assert_eq!(
+        request(
+            &state,
+            "POST",
+            "admins",
+            &format!("{ADMIN}X-Admin-User: impersonator\r\n"),
+            create
+        ),
+        201
+    );
+    assert_eq!(state.audit.list(1)[0].actor, "admin:release-manager");
+    let cfg = br#"{"github_token":"private-token","proxy_url":"http://user:private-proxy@proxy.invalid"}"#;
+    assert_eq!(
+        request(&state, "POST", "system/update/config", ADMIN, cfg),
+        200
+    );
+    for path in ["/api/v1/system/update/config", "/api/v1/system/status"] {
+        assert_eq!(request(&state, "GET", path, "", b""), 401);
+        assert_eq!(request(&state, "GET", path, RELOAD, b""), 403);
+        let (status, body) = response(&state, "GET", path, ADMIN, b"");
+        assert_eq!(status, 200);
+        assert!(body.contains("********"));
+        assert!(!body.contains("private-token") && !body.contains("private-proxy"));
+    }
+    assert_eq!(
+        request(
+            &state,
+            "POST",
+            "system/update/config",
+            ADMIN,
+            br#"{"proxy_url":"********"}"#
+        ),
+        200
+    );
+    assert!(UpdaterConfig::load_or_init(&state.updater_config_path)
+        .unwrap()
+        .proxy_url
+        .contains("private-proxy"));
+    assert_eq!(
+        request(
+            &state,
+            "POST",
+            "admins/release-manager/deactivate",
+            &format!("{ADMIN}X-Admin-User: impersonator\r\n"),
+            b""
+        ),
+        200
+    );
+    let event = &state.audit.list(1)[0];
+    assert_eq!(
+        (&*event.actor, &*event.action, &*event.status),
+        ("admin:release-manager", "admin.deactivate", "ok")
+    );
+    assert_eq!(
+        request(&state, "POST", "system/update/check", ADMIN, b""),
+        401
+    );
+}
+
+#[test]
+fn reload_limits_sources_and_preserves_optional_fields() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = configured(tmp.path());
+    let current = state.secdb_path.read().unwrap().clone();
+    let bytes = fs::read(&current).unwrap();
+    state.secdb_verifier = Some(Box::new(FixtureVerifier(sha256_hex(&bytes))));
+    let state = Arc::new(state);
+    let signed = format!("{RELOAD}X-SecDB-Manifest: fixture\r\n");
+    let outside = tempfile::tempdir().unwrap();
+    let external = outside.path().join("external.json");
+    fs::write(&external, &bytes).unwrap();
+    std::os::unix::fs::symlink(&external, tmp.path().join("link")).unwrap();
+    fs::File::create(tmp.path().join("large"))
+        .unwrap()
+        .set_len(MAX_SECDB_BYTES + 1)
+        .unwrap();
+    for name in [
+        external.to_str().unwrap(),
+        "link",
+        "large",
+        "../external.json",
+        "scans",
+    ] {
+        let body = obj(vec![("db_path", JsonValue::String(name.into()))]).to_json_pretty();
+        let (code, error) = response(
+            &state,
+            "POST",
+            "/api/v1/secdb/reload",
+            &signed,
+            body.as_bytes(),
+        );
+        assert_eq!(code, 400);
+        assert!(error.contains("invalid Sec-DB source"));
+        assert_eq!(*state.secdb_path.read().unwrap(), current);
+    }
+    for name in [format!("  {current}  "), "   ".into()] {
+        let payload = obj(vec![
+            ("db_path", JsonValue::String(name)),
+            ("sha256", JsonValue::String("  ".into())),
+        ])
+        .to_json_pretty();
+        assert_eq!(
+            request(&state, "POST", "secdb/reload", &signed, payload.as_bytes()),
+            200
+        );
+    }
+    for current in [
+        tmp.path().join("missing/nested/db.json"),
+        PathBuf::from("bare.json"),
+    ] {
+        *state.secdb_path.write().unwrap() = current.clone().to_string_lossy().into_owned();
+        assert_eq!(
+            request(&state, "POST", "secdb/upload?sha256=", &signed, &bytes),
+            200
+        );
+        let dest = PathBuf::from(state.secdb_path.read().unwrap().clone());
+        assert_eq!(dest.parent(), Some(state.scan_dir.join("secdb").as_path()));
+        assert_eq!(fs::read(dest).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn repository_controls_return_the_authorization_error_to_the_ui() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(configured(tmp.path()));
+    for (method, path) in [
+        ("POST", "/api/v1/repocache/sources/ubi9-baseos/toggle"),
+        ("DELETE", "/api/v1/repocache/sources/ubi9-baseos"),
+    ] {
+        for (headers, code, reason) in [
+            ("", 401, "maintenance access denied"),
+            (ADMIN, 403, "maintenance role required"),
+        ] {
+            let (status, body) = response(&state, method, path, headers, b"");
+            assert_eq!(status, code);
+            assert_eq!(json::parse(&body).unwrap().get_str("error"), reason);
+        }
+    }
+}
+
+#[test]
+fn secdb_size_limits_are_enforced_before_receiving_the_body() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = configured(tmp.path());
+    state.secdb_verifier = Some(Box::new(FixtureVerifier(String::new())));
+    let state = Arc::new(state);
+    for (route, limit) in [
+        ("secdb/upload", MAX_SECDB_BYTES),
+        ("secdb/reload", 16 * 1024),
+    ] {
+        let wire = format!("POST /api/v1/{route} HTTP/1.1\r\nHost: localhost\r\n{RELOAD}X-SecDB-Manifest: fixture\r\nContent-Length: {}\r\n\r\n", limit + 1);
+        assert_eq!(exchange(&state, wire.as_bytes()).0, 413);
+        assert_eq!(state.audit.list(1)[0].status, "denied");
+    }
+}
+
+#[test]
+fn maintenance_namespaces_require_a_role_before_dispatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(configured(tmp.path()));
+    for (method, path, right) in [
+        ("GET", "admins", ADMIN),
+        ("DELETE", "admins", ADMIN),
+        ("PUT", "admins/x", ADMIN),
+        ("POST", "repocache/sources", RELOAD),
+        ("PUT", "repocache/sources/x", RELOAD),
+        ("POST", "secdb/%72eload", RELOAD),
+    ] {
+        assert_eq!(request(&state, method, path, "", b""), 401);
+        let code = request(&state, method, path, right, b"");
+        assert_eq!(code, if method == "GET" { 200 } else { 404 }, "{path}");
+    }
+    for (method, path) in [
+        ("POST", "%61dmins"),
+        ("POST", "./secdb/reload"),
+        ("post", "secdb/reload"),
+    ] {
+        assert_eq!(request(&state, method, path, RELOAD, b""), 404);
+    }
+    for length in [
+        "Content-Length: 0\r\nContent-Length: 999999999",
+        "Content-Length: 999999999\r\nContent-Length: 0",
+        "Content-Length: invalid",
+    ] {
+        let wire = format!("POST /api/v1/secdb/upload HTTP/1.1\r\n{RELOAD}{length}\r\n\r\n");
+        assert_eq!(exchange(&state, wire.as_bytes()).0, 400);
+    }
+}
+
+#[test]
+fn proxy_round_trips_through_protected_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(configured(tmp.path()));
+    for (url, display) in [
+        ("http://proxy.corp:8080", "http://proxy.corp:8080"),
+        (
+            "http://user:secret@proxy.corp:8080",
+            "http://********@proxy.corp:8080/",
+        ),
+    ] {
+        let save = |body: &str| {
+            assert_eq!(
+                request(
+                    &state,
+                    "POST",
+                    "system/update/config",
+                    ADMIN,
+                    body.as_bytes()
+                ),
+                200
+            )
+        };
+        save(&format!(r#"{{"proxy_url":"{url}"}}"#));
+        let (code, body) = response(&state, "GET", "/api/v1/system/update/config", ADMIN, b"");
+        assert_eq!(code, 200);
+        assert_eq!(
+            json::parse(&body)
+                .unwrap()
+                .get("config")
+                .unwrap()
+                .get_str("proxy_url"),
+            display
+        );
+        for form in [
+            "{}".into(),
+            r#"{"proxy_url":null}"#.into(),
+            format!(r#"{{"proxy_url":"{display}"}}"#),
+        ] {
+            save(&form);
+            assert_eq!(
+                UpdaterConfig::load_or_init(&state.updater_config_path)
+                    .unwrap()
+                    .proxy_url,
+                url
+            );
+        }
+        save(r#"{"clear_proxy_url":true}"#);
+        assert!(state.updater_config.read().unwrap().proxy_url.is_empty());
+    }
+}
+
+#[test]
+fn signed_import_distinguishes_storage_format_and_signature_failures() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = configured(tmp.path());
+    let bytes = fs::read(&state.secdb_source).unwrap();
+    state.secdb_verifier = Some(Box::new(FixtureVerifier(sha256_hex(&bytes))));
+    let state = Arc::new(state);
+    let original = state.secdb_path.read().unwrap().clone();
+    for endpoint in ["upload", "reload"] {
+        let path = format!("/api/v1/secdb/{endpoint}");
+        let body: &[u8] = if endpoint == "upload" { &bytes } else { b"{}" };
+        for (manifest, reason) in [
+            ("expired", "signed manifest expired"),
+            ("unknown", "unknown signing key"),
+            ("malformed", "malformed signed manifest"),
+        ] {
+            let (code, message) = response(
+                &state,
+                "POST",
+                &path,
+                &format!("{RELOAD}X-SecDB-Manifest: {manifest}\r\n"),
+                body,
+            );
+            assert_eq!(code, 400);
+            assert!(message.contains("signature verification rejected"));
+            let event = &state.audit.list(1)[0];
+            assert_eq!((&*event.status, &*event.detail), ("denied", reason));
+        }
+        let blocked = state.scan_dir.join("secdb");
+        fs::write(&blocked, b"").unwrap();
+        let (code, response) = response(
+            &state,
+            "POST",
+            &path,
+            &format!("{RELOAD}X-SecDB-Manifest: fixture\r\n"),
+            body,
+        );
+        assert_eq!(code, 500);
+        assert!(response.contains("Sec-DB staging unavailable"));
+        let event = &state.audit.list(1)[0];
+        assert_eq!(
+            (&*event.actor, &*event.status, &*event.detail),
+            ("service:reload", "failed", "Sec-DB staging unavailable")
+        );
+        fs::remove_file(blocked).unwrap();
+    }
+    assert_eq!(*state.secdb_path.read().unwrap(), original);
+    let state = Arc::into_inner(state).unwrap();
+    let headers = format!("{RELOAD}X-SecDB-Manifest: fixture\r\n");
+    let publication = state
+        .scan_dir
+        .join("secdb")
+        .join(format!("secdb-{}.json", sha256_hex(&bytes)));
+    fs::create_dir_all(&publication).unwrap();
+    let state = Arc::new(state);
+    for (route, body) in [("secdb/upload", bytes.as_slice()), ("secdb/reload", b"{}")] {
+        assert_eq!(request(&state, "POST", route, &headers, body), 500);
+        let event = &state.audit.list(1)[0];
+        assert_eq!(
+            (&*event.status, &*event.detail),
+            ("failed", "Sec-DB publication failed")
+        );
+    }
+    fs::remove_dir(publication).unwrap();
+    let mut state = Arc::into_inner(state).unwrap();
+    if let Some(volume) = std::env::var_os("RHEL_TEST_FULL_VOLUME") {
+        let original_dir = std::mem::replace(&mut state.scan_dir, PathBuf::from(volume));
+        let shared = Arc::new(state);
+        for (route, body) in [("secdb/upload", bytes.as_slice()), ("secdb/reload", b"{}")] {
+            assert_eq!(request(&shared, "POST", route, &headers, body), 500);
+            let event = &shared.audit.list(1)[0];
+            assert_eq!(
+                (&*event.status, &*event.detail),
+                ("failed", "Sec-DB staging write failed")
+            );
+        }
+        state = Arc::into_inner(shared).unwrap();
+        state.scan_dir = original_dir;
+    }
+    let bad = b"invalid json";
+    state.secdb_verifier = Some(Box::new(FixtureVerifier(sha256_hex(bad))));
+    fs::write(&state.secdb_source, bad).unwrap();
+    let state = Arc::new(state);
+    let headers = format!("{RELOAD}X-SecDB-Manifest: fixture\r\n");
+    for (path, body) in [("secdb/upload", bad.as_slice()), ("secdb/reload", b"{}")] {
+        assert_eq!(request(&state, "POST", path, &headers, body), 500);
+        assert_eq!(state.audit.list(1)[0].detail, "invalid Sec-DB format");
+        assert_eq!(state.audit.list(1)[0].status, "failed");
+    }
+    assert!(state.secdb_sha256.read().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn deployment_links_and_read_only_import_directories_reload_over_http() {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = configured(tmp.path());
+    let scratch = tempfile::tempdir().unwrap();
+    let local = scratch.path().join("input.json");
+    fs::copy(&state.secdb_source, &local).unwrap();
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o444)).unwrap();
+    let source = std::env::var_os("RHEL_TEST_ROOT_OWNED_SECDB")
+        .map(PathBuf::from)
+        .unwrap_or(local);
+    if std::env::var_os("RHEL_TEST_ROOT_OWNED_SECDB").is_some() {
+        assert_eq!(source.metadata().unwrap().uid(), 0);
+        assert!(current_privilege_status(false).is_non_root);
+        assert_eq!(
+            fs::read_to_string("/proc/sys/fs/protected_hardlinks")
+                .unwrap()
+                .trim(),
+            "1"
+        );
+        assert!(fs::OpenOptions::new().write(true).open(&source).is_err());
+    }
+    let alias = tmp.path().join("input");
+    symlink(source.parent().unwrap(), &alias).unwrap();
+    let current = tmp.path().join("current");
+    symlink(&source, &current).unwrap();
+    state.secdb_source = current.clone();
+    state.secdb_import_dir = source.parent().unwrap().into();
+    *state.secdb_path.write().unwrap() = current.to_string_lossy().into();
+    let digest = sha256_hex(&fs::read(&source).unwrap());
+    state.secdb_verifier = Some(Box::new(FixtureVerifier(digest.clone())));
+    let state = Arc::new(state);
+    let headers = format!("{RELOAD}X-SecDB-Manifest: fixture\r\n");
+    assert_eq!(
+        request(&state, "POST", "secdb/reload", &headers, b"{}"),
+        200
+    );
+    let replacement = tmp.path().join("next-link");
+    symlink(tmp.path().join("missing-target"), &replacement).unwrap();
+    fs::rename(&replacement, &current).unwrap();
+    assert_eq!(
+        request(&state, "POST", "secdb/reload", &headers, b"{}"),
+        500
+    );
+    assert_eq!(state.audit.list(1)[0].status, "failed");
+    assert_eq!(*state.secdb_sha256.read().unwrap(), digest);
+    symlink(&source, &replacement).unwrap();
+    fs::rename(&replacement, &current).unwrap();
+    let alternate = alias.join(source.file_name().unwrap());
+    for body in [
+        "{}".into(),
+        obj(vec![(
+            "db_path",
+            JsonValue::String(alternate.to_string_lossy().into()),
+        )])
+        .to_json_pretty(),
+    ] {
+        assert_eq!(
+            request(&state, "POST", "secdb/reload", &headers, body.as_bytes()),
+            200
+        );
+        assert_eq!(*state.secdb_sha256.read().unwrap(), digest);
+    }
+    assert_eq!(
+        Path::new(&*state.secdb_path.read().unwrap()).parent(),
+        Some(state.scan_dir.join("secdb").as_path())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bare_deployment_uses_working_directory_for_input_only() {
+    // Use a child so changing cwd cannot interfere with parallel server tests.
+    if std::env::var_os("RHEL_TEST_BARE_CWD").is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().join("crates/server");
+        fs::create_dir_all(&cwd).unwrap();
+        std::os::unix::fs::symlink(
+            fs::canonicalize("../../data").unwrap(),
+            tmp.path().join("data"),
+        )
+        .unwrap();
+        fs::copy("../../data/sec-db/rhel9-sec-db.json", cwd.join("bare.json")).unwrap();
+        fs::copy(cwd.join("bare.json"), cwd.join("alternate.json")).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(cwd)
+            .env("RHEL_TEST_BARE_CWD", "1")
+            .args([
+                "--exact",
+                "tests::maintenance_http::bare_deployment_uses_working_directory_for_input_only",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = configured(tmp.path());
+    state.secdb_source = PathBuf::from("bare.json");
+    state.secdb_import_dir = secdb_import::parent_dir(&state.secdb_source).into();
+    *state.secdb_path.write().unwrap() = "bare.json".into();
+    state.secdb_verifier = Some(Box::new(FixtureVerifier(sha256_hex(
+        &fs::read("bare.json").unwrap(),
+    ))));
+    let state = Arc::new(state);
+    for body in [b"{}".as_slice(), br#"{"db_path":"alternate.json"}"#] {
+        assert_eq!(
+            request(
+                &state,
+                "POST",
+                "secdb/reload",
+                &format!("{RELOAD}X-SecDB-Manifest: fixture\r\n"),
+                body
+            ),
+            200
+        );
+    }
+    assert!(Path::new(&*state.secdb_path.read().unwrap()).starts_with(state.scan_dir.join("secdb")));
 }

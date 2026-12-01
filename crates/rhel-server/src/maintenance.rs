@@ -18,10 +18,24 @@ pub(super) struct Credentials {
 impl Credentials {
     pub(super) fn new(reload: &str, super_admin: &str, username: &str) -> Self {
         fn digest(token: &str) -> Option<String> {
-            (!token.trim().is_empty()).then(|| sha256_hex(token.as_bytes()))
+            let token = token.trim();
+            (!token.is_empty()).then(|| sha256_hex(token.as_bytes()))
         }
-        let reload = digest(reload);
-        let super_admin = digest(super_admin).filter(|key| Some(key) != reload.as_ref());
+        let mut reload = digest(reload);
+        let mut super_admin = digest(super_admin);
+        if reload.is_some() && reload == super_admin {
+            eprintln!("WARNING: maintenance roles share a token; both roles disabled");
+            reload = None;
+            super_admin = None;
+        } else {
+            if reload.is_none() {
+                eprintln!("WARNING: reload token missing; repository maintenance disabled");
+            }
+            if super_admin.is_none() || username.trim().is_empty() {
+                eprintln!("WARNING: release administrator credentials incomplete");
+                super_admin = None;
+            }
+        }
         Self {
             reload,
             super_admin,
@@ -61,6 +75,10 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
         ("POST", "/api/v1/repocache/config") => "repocache.config.save",
         ("POST", "/api/v1/repocache/probe") => "repocache.probe",
         ("POST" | "DELETE", p) if p.starts_with("/api/v1/repocache/sources/") => "repocache.source",
+        ("POST", "/api/v1/admins") => return Some((Role::SuperAdmin, "admin.create")),
+        ("POST", p) if p.starts_with("/api/v1/admins/") => {
+            return Some((Role::SuperAdmin, "admin.manage"))
+        }
         ("POST", "/api/v1/system/update/config") => {
             return Some((Role::SuperAdmin, "system.update.config"))
         }
@@ -73,7 +91,25 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
         ("POST", "/api/v1/system/update/rollback") => {
             return Some((Role::SuperAdmin, "system.update.rollback"))
         }
-        _ => return None,
+        ("GET", "/api/v1/system/status" | "/api/v1/system/update/config") => {
+            return Some((Role::SuperAdmin, "system.read"))
+        }
+        ("GET", "/api/v1/admins") => return Some((Role::SuperAdmin, "admin.list")),
+        // These are the public, read-only operations in maintenance namespaces.
+        (
+            "GET",
+            "/api/v1/repos"
+            | "/api/v1/secdb/blast-radius"
+            | "/api/v1/repocache/packages"
+            | "/api/v1/repocache/sources",
+        )
+        | ("POST", "/api/v1/repos/resolve-deps" | "/api/v1/repocache/plan") => return None,
+        ("GET", "/api/v1/repocache/config") => "repocache.config.read",
+        (_, p) => match p.strip_prefix("/api/v1/")?.split('/').next()? {
+            "admins" | "system" => return Some((Role::SuperAdmin, "system.manage")),
+            "secdb" | "repos" | "repocache" => "repository.manage",
+            _ => return None,
+        },
     };
     Some((Role::Reload, action))
 }
@@ -82,5 +118,25 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
 /// binding of its Sec-DB entry to these exact bytes. No production adapter is
 /// installed until the offline import and key-management crates are integrated.
 pub(super) trait SecDbVerifier: Send + Sync {
-    fn verify(&self, artifact: &[u8], signed_manifest: &str) -> Result<(), String>;
+    fn verify(&self, artifact: &[u8], signed_manifest: &str) -> Result<(), SignatureError>;
+}
+
+/// Only these operator-facing reasons may reach the audit log.
+#[derive(Debug)]
+#[allow(dead_code)] // Constructed by verifier adapters.
+pub(super) enum SignatureError {
+    Expired,
+    UnknownKey,
+    Malformed,
+    Invalid,
+}
+impl SignatureError {
+    pub(super) fn description(&self) -> &'static str {
+        match self {
+            Self::Expired => "signed manifest expired",
+            Self::UnknownKey => "unknown signing key",
+            Self::Malformed => "malformed signed manifest",
+            Self::Invalid => "invalid artifact signature",
+        }
+    }
 }
