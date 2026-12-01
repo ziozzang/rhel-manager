@@ -28,8 +28,12 @@ extern "C" {
     fn rhm_drop_package(p: *mut c_void, id: c_int);
     fn rhm_update(p: *mut c_void, id: c_int);
     fn rhm_install_target(p: *mut c_void, id: c_int);
+    fn rhm_compatible(p: *mut c_void, id: c_int) -> c_int;
+    fn rhm_multiversion(p: *mut c_void, id: c_int);
+    fn rhm_compare_versions(p: *mut c_void, a: *const c_char, b: *const c_char) -> c_int;
     fn rhm_cmp(p: *mut c_void, a: c_int, b: c_int) -> c_int;
     fn rhm_cmp_evr(p: *mut c_void, id: c_int, evr: *const c_char) -> c_int;
+    fn rhm_fileprovides(p: *mut c_void);
     fn rhm_index(p: *mut c_void);
     fn rhm_unindex(p: *mut c_void);
     fn rhm_obsoleters(p: *mut c_void, locked_id: c_int, mask: *mut u8);
@@ -72,10 +76,6 @@ impl Pool {
     pub(super) fn load(&mut self, md: RpmMd<'_>, installed: bool) -> Result<(), Error> {
         for (filelists, bytes) in [(false, Some(md.primary)), (true, md.filelists)] {
             let Some(bytes) = bytes else { continue };
-            if bytes.is_empty() || bytes.len() > 512 * 1024 * 1024 {
-                return Err(Error::Input("XML outside 1 byte–512 MiB limit".into()));
-            }
-            crate::metadata::check_root(bytes, filelists)?;
             // SAFETY: rhm_load reads exactly this slice and closes its stream before returning.
             if unsafe {
                 rhm_load(
@@ -119,12 +119,16 @@ impl Pool {
         // SAFETY: called once for a live ID obtained by package(); IDs are not compacted.
         unsafe { rhm_drop_package(self.0.as_ptr(), id) }
     }
+    pub(super) fn index_files(&mut self) {
+        // libsolv 0.7.24 expects dense repository IDs during file discovery.
+        unsafe { rhm_fileprovides(self.0.as_ptr()) }
+    }
     pub(super) fn masks(
         &mut self,
         names: &BTreeSet<&str>,
         locked: &BTreeSet<i32>,
     ) -> Result<(Vec<u8>, Vec<u8>), Error> {
-        let count = self.ids().end as usize;
+        let count = checked_count(self.ids().end)?;
         let mut modular = vec![0; count];
         let mut obsoleters = vec![0; count];
         if names.is_empty() && locked.is_empty() {
@@ -152,6 +156,15 @@ impl Pool {
         // SAFETY: the ID came from the filtered available index.
         unsafe { rhm_install_target(self.0.as_ptr(), id) }
     }
+    pub(super) fn compatible(&self, id: i32) -> bool {
+        unsafe { rhm_compatible(self.0.as_ptr(), id) != 0 }
+    }
+    pub(super) fn multiversion(&mut self, id: i32) {
+        unsafe { rhm_multiversion(self.0.as_ptr(), id) }
+    }
+    pub(super) fn compare_versions(&self, a: &CStr, b: &CStr) -> i32 {
+        unsafe { rhm_compare_versions(self.0.as_ptr(), a.as_ptr(), b.as_ptr()) }
+    }
     pub(super) fn compare(&self, a: i32, b: i32) -> i32 {
         // SAFETY: both indices refer to retained packages in this pool.
         unsafe { rhm_cmp(self.0.as_ptr(), a, b) }
@@ -166,13 +179,14 @@ impl Pool {
         // borrowed rule descriptions are copied before calling libsolv again.
         unsafe {
             let count = rhm_solve(p, erase.into());
+            checked_count(count)?;
             if count > 0 {
                 let mut problems = Vec::new();
                 for problem in 1..=count {
                     let mut rules = Vec::new();
-                    for i in 0..rhm_rules(p, problem) {
+                    for i in 0..checked_count(rhm_rules(p, problem))? {
                         let mut kind = 0;
-                        let description = copy_string(rhm_rule(p, i, &mut kind))?;
+                        let description = copy_string(rhm_rule(p, i as i32, &mut kind))?;
                         rules.push(Rule { kind, description });
                     }
                     problems.push(rules);
@@ -180,9 +194,10 @@ impl Pool {
                 return Err(Error::Conflict(problems));
             }
             let mut changes = BTreeSet::new();
-            for i in 0..rhm_steps(p) {
+            let steps = checked_count(rhm_steps(p))?;
+            for i in 0..steps {
                 let mut id = 0;
-                let kind = copy_string(rhm_step(p, i, &mut id))?;
+                let kind = copy_string(rhm_step(p, i as i32, &mut id))?;
                 let (package, _) = self.package(id)?.ok_or(Error::NativeResult)?;
                 if !changes.insert(Change { kind, package }) {
                     return Err(Error::NativeResult);
@@ -190,5 +205,24 @@ impl Pool {
             }
             Ok(changes)
         }
+    }
+}
+
+fn checked_count(count: i32) -> Result<usize, Error> {
+    usize::try_from(count).map_err(|_| Error::NativeResult)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn missing_transaction_and_negative_counts_fail_closed() -> Result<(), Error> {
+        let pool = Pool::new("x86_64")?;
+        assert!(matches!(checked_count(-1), Err(Error::NativeResult)));
+        assert!(matches!(
+            checked_count(unsafe { rhm_steps(pool.0.as_ptr()) }),
+            Err(Error::NativeResult)
+        ));
+        Ok(())
     }
 }

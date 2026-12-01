@@ -1,5 +1,6 @@
 use rhel_solv::{
-    preview, Error, HostSnapshot, ModuleContext, Nevra, Preview, RepositorySnapshot, RpmMd, Upgrade,
+    preview_with_worker, Error, HostSnapshot, ModuleContext, Nevra, Preview, RepositorySnapshot,
+    RpmMd, Upgrade,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -57,7 +58,8 @@ impl Fixture {
             primary,
             filelists: None,
         };
-        preview(
+        preview_with_worker(
+            std::path::Path::new(env!("CARGO_BIN_EXE_rhel-solv-worker")),
             &HostSnapshot {
                 id: "a",
                 architecture: "x86_64",
@@ -164,7 +166,7 @@ fn missing_module_or_missing_updateinfo_is_reported() {
 #[test]
 fn superseded_security_build_uses_latest_available_fix() {
     let mut f = Fixture::new();
-    f.fixes = Some([pkg("app", 2, "1")].into());
+    f.fixes = Some([pkg("app", 1, "98"), pkg("app", 2, "1"), pkg("app", 2, "5")].into());
     assert_eq!(f.query(Upgrade::Security).unwrap().changes.len(), 2);
     f.fixes = Some([pkg("app", 2, "5")].into());
     assert!(f.query(Upgrade::Security).unwrap().changes.is_empty());
@@ -241,4 +243,90 @@ fn locked_nevra_is_not_replaced_by_another_name() {
         f.query(Upgrade::Package("app")),
         Err(Error::Conflict(_))
     ));
+}
+
+#[test]
+fn lock_on_replacement_cannot_cancel_lock_on_replaced_package() {
+    let mut f = Fixture::new();
+    let old = pkg("app", 1, "99");
+    let new = pkg("successor", 0, "1");
+    f.primary = primary(&[
+        (&old, ""),
+        (
+            &new,
+            r#"<rpm:obsoletes><rpm:entry name="app"/></rpm:obsoletes>"#,
+        ),
+    ]);
+    f.locks.insert(old.name.clone(), [old].into());
+    f.locks.insert(new.name.clone(), [new].into());
+    assert!(f.query(Upgrade::Package("app")).unwrap().changes.is_empty());
+}
+
+#[test]
+fn missing_advisory_target_is_still_validated() {
+    let mut f = Fixture::new();
+    f.fixes = Some([pkg("bad name", 0, "1")].into());
+    assert!(matches!(f.query(Upgrade::Security), Err(Error::Input(_))));
+}
+
+#[test]
+fn foreign_exact_target_is_rejected() {
+    let mut f = Fixture::new();
+    let mut old = pkg("app", 0, "1");
+    old.arch = "aarch64".into();
+    let mut new = old.clone();
+    new.version = "2".into();
+    f.primary = primary(&[(&old, ""), (&new, "")]);
+    f.installed = [old].into();
+    assert!(matches!(
+        f.query(Upgrade::Exact(&new)),
+        Err(Error::Input(_))
+    ));
+}
+
+#[test]
+fn installonly_reports_retention_even_with_old_version_required() {
+    let mut f = Fixture::new();
+    let old = pkg("kernel", 0, "1");
+    let new = pkg("kernel", 0, "2");
+    let user = pkg("driver", 0, "1");
+    f.primary = primary(&[
+        (&old, ""),
+        (&new, ""),
+        (
+            &user,
+            r#"<rpm:requires><rpm:entry name="kernel" flags="EQ" ver="1" rel="1"/></rpm:requires>"#,
+        ),
+    ]);
+    f.installed = [old, user].into();
+    f.installonly.insert("kernel".into());
+    assert!(
+        matches!(f.query(Upgrade::Package("kernel")),Err(Error::InstallOnly(name)) if name=="kernel")
+    );
+}
+
+#[test]
+fn resource_limits_leave_the_next_preview_usable() {
+    let mut f = Fixture::new();
+    f.primary = vec![b' '; (32 << 20) + 1];
+    assert!(matches!(f.query(Upgrade::Security), Err(Error::Limit)));
+    f = Fixture::new();
+    f.installonly = (0..100_001).map(|i| i.to_string()).collect();
+    assert!(matches!(f.query(Upgrade::Security), Err(Error::Limit)));
+    assert!(Fixture::new().query(Upgrade::Package("app")).is_ok());
+}
+
+#[cfg(target_env = "musl")]
+#[test]
+fn worker_is_a_fully_static_elf() {
+    for (option, forbidden) in [("-d", "NEEDED"), ("-l", "INTERP")] {
+        let output = std::process::Command::new("readelf")
+            .args([option, env!("CARGO_BIN_EXE_rhel-solv-worker")])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(!String::from_utf8(output.stdout)
+            .unwrap()
+            .contains(forbidden));
+    }
 }

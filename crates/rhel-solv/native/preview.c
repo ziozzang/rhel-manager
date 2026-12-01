@@ -29,6 +29,8 @@ Preview *rhm_new(const char *arch) {
     if (!ctx) return NULL;
     ctx->pool = pool_create();
     pool_setarch(ctx->pool, arch);
+    pool_set_flag(ctx->pool, POOL_FLAG_IMPLICITOBSOLETEUSESCOLORS, 1);
+    pool_set_flag(ctx->pool, POOL_FLAG_OBSOLETEUSESCOLORS, 1);
     pool_set_flag(ctx->pool, POOL_FLAG_IMPLICITOBSOLETEUSESPROVIDES, 0);
     ctx->installed = repo_create(ctx->pool, "@System");
     ctx->available = repo_create(ctx->pool, "snapshot");
@@ -83,6 +85,18 @@ void rhm_install_target(Preview *ctx, Id id) {
     queue_push2(&ctx->jobs, SOLVER_INSTALL | SOLVER_SOLVABLE, id);
 }
 
+int rhm_compatible(Preview *ctx, Id id) {
+    return pool_arch2score(ctx->pool, ctx->pool->solvables[id].arch) != 0;
+}
+
+void rhm_multiversion(Preview *ctx, Id id) {
+    queue_push2(&ctx->jobs, SOLVER_MULTIVERSION | SOLVER_SOLVABLE, id);
+}
+
+int rhm_compare_versions(Preview *ctx, const char *a, const char *b) {
+    return pool_evrcmp_str(ctx->pool, a, b, EVRCMP_COMPARE);
+}
+
 int rhm_cmp(Preview *ctx, Id a, Id b) {
     return pool_evrcmp(ctx->pool, ctx->pool->solvables[a].evr,
                       ctx->pool->solvables[b].evr, EVRCMP_COMPARE);
@@ -93,17 +107,21 @@ int rhm_cmp_evr(Preview *ctx, Id id, const char *evr) {
     return pool_evrcmp_str(ctx->pool, pkg_evr, evr, EVRCMP_COMPARE);
 }
 
+void rhm_fileprovides(Preview *ctx) { pool_addfileprovides(ctx->pool); }
+
 int rhm_solve(Preview *ctx, int erase) {
-    pool_addfileprovides(ctx->pool);
     pool_createwhatprovides(ctx->pool);
     ctx->solver = solver_create(ctx->pool);
     solver_set_flag(ctx->solver, SOLVER_FLAG_ALLOW_VENDORCHANGE, 1);
     solver_set_flag(ctx->solver, SOLVER_FLAG_YUM_OBSOLETES, 1);
     solver_set_flag(ctx->solver, SOLVER_FLAG_ALLOW_UNINSTALL, erase);
-    if (solver_solve(ctx->solver, &ctx->jobs))
-        return (int)solver_problem_count(ctx->solver);
+    int rc = solver_solve(ctx->solver, &ctx->jobs);
+    if (rc != 0) {
+        int problems = (int)solver_problem_count(ctx->solver);
+        return rc > 0 && problems > 0 ? problems : -1;
+    }
     ctx->transaction = solver_create_transaction(ctx->solver);
-    return 0;
+    return ctx->transaction ? 0 : -1;
 }
 
 int rhm_rules(Preview *ctx, Id problem) {
@@ -120,7 +138,7 @@ const char *rhm_rule(Preview *ctx, int index, int *kind) {
     return solver_problemruleinfo2str(ctx->solver, type, source, target, dep);
 }
 
-int rhm_steps(Preview *ctx) { return ctx->transaction->steps.count; }
+int rhm_steps(Preview *ctx) { return ctx->transaction ? ctx->transaction->steps.count : -1; }
 
 const char *rhm_step(Preview *ctx, int index, Id *pkg) {
     *pkg = ctx->transaction->steps.elements[index];
@@ -140,7 +158,7 @@ const char *rhm_step(Preview *ctx, int index, Id *pkg) {
         case SOLVER_TRANSACTION_DOWNGRADED: return "downgraded";
         case SOLVER_TRANSACTION_REINSTALLED: return "reinstalled";
         case SOLVER_TRANSACTION_OBSOLETED: return "obsoleted";
-        case SOLVER_TRANSACTION_OBSOLETES: return "obsolete";
+        case SOLVER_TRANSACTION_OBSOLETES: return "install";
         default: return NULL;
     }
 }

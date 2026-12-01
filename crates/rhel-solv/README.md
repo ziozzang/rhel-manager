@@ -1,6 +1,6 @@
 # rhel-solv
 
-This server library computes an RPM upgrade preview from one host inventory and one immutable repository. The caller supplies the snapshot ID and authenticated metadata. Each call creates a private libsolv pool in memory. The API returns the DNF actions on both incoming and outgoing packages, or grouped dependency problems. It opens no RPM database and launches no package manager.
+This server library computes an RPM upgrade preview from one host inventory and one immutable repository. The caller supplies the snapshot ID and authenticated metadata. Each call starts a private Linux worker with a libsolv pool in memory. The API returns the DNF actions on both incoming and outgoing packages, or grouped dependency problems. It opens no RPM database and launches no package manager.
 
 ## Inputs and results
 
@@ -31,15 +31,32 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --release --locked
 ```
 
-The build links libsolv and libsolvext statically. A fully static GNU/Linux test executable additionally needs position-independent static Expat, zlib and libc and `-C target-feature=+crt-static` for the target. The agent workspace has no dependency on this crate.
+Place the target archives `libsolvext.a`, `libsolv.a`, `libexpat.a` and `libz.a` under `$LIBSOLV_PREFIX/lib`. All four are linked statically. For x86-64 musl, build all four with the musl compiler, then run the following in the crate directory. With upstream libsolv 0.7.24 and musl implementations that expose GNU-style qsort_r, configure libsolv with `-DHAVE_QSORT_R=0` to use its bundled sort.
+
+```sh
+CC_x86_64_unknown_linux_musl=musl-gcc \
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+cargo test --locked --release --target x86_64-unknown-linux-musl
+```
+
+Deploy the matching `rhel-solv-worker` executable next to the server executable, or supply its trusted absolute installation path to `preview_with_worker`. Deploy the library and worker from the same build. The musl regression checks the worker ELF for a program interpreter and shared-library dependencies.
+
+## Resource limits
+
+The server accepts at most 32 MiB per decompressed XML document, 64 MiB per encoded request and 100,000 combined host, module, lock and advisory entries. Each document is limited to 40,000 package records, 500,000 elements and 48 levels. Dependency names are limited to 2 KiB and 64 parentheses or whitespace characters combined. When catalogs are shared, the worker copies only installed records into its installed repository.
+
+Each worker has a 768 MiB address-space limit, a 16 MiB stack limit and a 12-second CPU budget. The parent enforces a 15-second deadline on worker communication and completion, reaps the process and limits responses to 16 MiB. Lower inherited resource limits take precedence. A worker failure or timeout returns an error to the caller. Budget concurrent requests against the server's total memory.
 
 ## Real DNF comparison
 
-In a disposable x86-64 Rocky Linux 9 container, install `rpm-build`, `rpm-sign`, `gnupg2`, `createrepo_c` and `python3-pyyaml`. Use a new directory on the container filesystem for each run.
+The crate's default `cargo test` runs the Rocky comparison. It needs Docker with access to the Rocky 9 image and fixture build packages. To reuse observations from one run for several target builds:
 
 ```sh
-python3 tests/oracle/rocky.py /tmp/rhm-oracle
-RHM_DNF_ORACLE=/tmp/rhm-oracle cargo test --release --locked --test rocky -- --ignored --nocapture
+oracle=$(mktemp -d)
+sh tests/oracle/generate.sh "$oracle"
+RHM_DNF_ORACLE="$oracle" cargo test --locked --release --test rocky -- --nocapture
 ```
 
-The fixture builds and signs 15 local RPMs, creates primary, filelists, modulemd and updateinfo, and seeds independent RPM databases. DNF reads only the local repository. A read-only DNF plugin records its resolved transaction before DNF declines confirmation. The harness checks the exit reason and installed package list, and computes a separate SHA-256 from the observed rows. The Rust test compares the full actions, exact NEVRAs and hash, and checks that the rejected conflict identifies the blocking package. All package-manager commands in this crate are confined to the test fixture.
+The fixture signs local RPMs, verifies their signatures against the test key, enables repository GPG checking and seeds separate RPM databases. DNF reads the local pinned repository with `--assumeno`. The harness compares both sides of each transaction and its SHA-256, verifies conflict outcomes and checks the installed inventory after every command. Cases include security updates, filelists-only providers in a rich dependency, exact epoch-qualified multilib updates from separate installed metadata, module demodularization and virtual provides, erasures, replacements and version locks.
+
+The preview protects a locked package even when its differently named replacement is independently allowed. Rocky 9 versionlock 4.3.0 explicitly exempts that replacement. The suite records this policy difference against the unmodified plugin and also tests the same protection with an explicit DNF exclusion.
