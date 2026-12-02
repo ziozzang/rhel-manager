@@ -3,6 +3,7 @@
 //! with `.sqlite.zst` compressed output.
 
 mod collect_cli;
+mod operations;
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
@@ -45,6 +46,34 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Sign a finished database and write one portable Sec-DB file.
+    Export(operations::Export),
+    /// Verify and activate a portable Sec-DB file on the server.
+    Import {
+        package: PathBuf,
+        #[command(flatten)]
+        server: operations::Server,
+    },
+    /// Load a signed file from the server's configured import directory.
+    Refresh {
+        #[arg(default_value = "current.secdb")]
+        file: String,
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        server: operations::Server,
+    },
+    /// Activate a previously admitted SHA-256 digest.
+    Switch {
+        sha256: String,
+        #[command(flatten)]
+        server: operations::Server,
+    },
+    /// Show the active digest and all available editions.
+    List {
+        #[command(flatten)]
+        server: operations::Server,
+    },
     /// Collect public advisory revisions into a new JSON Lines file.
     Collect(collect_cli::Collect),
     /// Verify a signed source-revisions file and apply all its records atomically.
@@ -59,7 +88,17 @@ enum Commands {
         trust_dir: PathBuf,
     },
     /// Full automated download and build of RHEL Sec-DB + dependency graph (.sqlite.zst)
+    #[command(visible_alias = "build")]
     BuildAll {
+        /// Edition label recorded inside the database (defaults to the build timestamp).
+        #[arg(long)]
+        edition: Option<String>,
+        /// Public provenance label recorded inside the database.
+        #[arg(long)]
+        source: Option<String>,
+        /// Ingest a local CSAF document (repeatable, alongside enabled feeds).
+        #[arg(long)]
+        csaf_file: Vec<PathBuf>,
         /// Output database path (ends with .sqlite.zst; raw .sqlite is deleted after compression)
         #[arg(short, long, default_value = "rhel9-secdb.sqlite.zst")]
         output: PathBuf,
@@ -252,6 +291,22 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Export(args) => return args.run(),
+        Commands::Import { package, server } => return server.import(&package),
+        Commands::Refresh {
+            file,
+            force,
+            server,
+        } => {
+            return server.post(
+                "refresh",
+                serde_json::json!({ "file": file, "force": force }),
+            )
+        }
+        Commands::Switch { sha256, server } => {
+            return server.post("switch", serde_json::json!({ "sha256": sha256 }))
+        }
+        Commands::List { server } => return server.list(),
         Commands::ImportRevisions {
             db,
             revisions,
@@ -274,6 +329,9 @@ fn main() -> Result<()> {
         }
         Commands::Collect(args) => return args.run(),
         Commands::BuildAll {
+            edition,
+            source,
+            csaf_file,
             output,
             rhel_versions,
             include_eus,
@@ -294,12 +352,14 @@ fn main() -> Result<()> {
             let total_start = Instant::now();
             let client = build_http_client()?;
 
-            let tmp_dir = tempfile::tempdir().context("failed to create temp build dir")?;
-            let work_sqlite = if is_zst_path(&output) {
-                tmp_dir.path().join("rhel-secdb.sqlite")
-            } else {
-                output.clone()
-            };
+            let parent = output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            std::fs::create_dir_all(parent)?;
+            let tmp_dir =
+                tempfile::tempdir_in(parent).context("failed to create temp build dir")?;
+            let work_sqlite = tmp_dir.path().join("rhel-secdb.sqlite");
 
             let mut conn = open_connection(&work_sqlite, true)?;
             init_schema(&conn)?;
@@ -387,6 +447,43 @@ fn main() -> Result<()> {
                 eprintln!("[4/4] Skipping CSAF Advisories (--skip-advisories).");
             }
 
+            for file in &csaf_file {
+                rhel_secdb_builder::ingest_csaf::ingest_csaf_json_bytes(
+                    &mut conn,
+                    &std::fs::read(file)?,
+                    &rhel_versions,
+                    include_eus,
+                )?;
+            }
+            let mut inputs = vec!["repository-to-cpe".to_owned()];
+            if !skip_vex {
+                inputs.push("CSAF VEX".into());
+            }
+            if !skip_advisories {
+                inputs.push("CSAF Advisories".into());
+            }
+            if !skip_repodata {
+                inputs.push("repodata".into());
+            }
+            inputs.extend(
+                csaf_file
+                    .iter()
+                    .filter_map(|p| p.file_name())
+                    .map(|s| s.to_string_lossy().into_owned()),
+            );
+            let built_at = jiff::Timestamp::now().to_string();
+            let edition = edition.as_deref().unwrap_or(&built_at);
+            let source = source.unwrap_or_else(|| inputs.join(", "));
+            anyhow::ensure!(
+                !edition.trim().is_empty() && edition.len() <= 256 && !source.trim().is_empty(),
+                "expected non-empty provenance and an edition of at most 256 bytes"
+            );
+            conn.execute_batch("CREATE TABLE IF NOT EXISTS secdb_build (id INTEGER PRIMARY KEY CHECK(id=1), built_at TEXT NOT NULL, source TEXT NOT NULL, edition TEXT NOT NULL)")?;
+            conn.execute(
+                "INSERT OR REPLACE INTO secdb_build VALUES(1,?1,?2,?3)",
+                rusqlite::params![built_at, source, edition],
+            )?;
+
             eprintln!("[Finalizing] Running ANALYZE + VACUUM...");
             finalize_for_archive(&conn)?;
             let counts = get_table_counts(&conn)?;
@@ -401,6 +498,8 @@ fn main() -> Result<()> {
                 );
                 compress_to_zst_and_remove(&work_sqlite, &output, zstd_level)?
             } else {
+                std::fs::File::open(&work_sqlite)?.sync_all()?;
+                std::fs::rename(&work_sqlite, &output)?;
                 std::fs::metadata(&output)?.len()
             };
 
@@ -693,7 +792,10 @@ fn main() -> Result<()> {
         Commands::Stats { db } => {
             let file_size = std::fs::metadata(&db)?.len();
             let (_guard, sqlite_path) = resolve_readable_db(&db)?;
-            let conn = open_connection(&sqlite_path, false)?;
+            let conn = rusqlite::Connection::open_with_flags(
+                &sqlite_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
             let counts = get_table_counts(&conn)?;
             let sync_ts = get_sync_timestamps(&conn)?;
 
@@ -702,6 +804,19 @@ fn main() -> Result<()> {
                 db.display(),
                 file_size as f64 / (1024.0 * 1024.0)
             );
+            if let Ok((built, source, edition)) = conn.query_row(
+                "SELECT built_at,source,edition FROM secdb_build WHERE id=1",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            ) {
+                println!("Edition: {edition}\nBuilt: {built}\nSource: {source}");
+            }
             for (table, cnt) in counts {
                 println!("  {table:<18}: {cnt}");
             }

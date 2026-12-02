@@ -11,6 +11,7 @@ name = "rhel-secdb"
 path = "src/main.rs"
 
 [dependencies]
+zeroize.workspace = true
 rhel-crypto = { path = "../rhel-crypto" }
 rhel-trust-store = { path = "../rhel-trust-store" }
 anyhow.workspace = true

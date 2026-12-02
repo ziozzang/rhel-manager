@@ -68,6 +68,10 @@ impl Credentials {
 
 pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
     let action = match (method, path) {
+        ("GET", "/api/v1/secdb/export") => "secdb.export",
+        ("POST", "/api/v1/secdb/import") => "secdb.import",
+        ("POST", "/api/v1/secdb/refresh") => "secdb.refresh",
+        ("POST", "/api/v1/secdb/switch") => "secdb.switch",
         ("POST", "/api/v1/secdb/reload") => "secdb.reload",
         ("POST", "/api/v1/secdb/upload") => "secdb.upload",
         ("POST", "/api/v1/repos/reload") => "repos.reload",
@@ -99,6 +103,7 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
         (
             "GET",
             "/api/v1/repos"
+            | "/api/v1/secdb/catalog"
             | "/api/v1/secdb/blast-radius"
             | "/api/v1/repocache/packages"
             | "/api/v1/repocache/sources",

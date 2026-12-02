@@ -52,7 +52,7 @@ fn exchange_wire(state: &Arc<AppState>, wire: &[u8]) -> String {
     response
 }
 
-fn configured(dir: &Path) -> AppState {
+pub(super) fn configured(dir: &Path) -> AppState {
     let mut state = make_test_state(dir);
     state.maintenance = Credentials::new("fixture-reload", "fixture-admin", "release-manager");
     state

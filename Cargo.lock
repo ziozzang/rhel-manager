@@ -2412,6 +2412,7 @@ dependencies = [
  "tar",
  "tempfile",
  "url",
+ "zeroize",
  "zip",
  "zstd",
 ]
@@ -2425,6 +2426,7 @@ dependencies = [
  "pep440_rs",
  "proptest",
  "rhel-core",
+ "rhel-crypto",
  "rusqlite",
  "semver",
  "serde",

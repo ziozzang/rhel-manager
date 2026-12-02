@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>보안 자료 관리 · RHEL Manager</title>
+<style>
+  :root { font: 1rem/1.6 system-ui, sans-serif; color-scheme: light dark }
+  body { max-width: 48rem; padding: 1rem; margin: auto }
+  section { border-top: 1px solid gray; margin: 1.5rem 0; padding-top: .5rem }
+  input, select, button { font: inherit; max-width: 100%; margin: .25rem 0 }
+  code { overflow-wrap: anywhere }
+</style>
+<body>
+<nav><a href="/">운영 콘솔</a></nav>
+<h1>보안 자료 관리</h1>
+<p>현재 판본 <strong id="version">조회 중</strong><br><code id="digest"></code></p>
+<p role="status" id="message"></p>
+<label>운영 토큰 <input id="credential" type="password" autocomplete="off"></label>
+<section>
+<h2>파일 가져오기</h2>
+<label>서명된 보안 자료 <input type="file" id="package"></label>
+<button id="import">검증 후 적용</button>
+</section>
+<section>
+<h2>서버 디렉터리에서 다시 읽기</h2>
+<label>파일 이름 <input id="name" value="current.secdb"></label>
+<label><input type="checkbox" id="force"> 강제로 다시 읽기</label>
+<button id="refresh">다시 읽기</button>
+</section>
+<section>
+<h2>보관한 자료 선택</h2>
+<label>판본 <select id="editions"></select></label>
+<button id="switch">선택한 자료 적용</button>
+<button id="export">파일로 내보내기</button>
+</section>
+<script src="/secdb.js"></script>
+</body>
+</html>
