@@ -30,8 +30,61 @@ function notify(msg) {
   window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, 4200);
 }
 
+// --- 운영 토큰 저장소 ---
+// 입력한 토큰은 브라우저 세션 저장소에만 보관되고, 새로 고침해도 유지된다.
+// 값 자체를 화면 기록이나 콘솔 로그에 남기지 않는다.
+const TOKEN_ROLES = {
+  superadmin: '최고 관리자 토큰',
+  reload: '저장소·Sec-DB 관리 토큰(reload)'
+};
+const tokenMemory = {};
+
+function tokenStorage() {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const probe = 'rhelmgr-probe';
+      window.sessionStorage.setItem(probe, '1');
+      window.sessionStorage.removeItem(probe);
+      return window.sessionStorage;
+    }
+  } catch (e) { /* 세션 저장소를 못 쓰는 환경: 메모리로만 유지 */ }
+  return null;
+}
+
+function getToken(role) {
+  const storage = tokenStorage();
+  return (storage ? storage.getItem('rhelmgr.token.' + role) : tokenMemory[role]) || '';
+}
+
+function setToken(role, value) {
+  const storage = tokenStorage();
+  if (storage) {
+    if (value) storage.setItem('rhelmgr.token.' + role, value);
+    else storage.removeItem('rhelmgr.token.' + role);
+  }
+  tokenMemory[role] = value || '';
+  syncTokenInputs();
+}
+
+function syncTokenInputs() {
+  document.querySelectorAll('[data-token-role]').forEach(input => {
+    if (document.activeElement !== input) input.value = getToken(input.dataset.tokenRole);
+  });
+  document.querySelectorAll('[data-token-clear]').forEach(btn => {
+    btn.style.display = getToken(btn.dataset.tokenClear) ? '' : 'none';
+  });
+  const badge = document.getElementById('tokenBadge');
+  if (badge) {
+    const set = Object.keys(TOKEN_ROLES).filter(r => getToken(r));
+    badge.textContent = set.length
+      ? '토큰: ' + set.map(r => (r === 'superadmin' ? '관리자' : '저장소')).join(' · ') + ' 저장됨'
+      : '토큰 없음';
+    badge.className = 'pill ' + (set.length ? 'pill-safe' : 'pill-muted');
+  }
+}
+
 function adminHeaders(extra = {}) {
-  const token = document.getElementById('operatorToken').value;
+  const token = getToken('superadmin');
   return token ? { ...extra, Authorization: 'Bearer ' + token } : extra;
 }
 
@@ -39,18 +92,45 @@ function apiFetch(path, options = {}) {
   return fetch(path, { ...options, headers: { ...adminHeaders(), ...options.headers } });
 }
 
-function maintenanceHeaders(inputId, extra = {}) {
-  const input = document.getElementById(inputId);
-  const token = input.value;
-  input.value = '';
+function maintenanceHeaders(role, extra = {}) {
+  const token = getToken(role);
   return token ? { ...extra, Authorization: 'Bearer ' + token } : extra;
+}
+
+// 저장소 관리·최고 관리자 권한이 필요한 요청의 공통 통로.
+// 토큰이 없거나 거부되면 한국어로 이유를 알려 주고 null을 돌려준다.
+async function maintenanceFetch(role, path, options = {}) {
+  const token = getToken(role);
+  if (!token) {
+    notify('운영 토큰이 필요합니다. "' + TOKEN_ROLES[role] + '" 입력칸에 토큰을 넣어 주세요.');
+    return null;
+  }
+  const res = await fetch(path, {
+    ...options,
+    headers: { ...maintenanceHeaders(role), ...(options.headers || {}) }
+  });
+  if (res.status === 401 || res.status === 403) {
+    let detail = '';
+    try { detail = (await res.json()).error || ''; } catch (e) { /* 본문 없음 */ }
+    const reason = res.status === 401
+      ? '운영 토큰이 필요합니다. 토큰이 비었거나 올바르지 않습니다. (401)'
+      : '이 토큰에는 이 작업을 할 권한이 없습니다. ' + TOKEN_ROLES[role] + '이(가) 맞는지 확인해 주세요. (403)';
+    notify(reason + (detail ? ' — ' + detail : ''));
+    return null;
+  }
+  return res;
 }
 
 function switchTab(name) {
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
   document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
   if (name === 'graph' && state.graph) renderGraph();
-  if (name === 'secdb') { planBundle(); }
+  if (name === 'secdb') {
+    planBundle();
+    refreshSecDbJobs();
+    loadSecDbImportStatus();
+    startSecDbJobPolling();
+  }
   if (name === 'hosts') { loadHostsAndAdmins(); }
   if (name === 'rollout') { loadJobsAndCampaigns(); }
   if (name === 'audit') { loadAudit(); }
@@ -441,7 +521,8 @@ function fillRepoPreset(id, name, url, prio) {
 }
 
 async function loadRepoSources() {
-  const res = await apiFetch('/api/v1/repocache/config', {headers: maintenanceHeaders('repoCredential')});
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/config');
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { notify(data.error); return; }
   renderRepoSettings(data);
@@ -498,11 +579,12 @@ async function saveRepoServerSettings() {
     verify_tls: document.getElementById('cfgVerifyTls').checked,
     auto_sync_on_startup: document.getElementById('cfgAutoSync').checked
   };
-  const res = await apiFetch('/api/v1/repocache/config', {
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/config', {
     method: 'POST',
-    headers: maintenanceHeaders('repoCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ settings })
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert('서버 설정 저장 실패: ' + (data.error || '')); return; }
   renderRepoSettings(data);
@@ -517,11 +599,12 @@ async function probeExternalRepo() {
   box.style.display = 'block';
   box.textContent = '원격 리포지토리 서버(repomd.xml) 연결 조회 중...';
 
-  const res = await apiFetch('/api/v1/repocache/probe', {
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/probe', {
     method: 'POST',
-    headers: maintenanceHeaders('repoCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ source_url: url, repo_id: id })
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) {
     box.textContent = `[연결 실패] ${data.error || JSON.stringify(data)}`;
@@ -537,11 +620,12 @@ async function probeSingleRepo(repoId) {
   const box = document.getElementById('repoProbeBox');
   box.style.display = 'block';
   box.textContent = `[${repoId}] 원격 repomd.xml 조회 중...`;
-  const res = await apiFetch('/api/v1/repocache/probe', {
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/probe', {
     method: 'POST',
-    headers: maintenanceHeaders('repoCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ repo_id: repoId })
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { box.textContent = `[${repoId} 연결 실패] ${data.error || ''}`; return; }
   box.textContent =
@@ -555,15 +639,16 @@ async function syncExternalRepo() {
   const url = document.getElementById('repoSyncUrl').value.trim();
   if (!id || !url) { alert('Repo ID와 경로/URL을 모두 입력하세요.'); return; }
   notify(`${id} 원격 메타데이터 다운로드 및 인덱싱 중...`);
-  const res = await apiFetch('/api/v1/repocache/sync', {
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/sync', {
     method: 'POST',
-    headers: maintenanceHeaders('repoCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       force: false,
       persist: true,
       sources: [{ repo_id: id, name, source_url: url, priority: prio, enabled: true }]
     })
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert('리포 동기화 실패: ' + (data.error || '')); return; }
   const synced = (data.synced_repos || [])[0] || {};
@@ -573,11 +658,12 @@ async function syncExternalRepo() {
 
 async function syncSingleRepo(repoId) {
   notify(`${repoId} 동기화 진행 중...`);
-  const res = await apiFetch('/api/v1/repocache/sync', {
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/sync', {
     method: 'POST',
-    headers: maintenanceHeaders('repoCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ force: false, repo_ids: [repoId] })
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert('동기화 실패: ' + (data.error || '')); return; }
   const synced = (data.synced_repos || [])[0] || {};
@@ -587,11 +673,12 @@ async function syncSingleRepo(repoId) {
 
 async function syncAllEnabledRepos() {
   notify('모든 활성 리포지토리 증분 동기화 진행 중...');
-  const res = await apiFetch('/api/v1/repocache/sync', {
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/sync', {
     method: 'POST',
-    headers: maintenanceHeaders('repoCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ force: false })
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert('일괄 동기화 실패: ' + (data.error || '')); return; }
   notify(`활성 리포 ${(data.synced_repos||[]).length}개 동기화 완료`);
@@ -602,11 +689,12 @@ async function toggleRepoSource(repoId, checkbox) {
   const enabled = checkbox.checked;
   checkbox.disabled = true;
   try {
-    const res = await apiFetch(`/api/v1/repocache/sources/${encodeURIComponent(repoId)}/toggle`, {
+    const res = await maintenanceFetch('reload', `/api/v1/repocache/sources/${encodeURIComponent(repoId)}/toggle`, {
       method: 'POST',
-      headers: maintenanceHeaders('repoCredential', { 'Content-Type': 'application/json' }),
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled })
     });
+    if (!res) { checkbox.checked = !enabled; checkbox.disabled = false; return; }
     const data = await res.json();
     if (!res.ok) { checkbox.checked = !enabled; alert(data.error); return; }
     renderRepoSettings(data);
@@ -622,10 +710,10 @@ async function toggleRepoSource(repoId, checkbox) {
 
 async function removeRepoSource(repoId) {
   if (!confirm(`리포지토리 '${repoId}' 설정과 로컬 메타데이터 캐시를 삭제할까요?`)) return;
-  const res = await apiFetch(`/api/v1/repocache/sources/${encodeURIComponent(repoId)}`, {
-    method: 'DELETE',
-    headers: maintenanceHeaders('repoCredential')
+  const res = await maintenanceFetch('reload', `/api/v1/repocache/sources/${encodeURIComponent(repoId)}`, {
+    method: 'DELETE'
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert(data.error); return; }
   renderRepoSettings(data);
@@ -673,11 +761,12 @@ async function inspectRepoPkgPlan(pkgName, arch) {
 }
 
 async function reloadLocalRepos() {
-  const res = await apiFetch('/api/v1/repos/reload', {
+  const res = await maintenanceFetch('reload', '/api/v1/repos/reload', {
     method: 'POST',
-    headers: maintenanceHeaders('repoCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: '{}'
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert('통합 리포 리로드 실패: ' + (data.error || '')); return; }
   notify(`통합 RepoIndex 재빌드 완료: ${(data.repos||[]).join(', ')} (${data.repo_packages} RPMs)`);
@@ -793,7 +882,8 @@ async function issueEnrollmentToken() {
 }
 
 async function loadAdminList() {
-  const res = await apiFetch('/api/v1/admins', {headers: maintenanceHeaders('adminCredential')});
+  const res = await maintenanceFetch('superadmin', '/api/v1/admins');
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { notify(data.error); return; }
   state.admins = data;
@@ -807,11 +897,12 @@ async function createAdminUser() {
   const role = document.getElementById('admRole').value;
   if (!username) { alert('관리자 아이디를 입력하세요.'); return; }
 
-  const res = await apiFetch('/api/v1/admins', {
+  const res = await maintenanceFetch('superadmin', '/api/v1/admins', {
     method: 'POST',
-    headers: maintenanceHeaders('adminCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username, display_name, email, role })
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert('관리자 추가 실패: ' + (data.error || '')); return; }
 
@@ -827,10 +918,10 @@ async function createAdminUser() {
 }
 
 async function deactivateAdmin(adminId) {
-  const res = await apiFetch(`/api/v1/admins/${adminId}/deactivate`, {
-    method: 'POST',
-    headers: maintenanceHeaders('adminCredential')
+  const res = await maintenanceFetch('superadmin', `/api/v1/admins/${adminId}/deactivate`, {
+    method: 'POST'
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert(data.error); return; }
   state.admins = state.admins.map(a => a.admin_id === data.admin_id ? data : a);
@@ -1110,7 +1201,8 @@ function renderAudit() {
 
 // --- TAB 7: System Daemon Status & Self-Upgrade ---
 async function loadSystemStatus() {
-  const res = await apiFetch('/api/v1/system/status', {headers: maintenanceHeaders('updateCredential')});
+  const res = await maintenanceFetch('superadmin', '/api/v1/system/status');
+  if (!res) return;
   const sys = await res.json();
   if (!res.ok) { notify(sys.error); return; }
   renderSystemStatus(sys);
@@ -1153,11 +1245,12 @@ async function saveUpdaterConfig() {
     check_on_startup: document.getElementById('updCheckStartup').checked,
     allow_prerelease: document.getElementById('updPrerelease').checked
   };
-  const res = await apiFetch('/api/v1/system/update/config', {
+  const res = await maintenanceFetch('superadmin', '/api/v1/system/update/config', {
     method: 'POST',
-    headers: maintenanceHeaders('updateCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ config: payload })
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert('릴리스 확인 설정 저장 실패: ' + (data.error || '')); return; }
   notify(`릴리스 확인 설정 저장 완료 (모드: ${payload.mode})`);
@@ -1169,15 +1262,16 @@ async function runUpdateCheck(skipFlag) {
   const box = document.getElementById('updResultBox');
   box.style.display = 'block';
   box.textContent = '릴리스 버전 정보 조회 중...';
-  const res = await apiFetch('/api/v1/system/update/check', {
+  const res = await maintenanceFetch('superadmin', '/api/v1/system/update/check', {
     method: 'POST',
-    headers: maintenanceHeaders('updateCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       skip: !!skipFlag,
       mode: document.getElementById('updMode').value,
       internal_manifest_url: document.getElementById('updInternalUrl').value.trim()
     })
   });
+  if (!res) { box.textContent = '릴리스 조회 실패: 운영 토큰이 필요합니다.'; return; }
   const data = await res.json();
   if (!res.ok) {
     box.textContent = `[릴리스 조회 실패] ${data.error || JSON.stringify(data)}`;
