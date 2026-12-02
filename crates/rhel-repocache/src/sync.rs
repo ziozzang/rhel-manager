@@ -4,11 +4,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
+use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use jiff::Timestamp;
 use quick_xml::events::{BytesStart, Event};
@@ -60,6 +61,118 @@ pub fn build_http_client(settings: &RepoConnectionSettings) -> Result<reqwest::b
 
 /// Live-queries `<resolved_url>/repodata/repomd.xml` (external HTTP/HTTPS or local directory)
 /// without downloading the full `primary.xml.gz` payload, returning upstream metadata health & checksums.
+/// Compression of a repodata metadata file, decided by its leading bytes so a
+/// mislabelled file name cannot send compressed bytes to the XML parser.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MetadataCompression {
+    None,
+    Gzip,
+    Zstd,
+    Xz,
+    Bzip2,
+}
+
+impl MetadataCompression {
+    pub fn label(self) -> &'static str {
+        match self {
+            MetadataCompression::None => "none",
+            MetadataCompression::Gzip => "gzip",
+            MetadataCompression::Zstd => "zstd",
+            MetadataCompression::Xz => "xz",
+            MetadataCompression::Bzip2 => "bzip2",
+        }
+    }
+}
+
+/// Compression a probe reports for the repository's package list, taken from
+/// the file name in repomd.xml. Unknown suffixes are named so the operator can
+/// see why a sync would fail.
+fn compression_from_href(primary_href: &str) -> String {
+    let name = primary_href.rsplit('/').next().unwrap_or(primary_href);
+    match name.rsplit('.').next().unwrap_or("") {
+        "gz" => "gzip".to_string(),
+        "zst" => "zstd".to_string(),
+        "xz" => "xz".to_string(),
+        "bz2" => "bzip2".to_string(),
+        "xml" => "none".to_string(),
+        other => format!("unsupported ({other})"),
+    }
+}
+
+/// Primary package list of a repository, in any compression we can read.
+pub fn is_primary_metadata_name(file_name: &str) -> bool {
+    [
+        "primary.xml",
+        "primary.xml.gz",
+        "primary.xml.zst",
+        "primary.xml.xz",
+        "primary.xml.bz2",
+    ]
+    .iter()
+    .any(|suffix| file_name.ends_with(suffix))
+}
+
+/// Magic numbers of the compression formats we can read.
+pub fn detect_metadata_compression(head: &[u8]) -> Option<MetadataCompression> {
+    if head.starts_with(&[0x1f, 0x8b]) {
+        Some(MetadataCompression::Gzip)
+    } else if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        Some(MetadataCompression::Zstd)
+    } else if head.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
+        Some(MetadataCompression::Xz)
+    } else if head.starts_with(&[b'B', b'Z', b'h']) {
+        Some(MetadataCompression::Bzip2)
+    } else if head.starts_with(b"<?xml") || head.starts_with(b"<metadata") || head.starts_with(b"\xef\xbb\xbf") {
+        Some(MetadataCompression::None)
+    } else {
+        None
+    }
+}
+
+/// Opens a repodata metadata file and decompresses it on the fly. Unknown
+/// formats stop here with a message naming the file, instead of reaching the
+/// XML parser as compressed bytes.
+fn open_metadata_reader(path: &Path) -> Result<(Box<dyn Read>, MetadataCompression)> {
+    let mut file = File::open(path)
+        .with_context(|| format!("failed to open primary metadata {}", path.display()))?;
+    let mut head = [0u8; 8];
+    let mut filled = 0usize;
+    while filled < head.len() {
+        match file.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) => {
+                return Err(anyhow!(
+                    "failed to read primary metadata {}: {e}",
+                    path.display()
+                ))
+            }
+        }
+    }
+    let kind = detect_metadata_compression(&head[..filled]).ok_or_else(|| {
+        anyhow!(
+            "unsupported metadata compression in {}: leading bytes {} are not plain XML, gzip, zstd, xz or bzip2",
+            path.display(),
+            head[..filled.min(6)]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    })?;
+    file.rewind()
+        .with_context(|| format!("failed to rewind primary metadata {}", path.display()))?;
+    let buffered = BufReader::with_capacity(128 * 1024, file);
+    let reader: Box<dyn Read> = match kind {
+        MetadataCompression::Gzip => Box::new(GzDecoder::new(buffered)),
+        MetadataCompression::Zstd => Box::new(zstd::stream::Decoder::new(buffered)?),
+        MetadataCompression::Xz => Box::new(liblzma::read::XzDecoder::new(buffered)),
+        MetadataCompression::Bzip2 => Box::new(BzDecoder::new(buffered)),
+        MetadataCompression::None => Box::new(buffered),
+    };
+    Ok((reader, kind))
+}
+
 pub fn probe_repo_source(
     resolved_url: &str,
     settings: &RepoConnectionSettings,
@@ -80,10 +193,7 @@ pub fn probe_repo_source(
                 if let Ok(entries) = fs::read_dir(root.join("repodata")) {
                     for e in entries.flatten() {
                         let fname = e.file_name().to_string_lossy().to_string();
-                        if fname.ends_with("primary.xml")
-                            || fname.ends_with("primary.xml.gz")
-                            || fname.ends_with("primary.xml.zst")
-                        {
+                        if is_primary_metadata_name(&fname) {
                             if let Ok(raw) = fs::read(e.path()) {
                                 primary_size = raw.len() as u64;
                                 primary_sha = sha256_hex(&raw);
@@ -137,6 +247,7 @@ pub fn probe_repo_source(
     let latency_ms = started.elapsed().as_millis() as u64;
 
     let info = parse_repomd_detailed(&repomd_bytes)?;
+    let compression = compression_from_href(&info.primary_href);
     Ok(obj(vec![
         ("reachable", JsonValue::Bool(true)),
         (
@@ -161,6 +272,10 @@ pub fn probe_repo_source(
         (
             "primary_timestamp",
             JsonValue::String(info.primary_timestamp),
+        ),
+        (
+            "primary_compression",
+            JsonValue::String(compression),
         ),
     ]))
 }
@@ -330,17 +445,7 @@ pub fn sync_repo_source_with_settings(
 
     let pkg_count = match resolved_input {
         ResolvedRepoInput::PrimaryXml { path, .. } => {
-            let file = File::open(&path)
-                .with_context(|| format!("failed to open primary metadata {}", path.display()))?;
-            let fname = path.to_string_lossy();
-            let reader: Box<dyn Read> = if fname.ends_with(".gz") {
-                Box::new(GzDecoder::new(BufReader::with_capacity(128 * 1024, file)))
-            } else if fname.ends_with(".zst") {
-                let dec = zstd::stream::Decoder::new(BufReader::with_capacity(128 * 1024, file))?;
-                Box::new(dec)
-            } else {
-                Box::new(BufReader::with_capacity(128 * 1024, file))
-            };
+            let (reader, _compression) = open_metadata_reader(&path)?;
             ingest_repo_primary_into_sqlite(
                 conn,
                 spec,
@@ -492,10 +597,7 @@ fn resolve_local_repodata(source_url: &str, raw_repo_dir: &Path) -> Result<Resol
     for entry in fs::read_dir(&repodata)? {
         let e = entry?;
         let fname = e.file_name().to_string_lossy().to_string();
-        if fname.ends_with("primary.xml")
-            || fname.ends_with("primary.xml.gz")
-            || fname.ends_with("primary.xml.zst")
-        {
+        if is_primary_metadata_name(&fname) {
             found = Some(e.path());
             break;
         }

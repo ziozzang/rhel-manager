@@ -274,6 +274,147 @@ mod tests {
         fs::write(repodata.join("repomd.xml"), repomd).unwrap();
     }
 
+    /// Writes a one-package repository whose package list is compressed the way
+    /// `kind` says, so a sync can be run against each real-world format.
+    fn write_repo_compressed(dir: &Path, kind: &str) -> String {
+        let repodata = dir.join("repodata");
+        fs::create_dir_all(&repodata).unwrap();
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<metadata xmlns=\"http://linux.duke.edu/metadata/common\" ",
+            "xmlns:rpm=\"http://linux.duke.edu/metadata/rpm\" packages=\"1\">",
+            "<package type=\"rpm\"><name>epel-sample</name><arch>x86_64</arch>",
+            "<version epoch=\"0\" ver=\"2.1.0\" rel=\"1.el9\"/>",
+            "<checksum type=\"sha256\">dddd4444</checksum><size package=\"12345\"/>",
+            "<location href=\"Packages/epel-sample-2.1.0-1.el9.x86_64.rpm\"/>",
+            "<format><rpm:provides><rpm:entry name=\"epel-sample\"/></rpm:provides></format>",
+            "</package></metadata>"
+        )
+        .to_string();
+
+        let (body, suffix) = match kind {
+            "xz" => {
+                let mut enc = liblzma::write::XzEncoder::new(Vec::new(), 1);
+                enc.write_all(xml.as_bytes()).unwrap();
+                (enc.finish().unwrap(), "xml.xz")
+            }
+            "bz2" => {
+                let mut enc =
+                    bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+                enc.write_all(xml.as_bytes()).unwrap();
+                (enc.finish().unwrap(), "xml.bz2")
+            }
+            // A name that claims gzip while holding bytes no reader of ours knows.
+            "broken" => (b"NOT-A-KNOWN-COMPRESSION".to_vec(), "xml.gz"),
+            other => panic!("unknown compression {other}"),
+        };
+
+        let sha = sha256_hex(&body);
+        let fname = format!("{}-primary.{}", &sha[..12], suffix);
+        fs::write(repodata.join(&fname), &body).unwrap();
+        let repomd = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<repomd xmlns=\"http://linux.duke.edu/metadata/repo\"><revision>1700000456</revision><data type=\"primary\"><checksum type=\"sha256\">{}</checksum><size>{}</size><open-size>{}</open-size><location href=\"repodata/{}\"/><timestamp>1700000456</timestamp></data></repomd>",
+            sha,
+            body.len(),
+            xml.len(),
+            fname
+        );
+        fs::write(repodata.join("repomd.xml"), repomd).unwrap();
+        fname
+    }
+
+    fn sync_one(cache_dir: &Path, repo_id: &str, repo_dir: &Path) -> Result<JsonValue, String> {
+        let store = RepoCacheStore::open(cache_dir.to_path_buf()).unwrap();
+        store.sync_sources(
+            &[RepoSourceSpec {
+                repo_id: repo_id.to_string(),
+                source_url: repo_dir.to_string_lossy().to_string(),
+                priority: 50,
+                enabled: true,
+            }],
+            true,
+        )
+    }
+
+    #[test]
+    fn test_sync_reads_xz_and_bzip2_package_lists() {
+        for (kind, repo_id) in [("xz", "EPELXZ"), ("bz2", "EPELBZ2")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join(repo_id);
+            write_repo_compressed(&repo, kind);
+
+            let res = sync_one(&tmp.path().join("repocache"), repo_id, &repo)
+                .unwrap_or_else(|e| panic!("{kind} sync failed: {e}"));
+            let synced = res
+                .get("synced_repos")
+                .and_then(|v| v.as_array())
+                .expect("synced_repos");
+            assert_eq!(synced.len(), 1, "{kind}");
+            let pkgs = synced[0].get("pkg_count").and_then(|v| v.as_f64());
+            assert_eq!(pkgs, Some(1.0), "{kind} package not ingested");
+
+            let probe = RepoCacheStore::open(tmp.path().join("repocache2"))
+                .unwrap()
+                .probe(
+                    &repo.to_string_lossy(),
+                    &crate::config::RepoConnectionSettings::default(),
+                )
+                .unwrap_or_else(|e| panic!("{kind} probe failed: {e}"));
+            assert_eq!(
+                probe.get("primary_compression").and_then(|v| v.as_str()),
+                Some(if kind == "xz" { "xz" } else { "bzip2" }),
+                "{kind} probe compression"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sync_names_unsupported_compression_instead_of_parsing_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("BROKEN");
+        write_repo_compressed(&repo, "broken");
+
+        let err = sync_one(&tmp.path().join("repocache"), "BROKEN", &repo)
+            .expect_err("unsupported compression must fail");
+        assert!(
+            err.contains("unsupported metadata compression"),
+            "error should name the cause, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_compression_detected_from_leading_bytes_not_file_name() {
+        use crate::sync::{detect_metadata_compression, is_primary_metadata_name,
+                          MetadataCompression};
+
+        assert_eq!(
+            detect_metadata_compression(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]),
+            Some(MetadataCompression::Xz)
+        );
+        assert_eq!(
+            detect_metadata_compression(b"BZh9"),
+            Some(MetadataCompression::Bzip2)
+        );
+        assert_eq!(
+            detect_metadata_compression(&[0x1f, 0x8b, 0x08]),
+            Some(MetadataCompression::Gzip)
+        );
+        assert_eq!(
+            detect_metadata_compression(&[0x28, 0xb5, 0x2f, 0xfd]),
+            Some(MetadataCompression::Zstd)
+        );
+        assert_eq!(
+            detect_metadata_compression(b"<?xml version"),
+            Some(MetadataCompression::None)
+        );
+        assert_eq!(detect_metadata_compression(b"RANDOM-BYTES"), None);
+
+        assert!(is_primary_metadata_name("abc-primary.xml.xz"));
+        assert!(is_primary_metadata_name("abc-primary.xml.bz2"));
+        assert!(is_primary_metadata_name("abc-primary.xml.gz"));
+        assert!(!is_primary_metadata_name("abc-filelists.xml.gz"));
+    }
+
     #[test]
     fn test_normalized_sqlite_catalog_dedup_and_host_bundle_planning() {
         let tmp = tempfile::tempdir().unwrap();
