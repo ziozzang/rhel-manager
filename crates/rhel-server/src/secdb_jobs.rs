@@ -809,7 +809,7 @@ fn parse_versions(body: &JsonValue) -> Result<Vec<u8>, String> {
         Some(JsonValue::Array(items)) => {
             for item in items {
                 match item {
-                    JsonValue::String(s) => absorb(&s)?,
+                    JsonValue::String(s) => absorb(s)?,
                     JsonValue::Number(n) if n.fract() == 0.0 && *n >= 0.0 && *n <= 255.0 => {
                         absorb(&n.to_string())?
                     }
