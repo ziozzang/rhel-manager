@@ -195,7 +195,7 @@ async function switchTab(name) {
   window.scrollTo(0, 0);
   clearTimeout(pollTimer);
   if (name === 'repo' && getToken('reload')) await loadRepoSources();
-  if (name === 'graph' && state.graph) renderGraph();
+  if (name === 'graph') renderGraph();
   if (name === 'secdb') {
     await Promise.all([pollSecDbJobs(), loadSecDbImportStatus()]);
   }
@@ -338,7 +338,8 @@ async function refreshAll(preferredScanId) {
     state.impact = null;
     ['kpiTotal', 'kpiVuln', 'kpiKev', 'kpiFindings', 'kpiHostMeta'].forEach(id => { byId(id).textContent = '—'; });
     updateSelectedKPI();
-    byId('depSvg').replaceChildren();
+    byId('impactPanel').innerHTML = initialImpactPanel;
+    renderGraph();
     state.summary = null;
     renderFindings();
   }
@@ -364,6 +365,7 @@ async function loadScan(scanId, preserveSelection = false) {
   ]);
   if (scanId !== state.currentScanId) return;
   state.summary = summary;
+  if (changedScan) byId('impactPanel').innerHTML = initialImpactPanel;
   state.graph = graph;
 
   const owner = (summary.meta && summary.meta.assigned_admin) ? summary.meta.assigned_admin : '미할당';
@@ -409,6 +411,8 @@ function selectByCriteria(mode) {
 }
 
 function clearSelection() {
+  graphView?.focus(null);
+  byId('impactPanel').innerHTML = initialImpactPanel;
   state.selectedPkgs.clear();
   state.impact = null;
   updateSelectedKPI();
@@ -472,12 +476,17 @@ async function inspectSingleInGraph(pkgName) {
   state.selectedPkgs.add(pkgName);
   document.getElementById('secdbBlastPkg').value = pkgName;
   updateSelectedKPI();
-  switchTab('graph');
+  await switchTab('graph');
+  graphView.focus(pkgName, true);
   await runImpactForSelected();
 }
 
 // --- TAB 2: Graph, Impact & Removal Safety ---
+const initialImpactPanel = byId('impactPanel').innerHTML;
+let impactRequest = 0;
 async function runImpactForSelected() {
+  const request = ++impactRequest;
+  const scan = state.currentScanId;
   const pkgs = Array.from(state.selectedPkgs);
   if (pkgs.length === 0 || !state.currentScanId) return;
   const res = await apiFetch(`/api/v1/scans/${state.currentScanId}/impact`, {
@@ -485,7 +494,11 @@ async function runImpactForSelected() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ packages: pkgs })
   });
-  state.impact = await res.json();
+  const impact = await res.json();
+  if (request !== impactRequest || scan !== state.currentScanId || !pkgs.every(p => state.selectedPkgs.has(p))
+      || pkgs.length !== state.selectedPkgs.size) return;
+  if (!res.ok) { notify(impact.error || '영향도 조회 실패'); return; }
+  state.impact = impact;
   renderGraph();
   const imp = state.impact;
   const chips = arr => (arr && arr.length) ? arr.map(x => `<span class="chip">${escapeHtml(x)}</span>`).join('') : '<span style="color:var(--muted);font-size:11.5px;">없음</span>';
@@ -556,68 +569,393 @@ async function queryRepoBlastRadius() {
   `;
 }
 
+// Layout and label measurements are reused until the server supplies a new graph.
+// Camera coordinates are in graph units; pointer and keyboard steps are in CSS pixels.
+function createGraphView() {
+  const viewport = byId('graphViewport');
+  const canvas = viewport.querySelector('canvas');
+  const ctx = canvas.getContext('2d');
+  const query = byId('graphQuery');
+  const cardHeight = 52, rowStep = 86, gutter = 112, pad = 36;
+  const nameFont = '600 13px system-ui', versionFont = '11px monospace';
+  const colors = {};
+  function readColors() {
+    const style = getComputedStyle(canvas);
+    for (const key of ['panel', 'text', 'muted', 'border', 'edge', 'graph-selected', 'graph-neighbor', 'graph-reverse',
+                       'kev', 'crit', 'imp', 'mod', 'safe']) {
+      colors[key] = style.getPropertyValue('--' + key).trim();
+    }
+    cache = null;
+    invalidate();
+  }
+  const severity = new Map(Object.entries({ KEV: 'kev', Critical: 'crit', Important: 'imp', Moderate: 'mod', Safe: 'safe' }));
+  const cardsById = new Map(), links = [];
+  let cards = [], source, focused = null, targets = new Set(), reverse = new Set();
+  let worldW = 1, worldH = 1, width = 0, height = 0, scale = 1, cx = 0, cy = 0;
+  let frame = 0, drag = null, fitting = false, cache = null;
+  let sharpnessTimer;
+  const clamp = (value, low, high) => Math.max(low, Math.min(value, high));
+  const fitScale = () => Math.min(5, width / worldW, height / worldH);
+
+  function layout(graph) {
+    const sameScan = graph?.scan_id && graph.scan_id === source?.scan_id;
+    source = graph;
+    cardsById.clear();
+    links.length = 0;
+    const columns = new Map();
+    cards = (graph?.nodes || []).map(node => {
+      if (!columns.has(node.layer)) columns.set(node.layer, []);
+      const column = columns.get(node.layer);
+      const card = { node, row: column.length, neighbors: new Set() };
+      column.push(card);
+      if (!cardsById.has(node.id)) cardsById.set(node.id, card);
+      return card;
+    });
+    const ordered = [...columns.entries()].sort(([a], [b]) => a - b);
+    worldH = 2 * pad + Math.max(1, ...ordered.map(([, col]) => col.length)) * rowStep;
+    let x = pad;
+    ctx.font = nameFont;
+    for (const [, col] of ordered) {
+      const w = col.reduce((w, c) => Math.max(w, Math.min(324, Math.ceil(ctx.measureText(c.node.name).width) + 38)), 180);
+      const top = (worldH - col.length * rowStep + rowStep - cardHeight) / 2;
+      for (const card of col) {
+        Object.assign(card, { x, y: top + card.row * rowStep, w });
+      }
+      x += w + gutter;
+    }
+    worldW = Math.max(1, x - gutter + pad);
+    for (const edge of graph?.edges || []) {
+      const a = cardsById.get(edge.from), b = cardsById.get(edge.to);
+      if (!a || !b) continue;
+      a.neighbors.add(b.node.id);
+      b.neighbors.add(a.node.id);
+      const sameColumn = a.x === b.x;
+      const x1 = a.x + (a.x <= b.x ? a.w : 0);
+      const x2 = b.x + (b.x <= a.x ? b.w : 0);
+      const bend = sameColumn ? x1 + 32 : (x1 + x2) / 2;
+      const y1 = a.y + cardHeight / 2, y2 = b.y + cardHeight / 2;
+      links.push({ a, b, x1, x2, y1, y2, bend,
+        left: Math.min(x1, x2), right: Math.max(x1, x2, bend),
+        top: Math.min(y1, y2), bottom: Math.max(y1, y2) });
+    }
+    if (sameScan) {
+      if (!cardsById.has(focused)) focused = null;
+      if (fitting) scale = fitScale();
+      suggestions();
+      status();
+      return;
+    }
+    focused = null;
+    query.value = '';
+    suggestions();
+    scale = 1;
+    fitting = false;
+    // Start at readable size with the first column visible, even for very tall scans.
+    cx = Math.min(width / 2, worldW / 2);
+    const firstRow = cards.length ? cards[0].y + cardHeight / 2 : 0;
+    cy = Math.min(worldH / 2, Math.max(height / 2, firstRow));
+    status();
+  }
+
+  function status(message) {
+    cache = null;
+    const card = cardsById.get(focused);
+    let summary = state.scansAvailable === false ? '스캔 조회 권한을 확인하세요.' : '표시할 패키지가 없습니다.';
+    if (cards.length) summary = `패키지 ${cards.length.toLocaleString()}개 · 연결 ${links.length.toLocaleString()}개`;
+    if (card) summary = `${card.node.name} · ${card.node.evr} · ${card.node.severity} · 직접 연결 ${card.neighbors.size}개`;
+    byId('graphStatus').textContent = message || summary;
+    byId('graphClear').disabled = !card && !state.selectedPkgs.size;
+    const details = byId('graphNeighbors');
+    details.hidden = !card?.neighbors.size;
+    details.open = false;
+    details.querySelector('p').textContent = card ? [...card.neighbors].join(', ') : '';
+  }
+
+  function invalidate() {
+    if (!frame) frame = requestAnimationFrame(draw);
+  }
+
+  function draw() {
+    frame = 0;
+    if (!width || !height) return;
+    cx = clamp(cx, 0, worldW);
+    cy = clamp(cy, 0, worldH);
+    const left = cx - width / (2 * scale), top = cy - height / (2 * scale);
+    const right = 2 * cx - left, bottom = 2 * cy - top;
+    // Move the cached canvas on the compositor. Repaint its padded region only
+    // when it no longer covers the view or the cached resolution is unsuitable.
+    const ratio = cache ? scale / cache.scale : 1;
+    if (!cache || left < cache.left || right > cache.right || top < cache.top || bottom > cache.bottom
+        || ratio < 0.72 || ratio > 1.4 || (scale < 0.22) !== (cache.scale < 0.22)) {
+      const paddingX = width * 0.25 / scale, paddingY = height * 0.25 / scale;
+      cache = { left: left - paddingX, top: top - paddingY, right: right + paddingX,
+                bottom: bottom + paddingY, scale };
+      paint(cache);
+    }
+    const dx = (cache.left - left) * scale, dy = (cache.top - top) * scale;
+    canvas.style.transform = `translate(${dx}px, ${dy}px) scale(${scale / cache.scale})`;
+    const percent = scale * 100;
+    const zoomText = (percent < 1 ? percent.toPrecision(2) : Math.round(percent)) + '%';
+    const range = (a, b, total) => [a, b].map(v => +(100 * clamp(v / total, 0, 1)).toFixed(1)).join('–') + '%';
+    const rangeText = cards.length ? `보기 범위 · 가로 ${range(left, right, worldW)} · 세로 ${range(top, bottom, worldH)}` : '';
+    if (byId('graphZoom').textContent !== zoomText) byId('graphZoom').textContent = zoomText;
+    if (byId('graphRange').textContent !== rangeText) byId('graphRange').textContent = rangeText;
+  }
+
+  function paint({ left, right, top, bottom }) {
+    const sx = canvas.width / (right - left), sy = canvas.height / (bottom - top);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.setTransform(sx, 0, 0, sy, -left * sx, -top * sy);
+    const selected = cardsById.get(focused);
+    // Batch strokes by colour, drawing highlighted links on top of other links.
+    for (const highlight of [false, true]) {
+      ctx.beginPath();
+      for (const link of links) {
+        if (link.left > right || link.right < left || link.top > bottom || link.bottom < top) continue;
+        const { a, b, x1, x2, y1, y2, bend } = link;
+        const active = selected ? a.node.id === focused || b.node.id === focused
+          : targets.has(a.node.id) || targets.has(b.node.id) || reverse.has(a.node.id);
+        if (active !== highlight) continue;
+        ctx.moveTo(x1, y1);
+        ctx.bezierCurveTo(bend, y1, bend, y2, x2, y2);
+      }
+      ctx.strokeStyle = highlight ? colors['graph-selected'] : selected ? colors.border : colors.edge;
+      ctx.lineWidth = highlight ? 2.4 : 1.25;
+      ctx.stroke();
+    }
+    for (const card of cards) {
+      const { node, x, y, w } = card;
+      if (x > right || x + w < left || y > bottom || y + cardHeight < top) continue;
+      const primary = node.id === focused;
+      const near = selected?.neighbors.has(node.id);
+      ctx.globalAlpha = selected && !primary && !near ? 0.28 : 1;
+      const color = colors[severity.get(node.severity)] || colors.muted;
+      let border = colors.edge;
+      if (reverse.has(node.id)) border = colors['graph-reverse'];
+      if (near) border = colors['graph-neighbor'];
+      if (primary || targets.has(node.id)) border = colors['graph-selected'];
+      if (scale < 0.22) {
+        ctx.fillStyle = border === colors.edge ? color : border;
+        ctx.fillRect(x, y, w, cardHeight);
+        continue;
+      }
+      ctx.fillStyle = colors.panel;
+      ctx.strokeStyle = border;
+      ctx.lineWidth = primary || targets.has(node.id) ? 3 : 1.5;
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, cardHeight, 7);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(x + 13, y + 17, 4.5, 0, 2 * Math.PI);
+      ctx.fill();
+      ctx.fillStyle = colors.text;
+      ctx.font = nameFont;
+      ctx.fillText(card.label, x + 24, y + 22);
+      ctx.fillStyle = colors.muted;
+      ctx.font = versionFont;
+      ctx.fillText(card.version, x + 12, y + 41);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function resize() {
+    const nextW = viewport.clientWidth, nextH = viewport.clientHeight;
+    if (!nextW || !nextH) return;
+    width = nextW;
+    height = nextH;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * 1.5 * dpr);
+    canvas.height = Math.round(height * 1.5 * dpr);
+    cache = null;
+    if (fitting) scale = fitScale();
+    invalidate();
+  }
+
+  function zoom(next, px = width / 2, py = height / 2) {
+    const previous = scale;
+    scale = clamp(next, Math.min(0.1, fitScale()), 5);
+    cx += (px - width / 2) * (1 / previous - 1 / scale);
+    cy += (py - height / 2) * (1 / previous - 1 / scale);
+    fitting = false;
+    clearTimeout(sharpnessTimer);
+    sharpnessTimer = setTimeout(() => {
+      if (cache && cache.scale !== scale) { cache = null; invalidate(); }
+    }, 140);
+    invalidate();
+  }
+
+  function locate(card) {
+    focused = card.node.id;
+    scale = Math.max(1, scale);
+    cx = card.x + card.w / 2;
+    cy = card.y + cardHeight / 2;
+    fitting = false;
+    status();
+    invalidate();
+  }
+
+  function suggestions() {
+    const term = query.value.trim().toLowerCase();
+    const matches = [];
+    for (const { node } of cardsById.values()) {
+      if (node.name.toLowerCase().includes(term)) matches.push(new Option(node.name, node.name));
+      if (matches.length === 30) break;
+    }
+    byId('graphNames').replaceChildren(...matches);
+  }
+
+  query.addEventListener('input', suggestions);
+  byId('graphSearch').addEventListener('submit', event => {
+    event.preventDefault();
+    const term = query.value.trim().toLowerCase();
+    if (!term) { query.focus(); return; }
+    const card = cards.find(c => c.node.name.toLowerCase() === term)
+      || cards.find(c => c.node.name.toLowerCase().includes(term));
+    if (!card) { status('일치하는 패키지가 없습니다.'); return; }
+    locate(card);
+    viewport.focus({ preventScroll: true });
+  });
+  byId('graphClear').addEventListener('click', () => {
+    clearSelection();
+    viewport.focus({ preventScroll: true });
+  });
+  byId('graphMinus').addEventListener('click', () => zoom(scale / 1.25));
+  byId('graphPlus').addEventListener('click', () => zoom(scale * 1.25));
+  byId('graphReset').addEventListener('click', () => zoom(1));
+  byId('graphFit').addEventListener('click', () => {
+    scale = fitScale();
+    cx = worldW / 2;
+    cy = worldH / 2;
+    fitting = true;
+    invalidate();
+  });
+
+  function point(event) {
+    const rect = viewport.getBoundingClientRect();
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  }
+
+  function hit({ x, y }) {
+    const wx = cx + (x - width / 2) / scale, wy = cy + (y - height / 2) / scale;
+    return cards.find(c => wx >= c.x && wx <= c.x + c.w && wy >= c.y && wy <= c.y + cardHeight);
+  }
+
+  viewport.addEventListener('wheel', event => {
+    event.preventDefault();
+    const { x, y } = point(event);
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? height : 1;
+    zoom(scale * Math.exp(clamp(-event.deltaY * unit * 0.002, -1, 1)), x, y);
+  }, { passive: false });
+  viewport.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !event.isPrimary) return;
+    const p = point(event);
+    drag = { ...p, cx, cy, card: hit(p), moved: false };
+    viewport.focus({ preventScroll: true });
+    viewport.setPointerCapture(event.pointerId);
+    viewport.style.cursor = drag.card ? 'pointer' : '';
+    viewport.classList.toggle('dragging', !drag.card);
+  });
+  viewport.addEventListener('pointermove', event => {
+    if (!event.isPrimary) return;
+    const p = point(event);
+    if (!drag) {
+      viewport.style.cursor = hit(p) ? 'pointer' : '';
+      return;
+    }
+    const dx = p.x - drag.x, dy = p.y - drag.y;
+    if (Math.hypot(dx, dy) > 3) drag.moved = true;
+    if (drag.card || !drag.moved) return;
+    cx = clamp(drag.cx - dx / scale, 0, worldW);
+    cy = clamp(drag.cy - dy / scale, 0, worldH);
+    fitting = false;
+    invalidate();
+  });
+  viewport.addEventListener('pointerup', event => {
+    if (event.isPrimary && drag?.card && !drag.moved) onGraphNodeClick(drag.card.node.id).catch(reportRequestError);
+  });
+  viewport.addEventListener('lostpointercapture', () => {
+    drag = null;
+    viewport.style.cursor = '';
+    viewport.classList.remove('dragging');
+  });
+  viewport.addEventListener('keydown', event => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    switch (event.key) {
+      case 'ArrowLeft': cx -= 64 / scale; break;
+      case 'ArrowRight': cx += 64 / scale; break;
+      case 'ArrowUp': cy -= 64 / scale; break;
+      case 'ArrowDown': cy += 64 / scale; break;
+      case '+': case '=': zoom(scale * 1.25); break;
+      case '-': zoom(scale / 1.25); break;
+      case 'Enter': if (focused !== null) onGraphNodeClick(focused).catch(reportRequestError); break;
+      default: return;
+    }
+    event.preventDefault();
+    fitting = false;
+    invalidate();
+  });
+  byId('tab-graph').addEventListener('keydown', event => {
+    if (event.key === 'Escape') { event.preventDefault(); clearSelection(); }
+  });
+  readColors();
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', readColors);
+  new ResizeObserver(resize).observe(viewport);
+  resize();
+
+  function clip(text, limit) {
+    if (ctx.measureText(text).width <= limit) return text;
+    let low = 0, high = text.length;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (ctx.measureText(text.slice(0, mid) + '…').width <= limit) low = mid;
+      else high = mid - 1;
+    }
+    return text.slice(0, low) + '…';
+  }
+
+  return {
+    update() {
+      cache = null;
+      if (source !== state.graph) {
+        layout(state.graph);
+        for (const card of cards) {
+          ctx.font = nameFont;
+          card.label = clip(card.node.name, card.w - 32);
+          ctx.font = versionFont;
+          card.version = clip(card.node.evr, card.w - 24);
+        }
+      }
+      targets = new Set(state.impact?.target_packages || state.selectedPkgs);
+      reverse = new Set(state.impact?.reverse_dependents || []);
+      byId('graphClear').disabled = focused === null && !state.selectedPkgs.size;
+      invalidate();
+    },
+    focus(id, center = false) {
+      const card = cardsById.get(id);
+      if (center && card) locate(card);
+      else { focused = card ? id : null; status(); invalidate(); }
+    }
+  };
+}
+
+let graphView;
 function renderGraph() {
-  const svg = document.getElementById('depSvg');
-  if (!state.graph) return;
-  const nodes = state.graph.nodes || [];
-  const edges = state.graph.edges || [];
-  const layers = {};
-  let maxLayer = 0;
-  nodes.forEach(n => {
-    if (!layers[n.layer]) layers[n.layer] = [];
-    layers[n.layer].push(n);
-    if (n.layer > maxLayer) maxLayer = n.layer;
-  });
-  const colWidth = 215, rowHeight = 72;
-  let maxRows = 1;
-  Object.values(layers).forEach(arr => { if (arr.length > maxRows) maxRows = arr.length; });
-  const width = Math.max(900, (maxLayer + 1) * colWidth + 80);
-  const height = Math.max(480, maxRows * rowHeight + 80);
-  svg.setAttribute('width', width);
-  svg.setAttribute('height', height);
-
-  const pos = {};
-  Object.keys(layers).sort((a,b) => a-b).forEach(l => {
-    const arr = layers[l];
-    const x = 36 + Number(l) * colWidth;
-    const startY = (height - arr.length * rowHeight) / 2 + 20;
-    arr.forEach((n, idx) => { pos[n.id] = { x, y: startY + idx * rowHeight }; });
-  });
-
-  const targetSet = new Set((state.impact && state.impact.target_packages) || Array.from(state.selectedPkgs));
-  const revSet = new Set((state.impact && state.impact.reverse_dependents) || []);
-  const sevColor = { KEV: 'var(--kev)', Critical: 'var(--crit)', Important: 'var(--imp)', Moderate: 'var(--mod)', Safe: 'var(--safe)' };
-
-  let html = '';
-  edges.forEach(e => {
-    const a = pos[e.from], b = pos[e.to];
-    if (!a || !b) return;
-    const x1 = a.x, y1 = a.y + 21, x2 = b.x + 152, y2 = b.y + 21;
-    const isHi = targetSet.has(e.from) || targetSet.has(e.to) || revSet.has(e.from);
-    const mx = (x1 + x2) / 2;
-    html += `<path d="M ${escapeHtml(x1)} ${escapeHtml(y1)} C ${escapeHtml(mx)} ${escapeHtml(y1)}, ${escapeHtml(mx)} ${escapeHtml(y2)}, ${escapeHtml(x2)} ${escapeHtml(y2)}" fill="none" stroke="${escapeHtml(isHi ? 'var(--accent)' : 'var(--edge)')}" stroke-width="${escapeHtml(isHi ? 2 : 1.1)}" stroke-opacity="${escapeHtml(isHi ? 0.9 : 0.45)}" />`;
-  });
-  nodes.forEach(n => {
-    const p = pos[n.id];
-    let border = 'var(--edge)', sw = 1.4;
-    if (targetSet.has(n.id)) { border = 'var(--accent)'; sw = 3; }
-    else if (revSet.has(n.id)) { border = 'var(--blast)'; sw = 2.5; }
-    html += `<g transform="translate(${escapeHtml(p.x)},${escapeHtml(p.y)})" style="cursor:pointer;" data-click="onGraphNodeClick" data-args="${escapeHtml(JSON.stringify([n.id]))}">
-      <rect width="152" height="42" rx="7" fill="var(--panel)" stroke="${escapeHtml(border)}" stroke-width="${escapeHtml(sw)}" />
-      <circle cx="13" cy="15" r="5" fill="${escapeHtml(sevColor[n.severity] || 'var(--muted)')}" />
-      <text x="23" y="18" fill="var(--text)" font-size="11.5" font-weight="600">${escapeHtml(n.name)}</text>
-      <text x="11" y="34" fill="var(--muted)" font-size="10" font-family="monospace">${escapeHtml(n.evr.slice(0,21))}</text>
-    </g>`;
-  });
-  svg.innerHTML = html;
+  if (currentView !== 'graph') return;
+  graphView ??= createGraphView();
+  graphView.update();
 }
 
 async function onGraphNodeClick(pkgName) {
-  if (state.selectedPkgs.has(pkgName)) state.selectedPkgs.delete(pkgName);
-  else state.selectedPkgs.add(pkgName);
-  updateSelectedKPI();
-  renderFindings();
-  await runImpactForSelected();
+  togglePkg(pkgName);
+  const selected = state.selectedPkgs.has(pkgName);
+  graphView.focus(selected ? pkgName : null);
+  state.impact = null;
+  renderGraph();
+  if (state.selectedPkgs.size) await runImpactForSelected();
+  else clearSelection();
 }
 
 // --- TAB 3: External Sec-DB, External Repo Sync & Bundler ---
