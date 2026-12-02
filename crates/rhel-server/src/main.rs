@@ -3874,6 +3874,7 @@ fn send_response(
 #[cfg(test)]
 mod tests {
     mod maintenance_http;
+    mod trust_fixture;
     use super::*;
     use std::path::Path;
 

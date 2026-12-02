@@ -920,9 +920,7 @@ fn signed_database_survives_restart_and_rejects_replay_or_changed_bytes() {
     }
     .sign(&root)
     .unwrap();
-    let root_hex = serde_json::to_value(crypto::key_id(&root)).unwrap();
-    fs::write(dir.join("root.pub"), root_hex.as_str().unwrap()).unwrap();
-    fs::write(dir.join("policy.json"), crypto::encode(&policy).unwrap()).unwrap();
+    let trust = trust_fixture::trust_directory(crypto::key_id(&root), &policy).unwrap();
     let bytes = fs::read(&state.secdb_source).unwrap();
     let manifest = crypto::BundleManifest {
         snapshot_id: "secdb".into(),
@@ -933,7 +931,9 @@ fn signed_database_survives_restart_and_rejects_replay_or_changed_bytes() {
     .sign(&release, policy)
     .unwrap();
     let wire = String::from_utf8(crypto::encode(&manifest).unwrap()).unwrap();
-    state.secdb_verifier = Some(Box::new(rhel_trust_store::LocalPolicy::open(dir).unwrap()));
+    state.secdb_verifier = Some(Box::new(
+        rhel_trust_store::LocalPolicy::open(trust.path()).unwrap(),
+    ));
     state.upload_and_reload_secdb(&bytes, None, &wire).unwrap();
     let scans = state.scan_dir.clone();
     let source = state.secdb_source.clone();
@@ -942,7 +942,9 @@ fn signed_database_survives_restart_and_rejects_replay_or_changed_bytes() {
     assert_ne!(published, source);
     assert_eq!(digest, sha256_hex(&bytes));
     let mut restarted = make_test_state(dir);
-    restarted.secdb_verifier = Some(Box::new(rhel_trust_store::LocalPolicy::open(dir).unwrap()));
+    restarted.secdb_verifier = Some(Box::new(
+        rhel_trust_store::LocalPolicy::open(trust.path()).unwrap(),
+    ));
     assert!(matches!(
         restarted.upload_and_reload_secdb(&bytes, None, &wire),
         Err(secdb_import::ImportError::Signature(_))
