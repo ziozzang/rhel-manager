@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -181,11 +182,11 @@ impl Matcher {
 }
 
 fn is_sqlite_magic(path: &Path) -> bool {
-    if let Ok(bytes) = fs::read(path) {
-        bytes.len() >= 16 && &bytes[0..16] == b"SQLite format 3\0"
-    } else {
-        false
-    }
+    let mut header = [0; 16];
+    fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && &header == b"SQLite format 3\0"
 }
 
 fn matching_packages(scan: &HostScan) -> impl Iterator<Item = &InstalledPackage> + Clone {

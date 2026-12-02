@@ -2,6 +2,8 @@
 
 Q-16 and TEST_BASIS §9. No reference-host baseline has been measured yet.
 
+The [2026-12-03 agent baseline](../RESULT.md) records a separate, single-CPU loopback run on two UBI images with [per-run samples](scan-baseline-2026-12-03.jsonl).
+
 Run both commands on the same idle reference host, with the same input, privileges,
 CPU allocation and warm cache. Use a release binary. Run GNU time on the host
 where the measured process executes (measuring the Docker client measures the client).
