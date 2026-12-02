@@ -11,7 +11,10 @@ const state = {
   agents: [],
   jobs: [],
   campaigns: [],
-  audit: { chain_valid: true, total_entries: 0, entries: [] },
+  audit: null,
+  repoSources: null,
+  repoPackages: null,
+  secDbJobs: null,
   currentScanId: null,
   summary: null,
   graph: null,
@@ -21,6 +24,53 @@ const state = {
   selectedJobId: null,
   filter: 'all'
 };
+
+const byId = id => document.getElementById(id);
+let currentView = 'repo';
+let jobsRequest = 0;
+let importRequest = 0;
+let pollTimer;
+
+const listFilters = new Map();
+const nameOrder = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' });
+
+function listItems(id, items, sortKey, searchFields) {
+  const { query, order } = listFilters.get(id) || {};
+  let result = items;
+  if (query) {
+    result = result.filter(item => searchFields(item).join(' ').toLocaleLowerCase().includes(query));
+  }
+  if (order) {
+    result = [...result].sort((a, b) =>
+      nameOrder.compare(sortKey(a), sortKey(b)) * (order === 'asc' ? 1 : -1));
+  }
+  return result;
+}
+
+function emptyRow(columns, message = '검색 조건에 맞는 항목이 없습니다.') {
+  return '<tr><td colspan="' + columns + '">' + message + '</td></tr>';
+}
+
+function setupListTools() {
+  const renderers = {
+    repoSourcesBody: renderRepoList, repoPkgBody: renderRepoPackages, findingsBody: renderFindings,
+    bundleBody: renderBundleItems, adminsBody: renderAdminsTable, agentsBody: renderAgentsTable,
+    jobsBody: renderJobsTable, auditBody: renderAudit, campaignsBox: renderCampaigns,
+    secdbJobsBox: renderSecDbJobs
+  };
+  document.querySelectorAll('[data-list]').forEach(tools => {
+    const search = tools.querySelector('input');
+    const sort = tools.querySelector('select');
+    const update = () => {
+      listFilters.set(tools.dataset.list, {
+        query: search?.value.trim().toLocaleLowerCase() || '', order: sort.value
+      });
+      renderers[tools.dataset.list]();
+    };
+    search?.addEventListener('input', update);
+    sort.addEventListener('change', update);
+  });
+}
 
 function notify(msg) {
   const el = document.getElementById('toast');
@@ -77,9 +127,9 @@ function syncTokenInputs() {
   if (badge) {
     const set = Object.keys(TOKEN_ROLES).filter(r => getToken(r));
     badge.textContent = set.length
-      ? '토큰: ' + set.map(r => (r === 'superadmin' ? '관리자' : '저장소')).join(' · ') + ' 저장됨'
-      : '토큰 없음';
-    badge.className = 'pill ' + (set.length ? 'pill-safe' : 'pill-muted');
+      ? set.map(r => (r === 'superadmin' ? '관리자' : '저장소')).join(' · ') + ' 저장됨'
+      : '미입력';
+    badge.className = 'pill';
   }
 }
 
@@ -121,24 +171,50 @@ async function maintenanceFetch(role, path, options = {}) {
   return res;
 }
 
-function switchTab(name) {
-  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
-  document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+async function switchTab(name) {
+  const panel = byId('tab-' + name);
+  if (!panel) return;
+  currentView = name;
+  const stage = panel.dataset.stage;
+  document.querySelectorAll('[data-tab]').forEach(link => {
+    if (link.dataset.tab === name) {
+      link.setAttribute('aria-current', 'page');
+      byId('pageTitle').textContent = link.lastElementChild.textContent;
+    } else link.removeAttribute('aria-current');
+  });
+  document.querySelectorAll('.tab-panel').forEach(p => { p.hidden = p !== panel; });
+  document.querySelectorAll('[data-step]').forEach(step => {
+    if (step.dataset.step === stage) step.setAttribute('aria-current', 'step');
+    else step.removeAttribute('aria-current');
+  });
+  byId('workflowSteps').hidden = !stage;
+  byId('pageLocation').textContent = stage ? '운영 절차 · ' + stage + ' / 4' : '관리';
+  byId('pageDescription').textContent = panel.dataset.description;
+  byId('hostContext').hidden = !['vuln', 'graph', 'rollout', 'hosts'].includes(name);
+  byId('pageTitle').focus({ preventScroll: true });
+  window.scrollTo(0, 0);
+  clearTimeout(pollTimer);
+  if (name === 'repo' && getToken('reload')) await loadRepoSources();
   if (name === 'graph' && state.graph) renderGraph();
   if (name === 'secdb') {
-    planBundle();
-    refreshSecDbJobs();
-    loadSecDbImportStatus();
-    startSecDbJobPolling();
+    await Promise.all([pollSecDbJobs(), loadSecDbImportStatus()]);
   }
-  if (name === 'hosts') { loadHostsAndAdmins(); }
-  if (name === 'rollout') { loadJobsAndCampaigns(); }
-  if (name === 'audit') { loadAudit(); }
+  if (name === 'hosts') await loadHostsAndAdmins();
+  if (name === 'rollout') {
+    await loadJobsAndCampaigns();
+    if (currentView === 'rollout') await planBundle();
+  }
+  if (name === 'audit') await loadAudit();
+  if (name === 'system' && getToken('superadmin')) await loadSystemStatus();
 }
 
-document.querySelectorAll('.tab').forEach(tab => {
-  tab.addEventListener('click', () => switchTab(tab.dataset.tab));
+document.querySelectorAll('[data-tab]').forEach(tab => {
+  tab.addEventListener('click', () => switchTab(tab.dataset.tab).catch(reportRequestError));
 });
+
+function reportRequestError() {
+  notify('요청을 마치지 못했습니다. 연결과 접근 토큰을 확인한 뒤 다시 시도하세요.');
+}
 
 document.getElementById('hostSelect').addEventListener('change', (e) => {
   loadScan(e.target.value);
@@ -176,6 +252,14 @@ document.getElementById('scanFileInput').addEventListener('change', async (e) =>
   e.target.value = '';
 });
 
+async function refreshWorkspace() {
+  if (currentView === 'rollout' || currentView === 'hosts') {
+    await switchTab(currentView);
+    return;
+  }
+  await Promise.all([refreshAll(state.currentScanId), switchTab(currentView)]);
+}
+
 async function refreshAll(preferredScanId) {
   const [health, scans, agents, jobs, campaigns] = await Promise.all([
     apiFetch('/api/v1/health').then(r => r.json()),
@@ -186,22 +270,32 @@ async function refreshAll(preferredScanId) {
   ]);
 
   state.health = health;
+  state.scansAvailable = Array.isArray(scans);
+  state.agentsAvailable = Array.isArray(agents);
+  state.jobsAvailable = Array.isArray(jobs);
+  state.campaignsAvailable = Array.isArray(campaigns);
   state.scans = Array.isArray(scans) ? scans : [];
   state.agents = Array.isArray(agents) ? agents : [];
   state.jobs = Array.isArray(jobs) ? jobs : [];
   state.campaigns = Array.isArray(campaigns) ? campaigns : [];
 
   const dbBadge = document.getElementById('daemonBadge');
-  dbBadge.textContent = `v${health.server_version || '0.1.0'}`;
-  dbBadge.className = 'pill';
+  dbBadge.textContent = health.server_version ? 'v' + health.server_version : '확인 불가';
+  const count = n => typeof n === 'number' ? n.toLocaleString('ko-KR') : '—';
+  byId('repoCount').textContent = count(health.repos?.length);
+  byId('repoPackages').textContent = count(health.repo_packages);
+  byId('repoNotices').textContent = count(health.advisory_count);
+  byId('secdbBackendBadge').textContent = [health.secdb_version, health.secdb_backend,
+    health.secdb_sha256?.slice(0,12)].filter(Boolean).join(' · ') || '자료 확인 전';
 
-  document.getElementById('repoStatus').textContent =
-    `Sec-DB ${health.secdb_version} [${health.secdb_backend}] (${health.advisory_count}건) · Repos: ${(health.repos||[]).join(', ') || '없음'} (${health.repo_packages} RPMs)`;
-  document.getElementById('secdbBackendBadge').textContent = `${health.secdb_backend} · ${(health.secdb_sha256||'').slice(0,12)}`;
-
-  const ab = document.getElementById('auditBadge');
-  ab.textContent = health.audit_chain_valid ? `Audit 체인 정상 (${health.audit_entries})` : 'Audit 체인 위변조 감지!';
-  ab.className = 'pill ' + (health.audit_chain_valid ? 'pill-safe' : 'pill-kev');
+  const ab = byId('auditBadge');
+  if (typeof health.audit_chain_valid === 'boolean') {
+    ab.textContent = health.audit_chain_valid ? '기록 무결성 정상' : '기록 무결성 오류';
+    ab.className = 'pill ' + (health.audit_chain_valid ? 'pill-safe' : 'pill-kev');
+  } else {
+    ab.textContent = '무결성 확인 전';
+    ab.className = 'pill';
+  }
 
   const activeAdmins = state.admins.filter(a => a.active);
   ['regAdminSelect', 'enrollAdminSelect'].forEach(id => {
@@ -215,10 +309,10 @@ async function refreshAll(preferredScanId) {
   const activeAgts = state.agents.filter(a => !a.revoked);
   const rootAgts = activeAgts.filter(a => a.root_capable).length;
   const rebootAgts = activeAgts.filter(a => a.reboot_required).length;
-  document.getElementById('kpiAgents').textContent = activeAgts.length;
-  document.getElementById('kpiAgentsSub').textContent = `root 가능 ${rootAgts}대 · 재부팅 필요 ${rebootAgts}대`;
-  document.getElementById('kpiJobs').textContent = state.jobs.length;
-  document.getElementById('kpiCampaignsSub').textContent = `롤아웃 캠페인 ${state.campaigns.length}건`;
+  document.getElementById('kpiAgents').textContent = state.agentsAvailable ? activeAgts.length : '—';
+  document.getElementById('kpiAgentsSub').textContent = state.agentsAvailable ? `root 가능 ${rootAgts}대 · 재부팅 필요 ${rebootAgts}대` : '조회 권한 확인';
+  document.getElementById('kpiJobs').textContent = state.jobsAvailable ? state.jobs.length : '—';
+  document.getElementById('kpiCampaignsSub').textContent = state.campaignsAvailable ? `배포 캠페인 ${state.campaigns.length}건` : '조회 권한 확인';
 
   const sel = document.getElementById('hostSelect');
   const keepId = preferredScanId || state.currentScanId;
@@ -236,10 +330,17 @@ async function refreshAll(preferredScanId) {
     sel.value = targetId;
     await loadScan(targetId, true);
   } else {
+    sel.add(new Option(Array.isArray(scans) ? '등록된 스캔 없음' : '스캔 조회 권한 확인', ''));
     state.currentScanId = null;
+    state.graph = null;
+    state.selectedPkgs.clear();
+    state.bundlePlan = null;
+    state.impact = null;
+    ['kpiTotal', 'kpiVuln', 'kpiKev', 'kpiFindings', 'kpiHostMeta'].forEach(id => { byId(id).textContent = '—'; });
+    updateSelectedKPI();
+    byId('depSvg').replaceChildren();
     state.summary = null;
-    document.getElementById('findingsBody').innerHTML =
-      '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">등록된 스캔이 없습니다.</td></tr>';
+    renderFindings();
   }
 
   renderAdminsTable();
@@ -249,8 +350,9 @@ async function refreshAll(preferredScanId) {
 }
 
 async function loadScan(scanId, preserveSelection = false) {
+  const changedScan = state.currentScanId !== scanId;
   state.currentScanId = scanId;
-  if (!preserveSelection) {
+  if (changedScan || !preserveSelection) {
     state.selectedPkgs.clear();
     state.impact = null;
     state.bundlePlan = null;
@@ -260,6 +362,7 @@ async function loadScan(scanId, preserveSelection = false) {
     apiFetch(`/api/v1/scans/${scanId}/summary`).then(r => r.json()),
     apiFetch(`/api/v1/scans/${scanId}/graph`).then(r => r.json())
   ]);
+  if (scanId !== state.currentScanId) return;
   state.summary = summary;
   state.graph = graph;
 
@@ -282,6 +385,7 @@ function updateSelectedKPI() {
 
 function setFilter(f) {
   state.filter = f;
+  document.querySelectorAll('[data-click=setFilter]').forEach(b => b.setAttribute('aria-pressed', JSON.parse(b.dataset.args)[0] === f));
   renderFindings();
 }
 
@@ -314,10 +418,14 @@ function clearSelection() {
 
 function renderFindings() {
   const tbody = document.getElementById('findingsBody');
+  if (!state.summary) {
+    tbody.innerHTML = emptyRow(8, state.scansAvailable === false ? '스캔 목록을 볼 수 없습니다. 최고 관리자 토큰을 확인하세요.' : '스캔 파일을 열어 호스트의 패키지를 판정하세요.');
+    return;
+  }
   const findings = (state.summary && state.summary.findings) || [];
   const q = document.getElementById('searchInput').value.trim().toLowerCase();
 
-  const filtered = findings.filter(f => {
+  const filtered = listItems('findingsBody', findings, f => f.package_name).filter(f => {
     if (state.filter === 'kev' && !f.has_kev) return false;
     if (state.filter === 'critical' && f.severity.toLowerCase() !== 'critical') return false;
     if (state.filter === 'important' && f.severity.toLowerCase() !== 'important') return false;
@@ -329,7 +437,7 @@ function renderFindings() {
   });
 
   if (filtered.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">해당 조건의 취약 패키지가 없습니다 (모두 최신 패치 완료 또는 필터 제외).</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">현재 조건에 해당하는 취약 패키지가 없습니다.</td></tr>';
     return;
   }
 
@@ -337,14 +445,14 @@ function renderFindings() {
     const checked = state.selectedPkgs.has(f.package_name) ? 'checked' : '';
     const sevClass = 'pill-' + f.severity.toLowerCase();
     const kevHtml = f.has_kev
-      ? `<span class="pill pill-kev">CISA KEV</span><div style="font-size:11px;color:#fca5a5;margin-top:2px;">EPSS ${escapeHtml((f.max_epss*100).toFixed(1))}%</div>`
+      ? `<span class="pill pill-kev">CISA KEV</span><div style="font-size:11px;color:var(--crit);margin-top:2px;">EPSS ${escapeHtml((f.max_epss*100).toFixed(1))}%</div>`
       : `<span style="font-size:11.5px;color:var(--muted);">EPSS ${escapeHtml((f.max_epss*100).toFixed(1))}%</span>`;
     const cveHtml = (f.cves || []).slice(0, 3).map(c =>
       `<div style="margin-bottom:3px;"><span class="mono" style="color:var(--accent);">${escapeHtml(c.id)}</span> (${escapeHtml(c.cvss_score)})</div>`
     ).join('') || `<span style="color:var(--muted);font-size:11.5px;">${escapeHtml(f.title)}</span>`;
 
     return `<tr>
-      <td><input type="checkbox" ${escapeHtml(checked)} data-change="togglePkg" data-args="${escapeHtml(JSON.stringify([f.package_name]))}" /></td>
+      <td><input type="checkbox" aria-label="${escapeHtml(f.package_name)} 선택" ${escapeHtml(checked)} data-change="togglePkg" data-args="${escapeHtml(JSON.stringify([f.package_name]))}" /></td>
       <td><strong>${escapeHtml(f.package_name)}</strong><div style="font-size:11px;color:var(--muted);">Risk ${escapeHtml(f.risk_score)}</div></td>
       <td class="mono">${escapeHtml(f.installed_evr)}<br/><span style="color:var(--safe);">→ ${escapeHtml(f.fixed_evr)}</span></td>
       <td><span class="mono">${escapeHtml(f.advisory_id)}</span></td>
@@ -432,7 +540,7 @@ async function queryRepoBlastRadius() {
   const data = await res.json();
   if (!res.ok) {
     document.getElementById('impactPanel').innerHTML =
-      `<div class="card-title">Sec-DB 전체 역의존 조회</div><div style="font-size:12px;color:#fca5a5;">${escapeHtml(data.error)} (SQLite Sec-DB 활성화 시 지원됩니다)</div>`;
+      `<div class="card-title">Sec-DB 전체 역의존 조회</div><div style="font-size:12px;color:var(--crit);">${escapeHtml(data.error)} (SQLite Sec-DB 활성화 시 지원됩니다)</div>`;
     return;
   }
   const impacted = data.impacted_packages || [];
@@ -478,7 +586,7 @@ function renderGraph() {
 
   const targetSet = new Set((state.impact && state.impact.target_packages) || Array.from(state.selectedPkgs));
   const revSet = new Set((state.impact && state.impact.reverse_dependents) || []);
-  const sevColor = { KEV: '#ef4444', Critical: '#f97316', Important: '#f59e0b', Moderate: '#3b82f6', Safe: '#22c55e' };
+  const sevColor = { KEV: 'var(--kev)', Critical: 'var(--crit)', Important: 'var(--imp)', Moderate: 'var(--mod)', Safe: 'var(--safe)' };
 
   let html = '';
   edges.forEach(e => {
@@ -487,18 +595,18 @@ function renderGraph() {
     const x1 = a.x, y1 = a.y + 21, x2 = b.x + 152, y2 = b.y + 21;
     const isHi = targetSet.has(e.from) || targetSet.has(e.to) || revSet.has(e.from);
     const mx = (x1 + x2) / 2;
-    html += `<path d="M ${escapeHtml(x1)} ${escapeHtml(y1)} C ${escapeHtml(mx)} ${escapeHtml(y1)}, ${escapeHtml(mx)} ${escapeHtml(y2)}, ${escapeHtml(x2)} ${escapeHtml(y2)}" fill="none" stroke="${escapeHtml(isHi ? '#38bdf8' : '#334155')}" stroke-width="${escapeHtml(isHi ? 2 : 1.1)}" stroke-opacity="${escapeHtml(isHi ? 0.9 : 0.45)}" />`;
+    html += `<path d="M ${escapeHtml(x1)} ${escapeHtml(y1)} C ${escapeHtml(mx)} ${escapeHtml(y1)}, ${escapeHtml(mx)} ${escapeHtml(y2)}, ${escapeHtml(x2)} ${escapeHtml(y2)}" fill="none" stroke="${escapeHtml(isHi ? 'var(--accent)' : 'var(--edge)')}" stroke-width="${escapeHtml(isHi ? 2 : 1.1)}" stroke-opacity="${escapeHtml(isHi ? 0.9 : 0.45)}" />`;
   });
   nodes.forEach(n => {
     const p = pos[n.id];
-    let border = '#334155', sw = 1.4;
-    if (targetSet.has(n.id)) { border = '#38bdf8'; sw = 3; }
-    else if (revSet.has(n.id)) { border = '#c084fc'; sw = 2.5; }
+    let border = 'var(--edge)', sw = 1.4;
+    if (targetSet.has(n.id)) { border = 'var(--accent)'; sw = 3; }
+    else if (revSet.has(n.id)) { border = 'var(--blast)'; sw = 2.5; }
     html += `<g transform="translate(${escapeHtml(p.x)},${escapeHtml(p.y)})" style="cursor:pointer;" data-click="onGraphNodeClick" data-args="${escapeHtml(JSON.stringify([n.id]))}">
-      <rect width="152" height="42" rx="7" fill="#151f32" stroke="${escapeHtml(border)}" stroke-width="${escapeHtml(sw)}" />
-      <circle cx="13" cy="15" r="5" fill="${escapeHtml(sevColor[n.severity] || '#64748b')}" />
-      <text x="23" y="18" fill="#f8fafc" font-size="11.5" font-weight="600">${escapeHtml(n.name)}</text>
-      <text x="11" y="34" fill="#94a3b8" font-size="10" font-family="monospace">${escapeHtml(n.evr.slice(0,21))}</text>
+      <rect width="152" height="42" rx="7" fill="var(--panel)" stroke="${escapeHtml(border)}" stroke-width="${escapeHtml(sw)}" />
+      <circle cx="13" cy="15" r="5" fill="${escapeHtml(sevColor[n.severity] || 'var(--muted)')}" />
+      <text x="23" y="18" fill="var(--text)" font-size="11.5" font-weight="600">${escapeHtml(n.name)}</text>
+      <text x="11" y="34" fill="var(--muted)" font-size="10" font-family="monospace">${escapeHtml(n.evr.slice(0,21))}</text>
     </g>`;
   });
   svg.innerHTML = html;
@@ -521,10 +629,15 @@ function fillRepoPreset(id, name, url, prio) {
 }
 
 async function loadRepoSources() {
+  const token = getToken('reload');
   const res = await maintenanceFetch('reload', '/api/v1/repocache/config');
-  if (!res) return;
-  const data = await res.json();
-  if (!res.ok) { notify(data.error); return; }
+  const data = res?.ok ? await res.json() : null;
+  if (token !== getToken('reload')) return;
+  if (!data) {
+    state.repoSources = null;
+    byId('repoSourcesBody').innerHTML = emptyRow(7, '저장소 목록을 볼 수 없습니다. 접근 토큰을 확인하세요.');
+    return;
+  }
   renderRepoSettings(data);
 }
 
@@ -544,22 +657,31 @@ function renderRepoSettings(data) {
     repos.filter(r => r.enabled).map(r => `<option value="${escapeHtml(r.repo_id)}">${escapeHtml(r.repo_id)} (${escapeHtml(r.pkg_count || 0)})</option>`).join('');
   if (prevFilter) filterSel.value = prevFilter;
 
-  const tbody = document.getElementById('repoSourcesBody');
+  state.repoSources = repos;
+  renderRepoList();
+}
+
+function renderRepoList() {
+  if (!state.repoSources) return;
+  const repos = listItems('repoSourcesBody', state.repoSources, r => r.repo_id,
+    r => [r.repo_id, r.name, r.kind, r.resolved_url, r.source_url]);
+  const tbody = byId('repoSourcesBody');
+  if (!repos.length && state.repoSources.length) { tbody.innerHTML = emptyRow(7); return; }
   if (repos.length === 0) {
     tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:16px;">등록된 리포지토리가 없습니다.</td></tr>';
     return;
   }
 
   tbody.innerHTML = repos.map(r => {
-    const kindCls = r.kind === 'http' ? 'pill-blast' : 'pill-dep';
-    const shaInfo = r.primary_sha256 ? `${r.primary_sha256.slice(0, 12)}…` : '(미동기화)';
+    const hasIndex = Boolean(r.primary_sha256);
+    const shaInfo = hasIndex ? `${r.primary_sha256.slice(0, 12)}…` : '해시 없음';
     return `<tr>
       <td><strong>${escapeHtml(r.repo_id)}</strong><div style="font-size:11px;color:var(--muted);">${escapeHtml(r.name || '')}</div></td>
-      <td><span class="pill ${escapeHtml(kindCls)}">${escapeHtml(r.kind || 'repo')}</span></td>
+      <td><span class="pill">${escapeHtml(r.kind || 'repo')}</span></td>
       <td class="mono">${escapeHtml(r.resolved_url || r.source_url)}<div style="font-size:10.5px;color:var(--muted);">원본 설정: ${escapeHtml(r.source_url)}</div></td>
       <td class="mono">${escapeHtml(r.priority)}</td>
-      <td class="mono"><strong>${escapeHtml(r.pkg_count || 0)}</strong> pkgs<div style="font-size:10.5px;color:var(--muted);">${escapeHtml(shaInfo)}</div></td>
-      <td><input type="checkbox" ${escapeHtml(r.enabled ? 'checked' : '')} data-change="toggleRepoSource" data-args="${escapeHtml(JSON.stringify([r.repo_id]))}" /></td>
+      <td class="mono"><strong>${escapeHtml(r.pkg_count || 0)}</strong> 개 <span class="pill ${hasIndex ? 'pill-safe' : 'pill-muted'}">${hasIndex ? '색인 있음' : '색인 미확인'}</span><div style="font-size:12px;color:var(--muted);">${escapeHtml(shaInfo)}</div></td>
+      <td><input type="checkbox" aria-label="${escapeHtml(r.repo_id)} 사용" ${escapeHtml(r.enabled ? 'checked' : '')} data-change="toggleRepoSource" data-args="${escapeHtml(JSON.stringify([r.repo_id]))}" /></td>
       <td>
         <div class="toolbar-group">
           <button class="sm" data-click="probeSingleRepo" data-args="${escapeHtml(JSON.stringify([r.repo_id]))}">연결조회</button>
@@ -653,7 +775,7 @@ async function syncExternalRepo() {
   if (!res.ok) { alert('리포 동기화 실패: ' + (data.error || '')); return; }
   const synced = (data.synced_repos || [])[0] || {};
   notify(`리포 등록 & 동기화 완료: ${id} (${synced.pkg_count || 0}개 패키지 인덱싱, cache_hit=${synced.cache_hit})`);
-  await refreshAll(state.currentScanId);
+  await Promise.all([refreshAll(state.currentScanId), loadRepoSources()]);
 }
 
 async function syncSingleRepo(repoId) {
@@ -668,7 +790,7 @@ async function syncSingleRepo(repoId) {
   if (!res.ok) { alert('동기화 실패: ' + (data.error || '')); return; }
   const synced = (data.synced_repos || [])[0] || {};
   notify(`${repoId} 동기화 완료 (${synced.pkg_count || 0} pkgs, cache_hit=${synced.cache_hit})`);
-  await refreshAll(state.currentScanId);
+  await Promise.all([refreshAll(state.currentScanId), loadRepoSources()]);
 }
 
 async function syncAllEnabledRepos() {
@@ -682,7 +804,7 @@ async function syncAllEnabledRepos() {
   const data = await res.json();
   if (!res.ok) { alert('일괄 동기화 실패: ' + (data.error || '')); return; }
   notify(`활성 리포 ${(data.synced_repos||[]).length}개 동기화 완료`);
-  await refreshAll(state.currentScanId);
+  await Promise.all([refreshAll(state.currentScanId), loadRepoSources()]);
 }
 
 async function toggleRepoSource(repoId, checkbox) {
@@ -727,8 +849,15 @@ async function searchRepoPackages() {
   const arch = document.getElementById('repoPkgArchFilter').value;
   const qs = `q=${encodeURIComponent(q)}&repo=${encodeURIComponent(repo)}&arch=${encodeURIComponent(arch)}&limit=60`;
   const res = await apiFetch(`/api/v1/repocache/packages?${qs}`);
-  const items = await res.json();
-  const tbody = document.getElementById('repoPkgBody');
+  if (!res.ok) { notify('패키지 목록을 조회하지 못했습니다.'); return; }
+  state.repoPackages = await res.json();
+  renderRepoPackages();
+}
+
+function renderRepoPackages() {
+  if (!state.repoPackages) return;
+  const items = listItems('repoPkgBody', state.repoPackages, p => p.name);
+  const tbody = byId('repoPkgBody');
   if (!Array.isArray(items) || items.length === 0) {
     tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:16px;">조회된 패키지가 없습니다. 먼저 상단 리포지토리를 [동기화]하세요.</td></tr>';
     return;
@@ -777,7 +906,9 @@ async function planBundle() {
   const pkgs = Array.from(state.selectedPkgs);
   const tbody = document.getElementById('bundleBody');
   if (pkgs.length === 0 || !state.currentScanId) {
-    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">Tab 1에서 패치할 패키지를 먼저 선택하세요.</td></tr>';
+    state.bundlePlan = null;
+    byId('bundleSummaryText').textContent = '선택한 패키지가 없습니다.';
+    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">취약점 판정에서 패치할 패키지를 먼저 선택하세요.</td></tr>';
     return;
   }
   const res = await apiFetch(`/api/v1/scans/${state.currentScanId}/bundle/plan`, {
@@ -785,16 +916,25 @@ async function planBundle() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ packages: pkgs })
   });
+  if (!res.ok) { notify('패치 파일 목록을 조회하지 못했습니다.'); return; }
   const plan = await res.json();
   state.bundlePlan = plan;
-  const items = plan.resolved_items || [];
+  renderBundleItems();
+}
+
+function renderBundleItems() {
+  const plan = state.bundlePlan;
+  if (!plan) return;
+  const tbody = byId('bundleBody');
+  const items = listItems('bundleBody', plan.resolved_items || [], it => it.name, it => [it.name, it.repo_name, it.filename]);
+  if (!items.length && plan.resolved_items?.length) { tbody.innerHTML = emptyRow(7); return; }
   document.getElementById('bundleSummaryText').textContent =
     `요청 ${plan.requested_packages.length}개 → 의존성 포함 ${items.length}개 RPM (${(plan.total_size_bytes/1024).toFixed(1)} KB)`;
   tbody.innerHTML = items.length === 0
     ? '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">업그레이드 필요한 RPM이 없거나 로컬 리포에 없습니다.</td></tr>'
     : items.map(it => `<tr>
         <td><strong>${escapeHtml(it.name)}</strong></td>
-        <td><span class="pill ${escapeHtml(it.reason === 'target' ? 'pill-critical' : 'pill-dep')}">${escapeHtml(it.reason === 'target' ? '대상' : '의존성')}</span></td>
+        <td><span class="pill ${escapeHtml(it.reason === 'target' ? 'pill-muted' : 'pill-dep')}">${escapeHtml(it.reason === 'target' ? '대상' : '의존성')}</span></td>
         <td>${escapeHtml(it.action)}</td>
         <td class="mono">${escapeHtml(it.repo_name)}</td>
         <td class="mono">${escapeHtml(it.installed_evr || '(신규)')} → <span style="color:var(--safe);">${escapeHtml(it.target_evr)}</span></td>
@@ -812,11 +952,14 @@ async function downloadBundle() {
     body: JSON.stringify({ packages: pkgs })
   });
   if (!res.ok) { alert('번들 다운로드 실패: ' + await res.text()); return; }
-  const blob = await res.blob();
+  saveBlob(await res.blob(), 'rhel-patch-' + state.summary.hostname + '.tar.gz');
+}
+
+function saveBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `rhel-patch-${state.summary.hostname}.tar.gz`;
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -931,10 +1074,12 @@ async function deactivateAdmin(adminId) {
 
 function renderAdminsTable() {
   const tbody = document.getElementById('adminsBody');
-  tbody.innerHTML = state.admins.map(a => `<tr>
+  const rows = listItems('adminsBody', state.admins, a => a.username, a => [a.username, a.display_name, a.email, a.role]);
+  if (!rows.length) { tbody.innerHTML = emptyRow(5, state.admins.length ? undefined : '관리자 목록 조회로 계정을 확인하세요.'); return; }
+  tbody.innerHTML = rows.map(a => `<tr>
     <td><strong>${escapeHtml(a.username)}</strong><div style="font-size:11px;color:var(--muted);">${escapeHtml(a.display_name)}</div></td>
     <td class="mono">${escapeHtml(a.email || '-')}</td>
-    <td><span class="pill ${escapeHtml(a.role === 'super_admin' ? 'pill-critical' : 'pill-dep')}">${escapeHtml(a.role)}</span></td>
+    <td><span class="pill ${escapeHtml(a.role === 'super_admin' ? 'pill-muted' : 'pill-dep')}">${escapeHtml(a.role)}</span></td>
     <td><span class="pill ${escapeHtml(a.active ? 'pill-safe' : 'pill-muted')}">${escapeHtml(a.active ? '활성' : '비활성')}</span></td>
     <td>${a.active && a.username !== 'ziozzang' ? `<button class="sm danger" data-click="deactivateAdmin" data-args="${escapeHtml(JSON.stringify([a.admin_id]))}">비활성화</button>` : '-'}</td>
   </tr>`).join('');
@@ -943,11 +1088,13 @@ function renderAdminsTable() {
 function renderAgentsTable() {
   const tbody = document.getElementById('agentsBody');
   if (state.agents.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px;">등록된 호스트 에이전트가 없습니다.</td></tr>';
+    tbody.innerHTML = emptyRow(6, state.agentsAvailable ? '등록된 호스트 에이전트가 없습니다.' : '호스트 목록 조회 권한을 확인하세요.');
     return;
   }
   const activeAdmins = state.admins.filter(a => a.active);
-  tbody.innerHTML = state.agents.map(agt => {
+  const rows = listItems('agentsBody', state.agents, a => a.hostname, a => [a.hostname, a.agent_id, a.arch, a.assigned_admin]);
+  if (!rows.length) { tbody.innerHTML = emptyRow(6); return; }
+  tbody.innerHTML = rows.map(agt => {
     const statusBadge = agt.revoked
       ? '<span class="pill pill-kev">토큰 회수됨</span>'
       : '<span class="pill pill-safe">정상 연결</span>';
@@ -1041,10 +1188,12 @@ function renderCampaigns() {
   const box = document.getElementById('campaignsBox');
   if (!box) return;
   if (state.campaigns.length === 0) {
-    box.innerHTML = '<div style="font-size:12.5px;color:var(--muted);">생성된 롤아웃 캠페인이 없습니다.</div>';
+    box.textContent = state.campaignsAvailable ? '생성된 배포 캠페인이 없습니다.' : '캠페인 조회 권한을 확인하세요.';
     return;
   }
-  box.innerHTML = state.campaigns.map(c => {
+  const rows = listItems('campaignsBox', state.campaigns, c => c.name, c => [c.name, c.campaign_id, c.status]);
+  if (!rows.length) { box.innerHTML = '검색 조건에 맞는 캠페인이 없습니다.'; return; }
+  box.innerHTML = rows.map(c => {
     const statusMap = {
       canary_running: ['Canary(1대) 검증 실행중', 'pill-dep'],
       canary_verified: ['Canary 검증 통과 ✓ (Bulk 승인 대기)', 'pill-important'],
@@ -1086,16 +1235,17 @@ function renderJobsTable() {
   const tbody = document.getElementById('jobsBody');
   if (!tbody) return;
   if (state.jobs.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px;">생성된 패치 작업이 없습니다.</td></tr>';
+    tbody.innerHTML = emptyRow(6, state.jobsAvailable ? '생성된 패치 작업이 없습니다.' : '패치 작업 조회 권한을 확인하세요.');
     return;
   }
-  tbody.innerHTML = state.jobs.map(j => {
+  const rows = listItems('jobsBody', state.jobs, j => j.hostname, j => [j.hostname, j.job_id, j.status, ...(j.packages || [])]);
+  if (!rows.length) { tbody.innerHTML = emptyRow(6); return; }
+  tbody.innerHTML = rows.map(j => {
     const stCls = j.status === 'succeeded' ? 'pill-safe'
       : (j.status === 'pending' || j.status === 'running') ? 'pill-dep'
       : 'pill-kev';
     const waveLabel = j.campaign_id ? (j.wave_index === 0 ? 'Canary(W0)' : `Wave ${j.wave_index}`) : '단건';
     const verSummary = j.verification ? j.verification.summary : '에이전트 실행 대기중';
-    const canSim = j.status === 'pending' || j.status === 'running';
 
     return `<tr>
       <td><strong>${escapeHtml(j.hostname)}</strong><div class="mono" style="color:var(--muted);">${escapeHtml(j.job_id)}</div></td>
@@ -1165,23 +1315,36 @@ function renderJobVerificationPanel(job) {
 // --- TAB 6: Audit Log ---
 async function loadAudit() {
   const res = await apiFetch('/api/v1/audit');
+  if (!res.ok) {
+    byId('auditSummaryBanner').className = 'pill';
+    byId('auditSummaryBanner').textContent = '감사 기록 조회 권한을 확인하세요.';
+    byId('auditBody').innerHTML = emptyRow(8, '기록을 조회할 수 없습니다.');
+    state.audit = null;
+    return;
+  }
   state.audit = await res.json();
   renderAudit();
 }
 
 function renderAudit() {
   const banner = document.getElementById('auditSummaryBanner');
+  if (!state.audit) return;
   const valid = state.audit.chain_valid;
+  banner.className = 'pill ' + (valid ? 'pill-safe' : 'pill-kev');
   banner.textContent = valid
     ? `SHA-256 해시체인 무결성 검증 통과 ✓ (총 ${state.audit.total_entries}건 기록)`
     : `경고: 감사 로그 해시체인 불일치 감지!`;
 
   const q = (document.getElementById('auditFilterInput').value || '').trim().toLowerCase();
-  const entries = (state.audit.entries || []).filter(e => {
+  const entries = listItems('auditBody', state.audit.entries || [], e => e.seq).filter(e => {
     if (!q) return true;
     return [e.actor, e.action, e.target, e.detail, e.status].join(' ').toLowerCase().includes(q);
   });
 
+  if (!entries.length) {
+    byId('auditBody').innerHTML = emptyRow(8, q ? undefined : '기록된 작업이 없습니다.');
+    return;
+  }
   document.getElementById('auditBody').innerHTML = entries.map(e => {
     const dt = new Date(e.timestamp * 1000).toISOString().replace('T', ' ').slice(0, 19);
     const cls = (e.status === 'ok' || e.status === 'succeeded') ? 'pill-safe'
@@ -1289,9 +1452,172 @@ async function runUpdateCheck(skipFlag) {
     `조회 소스(${data.mode}): ${data.endpoint}${assetInfo}`;
 }
 
-refreshAll();
+// These controls use the same reload credential and server-side signature verifier as the CLI.
+const secDbJobPath = '/api/v1/secdb/jobs';
+const jobKinds = { build_all: '전체 만들기', sync: '증분 갱신', collect: '수집·내보내기' };
+const jobStates = {
+  queued: ['대기', 'pill-muted'], running: ['진행 중', 'pill-important'],
+  failed: ['실패', 'pill-kev'], succeeded: ['완료', 'pill-safe']
+};
+const feedFields = {
+  Since: ['csaf-vex-changes', 'csaf-advisories-changes', 'nvd', 'ghsa'],
+  Until: ['nvd', 'ghsa'], Cve: ['csaf-vex'], Date: ['epss'], Eco: ['osv']
+};
+
+function updateSecDbCollectForm() {
+  const feed = byId('secdbCollectFeed').value;
+  for (const [field, feeds] of Object.entries(feedFields)) {
+    byId('secdbCollect' + field + 'Row').hidden = !feeds.includes(feed);
+  }
+}
+
+async function startSecDbJob(kind) {
+  const payload = { kind };
+  if (kind === 'collect') {
+    const feed = byId('secdbCollectFeed').value;
+    Object.assign(payload, { feed, timeout_seconds: Number(byId('secdbCollectTimeout').value) });
+    const keys = { Since: 'feed_since', Until: 'feed_until', Cve: 'feed_cve', Date: 'feed_date', Eco: 'feed_ecosystem' };
+    for (const [field, feeds] of Object.entries(feedFields)) {
+      if (feeds.includes(feed)) payload[keys[field]] = byId('secdbCollect' + field).value.trim();
+    }
+  } else {
+    const prefix = kind === 'build_all' ? 'secdbBuild' : 'secdbSync';
+    payload.rhel_versions = Array.from(document.querySelectorAll('.' + prefix + 'Ver:checked'), el => el.value);
+    if (!payload.rhel_versions.length) { notify('RHEL 버전을 하나 이상 선택하세요.'); return; }
+    payload.include_eus = byId(prefix + 'Eus').checked;
+    if (kind === 'build_all') payload.arch = byId('secdbBuildArch').value;
+    else Object.assign(payload, { since: byId('secdbSyncSince').value.trim(), db_path: byId('secdbSyncDbPath').value.trim() });
+  }
+  const res = await maintenanceFetch('reload', secDbJobPath, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+  });
+  if (!res) return;
+  const job = await res.json();
+  if (!res.ok) { notify(job.error || '작업을 등록하지 못했습니다.'); return; }
+  notify(jobKinds[kind] + ' 작업을 등록했습니다.');
+  await refreshSecDbJobs();
+}
+
+async function pollSecDbJobs() {
+  // Schedule the next read after this one finishes, including on a slow link.
+  try {
+    if (!document.hidden) await refreshSecDbJobs();
+  } finally {
+    clearTimeout(pollTimer);
+    if (currentView === 'secdb' && getToken('reload')) {
+      pollTimer = setTimeout(() => pollSecDbJobs().catch(reportRequestError), 5000);
+    }
+  }
+}
+
+async function refreshSecDbJobs() {
+  const seq = ++jobsRequest;
+  const box = byId('secdbJobsBox');
+  const token = getToken('reload');
+  if (!token) { box.textContent = '접근 토큰에 저장소 토큰을 입력하면 작업 기록을 볼 수 있습니다.'; return; }
+  let jobs;
+  try {
+    const res = await maintenanceFetch('reload', secDbJobPath);
+    jobs = res?.ok ? await res.json() : null;
+  } catch {
+    jobs = null;
+  }
+  if (seq !== jobsRequest || token !== getToken('reload')) return;
+  state.secDbJobs = jobs;
+  if (Array.isArray(jobs)) renderSecDbJobs();
+  else box.textContent = '작업 기록을 조회할 수 없습니다. 접근 토큰을 확인하세요.';
+}
+
+function jobButton(action, args, label) {
+  return '<button class="sm" data-click="' + action + '" data-args="' +
+    escapeHtml(JSON.stringify(args)) + '">' + escapeHtml(label) + '</button>';
+}
+
+function renderSecDbJobs() {
+  if (!state.secDbJobs) return;
+  const jobs = listItems('secdbJobsBox', state.secDbJobs, j => j.job_id,
+    j => [j.job_id, jobKinds[j.kind], jobStates[j.status]?.[0], j.error]);
+  byId('secdbJobsBox').innerHTML = jobs.map(j => {
+    const [status, cls] = jobStates[j.status] || [j.status, 'pill-muted'];
+    const artifacts = j.artifacts.map(a => jobButton('downloadSecDbArtifact', [j.job_id, a.name], a.name));
+    return '<div class="job-record"><strong>' + escapeHtml(jobKinds[j.kind] || j.kind) + '</strong> ' +
+      '<span class="pill ' + cls + '">' + escapeHtml(status) + '</span><div class="mono">' + escapeHtml(j.job_id) +
+      '</div><p>' + escapeHtml(j.error || (j.log_tail || []).at(-1) || '') + '</p><div class="toolbar-group">' +
+      [jobButton('showSecDbLog', [j.job_id], '로그 열기'), ...artifacts].join(' ') + '</div></div>';
+  }).join('') || (state.secDbJobs.length ? '검색 조건에 맞는 작업이 없습니다.' : '아직 보안 자료 작업이 없습니다.');
+}
+
+async function showSecDbLog(id) {
+  const res = await maintenanceFetch('reload', secDbJobPath + '/' + encodeURIComponent(id) + '/log');
+  if (!res) return;
+  const box = byId('secdbJobLog');
+  box.textContent = id + '\n' + (res.ok ? await res.text() : '로그를 읽을 수 없습니다.');
+  box.hidden = false;
+}
+
+async function downloadSecDbArtifact(id, name) {
+  const res = await maintenanceFetch('reload', secDbJobPath + '/' + encodeURIComponent(id) + '/artifacts/' + encodeURIComponent(name));
+  if (!res) return;
+  if (!res.ok) { notify('파일을 내려받을 수 없습니다.'); return; }
+  saveBlob(await res.blob(), name);
+}
+
+function setImportReady(ready, message) {
+  byId('secdbImportHint').textContent = message;
+  document.querySelectorAll('[data-import]').forEach(b => { b.disabled = !ready; });
+}
+
+async function loadSecDbImportStatus() {
+  const token = getToken('reload');
+  const seq = ++importRequest;
+  setImportReady(false, token ? '서명 검증기 확인 중…' : '접근 토큰에 저장소 토큰을 입력하세요.');
+  if (!token) return;
+  let status;
+  try {
+    const res = await maintenanceFetch('reload', '/api/v1/secdb/import-status');
+    status = res?.ok ? await res.json() : null;
+  } catch {
+    status = null;
+  }
+  if (seq !== importRequest || token !== getToken('reload')) return;
+  const ready = status?.verifier_available === true;
+  setImportReady(ready, ready ? '검증기 연결됨 · 서명된 매니페스트를 선택하세요.' :
+    status ? '서명 검증기가 연결되어야 반입할 수 있습니다.' : '검증기 상태를 확인하지 못했습니다.');
+}
+
+async function importSecDb(mode) {
+  const manifest = byId('secdbImportManifest').files[0];
+  if (!manifest) { notify('서명된 매니페스트 파일을 선택하세요.'); return; }
+  const headers = { 'X-SecDB-Manifest': (await manifest.text()).trim() };
+  let body;
+  if (mode === 'upload') {
+    const file = byId('secdbImportFile').files[0];
+    if (!file) { notify('가져올 보안 자료 파일을 선택하세요.'); return; }
+    if (!window.crypto.subtle) { notify('파일 무결성 확인을 위해 HTTPS 또는 localhost로 접속하세요.'); return; }
+    body = await file.arrayBuffer();
+    const hash = await crypto.subtle.digest('SHA-256', body);
+    headers['X-SHA256'] = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+    headers['Content-Type'] = 'application/octet-stream';
+  } else {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify({ db_path: byId('secdbReloadPath').value.trim() });
+  }
+  const box = byId('secdbImportResult');
+  box.style.display = 'block';
+  box.textContent = '서버에서 서명과 자료를 확인하고 있습니다…';
+  try {
+    const res = await maintenanceFetch('reload', '/api/v1/secdb/' + mode, { method: 'POST', headers, body });
+    const result = res ? await res.json() : null;
+    box.textContent = res?.ok ? '검증 후 반영됨 · ' + result.secdb_version : (result?.error || '반입 거부 · 서명과 접근 권한을 확인하세요.');
+    if (res?.ok) await refreshAll(state.currentScanId);
+  } catch {
+    box.textContent = '반입 결과를 확인하지 못했습니다. 서버 연결과 매니페스트 형식을 확인하세요.';
+  }
+}
+
 
 const consoleActions = new Map(Object.entries({
+  startSecDbJob, refreshSecDbJobs, showSecDbLog, downloadSecDbArtifact, importSecDb, updateSecDbCollectForm,
   assignHostAdmin,
   clearSelection,
   createAdminUser,
@@ -1311,7 +1637,7 @@ const consoleActions = new Map(Object.entries({
   probeExternalRepo,
   probeSingleRepo,
   queryRepoBlastRadius,
-  refreshAll,
+  refreshWorkspace,
   renderAudit,
   renderFindings,
   registerHostDirect,
@@ -1335,9 +1661,36 @@ const consoleActions = new Map(Object.entries({
   togglePkg,
   toggleRepoSource
 }));
-document.getElementById('operatorToken').addEventListener('change', () => refreshAll());
+function credentialChanged(role) {
+  if (role === 'superadmin') {
+    state.admins = [];
+    refreshAll().catch(reportRequestError);
+    if (currentView === 'audit') loadAudit().catch(reportRequestError);
+  }
+  if (role === 'reload') {
+    state.secDbJobs = null;
+    state.repoSources = null;
+    byId('secdbJobsBox').textContent = '작업 기록 확인 전';
+    byId('secdbJobLog').hidden = true;
+    byId('secdbJobLog').textContent = '';
+    byId('repoSourcesBody').innerHTML = emptyRow(7, '접근 토큰에 저장소 토큰을 입력한 뒤 목록을 조회하세요.');
+    if (currentView === 'secdb' || currentView === 'repo') switchTab(currentView).catch(reportRequestError);
+  }
+}
+
+document.querySelectorAll('[data-token-role]').forEach(input => {
+  input.addEventListener('input', () => setToken(input.dataset.tokenRole, input.value.trim()));
+  input.addEventListener('change', () => credentialChanged(input.dataset.tokenRole));
+});
+document.querySelectorAll('[data-token-clear]').forEach(button => {
+  button.addEventListener('click', () => {
+    setToken(button.dataset.tokenClear, '');
+    credentialChanged(button.dataset.tokenClear);
+  });
+});
+
 for (const event of ['click', 'change', 'input', 'keydown']) {
-  document.addEventListener(event, e => {
+  document.addEventListener(event, async e => {
     if (event === 'keydown' && e.key !== 'Enter') return;
     const trigger = event === 'keydown' ? 'enter' : event;
     const el = e.target.closest('[data-' + trigger + ']');
@@ -1348,6 +1701,22 @@ for (const event of ['click', 'change', 'input', 'keydown']) {
     const args = JSON.parse(el.dataset.args || '[]');
     if (name === 'assignHostAdmin') args.push(el.value);
     if (name === 'toggleRepoSource') args.push(el);
-    action(...args);
+    const button = el.tagName === 'BUTTON' && event === 'click';
+    if (button && el.hasAttribute('aria-busy')) return;
+    try {
+      const pending = action(...args);
+      if (button && pending instanceof Promise) el.setAttribute('aria-busy', 'true');
+      await pending;
+    } catch {
+      reportRequestError();
+    } finally {
+      if (button) el.removeAttribute('aria-busy');
+    }
   });
 }
+
+syncTokenInputs();
+setupListTools();
+updateSecDbCollectForm();
+refreshAll().catch(reportRequestError);
+if (getToken('reload')) loadRepoSources().catch(reportRequestError);
