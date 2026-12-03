@@ -72,6 +72,16 @@ pub(super) fn append(
     target: &str,
     detail: &str,
 ) -> Result<()> {
+    append_sequence(tx, at, actor, event, target, detail).map(|_| ())
+}
+pub(super) fn append_sequence(
+    tx: &Transaction<'_>,
+    at: i64,
+    actor: &str,
+    event: &str,
+    target: &str,
+    detail: &str,
+) -> Result<i64> {
     record(tx, at, [actor, event, target, detail, "ok"])
 }
 pub(super) fn denied(
@@ -92,8 +102,9 @@ pub(super) fn denied(
             "denied",
         ],
     )
+    .map(|_| ())
 }
-fn record(tx: &Transaction<'_>, at: i64, fields: [&str; 5]) -> Result<()> {
+fn record(tx: &Transaction<'_>, at: i64, fields: [&str; 5]) -> Result<i64> {
     let prev = tx
         .query_row(
             "SELECT seq,hash FROM audit ORDER BY seq DESC LIMIT 1",
@@ -131,12 +142,12 @@ fn record(tx: &Transaction<'_>, at: i64, fields: [&str; 5]) -> Result<()> {
         at,
         [actor, event, target, detail, status, &origin, &request],
     );
-    tx.execute(
+    changed(tx.execute(
         "INSERT INTO audit(seq,at,actor,event,target,detail,status,origin,request,hash)
                 VALUES(?,?,?,?,?,?,?,?,?,?)",
         params![seq, at, actor, event, target, detail, status, origin, request, hash],
-    )?;
-    Ok(())
+    )?)?;
+    Ok(seq)
 }
 impl SqliteStore {
     /// Use the source address verified by the transport and a non-secret correlation ID.
