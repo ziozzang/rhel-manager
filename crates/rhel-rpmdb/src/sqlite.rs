@@ -1,7 +1,7 @@
 //! Read-only SQLite table and overflow page traversal.
 use crate::error::{bytes, word, Error};
 use std::collections::{BTreeSet, HashSet};
-use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 
 const MAGIC: &[u8; 16] = b"SQLite format 3\0";
 // RPMDB-08. Maximum RPM header plus SQLite record and index overhead.
@@ -9,7 +9,8 @@ const MAX_PAYLOAD: u64 = crate::MAX_BLOB as u64 + 128;
 
 pub(super) struct Database<'a, R> {
     wal: Option<crate::wal::Wal<'a>>,
-    reader: R,
+    reader: BufReader<R>,
+    next_offset: u64,
     length: u64,
     size: usize,
     usable: usize,
@@ -105,7 +106,8 @@ impl<'a, R: Read + Seek> Database<'a, R> {
         };
         Ok(Self {
             wal,
-            reader,
+            reader: BufReader::with_capacity(64 * 1024, reader),
+            next_offset: header.len() as u64,
             length,
             size,
             usable,
@@ -134,10 +136,17 @@ impl<'a, R: Read + Seek> Database<'a, R> {
                 return Ok(());
             }
         }
-        self.reader
-            .seek(SeekFrom::Start(offset))
-            .and_then(|_| self.reader.read_exact(page))
-            .map_err(|source| Error::Read { offset, source })?;
+        // Read ahead on contiguous pages (typical RPM overflow chains). For an
+        // isolated page, discard the old buffer and read only the requested bytes.
+        if offset == self.next_offset {
+            self.reader.read_exact(page)
+        } else {
+            self.reader
+                .seek(SeekFrom::Start(offset))
+                .and_then(|_| self.reader.get_mut().read_exact(page))
+        }
+        .map_err(|source| Error::Read { offset, source })?;
+        self.next_offset = offset + page.len() as u64;
         Ok(())
     }
 
@@ -482,6 +491,22 @@ mod tests {
         assert!(
             matches!(Database::open(Cursor::new(&data))?.table(1,|_,_|Ok(())),Err(Error::Limit{value,..}) if value==1<<40)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reads_the_requested_pages_across_buffered_runs_and_jumps() -> Result<(), Error> {
+        let mut data = database();
+        for number in 2u8..=12 {
+            data.extend_from_slice(&[number; 512]);
+        }
+        let mut db = Database::open(Cursor::new(data))?;
+        // Each jump can discard unread prefetched bytes in either direction.
+        for number in [2u8, 3, 4, 9, 10, 5, 6, 12] {
+            let mut page = [0; 512];
+            db.read_page(u32::from(number), &mut page)?;
+            assert_eq!(page, [number; 512]);
+        }
         Ok(())
     }
 

@@ -143,6 +143,15 @@ fn high_water_kib(pid: u32) -> Result<u64> {
     Ok(field.split_whitespace().next().context("RSS")?.parse()?)
 }
 
+// The other fields, including every package, finding and their ordering, must match.
+fn stable_digest(mut document: serde_json::Value) -> Result<String> {
+    let fields = document.as_object_mut().context("expected a JSON object")?;
+    for field in ["scan_id", "scanned_at"] {
+        fields.remove(field).context("missing run identity")?;
+    }
+    Ok(sha256_hex(&serde_json::to_vec(&document)?))
+}
+
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let [scanner, server, rpmdb, secdb, timer] = args.as_slice() else {
@@ -217,18 +226,22 @@ fn main() -> Result<()> {
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok());
         let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.;
-        println!(
-            "{}",
-            json!({
-                "image":image, "sample":sample, "collect_ms":ms(start,collected), "upload_ms":ms(tx_start,uploaded),
-                "through_ack_ms":ms(start,uploaded), "read_parse_ms":ms(uploaded,parsed),
-                "match_ms":ms(parsed,end), "through_match_ms":ms(start,end),
-                "collect_kib":collect_rss,"upload_kib":upload_rss,
-                "node_hwm_kib":high_water_kib(server.0.id())?,"driver_hwm_kib":high_water_kib(std::process::id())?,
-                "cgroup_peak_bytes":container_peak,"bytes":stored.len(),"rows":scan.packages.len(),"matched_input":summary.total_packages,
-                "vulnerable_packages":summary.vulnerable_packages,"findings":summary.total_findings,"cves":cves
-            })
-        );
+        let mut result = json!({
+            "image":image, "sample":sample, "collect_ms":ms(start,collected), "upload_ms":ms(tx_start,uploaded),
+            "through_ack_ms":ms(start,uploaded), "read_parse_ms":ms(uploaded,parsed),
+            "match_ms":ms(parsed,end), "through_match_ms":ms(start,end),
+            "collect_kib":collect_rss,"upload_kib":upload_rss,
+            "node_hwm_kib":high_water_kib(server.0.id())?,"driver_hwm_kib":high_water_kib(std::process::id())?,
+            "cgroup_peak_bytes":container_peak,"bytes":stored.len(),"rows":scan.packages.len(),"matched_input":summary.total_packages,
+            "vulnerable_packages":summary.vulnerable_packages,"findings":summary.total_findings,"cves":cves
+        });
+        // Check the full documents after the last timing and memory observations.
+        if sample == 7 {
+            result["inventory_sha256"] = stable_digest(serde_json::from_slice(&stored)?)?.into();
+            let assessment = summary.to_json(true).to_json_string();
+            result["assessment_sha256"] = stable_digest(serde_json::from_str(&assessment)?)?.into();
+        }
+        println!("{result}");
     }
     Ok(())
 }
