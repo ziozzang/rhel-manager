@@ -16,6 +16,7 @@ pub fn key_id(key: &SigningKey) -> KeyId {
 pub enum Role {
     Plan,
     Bundle,
+    Exchange,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

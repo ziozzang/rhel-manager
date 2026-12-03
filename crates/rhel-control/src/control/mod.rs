@@ -5,7 +5,9 @@ mod blobs;
 mod campaigns;
 mod dispatch;
 mod envelope;
+mod transfers;
 pub use envelope::{verify_envelope, DenyPlanTrust, PlanTrust};
+pub use transfers::{RecordedTransfer, TransferEvent};
 mod types;
 pub use audit::{Anchor, Request};
 pub use campaigns::{Draft, OperatorEvent, Review};
@@ -166,7 +168,7 @@ impl SqliteStore {
                 tx.execute("INSERT INTO accounts VALUES(?,'super_admin')", [&user])?;
                 audit::append(&tx, now, &user, "bootstrap", &user, "super_admin")?;
             }
-            1..=3 => {}
+            1..=4 => {}
             n => return Err(Error::Version(n)),
         }
         if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 1 {
@@ -217,6 +219,9 @@ impl SqliteStore {
                 }
                 campaigns::save_leaves(&tx, &id, &root)?;
             }
+        }
+        if tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? == 3 {
+            tx.execute_batch(include_str!("upgrade-v4.sql"))?;
         }
         let pending = {
             let mut stmt = tx.prepare("SELECT digest FROM inventory_reclaims")?;

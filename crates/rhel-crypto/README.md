@@ -6,7 +6,7 @@ This standalone Rust library provides signature, freshness and execution-claim c
 
 Transport uses compact UTF-8 JSON, without a BOM, whitespace or trailing newline. Every envelope and journal starts with integer `schema_version` equal to 1. Struct fields follow declaration order. IDs and RPM fields use the constrained ASCII alphabets in `model.rs`. Binary fields and map keys use lowercase, fixed-width hex. A key ID is its 32-byte Ed25519 public key. Times are unsigned Unix seconds and expiration is exclusive.
 
-Use `encode` for transport and `decode_policy`, `decode_plan` or `decode_bundle` at the receiving boundary. Decoders require the original input to equal its canonical re-encoding and reject unknown fields, duplicate entries, unsupported versions and documents over 4 MiB. This also prevents discrepancies between consumers that handle duplicate JSON keys differently.
+Use `encode` for transport and `decode_policy`, `decode_plan`, `decode_bundle` or `decode_exchange` at the receiving boundary. Decoders require the original input to equal its canonical re-encoding and reject unknown fields, duplicate entries, unsupported versions and documents over 4 MiB. This also prevents discrepancies between consumers that handle duplicate JSON keys differently.
 
 The Ed25519 message is the canonical JSON encoding of one of these arrays.
 
@@ -14,6 +14,7 @@ The Ed25519 message is the canonical JSON encoding of one of these arrays.
 |---|---|
 | Root delegation | `["rhel-manager/key-policy/v1", policy]` |
 | Plan | `["rhel-manager/patch-plan/v1", key_id, signed_policy, patch_plan]` |
+| Exchange cover | `["rhel-manager/exchange-cover/v1", key_id, signed_policy, exchange_cover]` |
 | Manifest | `["rhel-manager/bundle-manifest/v1", key_id, signed_policy, bundle_manifest]` |
 
 `KeyPolicy::signing_bytes` and `Document::signing_bytes` expose those exact bytes. Online signatures cover the root-signed policy including its generation, validity, active key IDs with roles, cumulative revocations and root signature. All sets and maps have a fixed order. Keys and digests sort by byte value, service units lexically, NEVRAs by (name, epoch as integer, version, release, arch). Changes sort by the declaration order of `ChangeKind` then NEVRA. Enum names use snake case. The versioned wire order is independent of RPM version comparison. The three complete documents in `tests/vectors` were produced with Python's cryptography/OpenSSL Ed25519 implementation. The conformance test reproduces each exact file with Rust. The fixtures are public test material. The generator `tests/vectors/gen.py` independently encodes each message, signs and verifies it with OpenSSL, and saves the signed bytes in the matching hex file. Reference environment: UBI 9, python3-cryptography 36.0.1 with OpenSSL 3.5.9. Run with `--check` to compare all six files without rewriting them. RFC 8032 §7.1 test 1 fixes the primitive's expected public key and signature independently of these fixtures.
@@ -51,3 +52,12 @@ sh tests/check-container.sh
 # With a nightly toolchain on PATH, run the seeded ASan/libFuzzer smoke test.
 sh tests/fuzz-smoke.sh 10000
 ```
+
+
+## Exchange covers
+
+The sender signs an `ExchangeCover` with a key delegated the `exchange` role and transports it alongside the original artifact. The exchange ID identifies one destination. The issuer, recipient, purpose, artifact format, sequence, byte length and SHA-256 digest are all signed. Source revisions, complete security databases, assessment results and patch repositories have distinct purposes.
+
+At the receiver, pass the policy independently provisioned for the expected issuer, the local recipient, the expected purpose, the current Unix time in seconds and the immutable original object to `verify_exchange` on the envelope returned by `decode_exchange`. The returned exchange descriptor can be used in the control ledger. The original importer still verifies the inner signature, sequence and product-specific contents before publication. Provision the exchange policy separately so legacy importers can keep reading their existing policies and files.
+
+To suspend issuance, stop the sender's cover-signing calls or withdraw its access to the dedicated private signing key. Keep the receiver's trust policy installed to check already-issued covers within their validity interval. Existing standalone signed artifacts can still enter the original importers.

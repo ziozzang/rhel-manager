@@ -7,12 +7,14 @@
 )]
 //! Authenticated data only. See the crate README for the wire and persistence contracts.
 
+mod exchange;
 mod keys;
 mod model;
 mod verify;
 mod wire;
 
 pub use ed25519_dalek::SigningKey;
+pub use exchange::*;
 pub use keys::*;
 pub use model::*;
 pub use verify::*;
