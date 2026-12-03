@@ -1,8 +1,8 @@
-use crate::SchemaV1;
 use crate::{
     encode, key_id, BundleManifest, Bytes, Error, KeyId, PatchPlan, Role, Sha256Digest,
     SignedPolicy, SigningKey, TrustedPolicy, Validity,
 };
+use crate::{Exchange, ExchangeCover, ExchangePurpose, SchemaV1};
 use ed25519_dalek::{Signature, Signer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -59,6 +59,18 @@ pub trait Document: sealed::Sealed + Serialize {
     }
 }
 
+impl sealed::Sealed for crate::ExchangeCover {}
+impl Document for crate::ExchangeCover {
+    const DOMAIN: &'static str = "rhel-manager/exchange-cover/v1";
+    const ROLE: Role = Role::Exchange;
+    fn validity(&self) -> Validity {
+        self.validity
+    }
+    fn validate_fields(&self) -> Result<(), Error> {
+        self.exchange.validate()
+    }
+}
+
 impl sealed::Sealed for PatchPlan {}
 impl Document for PatchPlan {
     const DOMAIN: &'static str = "rhel-manager/patch-plan/v1";
@@ -109,6 +121,37 @@ impl<T: Document> Signed<T> {
             return Err(Error::Field("document predates its delegation"));
         }
         self.payload.validate_fields()
+    }
+}
+
+impl Signed<ExchangeCover> {
+    /// Use the policy provisioned for the expected issuer. Hash the same
+    /// immutable object the inner importer will open. Returns metadata only.
+    pub fn verify_exchange(
+        &self,
+        issuer_policy: &TrustedPolicy,
+        now: u64,
+        issuer: &str,
+        recipient: &str,
+        purpose: ExchangePurpose,
+        original: impl Read,
+    ) -> Result<&Exchange, Error> {
+        self.authenticate(issuer_policy, now)?;
+        let exchange = &self.payload.exchange;
+        if exchange.issuer != issuer
+            || exchange.recipient != recipient
+            || exchange.purpose != purpose
+        {
+            return Err(Error::Field("exchange route or purpose"));
+        }
+        let mut hash = Sha256::new();
+        if std::io::copy(&mut original.take(exchange.length + 1), &mut hash)? != exchange.length {
+            return Err(Error::BlobSize);
+        }
+        if Bytes(hash.finalize().into()) != exchange.digest {
+            return Err(Error::BlobDigest);
+        }
+        Ok(exchange)
     }
 }
 
