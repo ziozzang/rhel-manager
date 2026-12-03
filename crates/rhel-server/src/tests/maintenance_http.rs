@@ -69,6 +69,11 @@ fn protected_routes_reject_anonymous_requests_and_identity_hints() {
     for (method, path) in [
         ("POST", "secdb/reload"),
         ("POST", "secdb/upload"),
+        ("POST", "secdb/jobs"),
+        ("GET", "secdb/jobs"),
+        ("GET", "secdb/import-status"),
+        ("GET", "secdb/jobs/sj-000001/log"),
+        ("DELETE", "secdb/jobs/sj-000001"),
         ("POST", "repos/reload"),
         ("POST", "repocache/sync"),
         ("POST", "repocache/config"),
@@ -94,7 +99,7 @@ fn protected_routes_reject_anonymous_requests_and_identity_hints() {
         }
     }
     let events = state.audit.list(100);
-    assert_eq!(events.len(), 39);
+    assert_eq!(events.len(), 54);
     assert!(events
         .iter()
         .all(|e| e.status == "denied" && e.actor == "unverified"));
@@ -920,9 +925,7 @@ fn signed_database_survives_restart_and_rejects_replay_or_changed_bytes() {
     }
     .sign(&root)
     .unwrap();
-    let root_hex = serde_json::to_value(crypto::key_id(&root)).unwrap();
-    fs::write(dir.join("root.pub"), root_hex.as_str().unwrap()).unwrap();
-    fs::write(dir.join("policy.json"), crypto::encode(&policy).unwrap()).unwrap();
+    let trust = trust_fixture::trust_directory(crypto::key_id(&root), &policy).unwrap();
     let bytes = fs::read(&state.secdb_source).unwrap();
     let manifest = crypto::BundleManifest {
         snapshot_id: "secdb".into(),
@@ -933,7 +936,9 @@ fn signed_database_survives_restart_and_rejects_replay_or_changed_bytes() {
     .sign(&release, policy)
     .unwrap();
     let wire = String::from_utf8(crypto::encode(&manifest).unwrap()).unwrap();
-    state.secdb_verifier = Some(Box::new(rhel_trust_store::LocalPolicy::open(dir).unwrap()));
+    state.secdb_verifier = Some(Box::new(
+        rhel_trust_store::LocalPolicy::open(trust.path()).unwrap(),
+    ));
     state.upload_and_reload_secdb(&bytes, None, &wire).unwrap();
     let scans = state.scan_dir.clone();
     let source = state.secdb_source.clone();
@@ -942,7 +947,9 @@ fn signed_database_survives_restart_and_rejects_replay_or_changed_bytes() {
     assert_ne!(published, source);
     assert_eq!(digest, sha256_hex(&bytes));
     let mut restarted = make_test_state(dir);
-    restarted.secdb_verifier = Some(Box::new(rhel_trust_store::LocalPolicy::open(dir).unwrap()));
+    restarted.secdb_verifier = Some(Box::new(
+        rhel_trust_store::LocalPolicy::open(trust.path()).unwrap(),
+    ));
     assert!(matches!(
         restarted.upload_and_reload_secdb(&bytes, None, &wire),
         Err(secdb_import::ImportError::Signature(_))
@@ -1014,5 +1021,232 @@ fn console_response_restricts_script_sources() {
         assert!(headers
             .lines()
             .any(|line| line == "X-Content-Type-Options: nosniff"));
+    }
+}
+
+#[test]
+fn secdb_job_queue_rejects_wrong_role_and_bad_input() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(configured(tmp.path()));
+    // 최고 관리자 토큰으로는 저장소 관리(reload) 역할이 필요한 작업 큐를 쓸 수 없다.
+    assert_eq!(
+        request(
+            &state,
+            "POST",
+            "secdb/jobs",
+            ADMIN,
+            br#"{"kind":"build_all"}"#
+        ),
+        403
+    );
+    // 올바르지 않은 요청 값은 한국어 오류로 안내한다.
+    for (body, fragment) in [
+        (r#"{"kind":"explode"}"#, "알 수 없는 작업 종류"),
+        (
+            r#"{"kind":"build_all","rhel_versions":["99"]}"#,
+            "7 이상 30 이하",
+        ),
+        (r#"{"kind":"build_all","arch":"riscv"}"#, "아키텍처"),
+        (
+            r#"{"kind":"collect","feed":"unknown"}"#,
+            "알 수 없는 수집 대상",
+        ),
+        (
+            r#"{"kind":"collect","feed":"csaf-vex-changes"}"#,
+            "기준 시각(feed_since",
+        ),
+        (
+            r#"{"kind":"collect","feed":"csaf-vex","feed_cve":"BAD-1"}"#,
+            "CVE 번호 형식",
+        ),
+        (
+            r#"{"kind":"collect","feed":"nvd","feed_since":"2026-01-01T00:00:00Z"}"#,
+            "함께 지정하거나 함께 비워야",
+        ),
+        (r#"{"kind":"sync"}"#, ".sqlite 또는 .sqlite.zst 형식"),
+        ("not json", "invalid json"),
+    ] {
+        let (code, response) = response(
+            &state,
+            "POST",
+            "/api/v1/secdb/jobs",
+            RELOAD,
+            body.as_bytes(),
+        );
+        assert_eq!(code, 400, "{body}");
+        assert!(response.contains(fragment), "{body} -> {response}");
+    }
+    // 목록과 반입 준비 상태는 저장소 관리 토큰으로만 읽을 수 있다.
+    let (code, body) = response(&state, "GET", "/api/v1/secdb/import-status", RELOAD, b"");
+    assert_eq!(code, 200);
+    assert!(body.contains("\"verifier_available\":false"));
+    let (code, _) = response(&state, "GET", "/api/v1/secdb/jobs", RELOAD, b"");
+    assert_eq!(code, 200);
+}
+
+#[test]
+fn secdb_job_queue_runs_builder_and_serves_artifacts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(configured(tmp.path()));
+    let (code, body) = response(
+        &state,
+        "POST",
+        "/api/v1/secdb/jobs",
+        RELOAD,
+        br#"{"kind":"build_all","rhel_versions":["9"],"arch":"aarch64"}"#,
+    );
+    assert_eq!(code, 201);
+    let job = json::parse(&body).unwrap();
+    let job_id = job.get_str("job_id");
+    assert!(job_id.starts_with("sj-"));
+    assert_eq!(job.get_str("status"), "queued");
+    assert_eq!(job.get_str("created_by"), "service:reload");
+    assert!(job
+        .get_string_vec("command")
+        .iter()
+        .any(|c| c.contains("build-all")));
+
+    let finished = wait_for_terminal(&state, &job_id);
+    assert_eq!(finished.get_str("status"), "succeeded");
+    let artifacts = finished
+        .get("artifacts")
+        .and_then(|a| a.as_array())
+        .unwrap();
+    let names: Vec<String> = artifacts.iter().map(|a| a.get_str("name")).collect();
+    assert!(names.contains(&"rhel9-secdb.sqlite.zst".to_string()));
+    assert!(names.contains(&"rhel9-secdb.sqlite.zst.sha256".to_string()));
+
+    // 산출물을 내려받고 로그를 확인할 수 있다.
+    let (code, body) = response(
+        &state,
+        "GET",
+        &format!("/api/v1/secdb/jobs/{job_id}/artifacts/rhel9-secdb.sqlite.zst"),
+        RELOAD,
+        b"",
+    );
+    assert_eq!(code, 200);
+    assert_eq!(body, "fake-data");
+    let (code, _) = response(
+        &state,
+        "GET",
+        &format!("/api/v1/secdb/jobs/{job_id}/artifacts/..%2Frunner.log"),
+        RELOAD,
+        b"",
+    );
+    assert_eq!(code, 404);
+    let (code, log) = response(
+        &state,
+        "GET",
+        &format!("/api/v1/secdb/jobs/{job_id}/log"),
+        RELOAD,
+        b"",
+    );
+    assert_eq!(code, 200);
+    assert!(log.contains("fake step"));
+
+    // 끝난 작업은 지울 수 있고, 지운 뒤에는 조회되지 않는다.
+    let (code, _) = response(
+        &state,
+        "DELETE",
+        &format!("/api/v1/secdb/jobs/{job_id}"),
+        RELOAD,
+        b"",
+    );
+    assert_eq!(code, 200);
+    let (code, _) = response(
+        &state,
+        "GET",
+        &format!("/api/v1/secdb/jobs/{job_id}"),
+        RELOAD,
+        b"",
+    );
+    assert_eq!(code, 404);
+    // 생성·완료·내려받기·삭제 기록이 감사 로그에 남는다.
+    let events = state.audit.list(50);
+    let actions: Vec<String> = events.iter().map(|e| e.action.clone()).collect();
+    for expected in [
+        "secdb.job.create",
+        "secdb.job.finish",
+        "secdb.job.artifact",
+        "secdb.job.delete",
+    ] {
+        assert!(actions.contains(&expected.to_string()), "{actions:?}");
+    }
+    let (valid, _) = state.audit.verify_chain();
+    assert!(valid);
+}
+
+#[test]
+fn secdb_job_failure_reports_reason_and_sync_copies_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = configured(tmp.path());
+    // 서버가 쓰는 Sec-DB를 sqlite 계열로 바꿔 증분 갱신 대상을 만든다.
+    let db_file = tmp.path().join("active.sqlite.zst");
+    fs::write(&db_file, b"stub-sqlite-zst").unwrap();
+    *state.secdb_path.write().unwrap() = db_file.to_string_lossy().into_owned();
+    let state = Arc::new(state);
+
+    // 실패 표지를 만들어 둔 뒤 작업을 걸면 실패 사유가 한국어로 남는다.
+    fs::write(tmp.path().join("fail-next"), b"1").unwrap();
+    let (code, body) = response(
+        &state,
+        "POST",
+        "/api/v1/secdb/jobs",
+        RELOAD,
+        br#"{"kind":"sync","rhel_versions":[9]}"#,
+    );
+    assert_eq!(code, 201);
+    let job_id = json::parse(&body).unwrap().get_str("job_id");
+    let finished = wait_for_terminal(&state, &job_id);
+    assert_eq!(finished.get_str("status"), "failed");
+    assert_eq!(finished.get_f64("exit_code") as i32, 4);
+    assert!(finished.get_str("error").contains("종료 코드 4"));
+
+    // 표지가 없으면 증분 갱신이 성공하고 원본 복사본이 산출물로 남는다.
+    let (code, body) = response(
+        &state,
+        "POST",
+        "/api/v1/secdb/jobs",
+        RELOAD,
+        br#"{"kind":"sync","rhel_versions":[9]}"#,
+    );
+    assert_eq!(code, 201);
+    let job_id = json::parse(&body).unwrap().get_str("job_id");
+    let finished = wait_for_terminal(&state, &job_id);
+    assert_eq!(finished.get_str("status"), "succeeded");
+    let names: Vec<String> = finished
+        .get("artifacts")
+        .and_then(|a| a.as_array())
+        .unwrap()
+        .iter()
+        .map(|a| a.get_str("name"))
+        .collect();
+    assert!(names.contains(&"secdb-input.sqlite.zst".to_string()));
+    // 원본은 그대로 남아 있다.
+    assert_eq!(fs::read(&db_file).unwrap(), b"stub-sqlite-zst");
+    // 진행 중이 아닌 작업만 지울 수 있다는 확인은 생략한다(위 시험에서 삭제 경로 검증).
+}
+
+fn wait_for_terminal(state: &Arc<AppState>, job_id: &str) -> JsonValue {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let (code, body) = response(
+            state,
+            "GET",
+            &format!("/api/v1/secdb/jobs/{job_id}"),
+            RELOAD,
+            b"",
+        );
+        assert_eq!(code, 200);
+        let job = json::parse(&body).unwrap();
+        let status = job.get_str("status");
+        if status == "succeeded" || status == "failed" {
+            return job;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "작업이 제한 시간 안에 끝나지 않았습니다: {status}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(30));
     }
 }

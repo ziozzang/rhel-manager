@@ -20,3 +20,6 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 [features]
 # Agent distributors enable this so a missing trust anchor fails the build.
 embedded-root = []
+
+[lints]
+workspace = true

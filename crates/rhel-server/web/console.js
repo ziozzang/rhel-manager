@@ -11,7 +11,10 @@ const state = {
   agents: [],
   jobs: [],
   campaigns: [],
-  audit: { chain_valid: true, total_entries: 0, entries: [] },
+  audit: null,
+  repoSources: null,
+  repoPackages: null,
+  secDbJobs: null,
   currentScanId: null,
   summary: null,
   graph: null,
@@ -22,6 +25,53 @@ const state = {
   filter: 'all'
 };
 
+const byId = id => document.getElementById(id);
+let currentView = 'repo';
+let jobsRequest = 0;
+let importRequest = 0;
+let pollTimer;
+
+const listFilters = new Map();
+const nameOrder = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' });
+
+function listItems(id, items, sortKey, searchFields) {
+  const { query, order } = listFilters.get(id) || {};
+  let result = items;
+  if (query) {
+    result = result.filter(item => searchFields(item).join(' ').toLocaleLowerCase().includes(query));
+  }
+  if (order) {
+    result = [...result].sort((a, b) =>
+      nameOrder.compare(sortKey(a), sortKey(b)) * (order === 'asc' ? 1 : -1));
+  }
+  return result;
+}
+
+function emptyRow(columns, message = '검색 조건에 맞는 항목이 없습니다.') {
+  return '<tr><td colspan="' + columns + '">' + message + '</td></tr>';
+}
+
+function setupListTools() {
+  const renderers = {
+    repoSourcesBody: renderRepoList, repoPkgBody: renderRepoPackages, findingsBody: renderFindings,
+    bundleBody: renderBundleItems, adminsBody: renderAdminsTable, agentsBody: renderAgentsTable,
+    jobsBody: renderJobsTable, auditBody: renderAudit, campaignsBox: renderCampaigns,
+    secdbJobsBox: renderSecDbJobs
+  };
+  document.querySelectorAll('[data-list]').forEach(tools => {
+    const search = tools.querySelector('input');
+    const sort = tools.querySelector('select');
+    const update = () => {
+      listFilters.set(tools.dataset.list, {
+        query: search?.value.trim().toLocaleLowerCase() || '', order: sort.value
+      });
+      renderers[tools.dataset.list]();
+    };
+    search?.addEventListener('input', update);
+    sort.addEventListener('change', update);
+  });
+}
+
 function notify(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
@@ -30,8 +80,61 @@ function notify(msg) {
   window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, 4200);
 }
 
+// --- 운영 토큰 저장소 ---
+// 입력한 토큰은 브라우저 세션 저장소에만 보관되고, 새로 고침해도 유지된다.
+// 값 자체를 화면 기록이나 콘솔 로그에 남기지 않는다.
+const TOKEN_ROLES = {
+  superadmin: '최고 관리자 토큰',
+  reload: '저장소·Sec-DB 관리 토큰(reload)'
+};
+const tokenMemory = {};
+
+function tokenStorage() {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const probe = 'rhelmgr-probe';
+      window.sessionStorage.setItem(probe, '1');
+      window.sessionStorage.removeItem(probe);
+      return window.sessionStorage;
+    }
+  } catch (e) { /* 세션 저장소를 못 쓰는 환경: 메모리로만 유지 */ }
+  return null;
+}
+
+function getToken(role) {
+  const storage = tokenStorage();
+  return (storage ? storage.getItem('rhelmgr.token.' + role) : tokenMemory[role]) || '';
+}
+
+function setToken(role, value) {
+  const storage = tokenStorage();
+  if (storage) {
+    if (value) storage.setItem('rhelmgr.token.' + role, value);
+    else storage.removeItem('rhelmgr.token.' + role);
+  }
+  tokenMemory[role] = value || '';
+  syncTokenInputs();
+}
+
+function syncTokenInputs() {
+  document.querySelectorAll('[data-token-role]').forEach(input => {
+    if (document.activeElement !== input) input.value = getToken(input.dataset.tokenRole);
+  });
+  document.querySelectorAll('[data-token-clear]').forEach(btn => {
+    btn.style.display = getToken(btn.dataset.tokenClear) ? '' : 'none';
+  });
+  const badge = document.getElementById('tokenBadge');
+  if (badge) {
+    const set = Object.keys(TOKEN_ROLES).filter(r => getToken(r));
+    badge.textContent = set.length
+      ? set.map(r => (r === 'superadmin' ? '관리자' : '저장소')).join(' · ') + ' 저장됨'
+      : '미입력';
+    badge.className = 'pill';
+  }
+}
+
 function adminHeaders(extra = {}) {
-  const token = document.getElementById('operatorToken').value;
+  const token = getToken('superadmin');
   return token ? { ...extra, Authorization: 'Bearer ' + token } : extra;
 }
 
@@ -39,26 +142,79 @@ function apiFetch(path, options = {}) {
   return fetch(path, { ...options, headers: { ...adminHeaders(), ...options.headers } });
 }
 
-function maintenanceHeaders(inputId, extra = {}) {
-  const input = document.getElementById(inputId);
-  const token = input.value;
-  input.value = '';
+function maintenanceHeaders(role, extra = {}) {
+  const token = getToken(role);
   return token ? { ...extra, Authorization: 'Bearer ' + token } : extra;
 }
 
-function switchTab(name) {
-  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
-  document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
-  if (name === 'graph' && state.graph) renderGraph();
-  if (name === 'secdb') { planBundle(); }
-  if (name === 'hosts') { loadHostsAndAdmins(); }
-  if (name === 'rollout') { loadJobsAndCampaigns(); }
-  if (name === 'audit') { loadAudit(); }
+// 저장소 관리·최고 관리자 권한이 필요한 요청의 공통 통로.
+// 토큰이 없거나 거부되면 한국어로 이유를 알려 주고 null을 돌려준다.
+async function maintenanceFetch(role, path, options = {}) {
+  const token = getToken(role);
+  if (!token) {
+    notify('운영 토큰이 필요합니다. "' + TOKEN_ROLES[role] + '" 입력칸에 토큰을 넣어 주세요.');
+    return null;
+  }
+  const res = await fetch(path, {
+    ...options,
+    headers: { ...maintenanceHeaders(role), ...(options.headers || {}) }
+  });
+  if (res.status === 401 || res.status === 403) {
+    let detail = '';
+    try { detail = (await res.json()).error || ''; } catch (e) { /* 본문 없음 */ }
+    const reason = res.status === 401
+      ? '운영 토큰이 필요합니다. 토큰이 비었거나 올바르지 않습니다. (401)'
+      : '이 토큰에는 이 작업을 할 권한이 없습니다. ' + TOKEN_ROLES[role] + '이(가) 맞는지 확인해 주세요. (403)';
+    notify(reason + (detail ? ' — ' + detail : ''));
+    return null;
+  }
+  return res;
 }
 
-document.querySelectorAll('.tab').forEach(tab => {
-  tab.addEventListener('click', () => switchTab(tab.dataset.tab));
+async function switchTab(name) {
+  const panel = byId('tab-' + name);
+  if (!panel) return;
+  currentView = name;
+  const stage = panel.dataset.stage;
+  document.querySelectorAll('[data-tab]').forEach(link => {
+    if (link.dataset.tab === name) {
+      link.setAttribute('aria-current', 'page');
+      byId('pageTitle').textContent = link.lastElementChild.textContent;
+    } else link.removeAttribute('aria-current');
+  });
+  document.querySelectorAll('.tab-panel').forEach(p => { p.hidden = p !== panel; });
+  document.querySelectorAll('[data-step]').forEach(step => {
+    if (step.dataset.step === stage) step.setAttribute('aria-current', 'step');
+    else step.removeAttribute('aria-current');
+  });
+  byId('workflowSteps').hidden = !stage;
+  byId('pageLocation').textContent = stage ? '운영 절차 · ' + stage + ' / 4' : '관리';
+  byId('pageDescription').textContent = panel.dataset.description;
+  byId('hostContext').hidden = !['vuln', 'graph', 'rollout', 'hosts'].includes(name);
+  byId('pageTitle').focus({ preventScroll: true });
+  window.scrollTo(0, 0);
+  clearTimeout(pollTimer);
+  if (name === 'repo' && getToken('reload')) await loadRepoSources();
+  if (name === 'graph') renderGraph();
+  if (name === 'secdb') {
+    await Promise.all([pollSecDbJobs(), loadSecDbImportStatus()]);
+  }
+  if (name === 'hosts') await loadHostsAndAdmins();
+  if (name === 'rollout') {
+    await loadJobsAndCampaigns();
+    if (currentView === 'rollout') await planBundle();
+  }
+  if (name === 'audit') await loadAudit();
+  if (name === 'system' && getToken('superadmin')) await loadSystemStatus();
+}
+
+document.querySelectorAll('[data-tab]').forEach(tab => {
+  tab.addEventListener('click', () => switchTab(tab.dataset.tab).catch(reportRequestError));
 });
+
+function reportRequestError() {
+  notify('요청을 마치지 못했습니다. 연결과 접근 토큰을 확인한 뒤 다시 시도하세요.');
+}
 
 document.getElementById('hostSelect').addEventListener('change', (e) => {
   loadScan(e.target.value);
@@ -96,6 +252,14 @@ document.getElementById('scanFileInput').addEventListener('change', async (e) =>
   e.target.value = '';
 });
 
+async function refreshWorkspace() {
+  if (currentView === 'rollout' || currentView === 'hosts') {
+    await switchTab(currentView);
+    return;
+  }
+  await Promise.all([refreshAll(state.currentScanId), switchTab(currentView)]);
+}
+
 async function refreshAll(preferredScanId) {
   const [health, scans, agents, jobs, campaigns] = await Promise.all([
     apiFetch('/api/v1/health').then(r => r.json()),
@@ -106,22 +270,32 @@ async function refreshAll(preferredScanId) {
   ]);
 
   state.health = health;
+  state.scansAvailable = Array.isArray(scans);
+  state.agentsAvailable = Array.isArray(agents);
+  state.jobsAvailable = Array.isArray(jobs);
+  state.campaignsAvailable = Array.isArray(campaigns);
   state.scans = Array.isArray(scans) ? scans : [];
   state.agents = Array.isArray(agents) ? agents : [];
   state.jobs = Array.isArray(jobs) ? jobs : [];
   state.campaigns = Array.isArray(campaigns) ? campaigns : [];
 
   const dbBadge = document.getElementById('daemonBadge');
-  dbBadge.textContent = `v${health.server_version || '0.1.0'}`;
-  dbBadge.className = 'pill';
+  dbBadge.textContent = health.server_version ? 'v' + health.server_version : '확인 불가';
+  const count = n => typeof n === 'number' ? n.toLocaleString('ko-KR') : '—';
+  byId('repoCount').textContent = count(health.repos?.length);
+  byId('repoPackages').textContent = count(health.repo_packages);
+  byId('repoNotices').textContent = count(health.advisory_count);
+  byId('secdbBackendBadge').textContent = [health.secdb_version, health.secdb_backend,
+    health.secdb_sha256?.slice(0,12)].filter(Boolean).join(' · ') || '자료 확인 전';
 
-  document.getElementById('repoStatus').textContent =
-    `Sec-DB ${health.secdb_version} [${health.secdb_backend}] (${health.advisory_count}건) · Repos: ${(health.repos||[]).join(', ') || '없음'} (${health.repo_packages} RPMs)`;
-  document.getElementById('secdbBackendBadge').textContent = `${health.secdb_backend} · ${(health.secdb_sha256||'').slice(0,12)}`;
-
-  const ab = document.getElementById('auditBadge');
-  ab.textContent = health.audit_chain_valid ? `Audit 체인 정상 (${health.audit_entries})` : 'Audit 체인 위변조 감지!';
-  ab.className = 'pill ' + (health.audit_chain_valid ? 'pill-safe' : 'pill-kev');
+  const ab = byId('auditBadge');
+  if (typeof health.audit_chain_valid === 'boolean') {
+    ab.textContent = health.audit_chain_valid ? '기록 무결성 정상' : '기록 무결성 오류';
+    ab.className = 'pill ' + (health.audit_chain_valid ? 'pill-safe' : 'pill-kev');
+  } else {
+    ab.textContent = '무결성 확인 전';
+    ab.className = 'pill';
+  }
 
   const activeAdmins = state.admins.filter(a => a.active);
   ['regAdminSelect', 'enrollAdminSelect'].forEach(id => {
@@ -135,10 +309,10 @@ async function refreshAll(preferredScanId) {
   const activeAgts = state.agents.filter(a => !a.revoked);
   const rootAgts = activeAgts.filter(a => a.root_capable).length;
   const rebootAgts = activeAgts.filter(a => a.reboot_required).length;
-  document.getElementById('kpiAgents').textContent = activeAgts.length;
-  document.getElementById('kpiAgentsSub').textContent = `root 가능 ${rootAgts}대 · 재부팅 필요 ${rebootAgts}대`;
-  document.getElementById('kpiJobs').textContent = state.jobs.length;
-  document.getElementById('kpiCampaignsSub').textContent = `롤아웃 캠페인 ${state.campaigns.length}건`;
+  document.getElementById('kpiAgents').textContent = state.agentsAvailable ? activeAgts.length : '—';
+  document.getElementById('kpiAgentsSub').textContent = state.agentsAvailable ? `root 가능 ${rootAgts}대 · 재부팅 필요 ${rebootAgts}대` : '조회 권한 확인';
+  document.getElementById('kpiJobs').textContent = state.jobsAvailable ? state.jobs.length : '—';
+  document.getElementById('kpiCampaignsSub').textContent = state.campaignsAvailable ? `배포 캠페인 ${state.campaigns.length}건` : '조회 권한 확인';
 
   const sel = document.getElementById('hostSelect');
   const keepId = preferredScanId || state.currentScanId;
@@ -156,10 +330,18 @@ async function refreshAll(preferredScanId) {
     sel.value = targetId;
     await loadScan(targetId, true);
   } else {
+    sel.add(new Option(Array.isArray(scans) ? '등록된 스캔 없음' : '스캔 조회 권한 확인', ''));
     state.currentScanId = null;
+    state.graph = null;
+    state.selectedPkgs.clear();
+    state.bundlePlan = null;
+    state.impact = null;
+    ['kpiTotal', 'kpiVuln', 'kpiKev', 'kpiFindings', 'kpiHostMeta'].forEach(id => { byId(id).textContent = '—'; });
+    updateSelectedKPI();
+    byId('impactPanel').innerHTML = initialImpactPanel;
+    renderGraph();
     state.summary = null;
-    document.getElementById('findingsBody').innerHTML =
-      '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">등록된 스캔이 없습니다.</td></tr>';
+    renderFindings();
   }
 
   renderAdminsTable();
@@ -169,8 +351,9 @@ async function refreshAll(preferredScanId) {
 }
 
 async function loadScan(scanId, preserveSelection = false) {
+  const changedScan = state.currentScanId !== scanId;
   state.currentScanId = scanId;
-  if (!preserveSelection) {
+  if (changedScan || !preserveSelection) {
     state.selectedPkgs.clear();
     state.impact = null;
     state.bundlePlan = null;
@@ -180,7 +363,9 @@ async function loadScan(scanId, preserveSelection = false) {
     apiFetch(`/api/v1/scans/${scanId}/summary`).then(r => r.json()),
     apiFetch(`/api/v1/scans/${scanId}/graph`).then(r => r.json())
   ]);
+  if (scanId !== state.currentScanId) return;
   state.summary = summary;
+  if (changedScan) byId('impactPanel').innerHTML = initialImpactPanel;
   state.graph = graph;
 
   const owner = (summary.meta && summary.meta.assigned_admin) ? summary.meta.assigned_admin : '미할당';
@@ -202,6 +387,7 @@ function updateSelectedKPI() {
 
 function setFilter(f) {
   state.filter = f;
+  document.querySelectorAll('[data-click=setFilter]').forEach(b => b.setAttribute('aria-pressed', JSON.parse(b.dataset.args)[0] === f));
   renderFindings();
 }
 
@@ -225,6 +411,8 @@ function selectByCriteria(mode) {
 }
 
 function clearSelection() {
+  graphView?.focus(null);
+  byId('impactPanel').innerHTML = initialImpactPanel;
   state.selectedPkgs.clear();
   state.impact = null;
   updateSelectedKPI();
@@ -234,10 +422,14 @@ function clearSelection() {
 
 function renderFindings() {
   const tbody = document.getElementById('findingsBody');
+  if (!state.summary) {
+    tbody.innerHTML = emptyRow(8, state.scansAvailable === false ? '스캔 목록을 볼 수 없습니다. 최고 관리자 토큰을 확인하세요.' : '스캔 파일을 열어 호스트의 패키지를 판정하세요.');
+    return;
+  }
   const findings = (state.summary && state.summary.findings) || [];
   const q = document.getElementById('searchInput').value.trim().toLowerCase();
 
-  const filtered = findings.filter(f => {
+  const filtered = listItems('findingsBody', findings, f => f.package_name).filter(f => {
     if (state.filter === 'kev' && !f.has_kev) return false;
     if (state.filter === 'critical' && f.severity.toLowerCase() !== 'critical') return false;
     if (state.filter === 'important' && f.severity.toLowerCase() !== 'important') return false;
@@ -249,7 +441,7 @@ function renderFindings() {
   });
 
   if (filtered.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">해당 조건의 취약 패키지가 없습니다 (모두 최신 패치 완료 또는 필터 제외).</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">현재 조건에 해당하는 취약 패키지가 없습니다.</td></tr>';
     return;
   }
 
@@ -257,14 +449,14 @@ function renderFindings() {
     const checked = state.selectedPkgs.has(f.package_name) ? 'checked' : '';
     const sevClass = 'pill-' + f.severity.toLowerCase();
     const kevHtml = f.has_kev
-      ? `<span class="pill pill-kev">CISA KEV</span><div style="font-size:11px;color:#fca5a5;margin-top:2px;">EPSS ${escapeHtml((f.max_epss*100).toFixed(1))}%</div>`
+      ? `<span class="pill pill-kev">CISA KEV</span><div style="font-size:11px;color:var(--crit);margin-top:2px;">EPSS ${escapeHtml((f.max_epss*100).toFixed(1))}%</div>`
       : `<span style="font-size:11.5px;color:var(--muted);">EPSS ${escapeHtml((f.max_epss*100).toFixed(1))}%</span>`;
     const cveHtml = (f.cves || []).slice(0, 3).map(c =>
       `<div style="margin-bottom:3px;"><span class="mono" style="color:var(--accent);">${escapeHtml(c.id)}</span> (${escapeHtml(c.cvss_score)})</div>`
     ).join('') || `<span style="color:var(--muted);font-size:11.5px;">${escapeHtml(f.title)}</span>`;
 
     return `<tr>
-      <td><input type="checkbox" ${escapeHtml(checked)} data-change="togglePkg" data-args="${escapeHtml(JSON.stringify([f.package_name]))}" /></td>
+      <td><input type="checkbox" aria-label="${escapeHtml(f.package_name)} 선택" ${escapeHtml(checked)} data-change="togglePkg" data-args="${escapeHtml(JSON.stringify([f.package_name]))}" /></td>
       <td><strong>${escapeHtml(f.package_name)}</strong><div style="font-size:11px;color:var(--muted);">Risk ${escapeHtml(f.risk_score)}</div></td>
       <td class="mono">${escapeHtml(f.installed_evr)}<br/><span style="color:var(--safe);">→ ${escapeHtml(f.fixed_evr)}</span></td>
       <td><span class="mono">${escapeHtml(f.advisory_id)}</span></td>
@@ -284,12 +476,17 @@ async function inspectSingleInGraph(pkgName) {
   state.selectedPkgs.add(pkgName);
   document.getElementById('secdbBlastPkg').value = pkgName;
   updateSelectedKPI();
-  switchTab('graph');
+  await switchTab('graph');
+  graphView.focus(pkgName, true);
   await runImpactForSelected();
 }
 
 // --- TAB 2: Graph, Impact & Removal Safety ---
+const initialImpactPanel = byId('impactPanel').innerHTML;
+let impactRequest = 0;
 async function runImpactForSelected() {
+  const request = ++impactRequest;
+  const scan = state.currentScanId;
   const pkgs = Array.from(state.selectedPkgs);
   if (pkgs.length === 0 || !state.currentScanId) return;
   const res = await apiFetch(`/api/v1/scans/${state.currentScanId}/impact`, {
@@ -297,7 +494,11 @@ async function runImpactForSelected() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ packages: pkgs })
   });
-  state.impact = await res.json();
+  const impact = await res.json();
+  if (request !== impactRequest || scan !== state.currentScanId || !pkgs.every(p => state.selectedPkgs.has(p))
+      || pkgs.length !== state.selectedPkgs.size) return;
+  if (!res.ok) { notify(impact.error || '영향도 조회 실패'); return; }
+  state.impact = impact;
   renderGraph();
   const imp = state.impact;
   const chips = arr => (arr && arr.length) ? arr.map(x => `<span class="chip">${escapeHtml(x)}</span>`).join('') : '<span style="color:var(--muted);font-size:11.5px;">없음</span>';
@@ -352,7 +553,7 @@ async function queryRepoBlastRadius() {
   const data = await res.json();
   if (!res.ok) {
     document.getElementById('impactPanel').innerHTML =
-      `<div class="card-title">Sec-DB 전체 역의존 조회</div><div style="font-size:12px;color:#fca5a5;">${escapeHtml(data.error)} (SQLite Sec-DB 활성화 시 지원됩니다)</div>`;
+      `<div class="card-title">Sec-DB 전체 역의존 조회</div><div style="font-size:12px;color:var(--crit);">${escapeHtml(data.error)} (SQLite Sec-DB 활성화 시 지원됩니다)</div>`;
     return;
   }
   const impacted = data.impacted_packages || [];
@@ -368,68 +569,393 @@ async function queryRepoBlastRadius() {
   `;
 }
 
+// Layout and label measurements are reused until the server supplies a new graph.
+// Camera coordinates are in graph units; pointer and keyboard steps are in CSS pixels.
+function createGraphView() {
+  const viewport = byId('graphViewport');
+  const canvas = viewport.querySelector('canvas');
+  const ctx = canvas.getContext('2d');
+  const query = byId('graphQuery');
+  const cardHeight = 52, rowStep = 86, gutter = 112, pad = 36;
+  const nameFont = '600 13px system-ui', versionFont = '11px monospace';
+  const colors = {};
+  function readColors() {
+    const style = getComputedStyle(canvas);
+    for (const key of ['panel', 'text', 'muted', 'border', 'edge', 'graph-selected', 'graph-neighbor', 'graph-reverse',
+                       'kev', 'crit', 'imp', 'mod', 'safe']) {
+      colors[key] = style.getPropertyValue('--' + key).trim();
+    }
+    cache = null;
+    invalidate();
+  }
+  const severity = new Map(Object.entries({ KEV: 'kev', Critical: 'crit', Important: 'imp', Moderate: 'mod', Safe: 'safe' }));
+  const cardsById = new Map(), links = [];
+  let cards = [], source, focused = null, targets = new Set(), reverse = new Set();
+  let worldW = 1, worldH = 1, width = 0, height = 0, scale = 1, cx = 0, cy = 0;
+  let frame = 0, drag = null, fitting = false, cache = null;
+  let sharpnessTimer;
+  const clamp = (value, low, high) => Math.max(low, Math.min(value, high));
+  const fitScale = () => Math.min(5, width / worldW, height / worldH);
+
+  function layout(graph) {
+    const sameScan = graph?.scan_id && graph.scan_id === source?.scan_id;
+    source = graph;
+    cardsById.clear();
+    links.length = 0;
+    const columns = new Map();
+    cards = (graph?.nodes || []).map(node => {
+      if (!columns.has(node.layer)) columns.set(node.layer, []);
+      const column = columns.get(node.layer);
+      const card = { node, row: column.length, neighbors: new Set() };
+      column.push(card);
+      if (!cardsById.has(node.id)) cardsById.set(node.id, card);
+      return card;
+    });
+    const ordered = [...columns.entries()].sort(([a], [b]) => a - b);
+    worldH = 2 * pad + Math.max(1, ...ordered.map(([, col]) => col.length)) * rowStep;
+    let x = pad;
+    ctx.font = nameFont;
+    for (const [, col] of ordered) {
+      const w = col.reduce((w, c) => Math.max(w, Math.min(324, Math.ceil(ctx.measureText(c.node.name).width) + 38)), 180);
+      const top = (worldH - col.length * rowStep + rowStep - cardHeight) / 2;
+      for (const card of col) {
+        Object.assign(card, { x, y: top + card.row * rowStep, w });
+      }
+      x += w + gutter;
+    }
+    worldW = Math.max(1, x - gutter + pad);
+    for (const edge of graph?.edges || []) {
+      const a = cardsById.get(edge.from), b = cardsById.get(edge.to);
+      if (!a || !b) continue;
+      a.neighbors.add(b.node.id);
+      b.neighbors.add(a.node.id);
+      const sameColumn = a.x === b.x;
+      const x1 = a.x + (a.x <= b.x ? a.w : 0);
+      const x2 = b.x + (b.x <= a.x ? b.w : 0);
+      const bend = sameColumn ? x1 + 32 : (x1 + x2) / 2;
+      const y1 = a.y + cardHeight / 2, y2 = b.y + cardHeight / 2;
+      links.push({ a, b, x1, x2, y1, y2, bend,
+        left: Math.min(x1, x2), right: Math.max(x1, x2, bend),
+        top: Math.min(y1, y2), bottom: Math.max(y1, y2) });
+    }
+    if (sameScan) {
+      if (!cardsById.has(focused)) focused = null;
+      if (fitting) scale = fitScale();
+      suggestions();
+      status();
+      return;
+    }
+    focused = null;
+    query.value = '';
+    suggestions();
+    scale = 1;
+    fitting = false;
+    // Start at readable size with the first column visible, even for very tall scans.
+    cx = Math.min(width / 2, worldW / 2);
+    const firstRow = cards.length ? cards[0].y + cardHeight / 2 : 0;
+    cy = Math.min(worldH / 2, Math.max(height / 2, firstRow));
+    status();
+  }
+
+  function status(message) {
+    cache = null;
+    const card = cardsById.get(focused);
+    let summary = state.scansAvailable === false ? '스캔 조회 권한을 확인하세요.' : '표시할 패키지가 없습니다.';
+    if (cards.length) summary = `패키지 ${cards.length.toLocaleString()}개 · 연결 ${links.length.toLocaleString()}개`;
+    if (card) summary = `${card.node.name} · ${card.node.evr} · ${card.node.severity} · 직접 연결 ${card.neighbors.size}개`;
+    byId('graphStatus').textContent = message || summary;
+    byId('graphClear').disabled = !card && !state.selectedPkgs.size;
+    const details = byId('graphNeighbors');
+    details.hidden = !card?.neighbors.size;
+    details.open = false;
+    details.querySelector('p').textContent = card ? [...card.neighbors].join(', ') : '';
+  }
+
+  function invalidate() {
+    if (!frame) frame = requestAnimationFrame(draw);
+  }
+
+  function draw() {
+    frame = 0;
+    if (!width || !height) return;
+    cx = clamp(cx, 0, worldW);
+    cy = clamp(cy, 0, worldH);
+    const left = cx - width / (2 * scale), top = cy - height / (2 * scale);
+    const right = 2 * cx - left, bottom = 2 * cy - top;
+    // Move the cached canvas on the compositor. Repaint its padded region only
+    // when it no longer covers the view or the cached resolution is unsuitable.
+    const ratio = cache ? scale / cache.scale : 1;
+    if (!cache || left < cache.left || right > cache.right || top < cache.top || bottom > cache.bottom
+        || ratio < 0.72 || ratio > 1.4 || (scale < 0.22) !== (cache.scale < 0.22)) {
+      const paddingX = width * 0.25 / scale, paddingY = height * 0.25 / scale;
+      cache = { left: left - paddingX, top: top - paddingY, right: right + paddingX,
+                bottom: bottom + paddingY, scale };
+      paint(cache);
+    }
+    const dx = (cache.left - left) * scale, dy = (cache.top - top) * scale;
+    canvas.style.transform = `translate(${dx}px, ${dy}px) scale(${scale / cache.scale})`;
+    const percent = scale * 100;
+    const zoomText = (percent < 1 ? percent.toPrecision(2) : Math.round(percent)) + '%';
+    const range = (a, b, total) => [a, b].map(v => +(100 * clamp(v / total, 0, 1)).toFixed(1)).join('–') + '%';
+    const rangeText = cards.length ? `보기 범위 · 가로 ${range(left, right, worldW)} · 세로 ${range(top, bottom, worldH)}` : '';
+    if (byId('graphZoom').textContent !== zoomText) byId('graphZoom').textContent = zoomText;
+    if (byId('graphRange').textContent !== rangeText) byId('graphRange').textContent = rangeText;
+  }
+
+  function paint({ left, right, top, bottom }) {
+    const sx = canvas.width / (right - left), sy = canvas.height / (bottom - top);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.setTransform(sx, 0, 0, sy, -left * sx, -top * sy);
+    const selected = cardsById.get(focused);
+    // Batch strokes by colour, drawing highlighted links on top of other links.
+    for (const highlight of [false, true]) {
+      ctx.beginPath();
+      for (const link of links) {
+        if (link.left > right || link.right < left || link.top > bottom || link.bottom < top) continue;
+        const { a, b, x1, x2, y1, y2, bend } = link;
+        const active = selected ? a.node.id === focused || b.node.id === focused
+          : targets.has(a.node.id) || targets.has(b.node.id) || reverse.has(a.node.id);
+        if (active !== highlight) continue;
+        ctx.moveTo(x1, y1);
+        ctx.bezierCurveTo(bend, y1, bend, y2, x2, y2);
+      }
+      ctx.strokeStyle = highlight ? colors['graph-selected'] : selected ? colors.border : colors.edge;
+      ctx.lineWidth = highlight ? 2.4 : 1.25;
+      ctx.stroke();
+    }
+    for (const card of cards) {
+      const { node, x, y, w } = card;
+      if (x > right || x + w < left || y > bottom || y + cardHeight < top) continue;
+      const primary = node.id === focused;
+      const near = selected?.neighbors.has(node.id);
+      ctx.globalAlpha = selected && !primary && !near ? 0.28 : 1;
+      const color = colors[severity.get(node.severity)] || colors.muted;
+      let border = colors.edge;
+      if (reverse.has(node.id)) border = colors['graph-reverse'];
+      if (near) border = colors['graph-neighbor'];
+      if (primary || targets.has(node.id)) border = colors['graph-selected'];
+      if (scale < 0.22) {
+        ctx.fillStyle = border === colors.edge ? color : border;
+        ctx.fillRect(x, y, w, cardHeight);
+        continue;
+      }
+      ctx.fillStyle = colors.panel;
+      ctx.strokeStyle = border;
+      ctx.lineWidth = primary || targets.has(node.id) ? 3 : 1.5;
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, cardHeight, 7);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(x + 13, y + 17, 4.5, 0, 2 * Math.PI);
+      ctx.fill();
+      ctx.fillStyle = colors.text;
+      ctx.font = nameFont;
+      ctx.fillText(card.label, x + 24, y + 22);
+      ctx.fillStyle = colors.muted;
+      ctx.font = versionFont;
+      ctx.fillText(card.version, x + 12, y + 41);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function resize() {
+    const nextW = viewport.clientWidth, nextH = viewport.clientHeight;
+    if (!nextW || !nextH) return;
+    width = nextW;
+    height = nextH;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * 1.5 * dpr);
+    canvas.height = Math.round(height * 1.5 * dpr);
+    cache = null;
+    if (fitting) scale = fitScale();
+    invalidate();
+  }
+
+  function zoom(next, px = width / 2, py = height / 2) {
+    const previous = scale;
+    scale = clamp(next, Math.min(0.1, fitScale()), 5);
+    cx += (px - width / 2) * (1 / previous - 1 / scale);
+    cy += (py - height / 2) * (1 / previous - 1 / scale);
+    fitting = false;
+    clearTimeout(sharpnessTimer);
+    sharpnessTimer = setTimeout(() => {
+      if (cache && cache.scale !== scale) { cache = null; invalidate(); }
+    }, 140);
+    invalidate();
+  }
+
+  function locate(card) {
+    focused = card.node.id;
+    scale = Math.max(1, scale);
+    cx = card.x + card.w / 2;
+    cy = card.y + cardHeight / 2;
+    fitting = false;
+    status();
+    invalidate();
+  }
+
+  function suggestions() {
+    const term = query.value.trim().toLowerCase();
+    const matches = [];
+    for (const { node } of cardsById.values()) {
+      if (node.name.toLowerCase().includes(term)) matches.push(new Option(node.name, node.name));
+      if (matches.length === 30) break;
+    }
+    byId('graphNames').replaceChildren(...matches);
+  }
+
+  query.addEventListener('input', suggestions);
+  byId('graphSearch').addEventListener('submit', event => {
+    event.preventDefault();
+    const term = query.value.trim().toLowerCase();
+    if (!term) { query.focus(); return; }
+    const card = cards.find(c => c.node.name.toLowerCase() === term)
+      || cards.find(c => c.node.name.toLowerCase().includes(term));
+    if (!card) { status('일치하는 패키지가 없습니다.'); return; }
+    locate(card);
+    viewport.focus({ preventScroll: true });
+  });
+  byId('graphClear').addEventListener('click', () => {
+    clearSelection();
+    viewport.focus({ preventScroll: true });
+  });
+  byId('graphMinus').addEventListener('click', () => zoom(scale / 1.25));
+  byId('graphPlus').addEventListener('click', () => zoom(scale * 1.25));
+  byId('graphReset').addEventListener('click', () => zoom(1));
+  byId('graphFit').addEventListener('click', () => {
+    scale = fitScale();
+    cx = worldW / 2;
+    cy = worldH / 2;
+    fitting = true;
+    invalidate();
+  });
+
+  function point(event) {
+    const rect = viewport.getBoundingClientRect();
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+  }
+
+  function hit({ x, y }) {
+    const wx = cx + (x - width / 2) / scale, wy = cy + (y - height / 2) / scale;
+    return cards.find(c => wx >= c.x && wx <= c.x + c.w && wy >= c.y && wy <= c.y + cardHeight);
+  }
+
+  viewport.addEventListener('wheel', event => {
+    event.preventDefault();
+    const { x, y } = point(event);
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? height : 1;
+    zoom(scale * Math.exp(clamp(-event.deltaY * unit * 0.002, -1, 1)), x, y);
+  }, { passive: false });
+  viewport.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !event.isPrimary) return;
+    const p = point(event);
+    drag = { ...p, cx, cy, card: hit(p), moved: false };
+    viewport.focus({ preventScroll: true });
+    viewport.setPointerCapture(event.pointerId);
+    viewport.style.cursor = drag.card ? 'pointer' : '';
+    viewport.classList.toggle('dragging', !drag.card);
+  });
+  viewport.addEventListener('pointermove', event => {
+    if (!event.isPrimary) return;
+    const p = point(event);
+    if (!drag) {
+      viewport.style.cursor = hit(p) ? 'pointer' : '';
+      return;
+    }
+    const dx = p.x - drag.x, dy = p.y - drag.y;
+    if (Math.hypot(dx, dy) > 3) drag.moved = true;
+    if (drag.card || !drag.moved) return;
+    cx = clamp(drag.cx - dx / scale, 0, worldW);
+    cy = clamp(drag.cy - dy / scale, 0, worldH);
+    fitting = false;
+    invalidate();
+  });
+  viewport.addEventListener('pointerup', event => {
+    if (event.isPrimary && drag?.card && !drag.moved) onGraphNodeClick(drag.card.node.id).catch(reportRequestError);
+  });
+  viewport.addEventListener('lostpointercapture', () => {
+    drag = null;
+    viewport.style.cursor = '';
+    viewport.classList.remove('dragging');
+  });
+  viewport.addEventListener('keydown', event => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    switch (event.key) {
+      case 'ArrowLeft': cx -= 64 / scale; break;
+      case 'ArrowRight': cx += 64 / scale; break;
+      case 'ArrowUp': cy -= 64 / scale; break;
+      case 'ArrowDown': cy += 64 / scale; break;
+      case '+': case '=': zoom(scale * 1.25); break;
+      case '-': zoom(scale / 1.25); break;
+      case 'Enter': if (focused !== null) onGraphNodeClick(focused).catch(reportRequestError); break;
+      default: return;
+    }
+    event.preventDefault();
+    fitting = false;
+    invalidate();
+  });
+  byId('tab-graph').addEventListener('keydown', event => {
+    if (event.key === 'Escape') { event.preventDefault(); clearSelection(); }
+  });
+  readColors();
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', readColors);
+  new ResizeObserver(resize).observe(viewport);
+  resize();
+
+  function clip(text, limit) {
+    if (ctx.measureText(text).width <= limit) return text;
+    let low = 0, high = text.length;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (ctx.measureText(text.slice(0, mid) + '…').width <= limit) low = mid;
+      else high = mid - 1;
+    }
+    return text.slice(0, low) + '…';
+  }
+
+  return {
+    update() {
+      cache = null;
+      if (source !== state.graph) {
+        layout(state.graph);
+        for (const card of cards) {
+          ctx.font = nameFont;
+          card.label = clip(card.node.name, card.w - 32);
+          ctx.font = versionFont;
+          card.version = clip(card.node.evr, card.w - 24);
+        }
+      }
+      targets = new Set(state.impact?.target_packages || state.selectedPkgs);
+      reverse = new Set(state.impact?.reverse_dependents || []);
+      byId('graphClear').disabled = focused === null && !state.selectedPkgs.size;
+      invalidate();
+    },
+    focus(id, center = false) {
+      const card = cardsById.get(id);
+      if (center && card) locate(card);
+      else { focused = card ? id : null; status(); invalidate(); }
+    }
+  };
+}
+
+let graphView;
 function renderGraph() {
-  const svg = document.getElementById('depSvg');
-  if (!state.graph) return;
-  const nodes = state.graph.nodes || [];
-  const edges = state.graph.edges || [];
-  const layers = {};
-  let maxLayer = 0;
-  nodes.forEach(n => {
-    if (!layers[n.layer]) layers[n.layer] = [];
-    layers[n.layer].push(n);
-    if (n.layer > maxLayer) maxLayer = n.layer;
-  });
-  const colWidth = 215, rowHeight = 72;
-  let maxRows = 1;
-  Object.values(layers).forEach(arr => { if (arr.length > maxRows) maxRows = arr.length; });
-  const width = Math.max(900, (maxLayer + 1) * colWidth + 80);
-  const height = Math.max(480, maxRows * rowHeight + 80);
-  svg.setAttribute('width', width);
-  svg.setAttribute('height', height);
-
-  const pos = {};
-  Object.keys(layers).sort((a,b) => a-b).forEach(l => {
-    const arr = layers[l];
-    const x = 36 + Number(l) * colWidth;
-    const startY = (height - arr.length * rowHeight) / 2 + 20;
-    arr.forEach((n, idx) => { pos[n.id] = { x, y: startY + idx * rowHeight }; });
-  });
-
-  const targetSet = new Set((state.impact && state.impact.target_packages) || Array.from(state.selectedPkgs));
-  const revSet = new Set((state.impact && state.impact.reverse_dependents) || []);
-  const sevColor = { KEV: '#ef4444', Critical: '#f97316', Important: '#f59e0b', Moderate: '#3b82f6', Safe: '#22c55e' };
-
-  let html = '';
-  edges.forEach(e => {
-    const a = pos[e.from], b = pos[e.to];
-    if (!a || !b) return;
-    const x1 = a.x, y1 = a.y + 21, x2 = b.x + 152, y2 = b.y + 21;
-    const isHi = targetSet.has(e.from) || targetSet.has(e.to) || revSet.has(e.from);
-    const mx = (x1 + x2) / 2;
-    html += `<path d="M ${escapeHtml(x1)} ${escapeHtml(y1)} C ${escapeHtml(mx)} ${escapeHtml(y1)}, ${escapeHtml(mx)} ${escapeHtml(y2)}, ${escapeHtml(x2)} ${escapeHtml(y2)}" fill="none" stroke="${escapeHtml(isHi ? '#38bdf8' : '#334155')}" stroke-width="${escapeHtml(isHi ? 2 : 1.1)}" stroke-opacity="${escapeHtml(isHi ? 0.9 : 0.45)}" />`;
-  });
-  nodes.forEach(n => {
-    const p = pos[n.id];
-    let border = '#334155', sw = 1.4;
-    if (targetSet.has(n.id)) { border = '#38bdf8'; sw = 3; }
-    else if (revSet.has(n.id)) { border = '#c084fc'; sw = 2.5; }
-    html += `<g transform="translate(${escapeHtml(p.x)},${escapeHtml(p.y)})" style="cursor:pointer;" data-click="onGraphNodeClick" data-args="${escapeHtml(JSON.stringify([n.id]))}">
-      <rect width="152" height="42" rx="7" fill="#151f32" stroke="${escapeHtml(border)}" stroke-width="${escapeHtml(sw)}" />
-      <circle cx="13" cy="15" r="5" fill="${escapeHtml(sevColor[n.severity] || '#64748b')}" />
-      <text x="23" y="18" fill="#f8fafc" font-size="11.5" font-weight="600">${escapeHtml(n.name)}</text>
-      <text x="11" y="34" fill="#94a3b8" font-size="10" font-family="monospace">${escapeHtml(n.evr.slice(0,21))}</text>
-    </g>`;
-  });
-  svg.innerHTML = html;
+  if (currentView !== 'graph') return;
+  graphView ??= createGraphView();
+  graphView.update();
 }
 
 async function onGraphNodeClick(pkgName) {
-  if (state.selectedPkgs.has(pkgName)) state.selectedPkgs.delete(pkgName);
-  else state.selectedPkgs.add(pkgName);
-  updateSelectedKPI();
-  renderFindings();
-  await runImpactForSelected();
+  togglePkg(pkgName);
+  const selected = state.selectedPkgs.has(pkgName);
+  graphView.focus(selected ? pkgName : null);
+  state.impact = null;
+  renderGraph();
+  if (state.selectedPkgs.size) await runImpactForSelected();
+  else clearSelection();
 }
 
 // --- TAB 3: External Sec-DB, External Repo Sync & Bundler ---
@@ -441,9 +967,15 @@ function fillRepoPreset(id, name, url, prio) {
 }
 
 async function loadRepoSources() {
-  const res = await apiFetch('/api/v1/repocache/config', {headers: maintenanceHeaders('repoCredential')});
-  const data = await res.json();
-  if (!res.ok) { notify(data.error); return; }
+  const token = getToken('reload');
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/config');
+  const data = res?.ok ? await res.json() : null;
+  if (token !== getToken('reload')) return;
+  if (!data) {
+    state.repoSources = null;
+    byId('repoSourcesBody').innerHTML = emptyRow(7, '저장소 목록을 볼 수 없습니다. 접근 토큰을 확인하세요.');
+    return;
+  }
   renderRepoSettings(data);
 }
 
@@ -463,22 +995,31 @@ function renderRepoSettings(data) {
     repos.filter(r => r.enabled).map(r => `<option value="${escapeHtml(r.repo_id)}">${escapeHtml(r.repo_id)} (${escapeHtml(r.pkg_count || 0)})</option>`).join('');
   if (prevFilter) filterSel.value = prevFilter;
 
-  const tbody = document.getElementById('repoSourcesBody');
+  state.repoSources = repos;
+  renderRepoList();
+}
+
+function renderRepoList() {
+  if (!state.repoSources) return;
+  const repos = listItems('repoSourcesBody', state.repoSources, r => r.repo_id,
+    r => [r.repo_id, r.name, r.kind, r.resolved_url, r.source_url]);
+  const tbody = byId('repoSourcesBody');
+  if (!repos.length && state.repoSources.length) { tbody.innerHTML = emptyRow(7); return; }
   if (repos.length === 0) {
     tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:16px;">등록된 리포지토리가 없습니다.</td></tr>';
     return;
   }
 
   tbody.innerHTML = repos.map(r => {
-    const kindCls = r.kind === 'http' ? 'pill-blast' : 'pill-dep';
-    const shaInfo = r.primary_sha256 ? `${r.primary_sha256.slice(0, 12)}…` : '(미동기화)';
+    const hasIndex = Boolean(r.primary_sha256);
+    const shaInfo = hasIndex ? `${r.primary_sha256.slice(0, 12)}…` : '해시 없음';
     return `<tr>
       <td><strong>${escapeHtml(r.repo_id)}</strong><div style="font-size:11px;color:var(--muted);">${escapeHtml(r.name || '')}</div></td>
-      <td><span class="pill ${escapeHtml(kindCls)}">${escapeHtml(r.kind || 'repo')}</span></td>
+      <td><span class="pill">${escapeHtml(r.kind || 'repo')}</span></td>
       <td class="mono">${escapeHtml(r.resolved_url || r.source_url)}<div style="font-size:10.5px;color:var(--muted);">원본 설정: ${escapeHtml(r.source_url)}</div></td>
       <td class="mono">${escapeHtml(r.priority)}</td>
-      <td class="mono"><strong>${escapeHtml(r.pkg_count || 0)}</strong> pkgs<div style="font-size:10.5px;color:var(--muted);">${escapeHtml(shaInfo)}</div></td>
-      <td><input type="checkbox" ${escapeHtml(r.enabled ? 'checked' : '')} data-change="toggleRepoSource" data-args="${escapeHtml(JSON.stringify([r.repo_id]))}" /></td>
+      <td class="mono"><strong>${escapeHtml(r.pkg_count || 0)}</strong> 개 <span class="pill ${hasIndex ? 'pill-safe' : 'pill-muted'}">${hasIndex ? '색인 있음' : '색인 미확인'}</span><div style="font-size:12px;color:var(--muted);">${escapeHtml(shaInfo)}</div></td>
+      <td><input type="checkbox" aria-label="${escapeHtml(r.repo_id)} 사용" ${escapeHtml(r.enabled ? 'checked' : '')} data-change="toggleRepoSource" data-args="${escapeHtml(JSON.stringify([r.repo_id]))}" /></td>
       <td>
         <div class="toolbar-group">
           <button class="sm" data-click="probeSingleRepo" data-args="${escapeHtml(JSON.stringify([r.repo_id]))}">연결조회</button>
@@ -498,11 +1039,12 @@ async function saveRepoServerSettings() {
     verify_tls: document.getElementById('cfgVerifyTls').checked,
     auto_sync_on_startup: document.getElementById('cfgAutoSync').checked
   };
-  const res = await apiFetch('/api/v1/repocache/config', {
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/config', {
     method: 'POST',
-    headers: maintenanceHeaders('repoCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ settings })
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert('서버 설정 저장 실패: ' + (data.error || '')); return; }
   renderRepoSettings(data);
@@ -517,11 +1059,12 @@ async function probeExternalRepo() {
   box.style.display = 'block';
   box.textContent = '원격 리포지토리 서버(repomd.xml) 연결 조회 중...';
 
-  const res = await apiFetch('/api/v1/repocache/probe', {
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/probe', {
     method: 'POST',
-    headers: maintenanceHeaders('repoCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ source_url: url, repo_id: id })
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) {
     box.textContent = `[연결 실패] ${data.error || JSON.stringify(data)}`;
@@ -537,11 +1080,12 @@ async function probeSingleRepo(repoId) {
   const box = document.getElementById('repoProbeBox');
   box.style.display = 'block';
   box.textContent = `[${repoId}] 원격 repomd.xml 조회 중...`;
-  const res = await apiFetch('/api/v1/repocache/probe', {
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/probe', {
     method: 'POST',
-    headers: maintenanceHeaders('repoCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ repo_id: repoId })
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { box.textContent = `[${repoId} 연결 실패] ${data.error || ''}`; return; }
   box.textContent =
@@ -555,58 +1099,62 @@ async function syncExternalRepo() {
   const url = document.getElementById('repoSyncUrl').value.trim();
   if (!id || !url) { alert('Repo ID와 경로/URL을 모두 입력하세요.'); return; }
   notify(`${id} 원격 메타데이터 다운로드 및 인덱싱 중...`);
-  const res = await apiFetch('/api/v1/repocache/sync', {
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/sync', {
     method: 'POST',
-    headers: maintenanceHeaders('repoCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       force: false,
       persist: true,
       sources: [{ repo_id: id, name, source_url: url, priority: prio, enabled: true }]
     })
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert('리포 동기화 실패: ' + (data.error || '')); return; }
   const synced = (data.synced_repos || [])[0] || {};
   notify(`리포 등록 & 동기화 완료: ${id} (${synced.pkg_count || 0}개 패키지 인덱싱, cache_hit=${synced.cache_hit})`);
-  await refreshAll(state.currentScanId);
+  await Promise.all([refreshAll(state.currentScanId), loadRepoSources()]);
 }
 
 async function syncSingleRepo(repoId) {
   notify(`${repoId} 동기화 진행 중...`);
-  const res = await apiFetch('/api/v1/repocache/sync', {
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/sync', {
     method: 'POST',
-    headers: maintenanceHeaders('repoCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ force: false, repo_ids: [repoId] })
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert('동기화 실패: ' + (data.error || '')); return; }
   const synced = (data.synced_repos || [])[0] || {};
   notify(`${repoId} 동기화 완료 (${synced.pkg_count || 0} pkgs, cache_hit=${synced.cache_hit})`);
-  await refreshAll(state.currentScanId);
+  await Promise.all([refreshAll(state.currentScanId), loadRepoSources()]);
 }
 
 async function syncAllEnabledRepos() {
   notify('모든 활성 리포지토리 증분 동기화 진행 중...');
-  const res = await apiFetch('/api/v1/repocache/sync', {
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/sync', {
     method: 'POST',
-    headers: maintenanceHeaders('repoCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ force: false })
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert('일괄 동기화 실패: ' + (data.error || '')); return; }
   notify(`활성 리포 ${(data.synced_repos||[]).length}개 동기화 완료`);
-  await refreshAll(state.currentScanId);
+  await Promise.all([refreshAll(state.currentScanId), loadRepoSources()]);
 }
 
 async function toggleRepoSource(repoId, checkbox) {
   const enabled = checkbox.checked;
   checkbox.disabled = true;
   try {
-    const res = await apiFetch(`/api/v1/repocache/sources/${encodeURIComponent(repoId)}/toggle`, {
+    const res = await maintenanceFetch('reload', `/api/v1/repocache/sources/${encodeURIComponent(repoId)}/toggle`, {
       method: 'POST',
-      headers: maintenanceHeaders('repoCredential', { 'Content-Type': 'application/json' }),
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled })
     });
+    if (!res) { checkbox.checked = !enabled; checkbox.disabled = false; return; }
     const data = await res.json();
     if (!res.ok) { checkbox.checked = !enabled; alert(data.error); return; }
     renderRepoSettings(data);
@@ -622,10 +1170,10 @@ async function toggleRepoSource(repoId, checkbox) {
 
 async function removeRepoSource(repoId) {
   if (!confirm(`리포지토리 '${repoId}' 설정과 로컬 메타데이터 캐시를 삭제할까요?`)) return;
-  const res = await apiFetch(`/api/v1/repocache/sources/${encodeURIComponent(repoId)}`, {
-    method: 'DELETE',
-    headers: maintenanceHeaders('repoCredential')
+  const res = await maintenanceFetch('reload', `/api/v1/repocache/sources/${encodeURIComponent(repoId)}`, {
+    method: 'DELETE'
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert(data.error); return; }
   renderRepoSettings(data);
@@ -639,8 +1187,15 @@ async function searchRepoPackages() {
   const arch = document.getElementById('repoPkgArchFilter').value;
   const qs = `q=${encodeURIComponent(q)}&repo=${encodeURIComponent(repo)}&arch=${encodeURIComponent(arch)}&limit=60`;
   const res = await apiFetch(`/api/v1/repocache/packages?${qs}`);
-  const items = await res.json();
-  const tbody = document.getElementById('repoPkgBody');
+  if (!res.ok) { notify('패키지 목록을 조회하지 못했습니다.'); return; }
+  state.repoPackages = await res.json();
+  renderRepoPackages();
+}
+
+function renderRepoPackages() {
+  if (!state.repoPackages) return;
+  const items = listItems('repoPkgBody', state.repoPackages, p => p.name);
+  const tbody = byId('repoPkgBody');
   if (!Array.isArray(items) || items.length === 0) {
     tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:16px;">조회된 패키지가 없습니다. 먼저 상단 리포지토리를 [동기화]하세요.</td></tr>';
     return;
@@ -673,11 +1228,12 @@ async function inspectRepoPkgPlan(pkgName, arch) {
 }
 
 async function reloadLocalRepos() {
-  const res = await apiFetch('/api/v1/repos/reload', {
+  const res = await maintenanceFetch('reload', '/api/v1/repos/reload', {
     method: 'POST',
-    headers: maintenanceHeaders('repoCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: '{}'
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert('통합 리포 리로드 실패: ' + (data.error || '')); return; }
   notify(`통합 RepoIndex 재빌드 완료: ${(data.repos||[]).join(', ')} (${data.repo_packages} RPMs)`);
@@ -688,7 +1244,9 @@ async function planBundle() {
   const pkgs = Array.from(state.selectedPkgs);
   const tbody = document.getElementById('bundleBody');
   if (pkgs.length === 0 || !state.currentScanId) {
-    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">Tab 1에서 패치할 패키지를 먼저 선택하세요.</td></tr>';
+    state.bundlePlan = null;
+    byId('bundleSummaryText').textContent = '선택한 패키지가 없습니다.';
+    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">취약점 판정에서 패치할 패키지를 먼저 선택하세요.</td></tr>';
     return;
   }
   const res = await apiFetch(`/api/v1/scans/${state.currentScanId}/bundle/plan`, {
@@ -696,16 +1254,25 @@ async function planBundle() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ packages: pkgs })
   });
+  if (!res.ok) { notify('패치 파일 목록을 조회하지 못했습니다.'); return; }
   const plan = await res.json();
   state.bundlePlan = plan;
-  const items = plan.resolved_items || [];
+  renderBundleItems();
+}
+
+function renderBundleItems() {
+  const plan = state.bundlePlan;
+  if (!plan) return;
+  const tbody = byId('bundleBody');
+  const items = listItems('bundleBody', plan.resolved_items || [], it => it.name, it => [it.name, it.repo_name, it.filename]);
+  if (!items.length && plan.resolved_items?.length) { tbody.innerHTML = emptyRow(7); return; }
   document.getElementById('bundleSummaryText').textContent =
     `요청 ${plan.requested_packages.length}개 → 의존성 포함 ${items.length}개 RPM (${(plan.total_size_bytes/1024).toFixed(1)} KB)`;
   tbody.innerHTML = items.length === 0
     ? '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">업그레이드 필요한 RPM이 없거나 로컬 리포에 없습니다.</td></tr>'
     : items.map(it => `<tr>
         <td><strong>${escapeHtml(it.name)}</strong></td>
-        <td><span class="pill ${escapeHtml(it.reason === 'target' ? 'pill-critical' : 'pill-dep')}">${escapeHtml(it.reason === 'target' ? '대상' : '의존성')}</span></td>
+        <td><span class="pill ${escapeHtml(it.reason === 'target' ? 'pill-muted' : 'pill-dep')}">${escapeHtml(it.reason === 'target' ? '대상' : '의존성')}</span></td>
         <td>${escapeHtml(it.action)}</td>
         <td class="mono">${escapeHtml(it.repo_name)}</td>
         <td class="mono">${escapeHtml(it.installed_evr || '(신규)')} → <span style="color:var(--safe);">${escapeHtml(it.target_evr)}</span></td>
@@ -723,11 +1290,14 @@ async function downloadBundle() {
     body: JSON.stringify({ packages: pkgs })
   });
   if (!res.ok) { alert('번들 다운로드 실패: ' + await res.text()); return; }
-  const blob = await res.blob();
+  saveBlob(await res.blob(), 'rhel-patch-' + state.summary.hostname + '.tar.gz');
+}
+
+function saveBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `rhel-patch-${state.summary.hostname}.tar.gz`;
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -793,7 +1363,8 @@ async function issueEnrollmentToken() {
 }
 
 async function loadAdminList() {
-  const res = await apiFetch('/api/v1/admins', {headers: maintenanceHeaders('adminCredential')});
+  const res = await maintenanceFetch('superadmin', '/api/v1/admins');
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { notify(data.error); return; }
   state.admins = data;
@@ -807,11 +1378,12 @@ async function createAdminUser() {
   const role = document.getElementById('admRole').value;
   if (!username) { alert('관리자 아이디를 입력하세요.'); return; }
 
-  const res = await apiFetch('/api/v1/admins', {
+  const res = await maintenanceFetch('superadmin', '/api/v1/admins', {
     method: 'POST',
-    headers: maintenanceHeaders('adminCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username, display_name, email, role })
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert('관리자 추가 실패: ' + (data.error || '')); return; }
 
@@ -827,10 +1399,10 @@ async function createAdminUser() {
 }
 
 async function deactivateAdmin(adminId) {
-  const res = await apiFetch(`/api/v1/admins/${adminId}/deactivate`, {
-    method: 'POST',
-    headers: maintenanceHeaders('adminCredential')
+  const res = await maintenanceFetch('superadmin', `/api/v1/admins/${adminId}/deactivate`, {
+    method: 'POST'
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert(data.error); return; }
   state.admins = state.admins.map(a => a.admin_id === data.admin_id ? data : a);
@@ -840,10 +1412,12 @@ async function deactivateAdmin(adminId) {
 
 function renderAdminsTable() {
   const tbody = document.getElementById('adminsBody');
-  tbody.innerHTML = state.admins.map(a => `<tr>
+  const rows = listItems('adminsBody', state.admins, a => a.username, a => [a.username, a.display_name, a.email, a.role]);
+  if (!rows.length) { tbody.innerHTML = emptyRow(5, state.admins.length ? undefined : '관리자 목록 조회로 계정을 확인하세요.'); return; }
+  tbody.innerHTML = rows.map(a => `<tr>
     <td><strong>${escapeHtml(a.username)}</strong><div style="font-size:11px;color:var(--muted);">${escapeHtml(a.display_name)}</div></td>
     <td class="mono">${escapeHtml(a.email || '-')}</td>
-    <td><span class="pill ${escapeHtml(a.role === 'super_admin' ? 'pill-critical' : 'pill-dep')}">${escapeHtml(a.role)}</span></td>
+    <td><span class="pill ${escapeHtml(a.role === 'super_admin' ? 'pill-muted' : 'pill-dep')}">${escapeHtml(a.role)}</span></td>
     <td><span class="pill ${escapeHtml(a.active ? 'pill-safe' : 'pill-muted')}">${escapeHtml(a.active ? '활성' : '비활성')}</span></td>
     <td>${a.active && a.username !== 'ziozzang' ? `<button class="sm danger" data-click="deactivateAdmin" data-args="${escapeHtml(JSON.stringify([a.admin_id]))}">비활성화</button>` : '-'}</td>
   </tr>`).join('');
@@ -852,11 +1426,13 @@ function renderAdminsTable() {
 function renderAgentsTable() {
   const tbody = document.getElementById('agentsBody');
   if (state.agents.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px;">등록된 호스트 에이전트가 없습니다.</td></tr>';
+    tbody.innerHTML = emptyRow(6, state.agentsAvailable ? '등록된 호스트 에이전트가 없습니다.' : '호스트 목록 조회 권한을 확인하세요.');
     return;
   }
   const activeAdmins = state.admins.filter(a => a.active);
-  tbody.innerHTML = state.agents.map(agt => {
+  const rows = listItems('agentsBody', state.agents, a => a.hostname, a => [a.hostname, a.agent_id, a.arch, a.assigned_admin]);
+  if (!rows.length) { tbody.innerHTML = emptyRow(6); return; }
+  tbody.innerHTML = rows.map(agt => {
     const statusBadge = agt.revoked
       ? '<span class="pill pill-kev">토큰 회수됨</span>'
       : '<span class="pill pill-safe">정상 연결</span>';
@@ -950,10 +1526,12 @@ function renderCampaigns() {
   const box = document.getElementById('campaignsBox');
   if (!box) return;
   if (state.campaigns.length === 0) {
-    box.innerHTML = '<div style="font-size:12.5px;color:var(--muted);">생성된 롤아웃 캠페인이 없습니다.</div>';
+    box.textContent = state.campaignsAvailable ? '생성된 배포 캠페인이 없습니다.' : '캠페인 조회 권한을 확인하세요.';
     return;
   }
-  box.innerHTML = state.campaigns.map(c => {
+  const rows = listItems('campaignsBox', state.campaigns, c => c.name, c => [c.name, c.campaign_id, c.status]);
+  if (!rows.length) { box.innerHTML = '검색 조건에 맞는 캠페인이 없습니다.'; return; }
+  box.innerHTML = rows.map(c => {
     const statusMap = {
       canary_running: ['Canary(1대) 검증 실행중', 'pill-dep'],
       canary_verified: ['Canary 검증 통과 ✓ (Bulk 승인 대기)', 'pill-important'],
@@ -995,16 +1573,17 @@ function renderJobsTable() {
   const tbody = document.getElementById('jobsBody');
   if (!tbody) return;
   if (state.jobs.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:20px;">생성된 패치 작업이 없습니다.</td></tr>';
+    tbody.innerHTML = emptyRow(6, state.jobsAvailable ? '생성된 패치 작업이 없습니다.' : '패치 작업 조회 권한을 확인하세요.');
     return;
   }
-  tbody.innerHTML = state.jobs.map(j => {
+  const rows = listItems('jobsBody', state.jobs, j => j.hostname, j => [j.hostname, j.job_id, j.status, ...(j.packages || [])]);
+  if (!rows.length) { tbody.innerHTML = emptyRow(6); return; }
+  tbody.innerHTML = rows.map(j => {
     const stCls = j.status === 'succeeded' ? 'pill-safe'
       : (j.status === 'pending' || j.status === 'running') ? 'pill-dep'
       : 'pill-kev';
     const waveLabel = j.campaign_id ? (j.wave_index === 0 ? 'Canary(W0)' : `Wave ${j.wave_index}`) : '단건';
     const verSummary = j.verification ? j.verification.summary : '에이전트 실행 대기중';
-    const canSim = j.status === 'pending' || j.status === 'running';
 
     return `<tr>
       <td><strong>${escapeHtml(j.hostname)}</strong><div class="mono" style="color:var(--muted);">${escapeHtml(j.job_id)}</div></td>
@@ -1074,23 +1653,36 @@ function renderJobVerificationPanel(job) {
 // --- TAB 6: Audit Log ---
 async function loadAudit() {
   const res = await apiFetch('/api/v1/audit');
+  if (!res.ok) {
+    byId('auditSummaryBanner').className = 'pill';
+    byId('auditSummaryBanner').textContent = '감사 기록 조회 권한을 확인하세요.';
+    byId('auditBody').innerHTML = emptyRow(8, '기록을 조회할 수 없습니다.');
+    state.audit = null;
+    return;
+  }
   state.audit = await res.json();
   renderAudit();
 }
 
 function renderAudit() {
   const banner = document.getElementById('auditSummaryBanner');
+  if (!state.audit) return;
   const valid = state.audit.chain_valid;
+  banner.className = 'pill ' + (valid ? 'pill-safe' : 'pill-kev');
   banner.textContent = valid
     ? `SHA-256 해시체인 무결성 검증 통과 ✓ (총 ${state.audit.total_entries}건 기록)`
     : `경고: 감사 로그 해시체인 불일치 감지!`;
 
   const q = (document.getElementById('auditFilterInput').value || '').trim().toLowerCase();
-  const entries = (state.audit.entries || []).filter(e => {
+  const entries = listItems('auditBody', state.audit.entries || [], e => e.seq).filter(e => {
     if (!q) return true;
     return [e.actor, e.action, e.target, e.detail, e.status].join(' ').toLowerCase().includes(q);
   });
 
+  if (!entries.length) {
+    byId('auditBody').innerHTML = emptyRow(8, q ? undefined : '기록된 작업이 없습니다.');
+    return;
+  }
   document.getElementById('auditBody').innerHTML = entries.map(e => {
     const dt = new Date(e.timestamp * 1000).toISOString().replace('T', ' ').slice(0, 19);
     const cls = (e.status === 'ok' || e.status === 'succeeded') ? 'pill-safe'
@@ -1110,7 +1702,8 @@ function renderAudit() {
 
 // --- TAB 7: System Daemon Status & Self-Upgrade ---
 async function loadSystemStatus() {
-  const res = await apiFetch('/api/v1/system/status', {headers: maintenanceHeaders('updateCredential')});
+  const res = await maintenanceFetch('superadmin', '/api/v1/system/status');
+  if (!res) return;
   const sys = await res.json();
   if (!res.ok) { notify(sys.error); return; }
   renderSystemStatus(sys);
@@ -1153,11 +1746,12 @@ async function saveUpdaterConfig() {
     check_on_startup: document.getElementById('updCheckStartup').checked,
     allow_prerelease: document.getElementById('updPrerelease').checked
   };
-  const res = await apiFetch('/api/v1/system/update/config', {
+  const res = await maintenanceFetch('superadmin', '/api/v1/system/update/config', {
     method: 'POST',
-    headers: maintenanceHeaders('updateCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ config: payload })
   });
+  if (!res) return;
   const data = await res.json();
   if (!res.ok) { alert('릴리스 확인 설정 저장 실패: ' + (data.error || '')); return; }
   notify(`릴리스 확인 설정 저장 완료 (모드: ${payload.mode})`);
@@ -1169,15 +1763,16 @@ async function runUpdateCheck(skipFlag) {
   const box = document.getElementById('updResultBox');
   box.style.display = 'block';
   box.textContent = '릴리스 버전 정보 조회 중...';
-  const res = await apiFetch('/api/v1/system/update/check', {
+  const res = await maintenanceFetch('superadmin', '/api/v1/system/update/check', {
     method: 'POST',
-    headers: maintenanceHeaders('updateCredential', { 'Content-Type': 'application/json' }),
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       skip: !!skipFlag,
       mode: document.getElementById('updMode').value,
       internal_manifest_url: document.getElementById('updInternalUrl').value.trim()
     })
   });
+  if (!res) { box.textContent = '릴리스 조회 실패: 운영 토큰이 필요합니다.'; return; }
   const data = await res.json();
   if (!res.ok) {
     box.textContent = `[릴리스 조회 실패] ${data.error || JSON.stringify(data)}`;
@@ -1195,9 +1790,172 @@ async function runUpdateCheck(skipFlag) {
     `조회 소스(${data.mode}): ${data.endpoint}${assetInfo}`;
 }
 
-refreshAll();
+// These controls use the same reload credential and server-side signature verifier as the CLI.
+const secDbJobPath = '/api/v1/secdb/jobs';
+const jobKinds = { build_all: '전체 만들기', sync: '증분 갱신', collect: '수집·내보내기' };
+const jobStates = {
+  queued: ['대기', 'pill-muted'], running: ['진행 중', 'pill-important'],
+  failed: ['실패', 'pill-kev'], succeeded: ['완료', 'pill-safe']
+};
+const feedFields = {
+  Since: ['csaf-vex-changes', 'csaf-advisories-changes', 'nvd', 'ghsa'],
+  Until: ['nvd', 'ghsa'], Cve: ['csaf-vex'], Date: ['epss'], Eco: ['osv']
+};
+
+function updateSecDbCollectForm() {
+  const feed = byId('secdbCollectFeed').value;
+  for (const [field, feeds] of Object.entries(feedFields)) {
+    byId('secdbCollect' + field + 'Row').hidden = !feeds.includes(feed);
+  }
+}
+
+async function startSecDbJob(kind) {
+  const payload = { kind };
+  if (kind === 'collect') {
+    const feed = byId('secdbCollectFeed').value;
+    Object.assign(payload, { feed, timeout_seconds: Number(byId('secdbCollectTimeout').value) });
+    const keys = { Since: 'feed_since', Until: 'feed_until', Cve: 'feed_cve', Date: 'feed_date', Eco: 'feed_ecosystem' };
+    for (const [field, feeds] of Object.entries(feedFields)) {
+      if (feeds.includes(feed)) payload[keys[field]] = byId('secdbCollect' + field).value.trim();
+    }
+  } else {
+    const prefix = kind === 'build_all' ? 'secdbBuild' : 'secdbSync';
+    payload.rhel_versions = Array.from(document.querySelectorAll('.' + prefix + 'Ver:checked'), el => el.value);
+    if (!payload.rhel_versions.length) { notify('RHEL 버전을 하나 이상 선택하세요.'); return; }
+    payload.include_eus = byId(prefix + 'Eus').checked;
+    if (kind === 'build_all') payload.arch = byId('secdbBuildArch').value;
+    else Object.assign(payload, { since: byId('secdbSyncSince').value.trim(), db_path: byId('secdbSyncDbPath').value.trim() });
+  }
+  const res = await maintenanceFetch('reload', secDbJobPath, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+  });
+  if (!res) return;
+  const job = await res.json();
+  if (!res.ok) { notify(job.error || '작업을 등록하지 못했습니다.'); return; }
+  notify(jobKinds[kind] + ' 작업을 등록했습니다.');
+  await refreshSecDbJobs();
+}
+
+async function pollSecDbJobs() {
+  // Schedule the next read after this one finishes, including on a slow link.
+  try {
+    if (!document.hidden) await refreshSecDbJobs();
+  } finally {
+    clearTimeout(pollTimer);
+    if (currentView === 'secdb' && getToken('reload')) {
+      pollTimer = setTimeout(() => pollSecDbJobs().catch(reportRequestError), 5000);
+    }
+  }
+}
+
+async function refreshSecDbJobs() {
+  const seq = ++jobsRequest;
+  const box = byId('secdbJobsBox');
+  const token = getToken('reload');
+  if (!token) { box.textContent = '접근 토큰에 저장소 토큰을 입력하면 작업 기록을 볼 수 있습니다.'; return; }
+  let jobs;
+  try {
+    const res = await maintenanceFetch('reload', secDbJobPath);
+    jobs = res?.ok ? await res.json() : null;
+  } catch {
+    jobs = null;
+  }
+  if (seq !== jobsRequest || token !== getToken('reload')) return;
+  state.secDbJobs = jobs;
+  if (Array.isArray(jobs)) renderSecDbJobs();
+  else box.textContent = '작업 기록을 조회할 수 없습니다. 접근 토큰을 확인하세요.';
+}
+
+function jobButton(action, args, label) {
+  return '<button class="sm" data-click="' + action + '" data-args="' +
+    escapeHtml(JSON.stringify(args)) + '">' + escapeHtml(label) + '</button>';
+}
+
+function renderSecDbJobs() {
+  if (!state.secDbJobs) return;
+  const jobs = listItems('secdbJobsBox', state.secDbJobs, j => j.job_id,
+    j => [j.job_id, jobKinds[j.kind], jobStates[j.status]?.[0], j.error]);
+  byId('secdbJobsBox').innerHTML = jobs.map(j => {
+    const [status, cls] = jobStates[j.status] || [j.status, 'pill-muted'];
+    const artifacts = j.artifacts.map(a => jobButton('downloadSecDbArtifact', [j.job_id, a.name], a.name));
+    return '<div class="job-record"><strong>' + escapeHtml(jobKinds[j.kind] || j.kind) + '</strong> ' +
+      '<span class="pill ' + cls + '">' + escapeHtml(status) + '</span><div class="mono">' + escapeHtml(j.job_id) +
+      '</div><p>' + escapeHtml(j.error || (j.log_tail || []).at(-1) || '') + '</p><div class="toolbar-group">' +
+      [jobButton('showSecDbLog', [j.job_id], '로그 열기'), ...artifacts].join(' ') + '</div></div>';
+  }).join('') || (state.secDbJobs.length ? '검색 조건에 맞는 작업이 없습니다.' : '아직 보안 자료 작업이 없습니다.');
+}
+
+async function showSecDbLog(id) {
+  const res = await maintenanceFetch('reload', secDbJobPath + '/' + encodeURIComponent(id) + '/log');
+  if (!res) return;
+  const box = byId('secdbJobLog');
+  box.textContent = id + '\n' + (res.ok ? await res.text() : '로그를 읽을 수 없습니다.');
+  box.hidden = false;
+}
+
+async function downloadSecDbArtifact(id, name) {
+  const res = await maintenanceFetch('reload', secDbJobPath + '/' + encodeURIComponent(id) + '/artifacts/' + encodeURIComponent(name));
+  if (!res) return;
+  if (!res.ok) { notify('파일을 내려받을 수 없습니다.'); return; }
+  saveBlob(await res.blob(), name);
+}
+
+function setImportReady(ready, message) {
+  byId('secdbImportHint').textContent = message;
+  document.querySelectorAll('[data-import]').forEach(b => { b.disabled = !ready; });
+}
+
+async function loadSecDbImportStatus() {
+  const token = getToken('reload');
+  const seq = ++importRequest;
+  setImportReady(false, token ? '서명 검증기 확인 중…' : '접근 토큰에 저장소 토큰을 입력하세요.');
+  if (!token) return;
+  let status;
+  try {
+    const res = await maintenanceFetch('reload', '/api/v1/secdb/import-status');
+    status = res?.ok ? await res.json() : null;
+  } catch {
+    status = null;
+  }
+  if (seq !== importRequest || token !== getToken('reload')) return;
+  const ready = status?.verifier_available === true;
+  setImportReady(ready, ready ? '검증기 연결됨 · 서명된 매니페스트를 선택하세요.' :
+    status ? '서명 검증기가 연결되어야 반입할 수 있습니다.' : '검증기 상태를 확인하지 못했습니다.');
+}
+
+async function importSecDb(mode) {
+  const manifest = byId('secdbImportManifest').files[0];
+  if (!manifest) { notify('서명된 매니페스트 파일을 선택하세요.'); return; }
+  const headers = { 'X-SecDB-Manifest': (await manifest.text()).trim() };
+  let body;
+  if (mode === 'upload') {
+    const file = byId('secdbImportFile').files[0];
+    if (!file) { notify('가져올 보안 자료 파일을 선택하세요.'); return; }
+    if (!window.crypto.subtle) { notify('파일 무결성 확인을 위해 HTTPS 또는 localhost로 접속하세요.'); return; }
+    body = await file.arrayBuffer();
+    const hash = await crypto.subtle.digest('SHA-256', body);
+    headers['X-SHA256'] = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+    headers['Content-Type'] = 'application/octet-stream';
+  } else {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify({ db_path: byId('secdbReloadPath').value.trim() });
+  }
+  const box = byId('secdbImportResult');
+  box.style.display = 'block';
+  box.textContent = '서버에서 서명과 자료를 확인하고 있습니다…';
+  try {
+    const res = await maintenanceFetch('reload', '/api/v1/secdb/' + mode, { method: 'POST', headers, body });
+    const result = res ? await res.json() : null;
+    box.textContent = res?.ok ? '검증 후 반영됨 · ' + result.secdb_version : (result?.error || '반입 거부 · 서명과 접근 권한을 확인하세요.');
+    if (res?.ok) await refreshAll(state.currentScanId);
+  } catch {
+    box.textContent = '반입 결과를 확인하지 못했습니다. 서버 연결과 매니페스트 형식을 확인하세요.';
+  }
+}
+
 
 const consoleActions = new Map(Object.entries({
+  startSecDbJob, refreshSecDbJobs, showSecDbLog, downloadSecDbArtifact, importSecDb, updateSecDbCollectForm,
   assignHostAdmin,
   clearSelection,
   createAdminUser,
@@ -1217,7 +1975,7 @@ const consoleActions = new Map(Object.entries({
   probeExternalRepo,
   probeSingleRepo,
   queryRepoBlastRadius,
-  refreshAll,
+  refreshWorkspace,
   renderAudit,
   renderFindings,
   registerHostDirect,
@@ -1241,9 +1999,36 @@ const consoleActions = new Map(Object.entries({
   togglePkg,
   toggleRepoSource
 }));
-document.getElementById('operatorToken').addEventListener('change', () => refreshAll());
+function credentialChanged(role) {
+  if (role === 'superadmin') {
+    state.admins = [];
+    refreshAll().catch(reportRequestError);
+    if (currentView === 'audit') loadAudit().catch(reportRequestError);
+  }
+  if (role === 'reload') {
+    state.secDbJobs = null;
+    state.repoSources = null;
+    byId('secdbJobsBox').textContent = '작업 기록 확인 전';
+    byId('secdbJobLog').hidden = true;
+    byId('secdbJobLog').textContent = '';
+    byId('repoSourcesBody').innerHTML = emptyRow(7, '접근 토큰에 저장소 토큰을 입력한 뒤 목록을 조회하세요.');
+    if (currentView === 'secdb' || currentView === 'repo') switchTab(currentView).catch(reportRequestError);
+  }
+}
+
+document.querySelectorAll('[data-token-role]').forEach(input => {
+  input.addEventListener('input', () => setToken(input.dataset.tokenRole, input.value.trim()));
+  input.addEventListener('change', () => credentialChanged(input.dataset.tokenRole));
+});
+document.querySelectorAll('[data-token-clear]').forEach(button => {
+  button.addEventListener('click', () => {
+    setToken(button.dataset.tokenClear, '');
+    credentialChanged(button.dataset.tokenClear);
+  });
+});
+
 for (const event of ['click', 'change', 'input', 'keydown']) {
-  document.addEventListener(event, e => {
+  document.addEventListener(event, async e => {
     if (event === 'keydown' && e.key !== 'Enter') return;
     const trigger = event === 'keydown' ? 'enter' : event;
     const el = e.target.closest('[data-' + trigger + ']');
@@ -1254,6 +2039,22 @@ for (const event of ['click', 'change', 'input', 'keydown']) {
     const args = JSON.parse(el.dataset.args || '[]');
     if (name === 'assignHostAdmin') args.push(el.value);
     if (name === 'toggleRepoSource') args.push(el);
-    action(...args);
+    const button = el.tagName === 'BUTTON' && event === 'click';
+    if (button && el.hasAttribute('aria-busy')) return;
+    try {
+      const pending = action(...args);
+      if (button && pending instanceof Promise) el.setAttribute('aria-busy', 'true');
+      await pending;
+    } catch {
+      reportRequestError();
+    } finally {
+      if (button) el.removeAttribute('aria-busy');
+    }
   });
 }
+
+syncTokenInputs();
+setupListTools();
+updateSecDbCollectForm();
+refreshAll().catch(reportRequestError);
+if (getToken('reload')) loadRepoSources().catch(reportRequestError);

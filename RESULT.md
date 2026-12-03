@@ -129,3 +129,18 @@ Rocky 9 컨테이너의 `cargo test --workspace --locked --no-fail-fast` 결과�
 ## 기술 메모
 
 기준 커밋은 `d4ccd67`이다. 로컬 원본 시험 출력은 `/data/scratch/w/cx-rhm-integfix/logs/`에 보관했다. 전체 시험은 `workspace-result`, 배포판별 종단 결과는 `el-ubi8`, `el-ubi9`, `el-rocky9`, 실제 거래 시험은 `agent-ubi8`, `agent-ubi9`, `agent-rocky9`에 있다. `ci-dnf`, `console`, `toolchain-result`, `final-checks`, `msrv`, `kernel-verification`에 추가 검사 결과가 있다.
+
+## 서버 서명 검증 시험 두 건의 복구
+
+두 시험은 운영자가 설치하는 신뢰 자료를 기본 파일 권한으로 만들었다. 기준 커밋 `ed3131d`에서 파일 생성 마스크(umask)가 `0002`이면 임시 디렉터리와 파일에 그룹 쓰기 권한이 생긴다. 노드 서버와 보안 서버 모두 서명 검증에 도달하기 전에 `LocalPolicy::open`에서 `untrusted file ownership or mode`로 실패했다. 동일한 시험 바이너리를 `0022`로 실행하면 두 건 모두 통과했다.
+
+권한 검사를 도입한 커밋 `e019371`부터 검증기는 신뢰 디렉터리와 공개키·정책 파일의 소유자를 확인하고 그룹이나 다른 사용자가 쓸 수 있으면 거부한다. 이에 맞춰 두 시험은 전용 디렉터리를 `0700`, 그 안의 공개키와 서명된 정책 파일을 `0600`으로 생성한다. 실제 서명기·검증기를 거쳐 다음 결과를 확인했다.
+
+- 노드 서버는 지정된 호스트에서 계획 내용과 만료 시각을 검증하고, 대상 호스트가 바뀌면 같은 서명 계획을 거부했다.
+- 보안 서버는 게시한 데이터베이스를 복원해 원본 해시와 대조했다. 재시작 후 이미 반입한 서명 자료의 재사용을 거부했고, 게시 후 바이트가 바뀐 파일의 복원도 거부했다.
+
+### 기술 메모
+
+`LIBSOLV_PREFIX=/data/scratch/w/rhm/solv`로 실행했다. 기본 마스크 `0002`에서 `cargo test --release -p rhel-server`는 34건이 통과했다. 두 바이너리를 각각 지정한 실행에서도 노드 서버 3건, 보안 서버 31건이 통과했다. 마스크를 `0000`으로 둔 별도 실행에서도 수정한 두 시험이 통과했다.
+
+`cargo fmt --check`, `cargo clippy`, `cargo clippy -p rhel-server --all-targets -- -D warnings`를 통과했다. Cargo 1.100이 기준 커밋에서 보고한 공통 검사 설정 상속 누락 경고 5건은 해당 패키지가 작업공간의 `unsafe_code = "deny"` 설정을 상속하도록 고쳤다.

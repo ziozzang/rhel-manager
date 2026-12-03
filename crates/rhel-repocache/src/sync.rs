@@ -120,9 +120,12 @@ pub fn detect_metadata_compression(head: &[u8]) -> Option<MetadataCompression> {
         Some(MetadataCompression::Zstd)
     } else if head.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]) {
         Some(MetadataCompression::Xz)
-    } else if head.starts_with(&[b'B', b'Z', b'h']) {
+    } else if head.starts_with(b"BZh") {
         Some(MetadataCompression::Bzip2)
-    } else if head.starts_with(b"<?xml") || head.starts_with(b"<metadata") || head.starts_with(b"\xef\xbb\xbf") {
+    } else if head.starts_with(b"<?xml")
+        || head.starts_with(b"<metadata")
+        || head.starts_with(b"\xef\xbb\xbf")
+    {
         Some(MetadataCompression::None)
     } else {
         None
@@ -273,10 +276,7 @@ pub fn probe_repo_source(
             "primary_timestamp",
             JsonValue::String(info.primary_timestamp),
         ),
-        (
-            "primary_compression",
-            JsonValue::String(compression),
-        ),
+        ("primary_compression", JsonValue::String(compression)),
     ]))
 }
 
