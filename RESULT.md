@@ -1,3 +1,108 @@
+# 에이전트 검사 검증과 성능 기준선 · 2026-12-03
+
+격리한 UBI 9.1 두 대에서 에이전트 등록, 설치 RPM 수집, 상호 TLS 업로드와 저장 본문 대조가 모두 통과했다. 새 HTTP 서버에서는 최초 관리자 등록이 막혀 등록 토큰 발급이 401로 끝났다. 노드 서버에는 인벤토리 수신을 취약점 판정에 자동 연결하는 단계가 없어, 보관한 본문을 실제 서버 판정기에 명시적으로 넘겨 시간을 쟀다.
+
+별도의 UBI 9.9 컨테이너에서는 현재 소스로 빌드한 노드 서버·스캐너·실행기로 RPM 190개를 수집했다. 서명한 시험 공지의 `CVE-2099-10002`가 취약으로 판정됐고, 승인·서명한 패치의 DNF 예행 후 서버에서 수령 기록과 검증 성공을 확인했다. 설치된 시험 RPM은 버전 1이었고 실거래 번호는 없었다. 수정 후 6.28초가 걸린 이 통합 시험에는 인증서 갱신 확인을 위한 5초 대기가 있다. 성능 표는 별도 실행이다.
+
+### 코드가 실제로 하는 일
+
+1. **대상에서 수집한다.** 스캐너는 대상 안에서 실행하는 명령이다. 서버가 SSH로 접속하거나 스캐너를 설치하는 단계는 이 경로에 없다. 기본 스캔은 명시한 `--rpmdb`를 먼저 읽는다. 생략하면 `--mock-file`, 기본 `/var/lib/rpm/rpmdb.sqlite`, 로컬 `rpm` 명령 순으로 선택한다. 기본 경로에서 파싱이 실패하면 RPM 명령으로 돌아가지만 명시한 경로의 오류는 호출자에게 반환한다. 직접 읽을 때는 DB와 WAL(아직 본 파일에 합쳐지지 않은 변경 기록)의 세대를 확인하고 헤더에서 이름·버전·아키텍처·의존성 등을 뽑아 이름순으로 정렬한다. 읽을 수 없는 개별 헤더는 개수를 남긴다. 스캐너는 OS·커널·호스트 정보를 붙여 `HostScan` JSON을 만든다. [수집 명령](crates/rhel-scanner/src/main.rs) · [RPM DB 판독](crates/rhel-rpmdb/src/lib.rs) · [파일 일관성 검사](crates/rhel-rpmdb-files/src/lib.rs)
+2. **인증된 노드는 파일을 올린다.** 관리 측에서 호스트·그룹을 등록하고 제어 등록 토큰과 CA(인증기관) 지문이 담긴 초대를 준비한다. 노드는 `node enroll`로 서버 신원을 확인하고 인증서를 발급받은 뒤 상호 TLS로 호스트에 묶인 제어 자격을 받는다. `node inventory`는 **이미 생성된 파일**을 읽어 전송한다. 이번 기준선에서는 기본 스캔의 `--out` 파일을 사용했다. 노드 서버는 인증서와 제어 자격이 같은 호스트에 속하는지 확인하고, 제어 저장소는 본문 SHA-256·호스트의 현재 인벤토리·감사 기록을 저장한다. 파일 기반 제어 DB는 인벤토리 본문을 별도 파일에 보관한다. 클라이언트가 받은 응답은 SHA-256이다. 이 요청 핸들러는 취약점 판정기를 호출하지 않는다. [노드 클라이언트](crates/rhel-scanner/src/node.rs) · [노드 서버](crates/rhel-server/src/bin/rhel-node-server.rs) · [제어 저장소](crates/rhel-control/src/control/mod.rs) · [본문 저장](crates/rhel-control/src/control/blobs.rs)
+3. **HTTP 검사 경로에서는 서버가 판정한다.** `--enroll`은 등록 토큰을 `/api/v1/agents/enroll`에 제출해 에이전트 토큰을 받는다. `--server --token`은 수집한 JSON을 `POST /api/v1/scans`로 전송한다. 서버는 자격과 형식을 확인하고 JSON 파일 쓰기를 시도한 뒤 `Matcher::analyze`를 호출하고 감사 기록·메모리 목록을 갱신해 요약과 발견 목록을 HTTP 201로 반환한다. JSON 보안 자료에서는 OS 주 버전을 걸러 RPM 버전을 수정 버전과 비교한다. SQLite 자료를 선택하면 별도 질의 경로를 쓴다. 패키지 서명용 `gpg-pubkey` 행은 판정에서 제외한다. 별도 옵션 `--upload-raw-rpmdb`는 SQLite 본 파일 전체를 보내 서버에서 해석한다. 이 옵션은 WAL을 동봉하지 않는다. [HTTP 접수](crates/rhel-server/src/main.rs) · [HTTP 등록과 자격](crates/rhel-control/src/auth.rs) · [판정 코드](crates/rhel-secdb/src/lib.rs)
+4. **패치 실행은 별도 요청이다.** `node poll`은 서명된 배정의 호스트·세대·해시를 확인하고 수령을 보고한 뒤 Unix 소켓으로 로컬 실행기를 호출한다. 실행기는 신뢰 정책과 계획을 검증하고 DNF 예행 또는 승인된 거래를 수행한다. 노드는 결과를 서버에 보고한다. 단순 검사·전송에는 이 실행기나 루트 권한이 필요하지 않다. 구형 HTTP 작업 폴링은 서버가 410으로 종료한다. [로컬 실행기](crates/rhel-agent-exec/src/main.rs) · [거래 처리](crates/rhel-agent-exec/src/executor.rs) · [서명된 예행 종단 시험](crates/rhel-secdb-builder/tests/el_delivery.rs)
+
+### 기술 메모
+
+시간은 예열 후 7회의 중앙값이다. 각 열을 따로 집계했다. 수정 후 응답까지 걸린 실측 범위는 20개 20.98–38.47 ms, 184개 34.03–80.41 ms였다.
+
+| 이미지 · 수집 RPM | 빌드 | 수집 ms | 전송·저장·응답 ms | 응답까지 ms | 다시 읽기·파싱 ms | 판정 ms | 판정까지 ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| micro · 20 | 수정 전 | 17.50 | 47.82 | 65.34 | 0.44 | 0.0139 | 65.79 |
+| micro · 20 | 수정 후 | 15.93 | 5.45 | 21.58 | 0.46 | 0.0142 | 22.06 |
+| base · 184 | 수정 전 | 30.73 | 7.97 | 39.14 | 2.42 | 0.1482 | 41.77 |
+| base · 184 | 수정 후 | 29.46 | 7.36 | 44.30 | 2.24 | 0.1263 | 46.66 |
+
+메모리는 같은 7회에서 관측한 최댓값이다. 수집·송신 프로세스는 GNU time의 최대 RSS, 장기 실행 프로세스는 Linux `VmHWM`이다. 컨테이너 전체는 시작 후 마지막 관측까지 cgroup v2 `memory.peak`로 측정했으며 tmpfs·페이지 캐시 등도 포함한다.
+
+| 이미지 | 빌드 | 수집기 KiB | 송신기 KiB | 노드 서버 KiB | 판정 도구 KiB | 컨테이너 전체 MiB |
+|---|---|---:|---:|---:|---:|---:|
+| micro | 수정 전 | 8668 | 5564 | 8880 | 6352 | 10.32 |
+| micro | 수정 후 | 8652 | 5648 | 8884 | 6416 | 10.21 |
+| base | 수정 전 | 9140 | 5844 | 9608 | 7828 | 26.39 |
+| base | 수정 후 | 9100 | 5924 | 9576 | 7840 | 26.98 |
+
+| 이미지 | 수집한 행 | 판정 대상 RPM | 발견된 취약 RPM | 꾸러미·공지 조합 | 고유 CVE | 송신 파일 크기 |
+|---|---:|---:|---:|---:|---:|---:|
+| micro | 20 | 20 | 1 | 1 | 1 | 20,841 B |
+| base | 184 | 182 | 4 | 4 | 3 | 212,558 B |
+
+두 이미지 모두 별도로 복사한 RPM DB에 UBI의 `rpm --dbpath … -qa`를 실행해 행 수를 대조했다. 손상 헤더는 없었다. base의 2개 행은 공개키 레코드였다. 6개 공지·6개 고유 CVE·10개 영향 패키지 규칙이 있는 저장소의 예제 JSON만 사용했다. 이 숫자로 최신 전체 RHEL 보안 자료의 취약점 수나 처리량을 추정할 수 없다. [표본 32개와 발견한 CVE](bench/scan-baseline-2026-12-03.jsonl)
+
+**측정 범위.** 수집에는 수집기 프로세스 기동, RPM 읽기, 호스트 정보, JSON 직렬화와 파일 쓰기를 포함한다. 전송은 별도 노드 클라이언트 기동부터 로컬 파일 읽기, 상호 TLS, 서버 저장 및 응답 수신까지다. ‘확인 응답까지’가 제품의 수집 → 업로드 전체 시간이다. 이후 측정 도구가 권한 있는 제어 저장소 API로 본문을 다시 읽고 해시를 확인해 JSON을 파싱한 다음 HTTP 서버와 **같은** 판정기를 호출했다. ‘판정까지’에는 이 명시적인 연결 단계가 들어간다. 마지막에 송신 파일과 저장된 바이트가 일치하는지 별도로 대조했다. 최초 등록·보안 자료 로딩·다음 회차 대기는 시간에서 제외했다.
+
+**고정 조건.** 제품 기준 커밋 `fc807cc62b59e816d62ba2136ed04fe7e03fdc42`, Rust 1.100.0, Cargo.lock, release(최적화 3, thin LTO), x86-64 AMD Ryzen 7 8745HS, Linux 6.12.113+deb13-amd64. 각 이미지 안에서 두 프로세스가 전용 네트워크 네임스페이스의 루프백으로 통신했다. CPU 0 하나, 메모리 한도 1 GiB, 컨테이너 사용자 65534, 읽기 전용 루트, 제어 DB·본문·결과 파일은 256 MiB tmpfs였다. 공유 호스트의 부하, 실제 디스크 동기화 비용, 원격 네트워크를 별도로 통제하거나 측정하지 않았다. 같은 다이제스트를 재전송하지 않도록 표본 사이 1.05초를 기다렸다. 스캐너 ID의 시각 해상도는 1초다.
+
+| SHA-256으로 고정한 검사 입력 | SHA-256 |
+|---|---|
+| micro RPM DB | `d3099d21bd95f29826e8c5a62fde38692c65bb3f2b35f40854e7e43d1f8bd6e6` |
+| base RPM DB | `cee8d1ba70836364a771e8bf71b7ce145d2c5f7204968bc28f7f12a78e061bd1` |
+| 예제 보안 자료 | `663d5fd646e303c77a22151ee739c912e08da9d8f4850509435b2971b02ce8f1` |
+
+**재현 명령** (저장소 루트, x86-64 Linux). GNU time, Docker, patchelf, Rust와 libsolv가 필요하다. 이미지를 내려받은 뒤 두 대상은 네트워크가 끊긴 상태로 실행한다. 각 실행 행에 이미지 식별자와 표본 번호가 기록된다. 0번은 예열이며 1~7번으로 중앙값을 구한다.
+
+```bash
+export LIBSOLV_PREFIX=/data/scratch/w/rhm/solv
+export CARGO_TARGET_DIR="$(mktemp -d)"
+cargo build --locked --release -j 6 -p rhel-scanner -p rhel-server \
+  --bin rhel-sec-scanner --bin rhel-sec-server --bin rhel-node-server
+cargo build --locked --release -j 6 -p rhel-server --example scan_baseline
+micro=registry.access.redhat.com/ubi9/ubi-micro@sha256:9fc815c51e62b33e4ff3225242ca2236ca4d6fcc3474e3b7e3004fea8924f8fd
+base=registry.access.redhat.com/ubi9/ubi@sha256:49124e4acd09c98927882760476d617a85f155cb45759aea56b2ab020563c4b8
+BENCH_CPU=0 bench/run-node-scan.sh "$micro" "$base" > samples.jsonl
+```
+
+수정 전과 같은 바이너리를 다시 비교할 때는 동일한 측정 도구를 사용하고 제품 바이너리만 기준 커밋에서 빌드한다. 두 표본의 `build` 열은 이 구분을 뜻한다.
+
+```bash
+compare=$(mktemp -d)
+mkdir -p "$compare/src" "$compare/build/release/examples"
+git archive fc807cc62b59e816d62ba2136ed04fe7e03fdc42 | tar -x -C "$compare/src"
+cargo build --manifest-path "$compare/src/Cargo.toml" --target-dir "$compare/build" \
+  --release --locked -j 6 -p rhel-scanner -p rhel-server \
+  --bin rhel-sec-scanner --bin rhel-sec-server --bin rhel-node-server
+cp "$CARGO_TARGET_DIR/release/examples/scan_baseline" "$compare/build/release/examples/"
+CARGO_TARGET_DIR="$compare/build" BENCH_CPU=0 bench/run-node-scan.sh "$micro" "$base" > before.jsonl
+```
+
+**측정으로 확인한 비용과 후속 작업.**
+
+- **노드 전송에서 작은 쓰기가 대기했다.** 수정 전 micro는 전송·응답에 47.82 ms, base는 7.97 ms가 걸렸다. 기존 바이너리로 이미지 순서를 뒤집어도 각각 48.23 ms와 7.51 ms였다. 송신 클라이언트의 TCP 연결에 `TCP_NODELAY`를 적용한 뒤 각각 5.45 ms와 7.36 ms를 측정했다. base의 응답까지 중앙값은 39.14 ms에서 44.30 ms로 늘었고, 수정 후 한 표본의 전송이 52.50 ms였다. base 전체 시간의 개선은 확인되지 않았다. 작은 전송을 모으기 위한 TCP 대기를 해제한 변경이다. 효과는 이 루프백 조건에서 측정했다. [연결 설정](crates/rhel-scanner/src/node.rs)
+- **구형 RPM DB에서 자동 수집이 직렬 명령으로 돌아간다.** UBI 8의 185개 RPM에서 기본 경로는 목록 조회 1회 뒤 꾸러미별 요구·제공 정보 조회 2회씩, 코드상 RPM 프로세스 총 371회를 순서대로 실행한다. 예열 후 7회 중앙값은 기본 3.82초(3.44–4.37초), 같은 이미지에서 `--rpmdb /var/lib/rpm/Packages`를 명시한 직접 읽기는 0.02초(0.02–0.03초, GNU time 0.01초 해상도)였다. 이름·버전·릴리스·아키텍처 185행이 같았다. Berkeley DB 자동 발견을 추가하려면 의존성 표현과 부분 수집 처리도 비교해야 한다.
+- **SQLite 페이지마다 위치 이동과 읽기가 반복됐다.** 전용 기준선과 별개로 같은 명령을 `strace -c -P /var/lib/rpm/rpmdb.sqlite -e trace=read,lseek`로 관찰했다. micro에서 DB 파일 읽기 1,517회·위치 이동 1,518회, base에서 2,974회·2,975회였다. 직접 읽기의 페이지 접근 및 순차 읽기 묶음 여부가 다음 비교 대상이다. 추적 실행 시간은 기준선에 넣지 않았다. [페이지 판독](crates/rhel-rpmdb/src/sqlite.rs)
+- **보안 자료 형식 탐지에서 파일 전체를 한 번 더 읽었다.** 헤더 16바이트만 읽도록 수정했다. 같은 새 HTTP 서버에서 5,537바이트 JSON 파일을 경로별 시스템 호출로 추적한 결과, 기동 시 그 파일에서 읽은 총량은 16,611바이트에서 11,090바이트로 줄었다. 해시 확인과 실제 로딩은 두 번의 전체 읽기에 해당한다. 이 변화는 기동 비용에만 반영된다. [형식 탐지](crates/rhel-secdb/src/lib.rs)
+
+보조 측정의 UBI 8 이미지 다이제스트는 `sha256:a5aa7d35f420bc5cc1a6db1987d62b60c054f836cf59ea1262e1b30fb960364e`다. 이 이미지의 임시 컨테이너에서 같은 스캐너·GNU time으로 다음 두 명령을 번갈아 8회 실행하고 첫 쌍을 제외했다.
+
+```bash
+/measure/time -f '%e %M' /measure/rhel-sec-scanner --rpmdb /var/lib/rpm/Packages --out /tmp/bdb.json
+/measure/time -f '%e %M' /measure/rhel-sec-scanner --out /tmp/cli.json
+```
+
+**새 HTTP 서버에서 막힌 지점.** 독립된 빈 서버에 서로 다른 무작위 관리자·유지보수 토큰과 관리자 이름을 배포하고, 관리자 토큰으로 최초 등록 토큰을 요청했다. 실제 응답은 `401 maintenance access denied`였다. `main`이 만드는 `AdminStore::default()`는 비어 있고, 인증기는 지정한 이름의 활성 최고 관리자 레코드를 요구하며, 관리자 생성 API도 같은 권한을 요구한다. 서버 기동 코드에는 해당 레코드를 최초 생성하거나 불러오는 단계가 없다. HTTP 운영 경로의 자격 발급과 이어지는 업로드는 여기서 중단했다. 최초 관리자 공급·비활성화·재시작 후 복원 정책을 함께 다루는 후속 작업이 필요하다. [관리자 명부](crates/rhel-control/src/admins.rs) · [인증 조건](crates/rhel-server/src/maintenance.rs)
+
+```bash
+docker run --rm --network none --read-only --user 65534:65534 --cap-drop ALL --tmpfs /tmp \
+  -v "$CARGO_TARGET_DIR/release/rhel-sec-server:/measure/rhel-sec-server:ro" \
+  -v "$PWD/data:/inputs:ro" -v "$PWD/bench/probe-http-enrollment.py:/probe.py:ro" \
+  python@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 python /probe.py
+```
+
+**확인 범위와 남은 결함.** `node inventory`는 파일이 2 MiB를 넘으면 전송 전에 거절한다. 두 측정 파일은 이 한도 아래였다. 여러 호스트의 동시 수집, 실제 서버급 RPM 수와 전체 SQLite 보안 피드, WAN 및 영속 디스크는 후속 기준선이 필요하다. HTTP 업로드 핸들러가 저장 파일 쓰기의 오류를 무시하고 201을 반환할 수 있는 점도 코드에서 확인했다. 정상 접수의 의미와 JSON·원본 DB 저장의 원자성을 함께 검토해야 한다.
+
+**관련 시험.** `cargo test --release --locked -p rhel-secdb --lib` 1건, `umask 077`에서 HTTP 유지보수 시험 21건 통과. 기본 셸의 그룹 쓰기 허용 설정에서는 시험이 만든 정책 파일을 신뢰 저장소가 거절해 1건 실패했다. 같은 바이너리로 파일 생성 권한을 제한해 재실행했다. UBI 9.9 서명 예행은 기존 `el_delivery`의 `enrolled_host_previews_only_the_assessed_signed_upgrade --exact --ignored --nocapture`를 실행했다. 저장소의 [격리 EL 재현 스크립트](scripts/dev/test-enrollment-dry-run.sh)가 fixture 생성·설치와 실행 명령을 제공한다. 이번 실행은 사전에 생성해 둔 서명된 시험 RPM과 공개키, 현재 소스의 GNU release 바이너리를 사용했다. 전체 워크스페이스 빌드·시험은 제외했다.
+
+---
+
 # PR #25 재리뷰 처리 결과
 
 통합 브랜치의 시작 커밋 `c21fe43`에서 병합 차단으로 지적된 두 상황을 시험했다. 남겨 둔 취약점은 계속 취약으로 판정됐고, 비활성 모듈만 제공하는 의존성은 설치 계획에서 거절됐다. 두 동작에는 빠져 있던 회귀 시험을 추가했다.

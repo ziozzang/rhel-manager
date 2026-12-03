@@ -64,6 +64,8 @@ fn exchange<T: serde::de::DeserializeOwned>(
     request: &impl Serialize,
 ) -> Result<T> {
     let sock = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
+    // The length prefix and JSON body are separate writes in a one-shot exchange.
+    sock.set_nodelay(true)?;
     sock.set_read_timeout(Some(Duration::from_secs(20)))?;
     sock.set_write_timeout(Some(Duration::from_secs(20)))?;
     let mut tls = StreamOwned::new(
