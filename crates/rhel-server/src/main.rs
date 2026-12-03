@@ -1,6 +1,7 @@
 mod lifecycle;
 mod maintenance;
 mod secdb_import;
+mod secdb_jobs;
 use maintenance::{Credentials, SecDbVerifier};
 mod updater;
 
@@ -38,6 +39,7 @@ use rhel_repocache::sync::RepoSourceSpec;
 use rhel_repocache::RepoCacheStore;
 use rhel_rpmdb::parse_rpmdb_report;
 use rhel_secdb::Matcher;
+use secdb_jobs::SecDbJobRunner;
 use updater::{
     apply_update_to_binary, check_for_updates, rollback_binary, UpdateCheckResult, UpdaterConfig,
     CURRENT_SERVER_VERSION, DEFAULT_UPDATER_CONFIG_PATH,
@@ -65,6 +67,7 @@ struct AppState {
     admins: AdminStore,
     auth: AuthStore,
     jobs: JobQueue,
+    secdb_jobs: SecDbJobRunner,
     rollouts: RolloutManager,
     audit: AuditLog,
     scan_dir: PathBuf,
@@ -1294,6 +1297,11 @@ fn main() {
         );
     }
 
+    let secdb_builder_bin = secdb_jobs::resolve_builder_bin();
+    let secdb_job_dir = env::var_os("RHEL_SECDB_JOB_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data/secdb-jobs"));
+
     let state = Arc::new(AppState {
         scans: RwLock::new(scans),
         matcher: RwLock::new(matcher),
@@ -1319,6 +1327,7 @@ fn main() {
         admins,
         auth,
         jobs: JobQueue::new(),
+        secdb_jobs: SecDbJobRunner::new(secdb_builder_bin, secdb_job_dir),
         rollouts: RolloutManager::new(),
         audit,
         scan_dir: PathBuf::from(scan_dir),
@@ -1987,6 +1996,70 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     );
                 }
                 Err(e) => e.respond(&mut stream, &state, &admin_actor, "secdb.upload"),
+            }
+        }
+        // --- Sec-DB maintenance job queue (전체 만들기 · 증분 갱신 · 내보내기 수집) ---
+        ("GET", "/api/v1/secdb/import-status") => {
+            send_json(
+                &mut stream,
+                200,
+                &obj(vec![
+                    (
+                        "verifier_available",
+                        JsonValue::Bool(state.secdb_verifier.is_some()),
+                    ),
+                    (
+                        "manifest_header",
+                        JsonValue::String("X-SecDB-Manifest".into()),
+                    ),
+                    ("max_bytes", JsonValue::Number(MAX_SECDB_BYTES as f64)),
+                ]),
+            );
+        }
+        ("GET", "/api/v1/secdb/jobs") => {
+            send_json(&mut stream, 200, &state.secdb_jobs.list_json());
+        }
+        ("POST", "/api/v1/secdb/jobs") => {
+            let Ok(v) = json::parse(&body_str) else {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("invalid json".to_string()),
+                    )]),
+                );
+                return;
+            };
+            match state.secdb_jobs.enqueue(&state, &admin_actor, &v) {
+                Ok(job) => {
+                    state.audit.record(
+                        &admin_actor,
+                        "secdb.job.create",
+                        "secdb",
+                        "ok",
+                        &format!(
+                            "job_id={}, kind={}",
+                            job.get_str("job_id"),
+                            job.get_str("kind")
+                        ),
+                    );
+                    send_json(&mut stream, 201, &job);
+                }
+                Err(message) => {
+                    state.audit.record(
+                        &admin_actor,
+                        "secdb.job.create",
+                        "secdb",
+                        "denied",
+                        &message,
+                    );
+                    send_json(
+                        &mut stream,
+                        400,
+                        &obj(vec![("error", JsonValue::String(message))]),
+                    );
+                }
             }
         }
         ("GET", "/api/v1/secdb/blast-radius") => {
@@ -3059,6 +3132,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 &state,
             );
         }
+        _ if path.starts_with("/api/v1/secdb/jobs/") => {
+            handle_secdb_job_action(&mut stream, method, path, &admin_actor, &state);
+        }
         _ if path.starts_with("/api/v1/jobs/") => {
             handle_job_action(
                 &mut stream,
@@ -3080,6 +3156,139 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 &obj(vec![("error", JsonValue::String("not found".to_string()))]),
             );
         }
+    }
+}
+
+/// `/api/v1/secdb/jobs/{id}` (상태), `.../log` (로그 전문), `.../artifacts/{name}`
+/// (산출물 내려받기), `DELETE .../{id}` (끝난 작업 정리)를 처리한다.
+fn handle_secdb_job_action(
+    stream: &mut TcpStream,
+    method: &str,
+    path: &str,
+    admin_actor: &str,
+    state: &Arc<AppState>,
+) {
+    let trimmed = path
+        .trim_start_matches("/api/v1/secdb/jobs/")
+        .trim_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    match (method, parts.as_slice()) {
+        ("GET", [job_id]) => match state.secdb_jobs.get_json(job_id) {
+            Some(job) => send_json(stream, 200, &job),
+            None => send_json(
+                stream,
+                404,
+                &obj(vec![(
+                    "error",
+                    JsonValue::String("찾을 수 없는 작업 번호입니다.".to_string()),
+                )]),
+            ),
+        },
+        ("GET", [job_id, "log"]) => match state.secdb_jobs.log_text(job_id) {
+            Some(text) => send_response(
+                stream,
+                200,
+                "text/plain; charset=utf-8",
+                text.as_bytes(),
+                None,
+            ),
+            None => send_json(
+                stream,
+                404,
+                &obj(vec![(
+                    "error",
+                    JsonValue::String("작업 로그를 찾을 수 없습니다.".to_string()),
+                )]),
+            ),
+        },
+        ("GET", [job_id, "artifacts", name]) => {
+            let Some(artifact) = state.secdb_jobs.artifact_path(job_id, name) else {
+                send_json(
+                    stream,
+                    404,
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("내려받을 산출물을 찾을 수 없습니다.".to_string()),
+                    )]),
+                );
+                return;
+            };
+            let Ok(meta) = fs::metadata(&artifact) else {
+                send_json(
+                    stream,
+                    404,
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("내려받을 산출물을 찾을 수 없습니다.".to_string()),
+                    )]),
+                );
+                return;
+            };
+            let Ok(file) = fs::File::open(&artifact) else {
+                send_json(
+                    stream,
+                    404,
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("내려받을 산출물을 찾을 수 없습니다.".to_string()),
+                    )]),
+                );
+                return;
+            };
+            state.audit.record(
+                admin_actor,
+                "secdb.job.artifact",
+                "secdb",
+                "ok",
+                &format!("job_id={}, name={}, bytes={}", job_id, name, meta.len()),
+            );
+            send_file(
+                stream,
+                file,
+                meta.len(),
+                "application/octet-stream",
+                &format!("attachment; filename=\"{name}\""),
+            );
+        }
+        ("DELETE", [job_id]) => match state.secdb_jobs.delete_job(job_id) {
+            Ok(()) => {
+                state.audit.record(
+                    admin_actor,
+                    "secdb.job.delete",
+                    "secdb",
+                    "ok",
+                    &format!("job_id={}", job_id),
+                );
+                send_json(
+                    stream,
+                    200,
+                    &obj(vec![("status", JsonValue::String("deleted".to_string()))]),
+                );
+            }
+            Err(message) => {
+                let status = if message.contains("찾을 수 없는") {
+                    404
+                } else {
+                    400
+                };
+                state
+                    .audit
+                    .record(admin_actor, "secdb.job.delete", "secdb", "denied", &message);
+                send_json(
+                    stream,
+                    status,
+                    &obj(vec![("error", JsonValue::String(message))]),
+                );
+            }
+        },
+        _ => send_json(
+            stream,
+            404,
+            &obj(vec![(
+                "error",
+                JsonValue::String("invalid secdb job endpoint".to_string()),
+            )]),
+        ),
     }
 }
 
@@ -3835,6 +4044,38 @@ fn send_json(stream: &mut TcpStream, status: u16, val: &JsonValue) {
     );
 }
 
+/// 작업 산출물처럼 큰 파일을 메모리에 올리지 않고 통신 소켓으로 흘려 보낸다.
+fn send_file(
+    stream: &mut TcpStream,
+    mut file: fs::File,
+    len: u64,
+    content_type: &str,
+    content_disposition: &str,
+) {
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nContent-Disposition: {}\r\nConnection: close\r\n\r\n",
+        content_type, len, content_disposition
+    );
+    if stream.write_all(header.as_bytes()).is_err() {
+        return;
+    }
+    let mut remaining = len;
+    let mut buffer = vec![0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = buffer.len().min(remaining as usize);
+        match file.read(&mut buffer[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&buffer[..n]).is_err() {
+                    return;
+                }
+                remaining -= n as u64;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 fn send_response(
     stream: &mut TcpStream,
     status: u16,
@@ -3900,6 +4141,34 @@ mod tests {
         }
     }
 
+    /// 시험용 가짜 빌더. --output 다음 경로에 파일을 만들고, 같은 폴더에 fail-next
+    /// 표지가 있으면 실패 종료한다. 외부 네트워크는 전혀 쓰지 않는다.
+    fn fixture_builder(tmp: &Path) -> PathBuf {
+        let path = tmp.join("fake-rhel-secdb");
+        fs::write(
+            &path,
+            concat!(
+                "#!/bin/sh\n",
+                "out=\nprev=\n",
+                "for a in \"$@\"; do if [ \"$prev\" = \"--output\" ]; then out=$a; fi; prev=$a; done\n",
+                "echo '[1/1] fake step'\n",
+                "if [ -f \"$(dirname \"$0\")/fail-next\" ]; then rm -f \"$(dirname \"$0\")/fail-next\"; echo 'boom' >&2; exit 4; fi\n",
+                "if [ -n \"$out\" ]; then printf 'fake-data' > \"$out\"; printf 'deadbeef' > \"$out.sha256\"; fi\n",
+                "echo 'fake builder done' >&2\n",
+                "exit 0\n",
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).unwrap();
+        }
+        path
+    }
+
     fn make_test_state(tmp: &Path) -> AppState {
         let root = Path::new("../..");
         let secdb_file = tmp.join("sample.json");
@@ -3946,6 +4215,7 @@ mod tests {
             admins: AdminStore::default(),
             auth: AuthStore::new(),
             jobs: JobQueue::new(),
+            secdb_jobs: SecDbJobRunner::new(fixture_builder(tmp), tmp.join("secdb-jobs")),
             rollouts: RolloutManager::new(),
             audit: AuditLog::open(tmp.join("audit.jsonl")),
             scan_dir,
@@ -4196,5 +4466,70 @@ mod tests {
         let (chain_valid, entries_cnt) = state.audit.verify_chain();
         assert!(chain_valid, "SHA-256 audit hash chain must be 100% valid");
         assert!(entries_cnt >= 1);
+    }
+
+    #[test]
+    fn secdb_jobs_restore_interrupted_work_and_continue_numbering() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 서버가 작업 중에 재시작한 상황: 실행 중이던 작업 기록이 폴더에 남아 있다.
+        let jobs_dir = tmp.path().join("secdb-jobs");
+        let interrupted = jobs_dir.join("sj-000001");
+        fs::create_dir_all(&interrupted).unwrap();
+        fs::write(
+            interrupted.join("job.json"),
+            r#"{"job_id":"sj-000001","kind":"build_all","params":{},"command":["rhel-secdb","build-all"],"status":"running","created_at":1,"started_at":1,"finished_at":0,"exit_code":null,"error":"","artifacts":[],"created_by":"service:reload","sync_source":""}"#,
+        )
+        .unwrap();
+        fs::write(
+            interrupted.join("runner.log"),
+            "[runner] 작업 시작\n[1/4] 진행 중\n",
+        )
+        .unwrap();
+
+        let mut state = make_test_state(tmp.path());
+        state.maintenance = Credentials::new("fixture-reload", "", "");
+        let state = Arc::new(state);
+        state
+            .secdb_jobs
+            .enqueue(
+                &state,
+                "service:reload",
+                &json::parse(r#"{"kind":"collect","feed":"kev"}"#).unwrap(),
+            )
+            .expect("enqueue after restart");
+        let (code, body) = maintenance_http::response(
+            &state,
+            "GET",
+            "/api/v1/secdb/jobs",
+            "Authorization: Bearer fixture-reload\r\n",
+            b"",
+        );
+        assert_eq!(code, 200);
+        let list = json::parse(&body).unwrap();
+        let items = list.as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        // 중단된 작업은 실패로 표시되고 로그 꼬리가 따라온다.
+        let restored = items
+            .iter()
+            .find(|j| j.get_str("job_id") == "sj-000001")
+            .unwrap();
+        assert_eq!(restored.get_str("status"), "failed");
+        assert!(restored.get_str("error").contains("중단"));
+        assert!(restored
+            .get("log_tail")
+            .and_then(|t| t.as_array())
+            .unwrap()
+            .iter()
+            .any(|l| l.as_str().unwrap().contains("진행 중")));
+        // 새 작업 번호는 이어서 매겨진다.
+        let fresh = items
+            .iter()
+            .find(|j| j.get_str("job_id") == "sj-000002")
+            .unwrap();
+        assert_eq!(fresh.get_str("kind"), "collect");
+        assert!(matches!(
+            fresh.get_str("status").as_str(),
+            "queued" | "running" | "succeeded"
+        ));
     }
 }

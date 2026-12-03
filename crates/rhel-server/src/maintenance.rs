@@ -70,6 +70,10 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
     let action = match (method, path) {
         ("POST", "/api/v1/secdb/reload") => "secdb.reload",
         ("POST", "/api/v1/secdb/upload") => "secdb.upload",
+        ("POST", "/api/v1/secdb/jobs") => "secdb.job.create",
+        ("GET", "/api/v1/secdb/jobs" | "/api/v1/secdb/import-status") => "secdb.job.read",
+        ("DELETE", p) if p.starts_with("/api/v1/secdb/jobs/") => "secdb.job.delete",
+        ("GET", p) if p.starts_with("/api/v1/secdb/jobs/") => "secdb.job.read",
         ("POST", "/api/v1/repos/reload") => "repos.reload",
         ("POST", "/api/v1/repocache/sync") => "repocache.sync",
         ("POST", "/api/v1/repocache/config") => "repocache.config.save",
