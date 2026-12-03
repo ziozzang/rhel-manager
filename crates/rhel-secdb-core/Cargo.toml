@@ -7,6 +7,7 @@ license.workspace = true
 description = "Core library for RHEL Sec-DB: rpmvercmp, SQLite schema, .sqlite.zst archive I/O, CVE matching, and reverse dependency Blast Radius engine"
 
 [dependencies]
+rhel-crypto = { path = "../rhel-crypto" }
 anyhow.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

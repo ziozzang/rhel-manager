@@ -1,5 +1,7 @@
 //! Import from operator-managed sources into the service's writable data directory.
 use super::*;
+use rhel_secdb_core::delivery;
+use ImportError::{Denied, Failed};
 
 #[derive(Debug)]
 pub(super) enum ImportError {
@@ -48,9 +50,61 @@ pub(super) fn parent_dir(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+fn read_regular(
+    source: &Path,
+    deployed: bool,
+    client_selected: bool,
+    limit: u64,
+) -> Result<Vec<u8>, ImportError> {
+    let invalid = Denied("invalid Sec-DB source");
+    let metadata = if deployed {
+        fs::metadata(source)
+    } else {
+        fs::symlink_metadata(source)
+    };
+    let meta = metadata.map_err(|e| {
+        if client_selected && e.kind() == std::io::ErrorKind::NotFound {
+            Denied("invalid Sec-DB source")
+        } else {
+            Failed("Sec-DB source unavailable")
+        }
+    })?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(invalid);
+    }
+    use rustix::fs::{open, Mode, OFlags};
+    let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    if !deployed {
+        flags |= OFlags::NOFOLLOW;
+    }
+    let file = fs::File::from(
+        open(source, flags, Mode::empty()).map_err(|_| Failed("Sec-DB source unavailable"))?,
+    );
+    let opened = file
+        .metadata()
+        .map_err(|_| Failed("Sec-DB source unavailable"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+            return Err(Failed("Sec-DB source changed during reload"));
+        }
+    }
+    if !opened.is_file() || opened.len() > limit {
+        return Err(invalid);
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Failed("Sec-DB source read failed"))?;
+    if bytes.len() as u64 > limit {
+        return Err(Denied("Sec-DB size limit exceeded"));
+    }
+    Ok(bytes)
+}
+
 impl AppState {
     fn read_import(&self, requested: Option<&str>) -> Result<(Vec<u8>, bool), ImportError> {
-        use ImportError::{Denied, Failed};
         let active = self.secdb_path.read().unwrap().clone();
         let configured = &self.secdb_source;
         let path = requested
@@ -81,86 +135,12 @@ impl AppState {
             // Use the configured directory, never the caller's parent path.
             dir.join(name)
         };
-        let invalid = Denied("invalid Sec-DB source");
-        let metadata = if deployed {
-            fs::metadata(&source)
-        } else {
-            fs::symlink_metadata(&source)
-        };
-        let meta = metadata.map_err(|e| {
-            if !deployed && path != Path::new(&active) && e.kind() == std::io::ErrorKind::NotFound {
-                Denied("invalid Sec-DB source")
-            } else {
-                Failed("Sec-DB source unavailable")
-            }
-        })?;
-        if !meta.is_file() || meta.len() > MAX_SECDB_BYTES {
-            return Err(invalid);
-        }
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        // O_NONBLOCK prevents a simultaneous replacement with a FIFO from stalling
-        // the worker. O_NOFOLLOW applies to client-selected leaf names only.
-        #[cfg(all(
-            target_os = "linux",
-            any(
-                target_arch = "x86_64",
-                target_arch = "aarch64",
-                target_arch = "powerpc64",
-                target_arch = "s390x"
-            )
-        ))]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            const O_NONBLOCK: i32 = 0x800;
-            const O_NOFOLLOW: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "powerpc64"))
-            {
-                0x8000
-            } else {
-                0x20000
-            };
-            options.custom_flags(if deployed {
-                O_NONBLOCK
-            } else {
-                O_NONBLOCK | O_NOFOLLOW
-            });
-        }
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            const O_NONBLOCK: i32 = 4;
-            const O_NOFOLLOW: i32 = 0x100;
-            options.custom_flags(if deployed {
-                O_NONBLOCK
-            } else {
-                O_NONBLOCK | O_NOFOLLOW
-            });
-        }
-        // Operators control these directories. Also check the opened file identity
-        // before reading, so an atomic deployment swap cannot substitute a different inode.
-        let file = options
-            .open(&source)
-            .map_err(|_| Failed("Sec-DB source unavailable"))?;
-        let opened = file
-            .metadata()
-            .map_err(|_| Failed("Sec-DB source unavailable"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
-                return Err(Failed("Sec-DB source changed during reload"));
-            }
-        }
-        if !opened.is_file() || opened.len() > MAX_SECDB_BYTES {
-            return Err(invalid);
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_SECDB_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Failed("Sec-DB source read failed"))?;
-        if bytes.len() as u64 > MAX_SECDB_BYTES {
-            return Err(Denied("Sec-DB size limit exceeded"));
-        }
+        let bytes = read_regular(
+            &source,
+            deployed,
+            !deployed && path != Path::new(&active),
+            MAX_SECDB_BYTES,
+        )?;
         Ok((bytes, deployed))
     }
 
@@ -173,7 +153,7 @@ impl AppState {
         self.require_secdb_verifier(manifest)?;
         let (bytes, deployed) = self.read_import(new_path)?;
         let (version, kind, count, digest, _) =
-            self.publish_secdb(&bytes, hash, manifest, deployed)?;
+            self.admit(&bytes, hash, manifest, deployed, None)?;
         Ok((version, kind, count, digest))
     }
 
@@ -194,34 +174,25 @@ impl AppState {
         hash: Option<&str>,
         manifest: &str,
     ) -> Result<(String, String, usize, String, String), ImportError> {
-        self.publish_secdb(bytes, hash, manifest, false)
+        self.admit(bytes, hash, manifest, false, None)
     }
 
-    fn publish_secdb(
+    fn admit(
         &self,
         bytes: &[u8],
         expected_sha256: Option<&str>,
         manifest: &str,
         deployed: bool,
-    ) -> Result<(String, String, usize, String, String), ImportError> {
-        use ImportError::{Denied, Failed};
+        refresh_force: Option<bool>,
+    ) -> Result<Publication, ImportError> {
         let verifier = self.require_secdb_verifier(manifest)?;
         verifier
             .verify(bytes, manifest, &Default::default())
             .map_err(ImportError::Signature)?;
         let dir = self.scan_dir.join("secdb");
-        fs::create_dir_all(&dir).map_err(|_| Failed("Sec-DB staging unavailable"))?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("publish.lock"))
-            .map_err(|_| Failed("Sec-DB publication lock unavailable"))?;
-        lock.lock()
-            .map_err(|_| Failed("Sec-DB publication lock unavailable"))?;
-        let previous = checkpoint(&dir)
+        let _lock = publication_lock(&dir)?;
+        let current = checkpoint(&dir)
             .map_err(|_| Failed("invalid Sec-DB checkpoint"))?
-            .map(|p| p.history)
             .unwrap_or_default();
         let digest = sha256_hex(bytes);
         if expected_sha256
@@ -231,6 +202,64 @@ impl AppState {
         {
             return Err(Denied("Sec-DB SHA-256 mismatch"));
         }
+        let envelope_digest = sha256_hex(manifest.as_bytes());
+        let same_publication = refresh_force.is_some()
+            && current.digest == digest
+            && current
+                .editions
+                .get(&digest)
+                .is_some_and(|e| e.manifest_sha256 == envelope_digest);
+        let previous = if same_publication {
+            Default::default()
+        } else {
+            current.history.clone()
+        };
+        let verify = || {
+            verifier
+                .verify(bytes, manifest, &previous)
+                .map_err(ImportError::Signature)
+        };
+        if same_publication
+            && refresh_force == Some(false)
+            && *self.secdb_sha256.read().unwrap() == digest
+        {
+            let matcher = self.matcher.read().unwrap();
+            return Ok((
+                matcher.version.clone(),
+                matcher.backend_kind.clone(),
+                matcher.advisory_count,
+                digest,
+                self.secdb_path.read().unwrap().clone(),
+            ));
+        }
+        self.activate(current, bytes, digest, &envelope_digest, deployed, |c| {
+            let checked = verify()?;
+            let mut signed = tempfile::NamedTempFile::new_in(&dir)
+                .map_err(|_| Failed("manifest staging failed"))?;
+            signed
+                .write_all(manifest.as_bytes())
+                .and_then(|_| signed.as_file().sync_all())
+                .map_err(|_| Failed("manifest staging failed"))?;
+            signed
+                .persist(dir.join(format!("manifest-{envelope_digest}.json")))
+                .map_err(|_| Failed("manifest publication failed"))?;
+            if !same_publication {
+                c.history = checked;
+            }
+            Ok(())
+        })
+    }
+
+    fn activate(
+        &self,
+        mut current: Checkpoint,
+        bytes: &[u8],
+        digest: String,
+        manifest_sha256: &str,
+        deployed: bool,
+        verify: impl FnOnce(&mut Checkpoint) -> Result<(), ImportError>,
+    ) -> Result<Publication, ImportError> {
+        let dir = self.scan_dir.join("secdb");
         let suffix = if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
             ".sqlite.zst"
         } else if bytes.starts_with(b"SQLite format 3") {
@@ -257,9 +286,8 @@ impl AppState {
             path.clone(),
         );
         let mut matcher = self.matcher.write().unwrap();
-        let history = verifier
-            .verify(bytes, manifest, &previous)
-            .map_err(ImportError::Signature)?;
+        verify(&mut current)?;
+
         staged
             .as_file()
             .sync_all()
@@ -271,23 +299,35 @@ impl AppState {
         directory
             .sync_all()
             .map_err(|_| Failed("Sec-DB directory sync failed"))?;
-        let current = Checkpoint {
-            digest: digest.clone(),
-            suffix: suffix.into(),
-            history,
-        };
+        current.digest.clone_from(&digest);
+        current.suffix = suffix.into();
+        current.editions.insert(
+            digest.clone(),
+            Edition {
+                version: next.version.clone(),
+                suffix: suffix.into(),
+                manifest_sha256: manifest_sha256.into(),
+            },
+        );
         let mut file = tempfile::NamedTempFile::new_in(&dir)
             .map_err(|_| Failed("checkpoint staging failed"))?;
         serde_json::to_writer(&mut file, &current)
             .map_err(|_| Failed("checkpoint write failed"))?;
+        if file
+            .as_file()
+            .metadata()
+            .map_err(|_| Failed("checkpoint unavailable"))?
+            .len()
+            > MAX_CATALOG as u64
+        {
+            return Err(Failed("Sec-DB catalog size limit exceeded"));
+        }
         file.as_file()
             .sync_all()
             .map_err(|_| Failed("checkpoint sync failed"))?;
         file.persist(dir.join("active.json"))
             .map_err(|_| Failed("checkpoint publication failed"))?;
-        directory
-            .sync_all()
-            .map_err(|_| Failed("checkpoint directory sync failed"))?;
+
         *self.secdb_path.write().unwrap() = if deployed {
             self.secdb_source.to_string_lossy().into_owned()
         } else {
@@ -295,24 +335,225 @@ impl AppState {
         };
         *self.secdb_sha256.write().unwrap() = digest;
         *matcher = next;
+        directory
+            .sync_all()
+            .map_err(|_| Failed("checkpoint directory sync failed"))?;
         Ok(result)
+    }
+
+    fn refresh_package(&self, name: &str, force: bool) -> Result<Publication, ImportError> {
+        if Path::new(name).file_name().and_then(|s| s.to_str()) != Some(name) {
+            return Err(Denied(
+                "expected a file name in the Sec-DB import directory",
+            ));
+        }
+        let package = read_regular(
+            &self.secdb_import_dir.join(name),
+            false,
+            true,
+            delivery::MAX_PACKAGE as u64,
+        )?;
+        let (manifest, bytes) =
+            delivery::split(&package).map_err(|_| Denied("invalid Sec-DB package"))?;
+        self.admit(bytes, None, manifest, false, Some(force))
+    }
+
+    fn switch(&self, digest: &str) -> Result<Publication, ImportError> {
+        let dir = self.scan_dir.join("secdb");
+        let _lock = publication_lock(&dir)?;
+        let current = checkpoint(&dir)
+            .map_err(|_| Failed("invalid Sec-DB checkpoint"))?
+            .unwrap_or_default();
+        let entry = current
+            .editions
+            .get(digest)
+            .ok_or(Denied("unknown Sec-DB edition"))?;
+        let bytes = entry.read_database(&dir, digest)?;
+        let manifest_sha256 = entry.manifest_sha256.clone();
+        self.activate(
+            current,
+            &bytes,
+            digest.into(),
+            &manifest_sha256,
+            false,
+            |_| Ok(()),
+        )
+    }
+
+    pub(super) fn export(&self, selected: Option<&str>) -> Result<Vec<u8>, ImportError> {
+        let dir = self.scan_dir.join("secdb");
+        let current = checkpoint(&dir)
+            .map_err(|_| Failed("invalid Sec-DB checkpoint"))?
+            .ok_or(Denied("no signed Sec-DB edition available"))?;
+        let digest = selected.unwrap_or(&current.digest);
+        let entry = current
+            .editions
+            .get(digest)
+            .ok_or(Denied("unknown Sec-DB edition"))?;
+        if entry.manifest_sha256.len() != 64
+            || !entry.manifest_sha256.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(Denied("edition requires a signed import before export"));
+        }
+        let manifest = read_regular(
+            &dir.join(format!("manifest-{}.json", entry.manifest_sha256)),
+            false,
+            false,
+            rhel_crypto::MAX_WIRE_BYTES as u64,
+        )?;
+        if sha256_hex(&manifest) != entry.manifest_sha256 {
+            return Err(Denied("stored manifest SHA-256 mismatch"));
+        }
+        let bytes = entry.read_database(&dir, digest)?;
+        let mut package = Vec::with_capacity(manifest.len() + 1 + bytes.len());
+        delivery::write(&mut package, &manifest, &bytes)
+            .map_err(|_| Failed("invalid stored package"))?;
+        Ok(package)
+    }
+
+    fn catalog(&self) -> Result<serde_json::Value, ImportError> {
+        let matcher = self.matcher.read().unwrap();
+        let active = self.secdb_sha256.read().unwrap().clone();
+        let current = checkpoint(&self.scan_dir.join("secdb"))
+            .map_err(|_| Failed("invalid Sec-DB checkpoint"))?
+            .unwrap_or_default();
+        let editions: Vec<_> = current
+            .editions
+            .iter()
+            .map(|(id, e)| serde_json::json!({"sha256": id, "version": e.version}))
+            .collect();
+        Ok(serde_json::json!({"active": active, "version": matcher.version, "editions": editions}))
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefreshRequest {
+    file: String,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwitchRequest {
+    sha256: String,
+}
+
+pub(super) fn handle(
+    state: &AppState,
+    stream: &mut TcpStream,
+    action: &str,
+    actor: &str,
+    body: &[u8],
+) {
+    let result = match action {
+        "secdb.catalog" => state.catalog(),
+        _ => {
+            let publication = match action {
+                "secdb.import" => delivery::split(body)
+                    .map_err(|_| Denied("invalid Sec-DB package"))
+                    .and_then(|(manifest, bytes)| {
+                        state.upload_and_reload_secdb(bytes, None, manifest)
+                    }),
+                "secdb.refresh" => serde_json::from_slice::<RefreshRequest>(body)
+                    .map_err(|_| Denied("invalid refresh request"))
+                    .and_then(|r| state.refresh_package(&r.file, r.force)),
+                "secdb.switch" => serde_json::from_slice::<SwitchRequest>(body)
+                    .map_err(|_| Denied("invalid switch request"))
+                    .and_then(|r| state.switch(&r.sha256)),
+                _ => Err(Denied("unknown Sec-DB operation")),
+            };
+            publication.map(|(version,backend,count,digest,_)| {
+                state.audit.record(actor, action, "secdb", "ok", &digest);
+                serde_json::json!({"version": version, "backend": backend, "advisory_count": count, "active": digest})
+            })
+        }
+    };
+    match result {
+        Ok(data) => send_response(
+            stream,
+            200,
+            "application/json",
+            data.to_string().as_bytes(),
+            None,
+        ),
+        Err(e) => e.respond(stream, state, actor, action),
+    }
+}
+
+type Publication = (String, String, usize, String, String);
+const MAX_CATALOG: usize = 8 << 20;
+
+fn publication_lock(dir: &Path) -> Result<fs::File, ImportError> {
+    fs::create_dir_all(dir).map_err(|_| Failed("Sec-DB staging unavailable"))?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("publish.lock"))
+        .map_err(|_| Failed("Sec-DB publication lock unavailable"))?;
+    file.lock()
+        .map_err(|_| Failed("Sec-DB publication lock unavailable"))?;
+    Ok(file)
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
+struct Edition {
+    version: String,
+    suffix: String,
+    manifest_sha256: String,
+}
+
+impl Edition {
+    fn read_database(&self, dir: &Path, digest: &str) -> Result<Vec<u8>, ImportError> {
+        let path =
+            stored_path(dir, digest, &self.suffix).ok_or(Failed("invalid Sec-DB catalog"))?;
+        let bytes = read_regular(&path, false, false, MAX_SECDB_BYTES)?;
+        if sha256_hex(&bytes) != digest {
+            return Err(Denied("stored Sec-DB SHA-256 mismatch"));
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Checkpoint {
     digest: String,
     suffix: String,
     history: rhel_crypto::BundleHistory,
+    #[serde(default)]
+    editions: BTreeMap<String, Edition>,
 }
 
 fn checkpoint(dir: &Path) -> std::io::Result<Option<Checkpoint>> {
-    match rhel_trust_store::bounded_file(&dir.join("active.json"), 4096) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+    match rhel_trust_store::bounded_file(&dir.join("active.json"), MAX_CATALOG) {
+        Ok(bytes) => {
+            let mut current: Checkpoint = serde_json::from_slice(&bytes)?;
+            // Older checkpoints attest to exactly their active file.
+            if current.editions.is_empty() {
+                current.editions.insert(
+                    current.digest.clone(),
+                    Edition {
+                        version: "previous publication".into(),
+                        suffix: current.suffix.clone(),
+                        manifest_sha256: String::new(),
+                    },
+                );
+            }
+            Ok(Some(current))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+fn stored_path(dir: &Path, digest: &str, suffix: &str) -> Option<PathBuf> {
+    (digest.len() == 64
+        && digest.bytes().all(|c| c.is_ascii_hexdigit())
+        && matches!(suffix, ".json" | ".sqlite" | ".sqlite.zst"))
+    .then(|| dir.join(format!("secdb-{digest}{suffix}")))
 }
 
 pub(super) fn restore(scan_dir: &Path, initial: &Path) -> std::io::Result<(PathBuf, String)> {
@@ -320,18 +561,8 @@ pub(super) fn restore(scan_dir: &Path, initial: &Path) -> std::io::Result<(PathB
     let active = checkpoint(&dir)?;
     let path = match &active {
         None => initial.to_owned(),
-        Some(p)
-            if p.digest.len() == 64
-                && p.digest.bytes().all(|c| c.is_ascii_hexdigit())
-                && matches!(p.suffix.as_str(), ".json" | ".sqlite" | ".sqlite.zst") =>
-        {
-            dir.join(format!("secdb-{}{}", p.digest, p.suffix))
-        }
-        Some(_) => {
-            return Err(std::io::Error::other(
-                "invalid security database checkpoint",
-            ))
-        }
+        Some(p) => stored_path(&dir, &p.digest, &p.suffix)
+            .ok_or_else(|| std::io::Error::other("invalid security database checkpoint"))?,
     };
     let bytes = rhel_trust_store::bounded_file(&path, MAX_SECDB_BYTES as usize)?;
     let digest = sha256_hex(&bytes);

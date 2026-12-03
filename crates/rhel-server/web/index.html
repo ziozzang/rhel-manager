@@ -621,6 +621,89 @@
     </div>
   </section>
 
+  <!-- TAB 3: External Sec-DB Push, Configurable External Repo Server & Offline Bundler -->
+  <section id="tab-secdb" class="tab-panel">
+    <button data-click="loadRepoSources">저장소 설정 조회</button>
+    <label>저장소 관리 토큰 (요청당 1회 입력) <input type="password" id="repoCredential" autocomplete="off" /></label>
+    <div class="grid-2">
+      <div class="card card-pad">
+        <div class="card-title">
+          <span>외부 Repo 서버 연결 설정 (`data/config/repos.json`)</span>
+          <span class="mono" id="repoCfgPathBadge" style="color:var(--muted);">data/config/repos.json</span>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+          사내 미러 서버(Nexus / Pulp / Satellite) 또는 외부 CDN 기본 주소를 변경하면 <code>{default_base_url}</code> 변수를 사용하는 모든 리포지토리에 즉시 적용되며 설정 파일에 영구 저장됩니다.
+        </div>
+        <div class="form-row">
+          <label style="width:95px;">기본 서버 URL:</label>
+          <input type="text" id="cfgBaseUrl" placeholder="기본 리포지토리 서버 URL 입력" style="flex:1;" />
+        </div>
+        <div class="form-row">
+          <label>타임아웃(초): <input type="number" id="cfgTimeout" value="30" min="3" max="300" style="width:65px;" /></label>
+          <input type="text" id="cfgProxyUrl" placeholder="프록시 서버 주소 (선택)" style="flex:1;" />
+          <label><input type="checkbox" id="cfgVerifyTls" checked /> TLS 인증서 검증</label>
+          <label><input type="checkbox" id="cfgAutoSync" /> 기동 시 원격 자동동기화</label>
+          <button class="primary" data-click="saveRepoServerSettings">서버 설정 저장</button>
+        </div>
+
+        <div style="border-top:1px solid var(--border);margin-top:10px;padding-top:10px;">
+          <div style="font-size:12px;font-weight:700;margin-bottom:6px;">외부 / 사내 RPM 리포지토리 추가 등록 & 실시간 서버 조회(Probe)</div>
+          <div class="chip-list" style="margin-bottom:8px;">
+            <button class="sm" data-click="fillRepoPreset" data-args="[&quot;ubi9-codeready&quot;, &quot;UBI 9 CRB&quot;, &quot;{default_base_url}/codeready-builder/os&quot;, 35]">프리셋: UBI 9 CRB</button>
+            <button class="sm" data-click="fillRepoPreset" data-args="[&quot;ubi9-baseos&quot;, &quot;UBI 9 BaseOS&quot;, &quot;{default_base_url}/baseos/os&quot;, 40]">프리셋: UBI 9 BaseOS</button>
+            <button class="sm" data-click="fillRepoPreset" data-args="[&quot;ubi9-appstream&quot;, &quot;UBI 9 AppStream&quot;, &quot;{default_base_url}/appstream/os&quot;, 45]">프리셋: UBI 9 AppStream</button>
+          </div>
+          <div class="form-row">
+            <input type="text" id="repoSyncId" placeholder="Repo ID (예: ubi9-baseos)" style="width:140px;" />
+            <input type="text" id="repoSyncName" placeholder="표시 이름" style="width:140px;" />
+            <input type="number" id="repoSyncPrio" value="40" title="우선순위(낮을수록 우선)" style="width:62px;" />
+            <input type="text" id="repoSyncUrl" placeholder="URL 또는 경로 (예: {default_base_url}/baseos/os)" style="flex:1;" />
+          </div>
+          <div class="form-row">
+            <button data-click="probeExternalRepo">1) 원격 repomd.xml 연결 조회 (Probe)</button>
+            <button class="success" data-click="syncExternalRepo">2) 리포 등록 & 패키지 동기화 (Sync)</button>
+            <button data-click="syncAllEnabledRepos">활성 리포 일괄 동기화</button>
+          </div>
+          <div id="repoProbeBox" class="code-box" style="display:none;margin-top:6px;"></div>
+        </div>
+      </div>
+
+      <div class="card card-pad">
+        <div class="card-title">
+          <span>Sec-DB 반입 상태</span>
+          <span class="pill pill-dep" id="secdbBackendBadge">-</span>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
+          <a href="/secdb">서명된 파일 가져오기 · 다시 읽기 · 사용 판본 선택</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-pad" style="padding-bottom:6px;">
+        <div class="card-title">
+          <span>등록된 외부 / 로컬 리포지토리 목록 (설정 저장 · 개별 조회/동기화 · 활성 토글 · 삭제)</span>
+          <button class="sm" data-click="reloadLocalRepos">통합 RepoIndex 재빌드</button>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>Repo ID / 이름</th>
+            <th>구분</th>
+            <th>실제 조회 URL / 경로 (설정 변수 치환됨)</th>
+            <th>우선순위</th>
+            <th>패키지 수 / SHA-256</th>
+            <th>활성</th>
+            <th>제어</th>
+          </tr>
+        </thead>
+        <tbody id="repoSourcesBody">
+          <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:16px;">리포 설정 로딩 중...</td></tr>
+        </tbody>
+      </table>
+    </div>
+
   <section id="tab-rollout" class="tab-panel" data-description="오프라인 패치 파일을 준비하고, 승인된 배포의 진행 상황과 사후 검증 기록을 확인합니다." data-stage="4" hidden>
     <div class="card card-pad">
       <div class="card-title">

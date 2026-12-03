@@ -45,7 +45,7 @@ use updater::{
     CURRENT_SERVER_VERSION, DEFAULT_UPDATER_CONFIG_PATH,
 };
 
-const MAX_SECDB_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_SECDB_BYTES: u64 = rhel_secdb_core::delivery::MAX_DATABASE as u64;
 const INDEX_HTML: &str = include_str!("../web/index.html");
 
 struct AppState {
@@ -1639,7 +1639,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             "secdb.upload" | "secdb.reload" if duplicate_manifest => {
                 Some((400, "duplicate signed manifest"))
             }
-            "secdb.upload" | "secdb.reload" if state.secdb_verifier.is_none() => {
+            "secdb.upload" | "secdb.reload" | "secdb.refresh" | "secdb.import"
+                if state.secdb_verifier.is_none() =>
+            {
                 secdb_import::ImportError::Unavailable.respond(&mut stream, &state, &actor, action);
                 return;
             }
@@ -1653,7 +1655,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             "secdb.upload" if content_len as u64 > MAX_SECDB_BYTES => {
                 Some((413, "Sec-DB size limit exceeded"))
             }
-            "secdb.reload" if content_len > 16 * 1024 => {
+            "secdb.import" if content_len > rhel_secdb_core::delivery::MAX_PACKAGE => {
+                Some((413, "Sec-DB package too large"))
+            }
+            "secdb.reload" | "secdb.refresh" | "secdb.switch" if content_len > 16 * 1024 => {
                 Some((413, "Sec-DB reload request too large"))
             }
             _ => None,
@@ -1674,13 +1679,63 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         "anonymous".to_owned()
     };
 
+    if method == "GET" && path == "/api/v1/secdb/catalog" {
+        secdb_import::handle(&state, &mut stream, "secdb.catalog", &admin_actor, &[]);
+        return;
+    }
+    if method == "GET" && path == "/api/v1/secdb/export" {
+        match state.export(query.get("sha256").map(String::as_str)) {
+            Ok(package) => {
+                state.audit.record(
+                    &admin_actor,
+                    "secdb.export",
+                    "secdb",
+                    "ok",
+                    "signed edition exported",
+                );
+                send_response(
+                    &mut stream,
+                    200,
+                    "application/octet-stream",
+                    &package,
+                    Some("attachment; filename=edition.secdb"),
+                );
+            }
+            Err(e) => e.respond(&mut stream, &state, &admin_actor, "secdb.export"),
+        }
+        return;
+    }
     let mut body = vec![0u8; content_len];
     if content_len > 0 && reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let operation = match (method, path) {
+        ("POST", "/api/v1/secdb/switch") => Some("secdb.switch"),
+        ("POST", "/api/v1/secdb/refresh") => Some("secdb.refresh"),
+        ("POST", "/api/v1/secdb/import") => Some("secdb.import"),
+        _ => None,
+    };
+    if let Some(action) = operation {
+        secdb_import::handle(&state, &mut stream, action, &admin_actor, &body);
         return;
     }
     let body_str = String::from_utf8_lossy(&body);
 
     match (method, path) {
+        ("GET", "/secdb") => send_response(
+            &mut stream,
+            200,
+            "text/html; charset=utf-8",
+            include_bytes!("../web/secdb.html"),
+            None,
+        ),
+        ("GET", "/secdb.js") => send_response(
+            &mut stream,
+            200,
+            "text/javascript; charset=utf-8",
+            include_bytes!("../web/secdb.js"),
+            None,
+        ),
         ("GET", "/console.js") => {
             send_response(
                 &mut stream,
@@ -4115,6 +4170,7 @@ fn send_response(
 #[cfg(test)]
 mod tests {
     mod maintenance_http;
+    mod secdb_operations;
     mod trust_fixture;
     use super::*;
     use std::path::Path;

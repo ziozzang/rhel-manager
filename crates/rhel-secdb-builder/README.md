@@ -2,6 +2,27 @@
 
 Red Hat CSAF, CPE 매핑, YUM/DNF `repodata`를 수집해 `.sqlite.zst` Sec-DB와 `.sha256` 사이드카를 생성하고 분석 서버에 핫리로드를 통지하는 빌더 CLI입니다.
 
+## 판본을 만들어 옮기고 선택하기
+
+`rhel-secdb build`는 수집한 공지와 함께 만든 시각(UTC), 출처, 판본을 데이터베이스 안에 기록합니다. 기존 `build-all` 명령도 사용할 수 있습니다. `stats`로 기록을 확인합니다.
+
+```sh
+rhel-secdb build --output el9.sqlite.zst --rhel-versions 9 --edition el9-2026-12-03 --source 'Red Hat CSAF / UBI 9'
+rhel-secdb stats --db el9.sqlite.zst
+rhel-secdb export --db el9.sqlite.zst --output current.secdb --sequence 42 \
+  --trust-dir /etc/rhel-manager --signing-key /run/secrets/secdb-release.seed
+rhel-secdb import current.secdb --server http://127.0.0.1:8080
+rhel-secdb list
+rhel-secdb refresh current.secdb --force
+rhel-secdb switch "$EDITION_SHA256"
+```
+
+- **내보내기**는 위임받은 Ed25519 서명 키(운영자 소유, 권한 0600, 원시 32바이트)와 현재 신뢰 정책을 사용합니다. 파일 첫 줄은 판본의 순번·유효기간·SHA-256·바이트 수를 담은 서명 문서입니다. 줄바꿈 다음부터 파일 끝까지가 원본 DB입니다. 서버가 받을 수 있는 DB 크기는 최대 128 MiB입니다.
+- **가져오기**는 현재 정책으로 서명, 만료 시각, 해시와 크기를 확인합니다. 서버마다 마지막으로 받아들인 순번보다 큰 순번을 써야 합니다. 성공하면 자료가 보관되고 즉시 활성화됩니다. 서버에는 `RHEL_TRUST_DIR`로 신뢰 디렉터리를 지정하고, 클라이언트에는 쓰기 권한을 가진 `RHEL_RELOAD_TOKEN`을 환경으로 제공합니다. `--server` 기본값은 로컬 8080 포트입니다.
+- **다시 읽기**는 서버의 `RHEL_SECDB_IMPORT_DIR`에 놓은 서명 파일을 읽습니다. 디렉터리 기본값은 서버 `--secdb` 파일이 있는 곳이고 파일 이름 기본값은 `current.secdb`입니다. 일반 모드도 파일을 검증하며 같은 판본이면 기존 판정 자료를 재사용합니다. `--force`를 주면 파일로부터 판정 자료와 보관 사본을 다시 만듭니다.
+- **바꿔 쓰기**에는 `list`의 전체 SHA-256을 사용합니다. 서버는 보관본 해시를 다시 확인하고 선택을 저장합니다. 이후 판정과 재시작에 선택이 반영되고, 새 파일을 받아들이는 순번 기준도 유지됩니다. 처음 기동한 서버는 배포된 기본 자료를 표시합니다. 서명 반입한 판본부터 목록에서 다시 선택할 수 있습니다.
+- **웹**의 운영 콘솔에서 보안 자료 관리 링크(`/secdb`)를 열면 활성 판본과 해시를 보고 파일을 가져오거나 다시 읽고 선택할 수 있습니다. 화면의 내보내기는 선택한 판본에 보관된 원래 서명을 포함합니다. 기존 서버에서 이관한 판본의 서명 파일을 보관하려면 새 순번으로 한 번 가져옵니다.
+
 ## 주요 모듈
 - `ingest_csaf`: Red Hat CSAF 보안 권고 스트리밍 수집
 - `ingest_cpe`: CPE ↔ RHEL 저장소 매핑

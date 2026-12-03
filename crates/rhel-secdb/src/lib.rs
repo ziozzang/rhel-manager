@@ -8,7 +8,7 @@ use rhel_core::json::{self, obj, str_array, JsonValue};
 use rhel_core::model::{CVEInfo, Finding, HostScan, InstalledPackage, ScanSummary, SecDB};
 use rhel_core::rpmver::compare_evr;
 use rhel_secdb_core::archive::resolve_readable_db;
-use rhel_secdb_core::db::open_connection;
+
 use rhel_secdb_core::query::{
     blast_radius_by_pkg_ids, check_package_cve, find_pkg_ids_by_cve, find_pkg_ids_by_name_or_nevra,
     Verdict,
@@ -58,12 +58,13 @@ impl Matcher {
     fn load_sqlite(path: &Path) -> Result<Self, String> {
         let (temp_guard, readable_path) =
             resolve_readable_db(path).map_err(|e| format!("resolve sqlite secdb: {}", e))?;
-        let conn = open_connection(&readable_path, false)
-            .map_err(|e| format!("open sqlite secdb: {}", e))?;
+        let conn =
+            Connection::open_with_flags(&readable_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| format!("open sqlite secdb: {}", e))?;
 
         let cve_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM cves", [], |r| r.get(0))
-            .unwrap_or(0);
+            .map_err(|e| format!("read Sec-DB vulnerability table: {e}"))?;
         let sync_ver: String = conn
             .query_row(
                 "SELECT COALESCE(MAX(last_sync_timestamp), 'sqlite-secdb') FROM sync_meta",
@@ -79,7 +80,11 @@ impl Matcher {
         };
 
         Ok(Self {
-            version: format!("{}:{}", kind, sync_ver),
+            version: conn
+                .query_row("SELECT edition FROM secdb_build WHERE id=1", [], |row| {
+                    row.get(0)
+                })
+                .unwrap_or_else(|_| format!("{}:{}", kind, sync_ver)),
             advisory_count: cve_count.max(0) as usize,
             backend_kind: kind.to_string(),
             backend: SecDbBackend::Sqlite {
