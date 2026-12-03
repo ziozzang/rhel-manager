@@ -446,6 +446,10 @@ fn main() -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../tests/trust_fixture.rs"]
+mod trust_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -471,7 +475,6 @@ mod tests {
         use rhel_agent_exec::{LocalPlanVerifier, PlanVerifier};
         use rhel_control::control::{PatchPlan, Signer};
         use rhel_crypto::{key_id, KeyPolicy, Role, SigningKey, Validity};
-        let dir = tempfile::tempdir()?;
         let root = SigningKey::from_bytes(&[1; 32]);
         let key = SigningKey::from_bytes(&[2; 32]);
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
@@ -486,14 +489,7 @@ mod tests {
             revoked: Default::default(),
         }
         .sign(&root)?;
-        fs::write(
-            dir.path().join("root.pub"),
-            serde_json::from_value::<String>(serde_json::to_value(key_id(&root))?)?,
-        )?;
-        fs::write(
-            dir.path().join("policy.json"),
-            rhel_crypto::encode(&policy)?,
-        )?;
+        let dir = trust_fixture::trust_directory(key_id(&root), &policy)?;
         let vector: serde_json::Value = serde_json::from_slice(include_bytes!(
             "../../../rhel-control/tests/fixtures/signed-plan-v1.json"
         ))?;
