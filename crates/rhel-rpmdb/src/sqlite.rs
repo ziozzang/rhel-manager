@@ -495,6 +495,22 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_requested_pages_across_buffered_runs_and_jumps() -> Result<(), Error> {
+        let mut data = database();
+        for number in 2u8..=12 {
+            data.extend_from_slice(&[number; 512]);
+        }
+        let mut db = Database::open(Cursor::new(data))?;
+        // Each jump can discard unread prefetched bytes in either direction.
+        for number in [2u8, 3, 4, 9, 10, 5, 6, 12] {
+            let mut page = [0; 512];
+            db.read_page(u32::from(number), &mut page)?;
+            assert_eq!(page, [number; 512]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn overflow_pages_may_only_be_visited_once() -> Result<(), Error> {
         // RPMDB-T12. Exercise both a self-reference and a back edge.
         for chain in [[2u32, 2], [3, 2]] {
