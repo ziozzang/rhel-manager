@@ -127,12 +127,22 @@ fn field_data(
             if (kind == 6 && count != 1) || count > tail.len() {
                 return Err(invalid("RPM string count"));
             }
+            // Each remaining string needs at least one byte. Counting NULs in that
+            // guaranteed prefix lets large file lists share a vectorized search.
             let mut rest = tail;
-            for _ in 0..count {
-                let s = std::ffi::CStr::from_bytes_until_nul(rest)
+            let mut needed = count;
+            while needed >= 64 {
+                let (prefix, suffix) = rest
+                    .split_at_checked(needed)
+                    .ok_or_else(|| invalid("RPM string terminator"))?;
+                needed -= prefix.iter().filter(|&&byte| byte == 0).count();
+                rest = suffix;
+            }
+            for _ in 0..needed {
+                let string = std::ffi::CStr::from_bytes_until_nul(rest)
                     .map_err(|_| invalid("RPM string terminator"))?;
                 rest = rest
-                    .get(s.to_bytes_with_nul().len()..)
+                    .get(string.to_bytes_with_nul().len()..)
                     .ok_or_else(|| invalid("RPM string terminator"))?;
             }
             let length = tail.len() - rest.len();
@@ -165,6 +175,27 @@ fn read_u32_array(data: &[u8]) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn string_array_ends_at_its_declared_terminator() -> Result<(), Error> {
+        for count in [1, 63, 64, 65, 128, 1024] {
+            for value in [b"".as_slice(), b"a", b"longer file name"] {
+                let mut store = Vec::new();
+                for _ in 0..count {
+                    store.extend_from_slice(value);
+                    store.push(0);
+                }
+                let end = store.len();
+                store.extend_from_slice(b"next field\0");
+                assert_eq!(
+                    field_data(&store, 0, RPM_STRING_ARRAY_TYPE, count, store.len())?.len(),
+                    end
+                );
+                assert!(field_data(&store, 0, RPM_STRING_ARRAY_TYPE, count, end - 1).is_err());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_rpm_header_roundtrip() -> Result<(), Error> {
