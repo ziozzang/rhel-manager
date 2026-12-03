@@ -324,7 +324,7 @@ mod tests {
     }
 
     fn sync_one(cache_dir: &Path, repo_id: &str, repo_dir: &Path) -> Result<JsonValue, String> {
-        let store = RepoCacheStore::open(cache_dir.to_path_buf()).unwrap();
+        let store = RepoCacheStore::open(cache_dir).unwrap();
         store.sync_sources(
             &[RepoSourceSpec {
                 repo_id: repo_id.to_string(),
@@ -384,8 +384,9 @@ mod tests {
 
     #[test]
     fn test_compression_detected_from_leading_bytes_not_file_name() {
-        use crate::sync::{detect_metadata_compression, is_primary_metadata_name,
-                          MetadataCompression};
+        use crate::sync::{
+            detect_metadata_compression, is_primary_metadata_name, MetadataCompression,
+        };
 
         assert_eq!(
             detect_metadata_compression(&[0xfd, b'7', b'z', b'X', b'Z', 0x00]),
