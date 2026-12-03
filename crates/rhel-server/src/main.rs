@@ -2047,9 +2047,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     send_json(&mut stream, 201, &job);
                 }
                 Err(message) => {
-                    state
-                        .audit
-                        .record(&admin_actor, "secdb.job.create", "secdb", "denied", &message);
+                    state.audit.record(
+                        &admin_actor,
+                        "secdb.job.create",
+                        "secdb",
+                        "denied",
+                        &message,
+                    );
                     send_json(
                         &mut stream,
                         400,
@@ -3262,14 +3266,14 @@ fn handle_secdb_job_action(
                 );
             }
             Err(message) => {
-                let status = if message.contains("찾을 수 없는") { 404 } else { 400 };
-                state.audit.record(
-                    admin_actor,
-                    "secdb.job.delete",
-                    "secdb",
-                    "denied",
-                    &message,
-                );
+                let status = if message.contains("찾을 수 없는") {
+                    404
+                } else {
+                    400
+                };
+                state
+                    .audit
+                    .record(admin_actor, "secdb.job.delete", "secdb", "denied", &message);
                 send_json(
                     stream,
                     status,
@@ -4475,7 +4479,11 @@ mod tests {
             r#"{"job_id":"sj-000001","kind":"build_all","params":{},"command":["rhel-secdb","build-all"],"status":"running","created_at":1,"started_at":1,"finished_at":0,"exit_code":null,"error":"","artifacts":[],"created_by":"service:reload","sync_source":""}"#,
         )
         .unwrap();
-        fs::write(interrupted.join("runner.log"), "[runner] 작업 시작\n[1/4] 진행 중\n").unwrap();
+        fs::write(
+            interrupted.join("runner.log"),
+            "[runner] 작업 시작\n[1/4] 진행 중\n",
+        )
+        .unwrap();
 
         let mut state = make_test_state(tmp.path());
         state.maintenance = Credentials::new("fixture-reload", "", "");
@@ -4500,7 +4508,10 @@ mod tests {
         let items = list.as_array().unwrap();
         assert_eq!(items.len(), 2);
         // 중단된 작업은 실패로 표시되고 로그 꼬리가 따라온다.
-        let restored = items.iter().find(|j| j.get_str("job_id") == "sj-000001").unwrap();
+        let restored = items
+            .iter()
+            .find(|j| j.get_str("job_id") == "sj-000001")
+            .unwrap();
         assert_eq!(restored.get_str("status"), "failed");
         assert!(restored.get_str("error").contains("중단"));
         assert!(restored
@@ -4510,7 +4521,10 @@ mod tests {
             .iter()
             .any(|l| l.as_str().unwrap().contains("진행 중")));
         // 새 작업 번호는 이어서 매겨진다.
-        let fresh = items.iter().find(|j| j.get_str("job_id") == "sj-000002").unwrap();
+        let fresh = items
+            .iter()
+            .find(|j| j.get_str("job_id") == "sj-000002")
+            .unwrap();
         assert_eq!(fresh.get_str("kind"), "collect");
         assert!(matches!(
             fresh.get_str("status").as_str(),

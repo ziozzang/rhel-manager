@@ -231,12 +231,7 @@ impl JobRecord {
         if let Some(lines) = tail {
             entries.push((
                 "log_tail",
-                JsonValue::Array(
-                    lines
-                        .iter()
-                        .map(|l| JsonValue::String(l.clone()))
-                        .collect(),
-                ),
+                JsonValue::Array(lines.iter().map(|l| JsonValue::String(l.clone())).collect()),
             ));
         }
         obj(entries)
@@ -542,11 +537,19 @@ fn audit_finish(state: Option<Arc<AppState>>, record: &JobRecord) {
             None => "-".to_string(),
         },
         record.artifacts.len(),
-        record.artifacts.iter().map(|(_, bytes)| *bytes).sum::<u64>(),
+        record
+            .artifacts
+            .iter()
+            .map(|(_, bytes)| *bytes)
+            .sum::<u64>(),
     );
-    state
-        .audit
-        .record(&record.created_by, "secdb.job.finish", "secdb", outcome, &detail);
+    state.audit.record(
+        &record.created_by,
+        "secdb.job.finish",
+        "secdb",
+        outcome,
+        &detail,
+    );
 }
 
 fn valid_id(job_id: &str) -> bool {
@@ -745,12 +748,13 @@ fn plan_job(
                     let eco = eco_raw.trim();
                     if eco.is_empty()
                         || eco.len() > 40
-                        || !eco
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-' | '_'))
+                        || !eco.chars().all(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-' | '_')
+                        })
                     {
                         return Err(
-                            "OSV 생태계 이름이 올바르지 않습니다. 예: PyPI, crates.io, Go".to_string()
+                            "OSV 생태계 이름이 올바르지 않습니다. 예: PyPI, crates.io, Go"
+                                .to_string(),
                         );
                     }
                     params.feed_ecosystem = eco.to_string();
@@ -805,12 +809,14 @@ fn parse_versions(body: &JsonValue) -> Result<Vec<u8>, String> {
         Some(JsonValue::Array(items)) => {
             for item in items {
                 match item {
-                    JsonValue::String(s) => absorb(&s)?,
+                    JsonValue::String(s) => absorb(s)?,
                     JsonValue::Number(n) if n.fract() == 0.0 && *n >= 0.0 && *n <= 255.0 => {
                         absorb(&n.to_string())?
                     }
                     _ => {
-                        return Err("RHEL 버전 목록에는 숫자나 문자열만 넣을 수 있습니다.".to_string())
+                        return Err(
+                            "RHEL 버전 목록에는 숫자나 문자열만 넣을 수 있습니다.".to_string()
+                        )
                     }
                 }
             }
@@ -1061,7 +1067,14 @@ impl Worker {
                 shared,
                 &format!("[runner] 작업 완료: 산출물 {}개", artifacts.len()),
             );
-            self.finish_with(ticket.state.upgrade(), shared, &job_dir, exit_code, "", artifacts);
+            self.finish_with(
+                ticket.state.upgrade(),
+                shared,
+                &job_dir,
+                exit_code,
+                "",
+                artifacts,
+            );
         } else {
             let error = match exit_code {
                 Some(code) => format!(

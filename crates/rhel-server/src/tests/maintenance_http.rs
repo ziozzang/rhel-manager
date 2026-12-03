@@ -1028,15 +1028,27 @@ fn secdb_job_queue_rejects_wrong_role_and_bad_input() {
     let state = Arc::new(configured(tmp.path()));
     // 최고 관리자 토큰으로는 저장소 관리(reload) 역할이 필요한 작업 큐를 쓸 수 없다.
     assert_eq!(
-        request(&state, "POST", "secdb/jobs", ADMIN, br#"{"kind":"build_all"}"#),
+        request(
+            &state,
+            "POST",
+            "secdb/jobs",
+            ADMIN,
+            br#"{"kind":"build_all"}"#
+        ),
         403
     );
     // 올바르지 않은 요청 값은 한국어 오류로 안내한다.
     for (body, fragment) in [
         (r#"{"kind":"explode"}"#, "알 수 없는 작업 종류"),
-        (r#"{"kind":"build_all","rhel_versions":["99"]}"#, "7 이상 30 이하"),
+        (
+            r#"{"kind":"build_all","rhel_versions":["99"]}"#,
+            "7 이상 30 이하",
+        ),
         (r#"{"kind":"build_all","arch":"riscv"}"#, "아키텍처"),
-        (r#"{"kind":"collect","feed":"unknown"}"#, "알 수 없는 수집 대상"),
+        (
+            r#"{"kind":"collect","feed":"unknown"}"#,
+            "알 수 없는 수집 대상",
+        ),
         (
             r#"{"kind":"collect","feed":"csaf-vex-changes"}"#,
             "기준 시각(feed_since",
@@ -1049,13 +1061,16 @@ fn secdb_job_queue_rejects_wrong_role_and_bad_input() {
             r#"{"kind":"collect","feed":"nvd","feed_since":"2026-01-01T00:00:00Z"}"#,
             "함께 지정하거나 함께 비워야",
         ),
-        (
-            r#"{"kind":"sync"}"#,
-            ".sqlite 또는 .sqlite.zst 형식",
-        ),
+        (r#"{"kind":"sync"}"#, ".sqlite 또는 .sqlite.zst 형식"),
         ("not json", "invalid json"),
     ] {
-        let (code, response) = response(&state, "POST", "/api/v1/secdb/jobs", RELOAD, body.as_bytes());
+        let (code, response) = response(
+            &state,
+            "POST",
+            "/api/v1/secdb/jobs",
+            RELOAD,
+            body.as_bytes(),
+        );
         assert_eq!(code, 400, "{body}");
         assert!(response.contains(fragment), "{body} -> {response}");
     }
@@ -1091,11 +1106,11 @@ fn secdb_job_queue_runs_builder_and_serves_artifacts() {
 
     let finished = wait_for_terminal(&state, &job_id);
     assert_eq!(finished.get_str("status"), "succeeded");
-    let artifacts = finished.get("artifacts").and_then(|a| a.as_array()).unwrap();
-    let names: Vec<String> = artifacts
-        .iter()
-        .map(|a| a.get_str("name"))
-        .collect();
+    let artifacts = finished
+        .get("artifacts")
+        .and_then(|a| a.as_array())
+        .unwrap();
+    let names: Vec<String> = artifacts.iter().map(|a| a.get_str("name")).collect();
     assert!(names.contains(&"rhel9-secdb.sqlite.zst".to_string()));
     assert!(names.contains(&"rhel9-secdb.sqlite.zst.sha256".to_string()));
 
@@ -1128,9 +1143,21 @@ fn secdb_job_queue_runs_builder_and_serves_artifacts() {
     assert!(log.contains("fake step"));
 
     // 끝난 작업은 지울 수 있고, 지운 뒤에는 조회되지 않는다.
-    let (code, _) = response(&state, "DELETE", &format!("/api/v1/secdb/jobs/{job_id}"), RELOAD, b"");
+    let (code, _) = response(
+        &state,
+        "DELETE",
+        &format!("/api/v1/secdb/jobs/{job_id}"),
+        RELOAD,
+        b"",
+    );
     assert_eq!(code, 200);
-    let (code, _) = response(&state, "GET", &format!("/api/v1/secdb/jobs/{job_id}"), RELOAD, b"");
+    let (code, _) = response(
+        &state,
+        "GET",
+        &format!("/api/v1/secdb/jobs/{job_id}"),
+        RELOAD,
+        b"",
+    );
     assert_eq!(code, 404);
     // 생성·완료·내려받기·삭제 기록이 감사 로그에 남는다.
     let events = state.audit.list(50);
