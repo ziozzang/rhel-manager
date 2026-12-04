@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use rhel_core::json::{self, obj, str_array, JsonValue};
 use rhel_core::model::{CVEInfo, Finding, HostScan, InstalledPackage, ScanSummary, SecDB};
 use rhel_core::rpmver::compare_evr;
-use rhel_secdb_core::archive::resolve_readable_db;
+use rhel_secdb_core::archive::{is_zst_path, open_cached_db, resolve_readable_db};
 
 use rhel_secdb_core::query::{
     blast_radius_by_pkg_ids, check_package_cve, find_pkg_ids_by_cve, find_pkg_ids_by_name_or_nevra,
@@ -63,6 +63,23 @@ impl Matcher {
             Connection::open_with_flags(&readable_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|e| format!("open sqlite secdb: {}", e))?;
 
+        Self::from_connection(conn, temp_guard, is_zst_path(path))
+    }
+
+    pub fn load_active(path: &Path, cache: &Path, digest: &str) -> Result<Self, String> {
+        if !is_zst_path(path) {
+            return Self::load_from_file(path);
+        }
+        let conn = open_cached_db(path, cache, Some(digest))
+            .map_err(|e| format!("open active Sec-DB: {e}"))?;
+        Self::from_connection(conn, None, true)
+    }
+
+    fn from_connection(
+        conn: Connection,
+        temp_guard: Option<TempDir>,
+        compressed: bool,
+    ) -> Result<Self, String> {
         let cve_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM cves", [], |r| r.get(0))
             .map_err(|e| format!("read Sec-DB vulnerability table: {e}"))?;
@@ -74,11 +91,7 @@ impl Matcher {
             )
             .unwrap_or_else(|_| "sqlite-secdb".to_string());
 
-        let kind = if temp_guard.is_some() {
-            "sqlite.zst"
-        } else {
-            "sqlite"
-        };
+        let kind = if compressed { "sqlite.zst" } else { "sqlite" };
 
         Ok(Self {
             version: conn

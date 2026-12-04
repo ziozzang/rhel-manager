@@ -275,8 +275,8 @@ impl AppState {
         staged
             .write_all(bytes)
             .map_err(|_| Failed("Sec-DB staging write failed"))?;
-        let next =
-            Matcher::load_from_file(staged.path()).map_err(|_| Failed("invalid Sec-DB format"))?;
+        let next = Matcher::load_active(staged.path(), &self.scan_dir.join("secdb-cache"), &digest)
+            .map_err(|_| Failed("invalid Sec-DB format"))?;
         let path = dest.to_string_lossy().into_owned();
         let result = (
             next.version.clone(),
@@ -564,8 +564,15 @@ pub(super) fn restore(scan_dir: &Path, initial: &Path) -> std::io::Result<(PathB
         Some(p) => stored_path(&dir, &p.digest, &p.suffix)
             .ok_or_else(|| std::io::Error::other("invalid security database checkpoint"))?,
     };
-    let bytes = rhel_trust_store::bounded_file(&path, MAX_SECDB_BYTES as usize)?;
-    let digest = sha256_hex(&bytes);
+    let digest = if active.is_none() && rhel_secdb_core::archive::is_zst_path(&path) {
+        // Operator-configured archives can exceed the network import budget.
+        rhel_secdb_core::archive::archive_digest(&mut fs::File::open(&path)?)?
+    } else {
+        sha256_hex(&rhel_trust_store::bounded_file(
+            &path,
+            MAX_SECDB_BYTES as usize,
+        )?)
+    };
     if active.is_some_and(|p| p.digest != digest) {
         return Err(std::io::Error::other(
             "published security database digest mismatch",
