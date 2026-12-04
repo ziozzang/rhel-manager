@@ -553,22 +553,35 @@ pub fn apply_remote_delta_plan(
             .collect()
     };
 
+    let documents = plan.pending_changes.len() + plan.pending_deletions.len();
+    let mut last_progress = std::time::Instant::now();
+    let mut progress = |completed| {
+        if completed == 0 || completed == documents || last_progress.elapsed().as_secs() >= 30 {
+            eprintln!(
+                "[{source_name}] SQLite 반영 단계 · 검토 {completed}/{documents} · {}",
+                Timestamp::now()
+            );
+            last_progress = std::time::Instant::now();
+        }
+    };
+    progress(0);
     let tx = conn.transaction()?;
     for ((rel_path, _ts), maybe_bytes) in plan.pending_changes.iter().zip(downloaded) {
+        if let Some(bytes) = maybe_bytes {
+            let s = ingest_csaf_json_in_tx(&tx, &bytes, rhel_versions, include_eus, true)?;
+            total.files_matched += s.files_matched;
+            total.cves_upserted += s.cves_upserted;
+            total.vuln_rows_upserted += s.vuln_rows_upserted;
+            total.vuln_rows_replaced += s.vuln_rows_replaced;
+            last_file = rel_path.clone();
+        }
         total.files_scanned += 1;
-        let Some(bytes) = maybe_bytes else {
-            continue;
-        };
-        let s = ingest_csaf_json_in_tx(&tx, &bytes, rhel_versions, include_eus, true)?;
-        total.files_matched += s.files_matched;
-        total.cves_upserted += s.cves_upserted;
-        total.vuln_rows_upserted += s.vuln_rows_upserted;
-        total.vuln_rows_replaced += s.vuln_rows_replaced;
-        last_file = rel_path.clone();
+        progress(total.files_scanned);
     }
 
-    for (del_path, _ts) in &plan.pending_deletions {
+    for (i, (del_path, _ts)) in plan.pending_deletions.iter().enumerate() {
         total.deletions_applied += apply_deletion_entry(&tx, del_path)?;
+        progress(total.files_scanned + i + 1);
     }
 
     tx.commit()?;

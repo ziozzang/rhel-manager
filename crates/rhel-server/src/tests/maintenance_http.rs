@@ -1106,6 +1106,11 @@ fn secdb_job_queue_runs_builder_and_serves_artifacts() {
         .iter()
         .any(|c| c.contains("build-all")));
 
+    let command = job.get_string_vec("command");
+    assert!(command
+        .windows(2)
+        .any(|pair| pair == ["--output", "rhel9-secdb.sqlite.zst"]));
+
     let finished = wait_for_terminal(&state, &job_id);
     assert_eq!(finished.get_str("status"), "succeeded");
     let artifacts = finished

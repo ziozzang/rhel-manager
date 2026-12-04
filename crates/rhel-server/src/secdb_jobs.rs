@@ -387,7 +387,7 @@ impl SecDbJobRunner {
         let job_dir = self.work_dir.join(&job_id);
         fs::create_dir_all(&job_dir)
             .map_err(|e| format!("작업 폴더를 만들 수 없습니다 ({}): {e}", job_dir.display()))?;
-        let plan = plan_job(&kind, body, &active_secdb, &job_dir, &self.builder_bin)?;
+        let plan = plan_job(&kind, body, &active_secdb, &self.builder_bin)?;
         let record = JobRecord {
             job_id: job_id.clone(),
             kind,
@@ -579,7 +579,6 @@ fn plan_job(
     kind: &str,
     body: &JsonValue,
     active_secdb: &Path,
-    job_dir: &Path,
     builder_bin: &Path,
 ) -> Result<JobPlan, String> {
     let rhel_versions = parse_versions(body)?;
@@ -618,10 +617,10 @@ fn plan_job(
     let mut sync_source = PathBuf::new();
     match kind {
         "build_all" => {
-            let output = job_dir.join(format!("rhel{version_tag}-secdb.sqlite.zst"));
+            let output = format!("rhel{version_tag}-secdb.sqlite.zst");
             command.push("build-all".into());
             command.push("--output".into());
-            command.push(output.to_string_lossy().into_owned());
+            command.push(output);
             command.push("--rhel-versions".into());
             command.push(version_list);
             if include_eus {
@@ -635,15 +634,15 @@ fn plan_job(
             params.since = since.clone();
             let source = resolve_sync_source(&body.get_str("db_path"), active_secdb)?;
             let zst = source.as_os_str().to_string_lossy().ends_with(".zst");
-            let target = job_dir.join(if zst {
+            let target = if zst {
                 "secdb-input.sqlite.zst"
             } else {
                 "secdb-input.sqlite"
-            });
+            };
             sync_source = source;
             command.push("sync".into());
             command.push("--db".into());
-            command.push(target.to_string_lossy().into_owned());
+            command.push(target.into());
             command.push("--rhel-versions".into());
             command.push(version_list);
             if include_eus {
@@ -770,10 +769,10 @@ fn plan_job(
                     });
                 }
             }
-            let output = job_dir.join(format!("collect-{feed}.jsonl"));
+            let output = format!("collect-{feed}.jsonl");
             command.push("collect".into());
             command.push("--output".into());
-            command.push(output.to_string_lossy().into_owned());
+            command.push(output);
             command.push("--timeout-seconds".into());
             command.push(params.timeout_seconds.to_string());
             command.extend(feed_args);

@@ -1234,7 +1234,12 @@ fn main() {
             eprintln!("cannot restore active security database: {e}");
             std::process::exit(1)
         });
-    let matcher = Matcher::load_from_file(&active_path).unwrap_or_else(|e| {
+    let matcher = Matcher::load_active(
+        &active_path,
+        &Path::new(&scan_dir).join("secdb-cache"),
+        &secdb_sha,
+    )
+    .unwrap_or_else(|e| {
         eprintln!("[server] failed to load sec-db: {e}");
         std::process::exit(1);
     });

@@ -8,8 +8,7 @@ mod operations;
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use rhel_secdb_builder::archive::{
-    compress_to_zst_and_remove, decompress_to_temp, is_zst_path, resolve_readable_db,
-    DEFAULT_ZSTD_LEVEL,
+    compress_to_zst_and_remove, decompress_to_temp, is_zst_path, open_cached_db, DEFAULT_ZSTD_LEVEL,
 };
 use rhel_secdb_builder::db::{
     finalize_for_archive, finalize_incremental, get_sync_timestamps, get_table_counts, init_schema,
@@ -275,6 +274,24 @@ enum Commands {
         #[arg(short, long, default_value = "rhel9-secdb.sqlite.zst")]
         db: PathBuf,
     },
+}
+
+fn open_query_db(path: &std::path::Path) -> Result<rusqlite::Connection> {
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".cache"))
+        });
+    if let Some(cache) = cache {
+        return open_cached_db(path, &cache.join("rhel-secdb"), None);
+    }
+    // An account without a home directory can still run a one-off query.
+    let temporary = tempfile::tempdir()?;
+    open_cached_db(path, temporary.path(), None)
 }
 
 fn build_http_client() -> Result<reqwest::blocking::Client> {
@@ -708,8 +725,7 @@ fn main() -> Result<()> {
             module_stream,
             json,
         } => {
-            let (_guard, sqlite_path) = resolve_readable_db(&db)?;
-            let conn = open_connection(&sqlite_path, false)?;
+            let conn = open_query_db(&db)?;
             let results = check_package_cve(
                 &conn,
                 &nevra,
@@ -753,8 +769,7 @@ fn main() -> Result<()> {
             max_depth,
             json,
         } => {
-            let (_guard, sqlite_path) = resolve_readable_db(&db)?;
-            let conn = open_connection(&sqlite_path, false)?;
+            let conn = open_query_db(&db)?;
 
             let seed_ids = if let Some(id) = pkg_id {
                 vec![id]
@@ -791,11 +806,7 @@ fn main() -> Result<()> {
 
         Commands::Stats { db } => {
             let file_size = std::fs::metadata(&db)?.len();
-            let (_guard, sqlite_path) = resolve_readable_db(&db)?;
-            let conn = rusqlite::Connection::open_with_flags(
-                &sqlite_path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?;
+            let conn = open_query_db(&db)?;
             let counts = get_table_counts(&conn)?;
             let sync_ts = get_sync_timestamps(&conn)?;
 

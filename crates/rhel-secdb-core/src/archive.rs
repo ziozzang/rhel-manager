@@ -100,3 +100,195 @@ pub fn resolve_readable_db(input_path: &Path) -> Result<(Option<TempDir>, PathBu
         Ok((None, input_path.to_path_buf()))
     }
 }
+
+/// SHA-256 of a regular local archive, without buffering the distribution in memory.
+pub fn archive_digest(file: &mut File) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular Sec-DB archive"));
+    }
+    let mut digest = Sha256::new();
+    io::copy(file, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn open_read_only(path: &Path) -> Result<rusqlite::Connection> {
+    Ok(rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?)
+}
+
+/// Hash compressed bytes as zstd consumes them, so a failed or changing input
+/// can never publish a partial database under a previously computed digest.
+struct DigestReader<'a> {
+    file: &'a mut File,
+    hash: sha2::Sha256,
+}
+
+impl io::Read for DigestReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use sha2::Digest;
+        let count = self.file.read(buf)?;
+        self.hash.update(&buf[..count]);
+        Ok(count)
+    }
+}
+
+fn extract_verified(input: &mut File, path: &Path, digest: &str) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let mut reader = DigestReader {
+        file: input,
+        hash: Sha256::new(),
+    };
+    let mut decoder = zstd::stream::Decoder::new(&mut reader)?;
+    let mut output = BufWriter::with_capacity(256 * 1024, File::create(path)?);
+    io::copy(&mut decoder, &mut output)?;
+    output.flush()?;
+    anyhow::ensure!(
+        format!("{:x}", reader.hash.finalize()) == digest,
+        "Sec-DB changed during extraction"
+    );
+    open_read_only(path)?.query_row("PRAGMA schema_version", [], |_| Ok(()))?;
+    output.get_ref().sync_all()?;
+    Ok(())
+}
+
+fn is_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The CLI has no publication checkpoint. Reuse its last verified digest only
+/// while the open local archive has the same inode and nanosecond change time.
+fn cli_digest(input: &mut File, cache: &Path) -> Result<String> {
+    use std::io::Seek;
+    use std::os::unix::fs::MetadataExt;
+    let meta = input.metadata()?;
+    let key = format!(
+        "{}:{}:{}:{}:{} ",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.ctime(),
+        meta.ctime_nsec()
+    );
+    let marker = cache.join("source.digest");
+    if let Ok(record) = fs::read_to_string(&marker) {
+        if let Some(digest) = record.strip_prefix(&key).filter(|s| is_digest(s)) {
+            return Ok(digest.to_owned());
+        }
+    }
+    let digest = archive_digest(input)?;
+    input.rewind()?;
+    // All marker readers hold the lock. A truncated marker simply misses.
+    fs::write(marker, format!("{key}{digest}"))?;
+    Ok(digest)
+}
+
+/// Open the active edition while holding the cache lock. Existing connections on Linux
+/// retain their inode when a newer edition replaces the cache directory entry.
+pub fn open_cached_db(
+    source: &Path,
+    cache: &Path,
+    expected: Option<&str>,
+) -> Result<rusqlite::Connection> {
+    use std::os::unix::fs::DirBuilderExt;
+    if !is_zst_path(source) {
+        return open_read_only(source);
+    }
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(cache)?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cache.join("active.lock"))?;
+    lock.lock()?;
+    let mut input = File::open(source)?;
+    let digest = match expected {
+        Some(value) => {
+            anyhow::ensure!(is_digest(value), "invalid Sec-DB digest");
+            value.to_owned()
+        }
+        None => cli_digest(&mut input, cache)?,
+    };
+    let active = cache.join(format!("{digest}.sqlite"));
+    let partial = cache.join("extracting.part");
+    if !active.exists() {
+        let result = extract_verified(&mut input, &partial, &digest)
+            .and_then(|()| Ok(fs::rename(&partial, &active)?));
+        if let Err(error) = result {
+            let _ = fs::remove_file(&partial);
+            return Err(error);
+        }
+    }
+    let conn = open_read_only(&active)?;
+    for entry in fs::read_dir(cache)? {
+        let path = entry?.path();
+        let edition = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(is_digest);
+        if path == partial
+            || (path != active && edition && path.extension().is_some_and(|s| s == "sqlite"))
+        {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(conn)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    fn edition(dir: &Path, value: u32) -> PathBuf {
+        let db = dir.join("source.sqlite");
+        let source = dir.join("source.sqlite.zst");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "user_version", value).unwrap();
+        drop(conn);
+        compress_to_zst_and_remove(&db, &source, 1).unwrap();
+        source
+    }
+
+    #[test]
+    fn reuses_same_inode_and_replaces_edition_without_disrupting_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let source = edition(dir.path(), 1);
+        let first = open_cached_db(&source, &cache, None).unwrap();
+        let digest = archive_digest(&mut File::open(&source).unwrap()).unwrap();
+        let extracted = cache.join(format!("{digest}.sqlite"));
+        let inode = fs::metadata(&extracted).unwrap().ino();
+        drop(open_cached_db(&source, &cache, None).unwrap());
+        assert_eq!(fs::metadata(&extracted).unwrap().ino(), inode);
+        edition(dir.path(), 2);
+        let second = open_cached_db(&source, &cache, None).unwrap();
+        assert!(!extracted.exists());
+        for (conn, value) in [(first, 1), (second, 2)] {
+            assert_eq!(
+                conn.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+                    .unwrap(),
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn failed_extraction_keeps_previous_cache_and_removes_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let source = edition(dir.path(), 1);
+        let digest = archive_digest(&mut File::open(&source).unwrap()).unwrap();
+        drop(open_cached_db(&source, &cache, None).unwrap());
+        fs::write(&source, b"broken archive").unwrap();
+        assert!(open_cached_db(&source, &cache, None).is_err());
+        assert!(cache.join(format!("{digest}.sqlite")).exists());
+        assert!(!cache.join("extracting.part").exists());
+    }
+}
