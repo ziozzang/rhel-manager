@@ -95,7 +95,8 @@ pub struct RepoEntryConfig {
 
 impl RepoEntryConfig {
     pub fn from_json(v: &JsonValue) -> Option<Self> {
-        let repo_id = v.get_str("repo_id").trim().to_string();
+        let repo_id = v.get_str("repo_id");
+        rhel_core::storage_path::StorageName::new(&repo_id).ok()?;
         let source_url = {
             let s = v.get_str("source_url");
             if s.is_empty() {
@@ -106,7 +107,7 @@ impl RepoEntryConfig {
         }
         .trim()
         .to_string();
-        if repo_id.is_empty() || source_url.is_empty() {
+        if source_url.is_empty() {
             return None;
         }
         let name = {

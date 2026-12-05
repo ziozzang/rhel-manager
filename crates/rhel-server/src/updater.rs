@@ -1,14 +1,18 @@
+#[path = "release_install.rs"]
+mod release_install;
+pub(super) use release_install::{apply_update_to_binary, rollback_binary};
 use std::cmp::Ordering;
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use flate2::read::GzDecoder;
 use rhel_core::json::{self, obj, JsonValue};
-use rhel_core::sha256::sha256_hex;
 
+pub const BINARY_CHANGES_DISABLED: &str = "binary changes require the local signed-release CLI";
+const MAX_RELEASE_ASSET: usize = 128 << 20;
 pub const CURRENT_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_UPDATER_CONFIG_PATH: &str = "data/config/updater.json";
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
@@ -359,6 +363,7 @@ fn fetch_bytes_from_url_or_path(
     cfg: &UpdaterConfig,
     accept_header: Option<&str>,
     base_dir_for_relative: Option<&Path>,
+    limit: usize,
 ) -> Result<Vec<u8>, String> {
     let trimmed = url_or_path.trim();
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
@@ -367,7 +372,12 @@ fn fetch_bytes_from_url_or_path(
         if let Some(acc) = accept_header {
             req = req.header("Accept", acc);
         }
-        if !cfg.github_token.trim().is_empty() {
+        if !cfg.github_token.trim().is_empty()
+            && reqwest::Url::parse(trimmed)
+                .ok()
+                .zip(reqwest::Url::parse(&cfg.github_api_base).ok())
+                .is_some_and(|(u, api)| u.scheme() == "https" && u.origin() == api.origin())
+        {
             req = req.header(
                 "Authorization",
                 format!("Bearer {}", cfg.github_token.trim()),
@@ -378,23 +388,30 @@ fn fetch_bytes_from_url_or_path(
             .map_err(|e| format!("GET {} failed: {}", trimmed, e))?
             .error_for_status()
             .map_err(|e| format!("HTTP status error for {}: {}", trimmed, e))?;
-        resp.bytes()
-            .map(|b| b.to_vec())
-            .map_err(|e| format!("read body {}: {}", trimmed, e))
+        let mut bytes = Vec::new();
+        resp.take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() > limit {
+            return Err("release file exceeds size limit".into());
+        }
+        Ok(bytes)
     } else {
         let clean = trimmed.strip_prefix("file://").unwrap_or(trimmed);
         let p = Path::new(clean);
-        let resolved = if p.is_relative() {
-            if let Some(base) = base_dir_for_relative {
-                base.join(p)
-            } else {
-                p.to_path_buf()
+        let resolved = if let Some(dir) = base_dir_for_relative {
+            let root = dir.canonicalize().map_err(|e| e.to_string())?;
+            let child = root.join(p).canonicalize().map_err(|e| e.to_string())?;
+            if !child.starts_with(&root) {
+                return Err("release file outside mirror".into());
             }
+            child
+        } else if trimmed == cfg.internal_manifest_url.trim() && cfg.mode == "internal" {
+            p.to_owned()
         } else {
-            p.to_path_buf()
+            return Err("remote release cannot reference local files".into());
         };
-        fs::read(&resolved)
-            .map_err(|e| format!("read local release file {}: {}", resolved.display(), e))
+        rhel_trust_store::bounded_file(&resolved, limit).map_err(|e| e.to_string())
     }
 }
 
@@ -455,7 +472,13 @@ pub fn check_for_updates_for_platform(
             let ep = cfg.internal_manifest_url.trim().to_string();
             let bdir = if !ep.starts_with("http://") && !ep.starts_with("https://") {
                 let clean = ep.strip_prefix("file://").unwrap_or(&ep);
-                Path::new(clean).parent().map(|p| p.to_path_buf())
+                Path::new(clean).parent().map(|p| {
+                    if p.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        p.to_owned()
+                    }
+                })
             } else {
                 None
             };
@@ -483,7 +506,8 @@ pub fn check_for_updates_for_platform(
         &endpoint,
         cfg,
         Some("application/vnd.github+json"),
-        base_dir.as_deref(),
+        None,
+        rhel_crypto::MAX_WIRE_BYTES,
     )?;
     let raw_str = String::from_utf8_lossy(&raw_bytes);
     let parsed = json::parse(&raw_str)
@@ -589,7 +613,13 @@ fn select_matching_asset(
                 }
             };
             if !dl.is_empty() {
-                if let Ok(bytes) = fetch_bytes_from_url_or_path(&dl, cfg, None, base_dir) {
+                if let Ok(bytes) = fetch_bytes_from_url_or_path(
+                    &dl,
+                    cfg,
+                    None,
+                    base_dir,
+                    rhel_crypto::MAX_WIRE_BYTES,
+                ) {
                     for line in String::from_utf8_lossy(&bytes).lines() {
                         let mut parts = line.split_whitespace();
                         if let (Some(hash), Some(fname)) = (parts.next(), parts.next()) {
@@ -690,145 +720,8 @@ fn select_matching_asset(
     best_cand
 }
 
-/// Downloads the matched release asset, verifies SHA-256 (if declared) + native executable magic
-/// (`ELF` on Linux, `Mach-O` on macOS), extracts `.tar.gz` if archived, backs up the current binary
-/// to `<exe>.prev`, and atomically swaps `<exe>` via same-directory `rename(2)` (avoiding `ETXTBSY` on Linux).
-pub fn apply_update_to_binary(
-    cfg: &UpdaterConfig,
-    check: &UpdateCheckResult,
-    target_exe: &Path,
-) -> Result<UpdateApplyResult, String> {
-    apply_update_internal(cfg, check, target_exe, false)
-}
-
-fn apply_update_internal(
-    cfg: &UpdaterConfig,
-    check: &UpdateCheckResult,
-    target_exe: &Path,
-    allow_script_magic: bool,
-) -> Result<UpdateApplyResult, String> {
-    let asset = check.asset.as_ref().ok_or_else(|| {
-        format!(
-            "현재 플랫폼({}/{})용 바이너리 에셋을 릴리스에서 찾지 못했습니다",
-            check.target_os, check.target_arch
-        )
-    })?;
-
-    let base_dir =
-        if !check.endpoint.starts_with("http://") && !check.endpoint.starts_with("https://") {
-            let clean = check
-                .endpoint
-                .strip_prefix("file://")
-                .unwrap_or(&check.endpoint);
-            Path::new(clean).parent().map(|p| p.to_path_buf())
-        } else {
-            None
-        };
-
-    let raw_asset_bytes = fetch_bytes_from_url_or_path(
-        &asset.download_url,
-        cfg,
-        Some("application/octet-stream"),
-        base_dir.as_deref(),
-    )?;
-    if raw_asset_bytes.is_empty() {
-        return Err("다운로드된 업데이트 에셋이 비어 있습니다".to_string());
-    }
-
-    let asset_sha = sha256_hex(&raw_asset_bytes);
-    if !asset.sha256.trim().is_empty() && !asset_sha.eq_ignore_ascii_case(asset.sha256.trim()) {
-        return Err(format!(
-            "업데이트 에셋 SHA-256 불일치: expected={}, actual={}",
-            asset.sha256.trim(),
-            asset_sha
-        ));
-    }
-
-    let binary_bytes = if asset.name.ends_with(".tar.gz") || asset.name.ends_with(".tgz") {
-        extract_server_binary_from_targz(&raw_asset_bytes, "rhel-sec-server")?
-    } else {
-        raw_asset_bytes
-    };
-
-    verify_executable_magic(&binary_bytes, allow_script_magic)?;
-    let bin_sha = sha256_hex(&binary_bytes);
-
-    let exe_dir = target_exe
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let exe_name = target_exe
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "rhel-sec-server".to_string());
-
-    let staged_new = exe_dir.join(format!(".{}.new.{}", exe_name, std::process::id()));
-    let backup_prev = target_exe.with_extension("prev");
-
-    fs::write(&staged_new, &binary_bytes)
-        .map_err(|e| format!("write staged binary {}: {}", staged_new.display(), e))?;
-    set_executable_permissions(&staged_new)?;
-
-    // Preserve previous binary at `<exe>.prev` via hard-link/copy so rollback is always available,
-    // then atomically `rename(2)` staged binary over `target_exe` (safe even while `target_exe` is running on Linux!).
-    if target_exe.exists() {
-        let _ = fs::remove_file(&backup_prev);
-        if fs::hard_link(target_exe, &backup_prev).is_err() {
-            let _ = fs::copy(target_exe, &backup_prev);
-        }
-    }
-
-    if let Err(e) = fs::rename(&staged_new, target_exe) {
-        let _ = fs::remove_file(&staged_new);
-        return Err(format!(
-            "원자적 바이너리 교체(rename -> {}) 실패: {}",
-            target_exe.display(),
-            e
-        ));
-    }
-
-    Ok(UpdateApplyResult {
-        previous_version: check.current_version.clone(),
-        new_version: check.latest_version.clone(),
-        binary_path: target_exe.to_string_lossy().to_string(),
-        backup_path: backup_prev.to_string_lossy().to_string(),
-        sha256: bin_sha,
-        bytes_written: binary_bytes.len(),
-    })
-}
-
-/// Atomically rolls back `target_exe` from `<target_exe>.prev`.
-pub fn rollback_binary(target_exe: &Path) -> Result<JsonValue, String> {
-    let backup_prev = target_exe.with_extension("prev");
-    if !backup_prev.exists() {
-        return Err(format!(
-            "롤백 백업 바이너리({})가 존재하지 않습니다",
-            backup_prev.display()
-        ));
-    }
-    let bytes = fs::read(&backup_prev).map_err(|e| format!("read backup: {}", e))?;
-    let sha = sha256_hex(&bytes);
-    let staged = target_exe.with_extension("rollback.tmp");
-    fs::write(&staged, &bytes).map_err(|e| format!("write rollback temp: {}", e))?;
-    set_executable_permissions(&staged)?;
-    fs::rename(&staged, target_exe).map_err(|e| format!("atomic rollback rename: {}", e))?;
-
-    Ok(obj(vec![
-        ("status", JsonValue::String("rolled_back".to_string())),
-        (
-            "binary_path",
-            JsonValue::String(target_exe.to_string_lossy().to_string()),
-        ),
-        (
-            "restored_from",
-            JsonValue::String(backup_prev.to_string_lossy().to_string()),
-        ),
-        ("sha256", JsonValue::String(sha)),
-    ]))
-}
-
 fn extract_server_binary_from_targz(gz_bytes: &[u8], bin_name: &str) -> Result<Vec<u8>, String> {
-    let dec = GzDecoder::new(gz_bytes);
+    let dec = flate2::read::GzDecoder::new(gz_bytes).take((MAX_RELEASE_ASSET as u64) + 1);
     let mut archive = tar::Archive::new(dec);
     let entries = archive
         .entries()
@@ -843,11 +736,18 @@ fn extract_server_binary_from_targz(gz_bytes: &[u8], bin_name: &str) -> Result<V
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if fname == bin_name {
+        if fname == bin_name
+            && entry.header().entry_type().is_file()
+            && entry.size() <= MAX_RELEASE_ASSET as u64
+        {
+            let expected = entry.size();
             let mut out = Vec::new();
             entry
                 .read_to_end(&mut out)
                 .map_err(|e| format!("extract {}: {}", bin_name, e))?;
+            if out.len() as u64 != expected {
+                return Err("truncated release archive".into());
+            }
             return Ok(out);
         }
     }
@@ -857,7 +757,7 @@ fn extract_server_binary_from_targz(gz_bytes: &[u8], bin_name: &str) -> Result<V
     ))
 }
 
-fn verify_executable_magic(bytes: &[u8], allow_script: bool) -> Result<(), String> {
+fn verify_executable_magic(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() < 4 {
         return Err("실행 바이너리 크기가 비정상적으로 작습니다 (< 4 bytes)".to_string());
     }
@@ -869,9 +769,8 @@ fn verify_executable_magic(bytes: &[u8], allow_script: bool) -> Result<(), Strin
         || m == [0xFE, 0xED, 0xFA, 0xCF]
         || m == [0xCA, 0xFE, 0xBA, 0xBE]
         || m == [0xBE, 0xBA, 0xFE, 0xCA];
-    let is_script = allow_script && bytes.starts_with(b"#!");
 
-    if is_elf || is_macho || is_script {
+    if is_elf || is_macho {
         Ok(())
     } else {
         Err(
@@ -879,17 +778,6 @@ fn verify_executable_magic(bytes: &[u8], allow_script: bool) -> Result<(), Strin
                 .to_string(),
         )
     }
-}
-
-fn set_executable_permissions(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(path, perms)
-            .map_err(|e| format!("chmod 0755 {}: {}", path.display(), e))?;
-    }
-    Ok(())
 }
 
 fn unix_now() -> u64 {
@@ -902,8 +790,6 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::write::GzEncoder;
-    use flate2::Compression;
 
     #[test]
     fn test_semver_comparison_and_skip_mode() {
@@ -926,34 +812,13 @@ mod tests {
     }
 
     #[test]
-    fn test_intranet_release_manifest_check_atomic_swap_and_rollback() {
+    fn test_intranet_release_manifest_check() {
         let tmp = tempfile::tempdir().unwrap();
         let mirror_dir = tmp.path().join("intranet-mirror");
         fs::create_dir_all(&mirror_dir).unwrap();
 
-        // Build a `.tar.gz` release archive containing an ELF-header payload for `rhel-sec-server`
-        let mut fake_elf_v2 = b"\x7fELF".to_vec();
-        fake_elf_v2.extend_from_slice(b"-rhel-sec-server-v0.2.0-payload");
-
-        let tar_gz_bytes = {
-            let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-            {
-                let mut builder = tar::Builder::new(&mut gz);
-                let mut header = tar::Header::new_gnu();
-                header.set_size(fake_elf_v2.len() as u64);
-                header.set_mode(0o755);
-                header.set_cksum();
-                builder
-                    .append_data(&mut header, "rhel-sec-server", fake_elf_v2.as_slice())
-                    .unwrap();
-                builder.finish().unwrap();
-            }
-            gz.finish().unwrap()
-        };
-
         let archive_name = "rhel-sec-server-v0.2.0-linux-x86_64.tar.gz";
-        let archive_sha = sha256_hex(&tar_gz_bytes);
-        fs::write(mirror_dir.join(archive_name), &tar_gz_bytes).unwrap();
+        let archive_sha = rhel_core::sha256::sha256_hex(b"fixture");
 
         // Write GitHub/Intranet-compatible release manifest JSON
         let manifest = obj(vec![
@@ -975,7 +840,7 @@ mod tests {
                         JsonValue::String(archive_name.to_string()),
                     ),
                     ("sha256", JsonValue::String(archive_sha.clone())),
-                    ("size", JsonValue::Number(tar_gz_bytes.len() as f64)),
+                    ("size", JsonValue::Number(7.0)),
                 ])]),
             ),
         ]);
@@ -994,34 +859,5 @@ mod tests {
         assert!(check.update_available);
         assert_eq!(check.latest_version, "v0.2.0");
         assert_eq!(check.asset.as_ref().unwrap().sha256, archive_sha);
-
-        // 2) Stage initial v0.1.0 binary, apply v0.2.0 update atomically, and verify `.prev` backup
-        let bin_dir = tmp.path().join("bin");
-        fs::create_dir_all(&bin_dir).unwrap();
-        let target_exe = bin_dir.join("rhel-sec-server");
-        let mut fake_elf_v1 = b"\x7fELF".to_vec();
-        fake_elf_v1.extend_from_slice(b"-rhel-sec-server-v0.1.0-old");
-        fs::write(&target_exe, &fake_elf_v1).unwrap();
-
-        let applied = apply_update_to_binary(&cfg, &check, &target_exe).expect("atomic swap");
-        assert_eq!(applied.new_version, "v0.2.0");
-        assert_eq!(fs::read(&target_exe).unwrap(), fake_elf_v2);
-        assert!(Path::new(&applied.backup_path).exists());
-
-        // 3) Verify tampered SHA-256 is rejected before touching binary!
-        let mut bad_check = check.clone();
-        bad_check.asset.as_mut().unwrap().sha256 = "0000badhash".to_string();
-        assert!(apply_update_to_binary(&cfg, &bad_check, &target_exe).is_err());
-        assert_eq!(fs::read(&target_exe).unwrap(), fake_elf_v2);
-
-        // 4) Rollback to v0.1.0 cleanly
-        rollback_binary(&target_exe).expect("rollback to .prev");
-        assert_eq!(fs::read(&target_exe).unwrap(), fake_elf_v1);
-    }
-
-    #[test]
-    fn test_non_executable_payload_is_blocked() {
-        let html_err = b"<html>404 Not Found</html>";
-        assert!(verify_executable_magic(html_err, false).is_err());
     }
 }

@@ -1,5 +1,7 @@
+mod http_limits;
 mod lifecycle;
 mod maintenance;
+mod scan_storage;
 mod secdb_import;
 mod secdb_jobs;
 use maintenance::{Credentials, SecDbVerifier};
@@ -13,6 +15,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::thread;
+use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lifecycle::{
@@ -29,8 +32,11 @@ use rhel_control::auth::AuthStore;
 use rhel_control::jobs::JobQueue;
 use rhel_control::rollout::{RolloutCampaign, RolloutManager};
 use rhel_core::json::{self, obj, str_array, JsonValue};
-use rhel_core::model::{AgentRecord, HostScan, PackageJob, PatchVerificationReport, TargetMeta};
+use rhel_core::model::{
+    AgentRecord, HostScan, PackageJob, PatchVerificationReport, ScanSummary, TargetMeta,
+};
 use rhel_core::sha256::sha256_hex;
+use rhel_core::storage_path::StorageName;
 use rhel_graph::{
     analyze_impact, analyze_removal_impact, build_dependency_graph, find_unused_leaf_packages,
 };
@@ -49,6 +55,7 @@ const MAX_SECDB_BYTES: u64 = rhel_secdb_core::delivery::MAX_DATABASE as u64;
 const INDEX_HTML: &str = include_str!("../web/index.html");
 
 struct AppState {
+    limits: http_limits::Limits,
     scans: RwLock<BTreeMap<String, HostScan>>,
     matcher: RwLock<Matcher>,
     secdb_source: PathBuf,
@@ -71,6 +78,7 @@ struct AppState {
     rollouts: RolloutManager,
     audit: AuditLog,
     scan_dir: PathBuf,
+    records: scan_storage::ScanStorage,
     addr: String,
     pid_file: PathBuf,
     log_file: PathBuf,
@@ -78,6 +86,31 @@ struct AppState {
 }
 
 impl AppState {
+    fn store_scan(
+        &self,
+        scan: HostScan,
+        agent_host: Option<&str>,
+        raw: Option<&[u8]>,
+    ) -> Result<ScanSummary, (u16, &'static str)> {
+        scan_storage::authorize_upload(&scan.hostname, &scan.scan_id, agent_host)?;
+        let summary = self.matcher.read().unwrap().analyze(&scan);
+        let mut scans = self
+            .scans
+            .write()
+            .map_err(|_| (500, "scan store unavailable"))?;
+        if scans.contains_key(&scan.scan_id) {
+            return Err((409, "scan id already exists"));
+        }
+        self.records
+            .save(&scan, raw)
+            .map_err(|err| match err.kind() {
+                std::io::ErrorKind::AlreadyExists => (409, "scan id already exists"),
+                _ => (500, "could not persist scan"),
+            })?;
+        scans.insert(scan.scan_id.clone(), scan);
+        Ok(summary)
+    }
+
     /// Incrementally synchronizes configured & local repository metadata directly into
     /// the normalized SQLite catalog (`repocache.sqlite`) without holding raw XML in RAM.
     fn reload_repos(
@@ -299,20 +332,18 @@ impl AppState {
                     if target_hostname.is_empty() {
                         target_hostname = scan.hostname.clone();
                     }
-                    let _ = fs::write(
-                        self.scan_dir.join(format!("{}.json", scan.scan_id)),
-                        scan.to_json().to_json_pretty(),
-                    );
+                    self.records
+                        .save_admin_assignment(scan)
+                        .map_err(|e| e.to_string())?;
                 }
             }
             if !target_hostname.is_empty() {
                 for scan in scans.values_mut() {
                     if scan.hostname == target_hostname {
                         scan.meta.assigned_admin = canonical.clone();
-                        let _ = fs::write(
-                            self.scan_dir.join(format!("{}.json", scan.scan_id)),
-                            scan.to_json().to_json_pretty(),
-                        );
+                        self.records
+                            .save_admin_assignment(scan)
+                            .map_err(|e| e.to_string())?;
                     }
                 }
             }
@@ -484,15 +515,10 @@ impl AppState {
             if !job.scan_id.is_empty() {
                 new_scan.scan_id = job.scan_id.clone();
             }
-            let summary = self.matcher.read().unwrap().analyze(&new_scan);
+            let summary = self
+                .store_scan(new_scan, None, None)
+                .map_err(|(_, msg)| msg.to_owned())?;
             outcome.verification.post_vuln_count = summary.vulnerable_packages as i32;
-            let _ = fs::write(
-                self.scan_dir.join(format!("{}.json", new_scan.scan_id)),
-                new_scan.to_json().to_json_pretty(),
-            );
-            if let Ok(mut guard) = self.scans.write() {
-                guard.insert(new_scan.scan_id.clone(), new_scan);
-            }
         }
 
         self.process_job_report(
@@ -591,7 +617,7 @@ impl AppState {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let mut addr = "0.0.0.0:8080".to_string();
+    let mut addr = "127.0.0.1:8080".to_string();
     let mut secdb_path = "data/sec-db/rhel9-sec-db.json".to_string();
     let mut repo_dir = "data/repos".to_string();
     let mut repo_config_path =
@@ -1091,6 +1117,11 @@ fn main() {
         }
     }
 
+    let limits = http_limits::Limits::from_env().unwrap_or_else(|e| {
+        eprintln!("[server] {e}");
+        std::process::exit(1)
+    });
+
     // 7. Detect & gracefully stop any existing `rhel-sec-server` instance BEFORE opening SQLite WAL or binding port!
     let mut replaced_info: Option<(u32, String, u64, String)> = None;
     match detect_existing_server(&pid_path, &addr) {
@@ -1255,9 +1286,13 @@ fn main() {
         &secdb_sha[..secdb_sha.len().min(12)]
     );
 
-    let _ = fs::create_dir_all(&scan_dir);
+    let records = scan_storage::ScanStorage::open(Path::new(&scan_dir)).unwrap_or_else(|e| {
+        eprintln!("cannot open scan records: {e}");
+        std::process::exit(1)
+    });
     let mut scans = BTreeMap::new();
     load_scans_from_dir(&scan_dir, &mut scans);
+    records.load(&mut scans);
 
     if scans.is_empty() {
         if !seed_sample.is_empty() {
@@ -1308,6 +1343,7 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("data/secdb-jobs"));
 
     let state = Arc::new(AppState {
+        limits,
         scans: RwLock::new(scans),
         matcher: RwLock::new(matcher),
         secdb_import_dir: env::var_os("RHEL_SECDB_IMPORT_DIR")
@@ -1336,6 +1372,7 @@ fn main() {
         rollouts: RolloutManager::new(),
         audit,
         scan_dir: PathBuf::from(scan_dir),
+        records,
         addr: addr.clone(),
         pid_file: pid_path.clone(),
         log_file: log_path,
@@ -1409,9 +1446,14 @@ fn main() {
         pid_path.display()
     );
 
+    static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     for stream in listener.incoming().flatten() {
+        let Some(slot) = http_limits::Slot::acquire(&ACTIVE, state.limits.connections) else {
+            continue;
+        };
         let st = Arc::clone(&state);
-        thread::spawn(move || {
+        let _ = thread::Builder::new().spawn(move || {
+            let _slot = slot;
             handle_client(stream, st);
         });
     }
@@ -1443,6 +1485,9 @@ fn load_scans_from_dir(dir: &str, scans: &mut BTreeMap<String, HostScan>) {
         return;
     };
     for e in entries.flatten() {
+        if !e.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
         let p = e.path();
         if p.extension().and_then(|s| s.to_str()) != Some("json") {
             continue;
@@ -1491,15 +1536,22 @@ fn parse_query_params(raw_path: &str) -> BTreeMap<String, String> {
 }
 
 fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
-    let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    });
-
-    let mut req_line = String::new();
-    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+    let limits = &state.limits;
+    if stream.set_write_timeout(Some(limits.write_time)).is_err() {
         return;
     }
+    let Ok(input) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(http_limits::RequestReader(
+        input,
+        Instant::now() + limits.read_time,
+    ));
+    let mut budget = limits.header_bytes;
+    let Ok(req_line) = http_limits::line(&mut reader, &mut budget) else {
+        send_error(&mut stream, 400, "incomplete or oversized request line");
+        return;
+    };
     let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
         return;
@@ -1514,15 +1566,21 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
     let mut duplicate_authorization = false;
     let mut duplicate_manifest = false;
     let mut req_headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut count = 0;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        let Ok(line) = http_limits::line(&mut reader, &mut budget) else {
+            send_error(&mut stream, 400, "incomplete or oversized headers");
+            return;
+        };
+        if matches!(line.as_str(), "\r\n" | "\n") {
             break;
+        }
+        count += 1;
+        if count > limits.header_count {
+            send_error(&mut stream, 400, "too many headers");
+            return;
         }
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
         if let Some((k, v)) = trimmed.split_once(':') {
             let key_lower = k.trim().to_ascii_lowercase();
             let val_trim = v.trim().to_string();
@@ -1566,6 +1624,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         }
     }
 
+    if content_len > limits.body_limit(method, path) {
+        send_error(&mut stream, 413, "request body exceeds size limit");
+        return;
+    }
     if !method.bytes().all(|byte| byte.is_ascii_uppercase())
         || path.contains("//")
         || (path.ends_with('/') && path != "/")
@@ -1589,7 +1651,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
     let scan_agent = (scan_upload && !duplicate_authorization)
         .then(|| state.auth.verify_bearer(&bearer_token))
         .flatten();
-    let admin_actor = if let Some(agent) = scan_agent {
+    let admin_actor = if let Some(agent) = &scan_agent {
         format!("agent:{}", agent.agent_id)
     } else if let Some((required, action)) = maintenance::policy(method, path) {
         let token = if duplicate_authorization {
@@ -1637,10 +1699,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             }
         };
         let denied = match action {
-            "system.update.apply" | "system.update.rollback" => Some((
-                503,
-                "server binary changes disabled pending signed releases",
-            )),
+            "system.update.apply" | "system.update.rollback" => {
+                Some((503, updater::BINARY_CHANGES_DISABLED))
+            }
             "secdb.upload" | "secdb.reload" if duplicate_manifest => {
                 Some((400, "duplicate signed manifest"))
             }
@@ -1656,15 +1717,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     .is_none_or(String::is_empty) =>
             {
                 Some((400, "signed manifest required"))
-            }
-            "secdb.upload" if content_len as u64 > MAX_SECDB_BYTES => {
-                Some((413, "Sec-DB size limit exceeded"))
-            }
-            "secdb.import" if content_len > rhel_secdb_core::delivery::MAX_PACKAGE => {
-                Some((413, "Sec-DB package too large"))
-            }
-            "secdb.reload" | "secdb.refresh" | "secdb.switch" if content_len > 16 * 1024 => {
-                Some((413, "Sec-DB reload request too large"))
             }
             _ => None,
         };
@@ -1710,10 +1762,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         }
         return;
     }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 && reader.read_exact(&mut body).is_err() {
+    let Ok(body) = http_limits::read_body(&mut reader, content_len) else {
+        send_error(&mut stream, 400, "incomplete request body");
         return;
-    }
+    };
     let operation = match (method, path) {
         ("POST", "/api/v1/secdb/switch") => Some("secdb.switch"),
         ("POST", "/api/v1/secdb/refresh") => Some("secdb.refresh"),
@@ -1724,7 +1776,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         secdb_import::handle(&state, &mut stream, action, &admin_actor, &body);
         return;
     }
-    let body_str = String::from_utf8_lossy(&body);
+    let body_str = match (method, path) {
+        ("POST", "/api/v1/scans/rpmdb" | "/api/v1/secdb/upload") => std::borrow::Cow::Borrowed(""),
+        _ => String::from_utf8_lossy(&body),
+    };
 
     match (method, path) {
         ("GET", "/secdb") => send_response(
@@ -2157,8 +2212,20 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 return;
             };
 
+            let repositories = v.get("repositories").and_then(|a| a.as_array());
+            let Some(entries) = v
+                .get("repository")
+                .into_iter()
+                .chain(repositories.into_iter().flatten())
+                .map(RepoEntryConfig::from_json)
+                .collect::<Option<Vec<_>>>()
+            else {
+                send_error(&mut stream, 400, "invalid repository entry");
+                return;
+            };
             let save_res = {
-                let mut cfg = state.repo_config.write().unwrap();
+                let mut current = state.repo_config.write().unwrap();
+                let mut cfg = current.clone();
                 if let Some(sv) = v.get("settings") {
                     cfg.settings = RepoConnectionSettings::from_json(sv);
                 } else if !v.get_str("default_base_url").is_empty()
@@ -2167,23 +2234,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     cfg.settings = RepoConnectionSettings::from_json(&v);
                 }
 
-                if let Some(rv) = v.get("repository") {
-                    if let Some(entry) = RepoEntryConfig::from_json(rv) {
-                        cfg.upsert_repo(entry);
-                    }
+                if repositories.is_some() && v.get_bool("replace_repositories") {
+                    cfg.repositories.clear();
                 }
-                if let Some(arr) = v.get("repositories").and_then(|a| a.as_array()) {
-                    let replace_all = v.get_bool("replace_repositories");
-                    if replace_all {
-                        cfg.repositories.clear();
-                    }
-                    for item in arr {
-                        if let Some(entry) = RepoEntryConfig::from_json(item) {
-                            cfg.upsert_repo(entry);
-                        }
-                    }
+                for entry in entries {
+                    cfg.upsert_repo(entry);
                 }
-                cfg.save(&state.repo_config_path)
+                cfg.save(&state.repo_config_path).map(|()| *current = cfg)
             };
 
             match save_res {
@@ -2371,12 +2428,21 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let persist = v.get("persist").and_then(|b| b.as_bool()).unwrap_or(true);
             let repo_ids = v.get_string_vec("repo_ids");
 
-            let explicit_entries: Vec<RepoEntryConfig> = v
+            let Some(explicit_entries) = v
                 .get("sources")
                 .and_then(|a| a.as_array())
-                .map(|arr| arr.iter().filter_map(RepoEntryConfig::from_json).collect())
-                .unwrap_or_default();
-
+                .into_iter()
+                .flatten()
+                .map(RepoEntryConfig::from_json)
+                .collect::<Option<Vec<_>>>()
+            else {
+                send_error(&mut stream, 400, "invalid repository entry");
+                return;
+            };
+            if repo_ids.iter().any(|id| StorageName::new(id).is_err()) {
+                send_error(&mut stream, 400, "invalid repository name");
+                return;
+            }
             let (specs, settings) = {
                 let mut cfg = state.repo_config.write().unwrap();
                 if !explicit_entries.is_empty() {
@@ -2555,41 +2621,44 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         scan.scanned_at = format!("{}", ts);
                     }
                     if scan.scan_id.is_empty() {
-                        scan.scan_id = format!("{}-{}", scan.hostname, ts);
+                        scan.scan_id = scan_storage::generated_id(&scan.hostname, "");
                     }
                     if scan.meta.assigned_admin.is_empty() {
                         scan.meta.assigned_admin = state.admins.get_assigned_admin(&scan.hostname);
-                    } else {
-                        let _ = state
-                            .admins
-                            .assign_host(&scan.hostname, &scan.meta.assigned_admin);
                     }
 
-                    let persist_path = state.scan_dir.join(format!("{}.json", scan.scan_id));
-                    let _ = fs::write(persist_path, scan.to_json().to_json_pretty());
-                    let summary = state.matcher.read().unwrap().analyze(&scan);
+                    let agent_host = scan_agent.as_ref().map(|a| a.hostname.as_str());
+                    let summary = match state.store_scan(scan, agent_host, None) {
+                        Ok(summary) => summary,
+                        Err((code, reason)) => {
+                            send_error(&mut stream, code, reason);
+                            return;
+                        }
+                    };
+                    if !summary.meta.assigned_admin.is_empty() {
+                        let _ = state
+                            .admins
+                            .assign_host(&summary.hostname, &summary.meta.assigned_admin);
+                    }
                     state.audit.record(
                         &actor,
                         "scan.upload",
-                        &scan.hostname,
-                        if scan.meta.rpmdb_is_partial() {
+                        &summary.hostname,
+                        if summary.meta.rpmdb_is_partial() {
                             "partial"
                         } else {
                             "ok"
                         },
                         &format!(
                             "rpmdb_bad_blobs={:?}, type={}, pkgs={}, vuln={}, kev={}, admin={}",
-                            scan.meta.rpmdb_bad_blobs,
-                            scan.meta.target_type,
+                            summary.meta.rpmdb_bad_blobs,
+                            summary.meta.target_type,
                             summary.total_packages,
                             summary.vulnerable_packages,
                             summary.kev_count,
-                            scan.meta.assigned_admin
+                            summary.meta.assigned_admin
                         ),
                     );
-                    if let Ok(mut guard) = state.scans.write() {
-                        guard.insert(scan.scan_id.clone(), scan);
-                    }
                     send_json(&mut stream, 201, &summary.to_json(true));
                 }
                 Err(e) => {
@@ -2604,14 +2673,22 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         ("POST", "/api/v1/scans/rpmdb") => {
             let actor = admin_actor.clone();
 
+            let ts = unix_now();
+            let agent_host = scan_agent.as_ref().map(|a| a.hostname.as_str());
+            let hostname = req_headers.get("x-hostname").cloned().unwrap_or_else(|| {
+                agent_host
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("rhel-rpmdb-{ts}"))
+            });
+            let scan_id = scan_storage::generated_id(&hostname, "rpmdb-");
+            if let Err((code, reason)) =
+                scan_storage::authorize_upload(&hostname, &scan_id, agent_host)
+            {
+                send_error(&mut stream, code, reason);
+                return;
+            }
             match parse_rpmdb_report(&body) {
                 Ok(report) => {
-                    let ts = unix_now();
-                    let hostname = req_headers
-                        .get("x-hostname")
-                        .cloned()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| format!("rhel-rpmdb-{}", ts));
                     let os_version = req_headers
                         .get("x-os-version")
                         .cloned()
@@ -2643,12 +2720,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         })
                         .unwrap_or_default();
 
-                    let scan_id = format!("{}-rpmdb-{}", hostname, ts);
-                    let _ = fs::write(
-                        state.scan_dir.join(format!("{}.rpmdb.sqlite", scan_id)),
-                        &body,
-                    );
-
                     let scan = HostScan {
                         scan_id: scan_id.clone(),
                         hostname: hostname.clone(),
@@ -2669,16 +2740,18 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         packages: report.packages,
                         services: Vec::new(),
                     };
-                    let _ = fs::write(
-                        state.scan_dir.join(format!("{}.json", scan_id)),
-                        scan.to_json().to_json_pretty(),
-                    );
-                    let summary = state.matcher.read().unwrap().analyze(&scan);
+                    let summary = match state.store_scan(scan, agent_host, Some(&body)) {
+                        Ok(summary) => summary,
+                        Err((code, reason)) => {
+                            send_error(&mut stream, code, reason);
+                            return;
+                        }
+                    };
                     state.audit.record(
                         &actor,
                         "rpmdb.upload",
                         &hostname,
-                        if scan.meta.rpmdb_is_partial() {
+                        if summary.meta.rpmdb_is_partial() {
                             "partial"
                         } else {
                             "ok"
@@ -2692,9 +2765,6 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             summary.kev_count
                         ),
                     );
-                    if let Ok(mut guard) = state.scans.write() {
-                        guard.insert(scan_id, scan);
-                    }
                     send_json(&mut stream, 201, &summary.to_json(true));
                 }
                 Err(e) => {
@@ -3376,15 +3446,28 @@ fn handle_repocache_source_action(
         return;
     }
     let repo_id = percent_decode(parts[0]);
+    if StorageName::new(&repo_id).is_err() {
+        send_error(stream, 400, "invalid repository name");
+        return;
+    }
     let action = if parts.len() > 1 { parts[1] } else { "" };
 
     if (method == "DELETE" && action.is_empty()) || (method == "POST" && action == "remove") {
+        if let Err(e) = state.repocache.remove_source(&repo_id) {
+            send_error(stream, 400, &e);
+            return;
+        }
         {
             let mut cfg = state.repo_config.write().unwrap();
-            cfg.remove_repo(&repo_id);
-            let _ = cfg.save(&state.repo_config_path);
+            let mut updated = cfg.clone();
+            updated.remove_repo(&repo_id);
+            if updated.save(&state.repo_config_path).is_err() {
+                send_error(stream, 500, "could not save repository configuration");
+                return;
+            }
+            *cfg = updated;
         }
-        let _ = state.repocache.remove_source(&repo_id);
+
         state.audit.record(
             admin_actor,
             "repocache.source.remove",
@@ -3507,8 +3590,11 @@ fn handle_agent_action(
                             .map(|s| s.scan_id.clone())
                             .collect();
                         for sid in to_del {
+                            if state.records.remove(&sid).is_err() {
+                                send_error(stream, 500, "could not remove scan");
+                                return;
+                            }
                             guard.remove(&sid);
-                            let _ = fs::remove_file(state.scan_dir.join(format!("{}.json", sid)));
                         }
                     }
                 }
@@ -3875,10 +3961,16 @@ fn handle_scan_action(
     };
 
     if (method == "DELETE" && action.is_empty()) || (method == "POST" && action == "remove") {
-        let removed = state.scans.write().ok().and_then(|mut m| m.remove(scan_id));
+        let removed = {
+            let mut scans = state.scans.write().unwrap();
+            if scans.contains_key(scan_id) && state.records.remove(scan_id).is_err() {
+                send_error(stream, 500, "could not remove scan");
+                return;
+            }
+            scans.remove(scan_id)
+        };
         match removed {
             Some(scan) => {
-                let _ = fs::remove_file(state.scan_dir.join(format!("{}.json", scan_id)));
                 state.audit.record(
                     admin_actor,
                     "scan.remove",
@@ -4093,6 +4185,14 @@ fn parse_packages_array(body: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn send_error(stream: &mut TcpStream, status: u16, message: &str) {
+    send_json(
+        stream,
+        status,
+        &obj(vec![("error", JsonValue::String(message.into()))]),
+    );
+}
+
 fn send_json(stream: &mut TcpStream, status: u16, val: &JsonValue) {
     let payload = val.to_json_string();
     send_response(
@@ -4116,6 +4216,9 @@ fn send_file(
         "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nContent-Disposition: {}\r\nConnection: close\r\n\r\n",
         content_type, len, content_disposition
     );
+    let Ok(mut stream) = http_limits::ResponseWriter::new(stream) else {
+        return;
+    };
     if stream.write_all(header.as_bytes()).is_err() {
         return;
     }
@@ -4152,6 +4255,7 @@ fn send_response(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         410 => "Gone",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
@@ -4168,7 +4272,12 @@ fn send_response(
         header.push_str(&format!("Content-Disposition: {}\r\n", cd));
     }
     header.push_str("\r\n");
-    let _ = stream.write_all(header.as_bytes());
+    let Ok(mut stream) = http_limits::ResponseWriter::new(stream) else {
+        return;
+    };
+    if stream.write_all(header.as_bytes()).is_err() {
+        return;
+    }
     let _ = stream.write_all(body);
 }
 
@@ -4258,6 +4367,7 @@ mod tests {
         load_scans_from_dir(&root.join("data/samples").to_string_lossy(), &mut scans);
 
         AppState {
+            limits: http_limits::Limits::default(),
             scans: RwLock::new(scans),
             matcher: RwLock::new(matcher),
             secdb_source: secdb_file.clone(),
@@ -4279,6 +4389,7 @@ mod tests {
             secdb_jobs: SecDbJobRunner::new(fixture_builder(tmp), tmp.join("secdb-jobs")),
             rollouts: RolloutManager::new(),
             audit: AuditLog::open(tmp.join("audit.jsonl")),
+            records: scan_storage::ScanStorage::open(&scan_dir).unwrap(),
             scan_dir,
             addr: "127.0.0.1:0".to_string(),
             pid_file: tmp.join("rhel-sec-server.pid"),

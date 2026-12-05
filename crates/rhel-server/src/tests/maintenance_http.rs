@@ -332,7 +332,7 @@ fn rpmdb_upload_retains_partial_inventory() {
     assert_eq!(meta.get_str("rpmdb_coverage"), "partial");
     assert_eq!(meta.get_f64("rpmdb_bad_blobs"), 1.0);
     let mut scans = BTreeMap::new();
-    load_scans_from_dir(&state.scan_dir.to_string_lossy(), &mut scans);
+    state.records.load(&mut scans);
     let scan = scans
         .values()
         .find(|s| s.hostname == "partial-host")
@@ -586,7 +586,7 @@ fn secdb_size_limits_are_enforced_before_receiving_the_body() {
     ] {
         let wire = format!("POST /api/v1/{route} HTTP/1.1\r\nHost: localhost\r\n{RELOAD}X-SecDB-Manifest: fixture\r\nContent-Length: {}\r\n\r\n", limit + 1);
         assert_eq!(exchange(&state, wire.as_bytes()).0, 413);
-        assert_eq!(state.audit.list(1)[0].status, "denied");
+        assert!(state.audit.list(1).is_empty()); // rejected before authentication
     }
 }
 
@@ -1254,4 +1254,198 @@ fn wait_for_terminal(state: &Arc<AppState>, job_id: &str) -> JsonValue {
         );
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
+}
+
+#[test]
+fn request_limits_apply_before_authentication_and_body_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = configured(tmp.path());
+    state.limits.body_bytes = 4;
+    state.limits.scan_bytes = 6;
+    state.limits.header_bytes = 128;
+    state.limits.header_count = 2;
+    let state = Arc::new(state);
+    for (path, length, status) in [
+        ("repos/resolve-deps", 5, 413),
+        ("absent", 5, 413),
+        ("scans", 7, 413),
+        ("scans", 6, 401),
+        ("system/stop", 4, 401),
+    ] {
+        let head = format!("POST /api/v1/{path} HTTP/1.1\r\nContent-Length: {length}\r\n\r\n");
+        assert_eq!(exchange(&state, head.as_bytes()).0, status);
+    }
+    for head in [
+        format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(128)),
+        format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(128)),
+        "GET / HTTP/1.1\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n".into(),
+        "GET / HTTP/1.1\r\n".into(),
+        "POST /api/v1/repos/resolve-deps HTTP/1.1\r\nContent-Length: 4\r\n\r\na".into(),
+    ] {
+        assert_eq!(exchange(&state, head.as_bytes()).0, 400);
+    }
+    assert_eq!(request(&state, "GET", "health", "", b""), 200);
+}
+
+#[test]
+fn repository_endpoints_reject_invalid_names_before_changing_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(configured(tmp.path()));
+    let before = fs::read(&state.repo_config_path).unwrap();
+    for (method, path, body) in [
+        ("DELETE", "repocache/sources/%2e%2e", ""),
+        (
+            "POST",
+            "repocache/config",
+            r#"{"replace_repositories":true,"repositories":[{"repo_id":"../sample","source_url":"local"}]}"#,
+        ),
+        (
+            "POST",
+            "repocache/sync",
+            r#"{"sources":[{"repo_id":"../sample","source_url":"local"}]}"#,
+        ),
+    ] {
+        assert_eq!(request(&state, method, path, RELOAD, body.as_bytes()), 400);
+    }
+    assert_eq!(fs::read(&state.repo_config_path).unwrap(), before);
+}
+
+#[test]
+fn scan_uploads_check_names_owner_and_collisions_before_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(configured(tmp.path()));
+    let header = |host| {
+        let (_, secret) = state
+            .auth
+            .register_host_direct(host, "", "", "", Default::default(), "", false)
+            .unwrap();
+        format!("Authorization: Bearer {secret}\r\n")
+    };
+    let one = header("node-one");
+    let two = header("node-two");
+    let submit = |auth: &str, host: &str, id: &str| {
+        let body = obj(vec![
+            ("hostname", JsonValue::String(host.into())),
+            ("scan_id", JsonValue::String(id.into())),
+        ]);
+        request(
+            &state,
+            "POST",
+            "scans",
+            auth,
+            body.to_json_string().as_bytes(),
+        )
+    };
+    let checkpoint = state.scan_dir.join("secdb").join("active.json");
+    fs::create_dir(checkpoint.parent().unwrap()).unwrap();
+    fs::write(&checkpoint, b"original").unwrap();
+    assert_eq!(submit(&one, "node-one", "secdb/active"), 400);
+    assert_eq!(submit(&one, "node-one", "../sample"), 400);
+    assert_eq!(submit(&one, ".hidden", "sample"), 400);
+    assert_eq!(submit(&one, "node-two", "sample"), 403);
+    for (name, expected) in [("node-two", 403), ("../sample", 400)] {
+        assert_eq!(
+            request(
+                &state,
+                "POST",
+                "scans/rpmdb",
+                &format!("{one}X-Hostname: {name}\r\n"),
+                b""
+            ),
+            expected
+        );
+    }
+    assert_eq!(submit(&one, "node-one", "daily"), 201);
+    let original = fs::read(
+        state
+            .scan_dir
+            .join("records")
+            .join(format!("{}.json", sha256_hex(b"daily"))),
+    )
+    .unwrap();
+    assert_eq!(submit(&two, "node-two", "daily"), 409);
+    assert_eq!(submit(&one, "node-one", "daily"), 409);
+    assert_eq!(
+        fs::read(
+            state
+                .scan_dir
+                .join("records")
+                .join(format!("{}.json", sha256_hex(b"daily")))
+        )
+        .unwrap(),
+        original
+    );
+    let mut restored = BTreeMap::new();
+    state.records.load(&mut restored);
+    assert_eq!(restored["daily"].hostname, "node-one");
+    assert_eq!(submit(&one, "node-one", ""), 201);
+    assert_eq!(submit(&one, "node-one", ""), 201);
+    let database = include_bytes!("../../../rhel-rpmdb/tests/fixtures/partial.sqlite");
+    assert_eq!(request(&state, "POST", "scans/rpmdb", &one, database), 201);
+    assert!(state
+        .scans
+        .read()
+        .unwrap()
+        .values()
+        .any(|s| s.hostname == "node-one" && s.scan_id.contains("-rpmdb-")));
+
+    let results = thread::scope(|scope| {
+        let first = scope.spawn(|| submit(&one, "node-one", "shared"));
+        let second = scope.spawn(|| submit(&two, "node-two", "shared"));
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    assert!(matches!(results, [201, 409] | [409, 201]));
+    assert_eq!(fs::read(checkpoint).unwrap(), b"original");
+}
+
+#[test]
+fn migrated_scan_keeps_its_owner_and_linked_scan_files_are_rejected() {
+    use std::os::unix::fs::symlink;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = configured(tmp.path());
+    let legacy = state.scan_dir.join("daily.json");
+    fs::write(&legacy, br#"{"scan_id":"daily","hostname":"original"}"#).unwrap();
+    let legacy_raw = state.scan_dir.join("daily.rpmdb.sqlite");
+    fs::write(&legacy_raw, b"original inventory").unwrap();
+    state.records = scan_storage::ScanStorage::open(&state.scan_dir).unwrap();
+    assert!(!legacy_raw.exists());
+    let migrated_raw = state
+        .scan_dir
+        .join("records")
+        .join(format!("{}.rpmdb.sqlite", sha256_hex(b"daily")));
+    assert_eq!(fs::read(migrated_raw).unwrap(), b"original inventory");
+    let mut restored = BTreeMap::new();
+    state.records.load(&mut restored);
+    state.scans = RwLock::new(restored);
+    let state = Arc::new(state);
+    assert_eq!(
+        request(
+            &state,
+            "POST",
+            "scans",
+            ADMIN,
+            br#"{"scan_id":"daily","hostname":"different"}"#
+        ),
+        409
+    );
+    assert!(!legacy.exists());
+    let outside = tmp.path().join("untouched");
+    fs::write(&outside, "before").unwrap();
+    let file = state
+        .scan_dir
+        .join("records")
+        .join(format!("{}.json", sha256_hex(b"new")));
+    symlink(&outside, &file).unwrap();
+    assert_eq!(
+        request(
+            &state,
+            "POST",
+            "scans",
+            ADMIN,
+            br#"{"scan_id":"new","hostname":"original"}"#
+        ),
+        500
+    );
+    assert_eq!(fs::read_to_string(outside).unwrap(), "before");
+    assert!(!state.scans.read().unwrap().contains_key("new"));
 }

@@ -17,6 +17,7 @@ pub enum Role {
     Plan,
     Bundle,
     Exchange,
+    ServerRelease,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
