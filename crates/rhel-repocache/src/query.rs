@@ -6,6 +6,7 @@
 //! - Cross-repository transitive dependency & blast-radius resolution (`query_dependency_plan`, `analyze_multi_repo_deps`)
 //! - Host-aware offline patch bundle planning & on-demand RPM payload caching (`plan_host_bundle`)
 
+use rhel_core::storage_path::{safe_join, StorageName};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
@@ -635,10 +636,8 @@ pub fn plan_host_bundle(
                 .to_string_lossy()
                 .to_string()
         } else {
-            cache_dir
-                .join("packages")
-                .join(&cand.repo_id)
-                .join(&filename)
+            StorageName::new(&cand.repo_id)?
+                .under(&cache_dir.join("packages"), &[&filename])?
                 .to_string_lossy()
                 .to_string()
         };
@@ -758,9 +757,9 @@ fn ensure_cached_rpm_payload(
         return Ok((p, sha, bytes.len() as u64));
     }
 
-    let pkg_dir = cache_dir.join("packages").join(&cand.repo_id);
+    let pkg_dir = StorageName::new(&cand.repo_id)?.under(&cache_dir.join("packages"), &[])?;
     fs::create_dir_all(&pkg_dir)?;
-    let dest = pkg_dir.join(filename);
+    let dest = safe_join(&pkg_dir, [filename])?;
 
     if dest.is_file() {
         let bytes = fs::read(&dest)?;
@@ -789,7 +788,14 @@ fn ensure_cached_rpm_payload(
             sha
         ));
     }
-    let tmp = dest.with_extension("rpm.tmp");
+    let tmp_name = dest.with_extension("rpm.tmp");
+    let tmp = safe_join(
+        &pkg_dir,
+        [tmp_name
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("invalid RPM name"))?],
+    )?;
     fs::write(&tmp, &bytes)?;
     fs::rename(&tmp, &dest)?;
     Ok((dest, sha, bytes.len() as u64))

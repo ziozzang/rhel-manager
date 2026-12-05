@@ -37,3 +37,7 @@ pub fn decode_plan(bytes: &[u8]) -> Result<Signed<PatchPlan>, Error> {
 pub fn decode_policy(bytes: &[u8]) -> Result<SignedPolicy, Error> {
     decode(bytes)
 }
+
+pub fn decode_release(bytes: &[u8]) -> Result<Signed<crate::ServerRelease>, Error> {
+    decode(bytes)
+}

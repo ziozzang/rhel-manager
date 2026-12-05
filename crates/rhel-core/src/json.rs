@@ -195,7 +195,7 @@ pub fn parse(input: &str) -> Result<JsonValue, String> {
         bytes: input.as_bytes(),
         pos: 0,
     };
-    let val = p.parse_value()?;
+    let val = p.parse_value(0)?;
     p.skip_ws();
     if p.pos != p.bytes.len() {
         return Err(format!("trailing characters at byte {}", p.pos));
@@ -220,11 +220,12 @@ impl<'a> Parser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn parse_value(&mut self) -> Result<JsonValue, String> {
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
+            Some(b'{' | b'[') if depth >= 64 => Err("JSON nesting limit exceeded".into()),
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'[') => self.parse_array(depth + 1),
             Some(b'"') => self.parse_string().map(JsonValue::String),
             Some(b't') => self.expect_lit(b"true", JsonValue::Bool(true)),
             Some(b'f') => self.expect_lit(b"false", JsonValue::Bool(false)),
@@ -248,7 +249,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_object(&mut self) -> Result<JsonValue, String> {
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, String> {
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
@@ -264,7 +265,7 @@ impl<'a> Parser<'a> {
                 return Err(format!("expected ':' at {}", self.pos));
             }
             self.pos += 1;
-            let val = self.parse_value()?;
+            let val = self.parse_value(depth)?;
             map.insert(key, val);
             self.skip_ws();
             match self.peek() {
@@ -279,7 +280,7 @@ impl<'a> Parser<'a> {
         Ok(JsonValue::Object(map))
     }
 
-    fn parse_array(&mut self) -> Result<JsonValue, String> {
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
         self.pos += 1; // '['
         let mut arr = Vec::new();
         self.skip_ws();
@@ -288,7 +289,7 @@ impl<'a> Parser<'a> {
             return Ok(JsonValue::Array(arr));
         }
         loop {
-            let val = self.parse_value()?;
+            let val = self.parse_value(depth)?;
             arr.push(val);
             self.skip_ws();
             match self.peek() {
@@ -408,4 +409,14 @@ pub fn obj(entries: Vec<(&str, JsonValue)>) -> JsonValue {
 
 pub fn str_array(items: &[String]) -> JsonValue {
     JsonValue::Array(items.iter().map(|s| JsonValue::String(s.clone())).collect())
+}
+
+#[cfg(test)]
+mod nesting_tests {
+    #[test]
+    fn accepts_the_nesting_boundary_and_rejects_the_next_container() {
+        let wrap = |levels| format!("{}null{}", "[".repeat(levels), "]".repeat(levels));
+        assert!(super::parse(&wrap(64)).is_ok());
+        assert!(super::parse(&wrap(65)).is_err());
+    }
 }

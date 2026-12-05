@@ -18,7 +18,10 @@ pub use exchange::*;
 pub use keys::*;
 pub use model::*;
 pub use verify::*;
-pub use wire::{decode_bundle, decode_plan, decode_policy, encode, MAX_PLAN_BYTES, MAX_WIRE_BYTES};
+pub use wire::{
+    decode_bundle, decode_plan, decode_policy, decode_release, encode, MAX_PLAN_BYTES,
+    MAX_WIRE_BYTES,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

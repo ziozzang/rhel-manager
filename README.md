@@ -80,6 +80,19 @@ Red Hat 공식 CSAF 2.0 VEX/Advisories(`.tar.zst` 메모리 스트리밍, 원본
 
 ## 2. 분석 서버 & 호스트 스캐너 실행
 
+HTTP 서버는 기본으로 같은 컴퓨터의 `127.0.0.1:8080`에서 접속을 받습니다. 다른 주소에서 받을 때는 서버의 `--addr`, Make의 `SERVER_ADDR`, Docker Compose의 호스트 공개 주소 `RHEL_HTTP_PUBLISH_ADDR`를 지정합니다.
+
+| 서버 환경변수 | 기본값 | 적용 범위 |
+|---|---:|---|
+| `RHEL_HTTP_BODY_BYTES` | 2 MiB | 일반 요청 본문 |
+| `RHEL_HTTP_SCAN_BYTES` | 16 MiB | 스캔 JSON과 RPM 데이터베이스 |
+| `RHEL_HTTP_SECDB_BYTES` | 132 MiB + 1바이트 | 서명 데이터베이스 반입. 원본 DB에는 형식 상한 128 MiB도 적용 |
+| `RHEL_HTTP_HEADER_BYTES` / `RHEL_HTTP_HEADER_COUNT` | 64 KiB / 64개 | 요청 줄을 포함한 머리글 전체 크기와 머리글 개수 |
+| `RHEL_HTTP_READ_SECS` / `RHEL_HTTP_WRITE_SECS` | 각각 30초 | 요청 수신 전체와 응답 전송 전체 |
+| `RHEL_HTTP_CONNECTIONS` | 32개 | 동시에 처리하는 연결 |
+
+설정값은 양의 정수이며 크기는 바이트로 입력합니다. 서버는 크기를 넘긴 본문에 HTTP 413을 응답하고 동시 연결 수를 넘긴 새 연결은 즉시 닫습니다.
+
 ```bash
 # 분석 서버 + 웹 UI 실행 (http://localhost:8080)
 make run
@@ -90,3 +103,9 @@ make run
   --hostname rhel9-stage-api02.internal \
   --server http://localhost:8080
 ```
+
+### 서버 실행 파일 갱신
+
+`--self-update`는 선택된 배포 파일과 같은 위치에서 파일명에 `.sig`를 붙인 서명 문서를 읽습니다. 발행자는 `rhel_crypto::ServerRelease`에 버전, 운영체제, CPU 종류, 배포 파일명, 배포 파일과 압축을 푼 실행 파일의 SHA-256, 유효 기간을 넣고 `Document::sign`과 `rhel_crypto::encode`로 문서를 만듭니다. 루트가 서명한 정책에서 이 키의 역할은 `server_release`여야 합니다. 보안자료를 서명하는 `bundle` 키에는 실행 파일 배포 권한이 없습니다.
+
+CLI는 `RHEL_TRUST_DIR` 또는 기본 경로 `~/.config/rhel-manager/trust/`에서 현재 정책을 확인합니다. 서명과 내용이 일치해야 실행 파일을 교체합니다. `--rollback-update`도 백업과 함께 보관된 서명을 현재 정책으로 다시 검증합니다. 처음 설치한 실행 파일에 서명 기록이 없으면 자동 복원은 거부됩니다. 웹에서는 실행 파일 교체와 복원을 계속 차단합니다.

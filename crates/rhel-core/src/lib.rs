@@ -9,3 +9,4 @@ pub mod json;
 pub mod model;
 pub mod rpmver;
 pub mod sha256;
+pub mod storage_path;

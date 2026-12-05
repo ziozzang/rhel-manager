@@ -2,6 +2,7 @@
 //! live upstream server probe, local disk cache, streaming XML parser, normalized capability dictionary
 //! builder, and cross-repository dependency graph materializer.
 
+use rhel_core::storage_path::{safe_join, StorageName};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek};
@@ -391,7 +392,9 @@ pub fn sync_repo_source_with_settings(
         )
         .ok();
 
-    let raw_repo_dir = raw_cache_root.join(&spec.repo_id).join("repodata");
+    let name = StorageName::new(&spec.repo_id)?;
+    fs::create_dir_all(raw_cache_root)?;
+    let raw_repo_dir = name.under(raw_cache_root, &["repodata"])?;
     fs::create_dir_all(&raw_repo_dir)?;
 
     let resolved_input = if is_http {
@@ -486,13 +489,13 @@ fn fetch_http_repodata(
         .error_for_status()?
         .bytes()?;
 
-    fs::write(raw_repo_dir.join("repomd.xml"), &repomd_bytes)?;
+    fs::write(safe_join(raw_repo_dir, ["repomd.xml"])?, &repomd_bytes)?;
     let (href, declared_sha) = parse_repomd_primary(&repomd_bytes)?;
     let file_name = Path::new(&href)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("primary.xml.gz");
-    let cached_primary_path = raw_repo_dir.join(file_name);
+    let cached_primary_path = safe_join(raw_repo_dir, [file_name])?;
 
     if !force && cached_primary_path.is_file() {
         if let (Some(decl), Some(prev)) = (declared_sha.as_deref(), cached_sha) {
@@ -564,7 +567,7 @@ fn resolve_local_repodata(source_url: &str, raw_repo_dir: &Path) -> Result<Resol
     let repomd_path = repodata.join("repomd.xml");
     if repomd_path.is_file() {
         let repomd_bytes = fs::read(&repomd_path)?;
-        fs::write(raw_repo_dir.join("repomd.xml"), &repomd_bytes)?;
+        fs::write(safe_join(raw_repo_dir, ["repomd.xml"])?, &repomd_bytes)?;
         let (href, declared_sha) = parse_repomd_primary(&repomd_bytes)?;
         let p = root.join(&href);
         let raw = fs::read(&p).with_context(|| format!("read {}", p.display()))?;
@@ -579,11 +582,12 @@ fn resolve_local_repodata(source_url: &str, raw_repo_dir: &Path) -> Result<Resol
                 ));
             }
         }
-        let cached_copy = raw_repo_dir.join(
-            p.file_name()
+        let cached_copy = safe_join(
+            raw_repo_dir,
+            [p.file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or("primary.xml"),
-        );
+                .unwrap_or("primary.xml")],
+        )?;
         if cached_copy != p {
             let _ = fs::write(&cached_copy, &raw);
         }
@@ -607,12 +611,13 @@ fn resolve_local_repodata(source_url: &str, raw_repo_dir: &Path) -> Result<Resol
 
     let raw = fs::read(&primary_src)?;
     let actual_sha = sha256_hex(&raw);
-    let cached_copy = raw_repo_dir.join(
-        primary_src
+    let cached_copy = safe_join(
+        raw_repo_dir,
+        [primary_src
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("primary.xml"),
-    );
+            .unwrap_or("primary.xml")],
+    )?;
     if cached_copy != primary_src {
         let _ = fs::write(&cached_copy, &raw);
     }

@@ -3,7 +3,7 @@ services:
     build: .
     container_name: rhel-sec-server
     ports:
-      - "8080:8080"
+      - "${RHEL_HTTP_PUBLISH_ADDR:-127.0.0.1}:8080:8080"
     volumes:
       - ./data/sec-db:/app/data/sec-db:ro
       - ./data/repos:/app/data/repos:ro

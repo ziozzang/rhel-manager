@@ -12,6 +12,7 @@ use std::sync::Mutex;
 
 use rhel_core::json::{obj, JsonValue};
 use rhel_core::model::{BundlePlan, HostScan};
+use rhel_core::storage_path::{safe_join, StorageName};
 use rusqlite::{params, Connection};
 
 use crate::config::RepoConnectionSettings;
@@ -29,11 +30,12 @@ pub struct RepoCacheStore {
 impl RepoCacheStore {
     pub fn open(cache_dir: impl AsRef<Path>) -> Result<Self, String> {
         let cache_dir = cache_dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(cache_dir.join("raw"))
-            .map_err(|e| format!("create repocache raw dir: {}", e))?;
-        std::fs::create_dir_all(cache_dir.join("packages"))
-            .map_err(|e| format!("create repocache packages dir: {}", e))?;
-        let db_path = cache_dir.join("repocache.sqlite");
+        std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+        for name in ["raw", "packages"] {
+            let directory = safe_join(&cache_dir, [name]).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+        }
+        let db_path = safe_join(&cache_dir, ["repocache.sqlite"]).map_err(|e| e.to_string())?;
         let conn = open_repocache_db(&db_path).map_err(|e| format!("open repocache db: {}", e))?;
         Ok(Self {
             cache_dir,
@@ -78,6 +80,9 @@ impl RepoCacheStore {
         let mut guard = self.conn.lock().unwrap();
         let raw_root = self.cache_dir.join("raw");
 
+        for spec in specs {
+            StorageName::new(&spec.repo_id).map_err(|e| e.to_string())?;
+        }
         let mut outcomes = Vec::new();
         let mut any_updated = force;
 
@@ -134,6 +139,7 @@ impl RepoCacheStore {
     }
 
     pub fn set_source_enabled(&self, repo_id: &str, enabled: bool) -> Result<(), String> {
+        StorageName::new(repo_id).map_err(|e| e.to_string())?;
         let mut guard = self.conn.lock().unwrap();
         guard
             .execute(
@@ -146,21 +152,34 @@ impl RepoCacheStore {
     }
 
     pub fn remove_source(&self, repo_id: &str) -> Result<bool, String> {
+        let name = StorageName::new(repo_id).map_err(|e| e.to_string())?;
         let mut guard = self.conn.lock().unwrap();
-        let affected = guard
-            .execute(
-                "DELETE FROM repo_sources WHERE repo_id = ?1",
-                params![repo_id],
+        let exists: bool = guard
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM repo_sources WHERE repo_id=?1)",
+                [repo_id],
+                |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
-        let raw_dir = self.cache_dir.join("raw").join(repo_id);
-        if raw_dir.is_dir() {
-            let _ = std::fs::remove_dir_all(raw_dir);
+        if !exists {
+            return Ok(false);
         }
-        let pkg_dir = self.cache_dir.join("packages").join(repo_id);
-        if pkg_dir.is_dir() {
-            let _ = std::fs::remove_dir_all(pkg_dir);
+        let raw = name
+            .under(&self.raw_dir(), &[])
+            .map_err(|e| e.to_string())?;
+        let packages = name
+            .under(&self.packages_dir(), &[])
+            .map_err(|e| e.to_string())?;
+        for dir in [raw, packages] {
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.to_string()),
+            }
         }
+        let affected = guard
+            .execute("DELETE FROM repo_sources WHERE repo_id = ?1", [repo_id])
+            .map_err(|e| e.to_string())?;
         if affected > 0 {
             let _ = rebuild_cross_repo_graph(&mut guard);
         }
@@ -180,9 +199,14 @@ impl RepoCacheStore {
         };
         let mut out = Vec::new();
         for id in rows.flatten() {
-            let dir = self.cache_dir.join("raw").join(&id);
-            if dir.join("repodata").is_dir() {
-                out.push((id, dir));
+            let Ok(name) = StorageName::new(&id) else {
+                continue;
+            };
+            let Ok(metadata) = name.under(&self.raw_dir(), &["repodata"]) else {
+                continue;
+            };
+            if let Some(dir) = metadata.parent().filter(|_| metadata.is_dir()) {
+                out.push((id, dir.to_owned()));
             }
         }
         out
@@ -657,5 +681,61 @@ mod tests {
             )
             .unwrap();
         assert_eq!(obj_type, "view");
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn repo_paths_refuse_invalid_names_unknown_folders_and_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RepoCacheStore::open(tmp.path().join("cache")).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let marker = outside.join("keep");
+        fs::write(&marker, "unchanged").unwrap();
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "../outside",
+            "/absolute",
+            "a/b",
+            ".hidden",
+            "a b",
+            "a\\b",
+        ] {
+            assert!(store.remove_source(invalid).is_err());
+            assert!(StorageName::new(invalid).is_err());
+        }
+        assert!(StorageName::new(&"a".repeat(241)).is_err());
+        let raw = store.raw_dir().join("example");
+        fs::create_dir(&raw).unwrap();
+        assert!(!store.remove_source("example").unwrap());
+        assert!(raw.is_dir());
+        fs::remove_dir(raw).unwrap();
+        symlink(&outside, store.raw_dir().join("example")).unwrap();
+        let spec = RepoSourceSpec {
+            repo_id: "example".into(),
+            source_url: outside.to_string_lossy().into(),
+            priority: 1,
+            enabled: true,
+        };
+        assert!(store.sync_sources(&[spec], false).is_err());
+        assert!(!outside.join("repodata").exists());
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO repo_sources(repo_id, source_url, kind) VALUES ('example','local','local')",
+                [],
+            )
+            .unwrap();
+        assert!(store.remove_source("example").is_err());
+        assert_eq!(fs::read_to_string(marker).unwrap(), "unchanged");
     }
 }

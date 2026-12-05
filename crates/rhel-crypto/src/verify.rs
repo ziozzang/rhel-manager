@@ -71,6 +71,49 @@ impl Document for crate::ExchangeCover {
     }
 }
 
+/// Release signatures bind the downloaded asset and the exact installed executable.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerRelease {
+    pub validity: Validity,
+    pub version: String,
+    pub os: String,
+    pub arch: String,
+    pub asset_name: String,
+    pub asset_sha256: Sha256Digest,
+    pub binary_sha256: Sha256Digest,
+}
+
+impl sealed::Sealed for ServerRelease {}
+impl Document for ServerRelease {
+    const DOMAIN: &'static str = "rhel-manager/server-release/v1";
+    const ROLE: Role = Role::ServerRelease;
+    fn validity(&self) -> Validity {
+        self.validity
+    }
+    fn validate_fields(&self) -> Result<(), Error> {
+        if [&self.version, &self.os, &self.arch, &self.asset_name]
+            .iter()
+            .all(|s| crate::model::id(s))
+        {
+            Ok(())
+        } else {
+            Err(Error::Field("release identity"))
+        }
+    }
+}
+
+impl Signed<ServerRelease> {
+    pub fn verify_release(
+        &self,
+        trusted: &TrustedPolicy,
+        now: u64,
+    ) -> Result<&ServerRelease, Error> {
+        self.authenticate(trusted, now)?;
+        Ok(&self.payload)
+    }
+}
+
 impl sealed::Sealed for PatchPlan {}
 impl Document for PatchPlan {
     const DOMAIN: &'static str = "rhel-manager/patch-plan/v1";
