@@ -1,3 +1,5 @@
+pub mod restart;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use rhel_core::model::{
@@ -200,21 +202,53 @@ pub fn analyze_impact(g: &DependencyGraph, scan: &HostScan, targets: &[String]) 
     let reverse_dependents: Vec<String> = rev_set.into_iter().collect();
     let impacted_services: Vec<String> = svc_set.into_iter().collect();
 
-    let risk_level = if impacted_services.len() >= 3 || reverse_dependents.len() >= 5 {
+    let mut blast_pkgs = target_packages.clone();
+    blast_pkgs.extend(reverse_dependents.iter().cloned());
+    let empty_units = BTreeMap::new();
+    let restart = restart::assess_restart_impact(
+        &target_packages,
+        &blast_pkgs,
+        &required_upgrades,
+        &impacted_services,
+        &empty_units,
+    );
+    let inferred_services: Vec<String> = restart
+        .inferred_services
+        .iter()
+        .map(|s| s.unit.clone())
+        .collect();
+    let total_svc_impact = impacted_services.len().max(inferred_services.len());
+
+    let risk_level = if restart.reboot_required
+        || total_svc_impact >= 3
+        || reverse_dependents.len() >= 5
+    {
         "High"
-    } else if !impacted_services.is_empty() || reverse_dependents.len() >= 2 {
+    } else if restart.reboot_recommended || total_svc_impact >= 1 || reverse_dependents.len() >= 2 {
         "Medium"
     } else {
         "Low"
     }
     .to_string();
 
+    let reboot_note = if restart.reboot_required {
+        "시스템 재부팅 필수"
+    } else if restart.reboot_recommended {
+        "재부팅 또는 연결 서비스 전체 재시작 권장"
+    } else if total_svc_impact > 0 {
+        "서비스 재시작 필요 (재부팅 불필요)"
+    } else {
+        "재부팅·서비스 재시작 불필요"
+    };
+
     let summary = format!(
-        "대상 {}개 패키지 업그레이드 시 하위 의존 패키지 {}개 검토, 상위 역의존(영향) 패키지 {}개, 재시작 검토 대상 서비스 {}개",
+        "대상 {}개 패키지 업그레이드 시 {} · 하위 의존 {}개, 상위 역의존 {}개, 실행 서비스 {}개(예상 서비스 {}개)",
         target_packages.len(),
+        reboot_note,
         required_upgrades.len(),
         reverse_dependents.len(),
-        impacted_services.len()
+        impacted_services.len(),
+        inferred_services.len()
     );
 
     ImpactAnalysis {
@@ -222,6 +256,12 @@ pub fn analyze_impact(g: &DependencyGraph, scan: &HostScan, targets: &[String]) 
         required_upgrades,
         reverse_dependents,
         impacted_services,
+        inferred_services,
+        reboot_required: restart.reboot_required,
+        reboot_recommended: restart.reboot_recommended,
+        restart_scope: restart.restart_scope,
+        reboot_reasons: restart.reboot_reasons,
+        recommended_action: restart.recommended_action,
         upgrade_order,
         risk_level,
         summary,

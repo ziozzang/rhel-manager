@@ -143,13 +143,13 @@ def exercise(origin):
         # The searched card is centred. Sample its interior, a neighbor one column
         # left and an unrelated card one row down. All three remain in the viewport.
         def card_alpha():
-            return canvas.evaluate("""view => {
+            return canvas.evaluate("""view => new Promise(resolve => requestAnimationFrame(() => {
               const c = view.querySelector('canvas'), ctx = c.getContext('2d');
               const rect = c.getBoundingClientRect(), v = view.getBoundingClientRect();
-              return [[0, 0], [-292, 0], [0, 86]].map(([dx, dy]) =>
+              resolve([[0, 0], [-292, 0], [0, 86]].map(([dx, dy]) =>
                 ctx.getImageData((v.left + v.width / 2 + dx + 40 - rect.left) * c.width / rect.width,
-                                 (v.top + v.height / 2 + dy + 10 - rect.top) * c.height / rect.height, 1, 1).data[3]);
-            }""")
+                                 (v.top + v.height / 2 + dy + 10 - rect.top) * c.height / rect.height, 1, 1).data[3]));
+            }))""")
 
         selected, neighbor, unrelated = card_alpha()
         assert selected == neighbor == 255 and unrelated < 128

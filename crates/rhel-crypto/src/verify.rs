@@ -217,6 +217,14 @@ impl BundleHistory {
             created_at,
         }
     }
+
+    pub fn sequence_number(&self) -> u64 {
+        self.sequence_number
+    }
+
+    pub fn created_at(&self) -> u64 {
+        self.created_at
+    }
 }
 
 #[must_use = "verify every blob before committing the import"]

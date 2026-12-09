@@ -86,7 +86,7 @@ HTTP 서버는 기본으로 같은 컴퓨터의 `127.0.0.1:8080`에서 접속을
 |---|---:|---|
 | `RHEL_HTTP_BODY_BYTES` | 2 MiB | 일반 요청 본문 |
 | `RHEL_HTTP_SCAN_BYTES` | 16 MiB | 스캔 JSON과 RPM 데이터베이스 |
-| `RHEL_HTTP_SECDB_BYTES` | 132 MiB + 1바이트 | 서명 데이터베이스 반입. 원본 DB에는 형식 상한 128 MiB도 적용 |
+| `RHEL_HTTP_SECDB_BYTES` | 2 GiB + 4 MiB + 1바이트 | 서명 데이터베이스 반입. 원본 DB에는 형식 상한 2 GiB도 적용 |
 | `RHEL_HTTP_HEADER_BYTES` / `RHEL_HTTP_HEADER_COUNT` | 64 KiB / 64개 | 요청 줄을 포함한 머리글 전체 크기와 머리글 개수 |
 | `RHEL_HTTP_READ_SECS` / `RHEL_HTTP_WRITE_SECS` | 각각 30초 | 요청 수신 전체와 응답 전송 전체 |
 | `RHEL_HTTP_CONNECTIONS` | 32개 | 동시에 처리하는 연결 |

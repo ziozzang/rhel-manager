@@ -1182,6 +1182,187 @@ fn secdb_job_queue_runs_builder_and_serves_artifacts() {
 }
 
 #[test]
+fn web_session_login_cookie_and_csrf_protection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let disabled = Arc::new(configured(tmp.path()));
+    assert_eq!(
+        request(
+            &disabled,
+            "POST",
+            "auth/login",
+            "",
+            br#"{"username":"admin","password":"secret"}"#
+        ),
+        503
+    );
+
+    let mut state = configured(tmp.path());
+    state.web_auth = web_auth::WebAuth::new("admin", "session-pass-123");
+    let state = Arc::new(state);
+
+    // Wrong password rejected.
+    assert_eq!(
+        request(
+            &state,
+            "POST",
+            "auth/login",
+            "",
+            br#"{"username":"admin","password":"wrong"}"#
+        ),
+        401
+    );
+
+    // Correct password issues HttpOnly SameSite=Strict cookie.
+    let login_body = r#"{"username":"admin","password":"session-pass-123"}"#;
+    let login_wire = format!(
+        "POST /api/v1/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        login_body.len(),
+        login_body
+    );
+    let login_raw = exchange_wire(&state, login_wire.as_bytes());
+    let (headers, _) = login_raw.split_once("\r\n\r\n").unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 "));
+    let set_cookie = headers
+        .lines()
+        .find_map(|l| l.strip_prefix("Set-Cookie: "))
+        .expect("Set-Cookie header");
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    let cookie_pair = set_cookie.split(';').next().unwrap();
+    let cookie_hdr = format!("Cookie: {cookie_pair}\r\n");
+
+    // Cookie authenticates both reload and superadmin read endpoints without re-entering tokens.
+    assert_eq!(
+        request(&state, "GET", "repocache/config", &cookie_hdr, b""),
+        200
+    );
+    assert_eq!(
+        request(&state, "GET", "system/status", &cookie_hdr, b""),
+        200
+    );
+
+    // Mutating request via cookie without CSRF header is rejected with 403.
+    assert_eq!(
+        request(&state, "POST", "repos/reload", &cookie_hdr, b"{}"),
+        403
+    );
+    // With X-Requested-With: rhel-console, mutation succeeds.
+    let csrf_hdr = format!("{cookie_hdr}X-Requested-With: rhel-console\r\n");
+    assert_eq!(
+        request(&state, "POST", "repos/reload", &csrf_hdr, b"{}"),
+        200
+    );
+
+    // Logout revokes the cookie immediately.
+    assert_eq!(request(&state, "POST", "auth/logout", &csrf_hdr, b""), 200);
+    assert_eq!(
+        request(&state, "GET", "system/status", &cookie_hdr, b""),
+        401
+    );
+    let (valid, _) = state.audit.verify_chain();
+    assert!(valid);
+}
+
+#[test]
+fn spdx_scan_upload_and_standalone_package_analysis_work_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(configured(tmp.path()));
+
+    let spdx = serde_json::json!({
+        "spdxVersion": "SPDX-2.3",
+        "SPDXID": "SPDXRef-DOCUMENT",
+        "name": "/image.tar",
+        "creationInfo": { "created": "2026-12-09T00:00:00Z" },
+        "packages": [
+            {
+                "name": "openssl-libs",
+                "SPDXID": "SPDXRef-Package-rpm-openssl-libs",
+                "versionInfo": "1:3.0.7-24.el9",
+                "sourceInfo": "acquired package info from RPM DB: /var/lib/rpm/rpmdb.sqlite",
+                "externalRefs": [
+                    {
+                        "referenceCategory": "PACKAGE-MANAGER",
+                        "referenceType": "purl",
+                        "referenceLocator": "pkg:rpm/redhat/openssl-libs@3.0.7-24.el9?arch=x86_64&distro=rhel-9.4&epoch=1&upstream=openssl-3.0.7-24.el9.src.rpm"
+                    }
+                ]
+            },
+            {
+                "name": "chardet",
+                "SPDXID": "SPDXRef-Package-python-chardet",
+                "versionInfo": "4.0.0",
+                "externalRefs": [
+                    {
+                        "referenceCategory": "PACKAGE-MANAGER",
+                        "referenceType": "purl",
+                        "referenceLocator": "pkg:pypi/chardet@4.0.0"
+                    }
+                ]
+            }
+        ]
+    });
+    let spdx_bytes = spdx.to_string().into_bytes();
+    let headers = format!("{ADMIN}X-Filename: rhel9-spdx-host.spdx.json\r\n");
+    let (code, body) = response(&state, "POST", "/api/v1/scans", &headers, &spdx_bytes);
+    assert_eq!(code, 201, "{body}");
+    let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(created["hostname"], "rhel9-spdx-host");
+    assert_eq!(created["os_version"], "9.4");
+    assert_eq!(created["total_packages"], 1);
+    assert!(created["vulnerable_packages"].as_u64().unwrap() >= 1);
+
+    // Scan-independent package analysis works without any scan_id.
+    let (code, analyze_body) = response(
+        &state,
+        "POST",
+        "/api/v1/repocache/analyze",
+        "",
+        br#"{"packages":["openssl"],"os_version":"9.4","arch":"x86_64"}"#,
+    );
+    assert_eq!(code, 200, "{analyze_body}");
+    let analyzed: serde_json::Value = serde_json::from_str(&analyze_body).unwrap();
+    assert_eq!(analyzed["os_version"], "9.4");
+    assert!(!analyzed["download_manifest"].as_array().unwrap().is_empty());
+    assert!(!analyzed["build_srpms"].as_array().unwrap().is_empty());
+    assert!(!analyzed["graph"]["nodes"].as_array().unwrap().is_empty());
+
+    // Fuzzy subsequence & typo search return ranked candidates and suggestions.
+    for query in ["ossl", "opensl"] {
+        let (code, search_body) = response(
+            &state,
+            "GET",
+            &format!("/api/v1/repocache/packages?q={query}&arch=x86_64&limit=10"),
+            "",
+            b"",
+        );
+        assert_eq!(code, 200, "{query}: {search_body}");
+        let items: serde_json::Value = serde_json::from_str(&search_body).unwrap();
+        assert!(
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "openssl"),
+            "expected fuzzy query {query} to match openssl: {items}"
+        );
+    }
+    let (code, sug_body) = response(
+        &state,
+        "POST",
+        "/api/v1/repocache/analyze",
+        "",
+        br#"{"packages":["ossl"],"os_version":"9.4","arch":"x86_64"}"#,
+    );
+    assert_eq!(code, 200, "{sug_body}");
+    let sug: serde_json::Value = serde_json::from_str(&sug_body).unwrap();
+    assert!(sug["suggestions"]["ossl"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["name"] == "openssl"));
+}
+
+#[test]
 fn secdb_job_failure_reports_reason_and_sync_copies_database() {
     let tmp = tempfile::tempdir().unwrap();
     let state = configured(tmp.path());

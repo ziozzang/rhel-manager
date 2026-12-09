@@ -3,7 +3,7 @@
 use anyhow::{ensure, Context, Result};
 use std::io::Write;
 
-pub const MAX_DATABASE: usize = 128 << 20;
+pub const MAX_DATABASE: usize = 2 << 30;
 pub const MAX_PACKAGE: usize = rhel_crypto::MAX_WIRE_BYTES + 1 + MAX_DATABASE;
 
 pub fn write(mut out: impl Write, manifest: &[u8], database: &[u8]) -> Result<()> {

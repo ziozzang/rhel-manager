@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod query;
+pub mod richdep;
 pub mod schema;
 pub mod sync;
 
@@ -235,13 +236,63 @@ impl RepoCacheStore {
         arch: Option<&str>,
         limit: usize,
     ) -> Result<JsonValue, String> {
+        self.search_packages_for_os(q, repo_id, arch, None, limit)
+    }
+
+    pub fn search_packages_for_os(
+        &self,
+        q: &str,
+        repo_id: Option<&str>,
+        arch: Option<&str>,
+        os_version: Option<&str>,
+        limit: usize,
+    ) -> Result<JsonValue, String> {
         let guard = self.conn.lock().unwrap();
-        query::search_packages(&guard, q, repo_id, arch, limit).map_err(|e| e.to_string())
+        query::search_packages_with_os(&guard, q, repo_id, arch, os_version, limit)
+            .map_err(|e| e.to_string())
     }
 
     pub fn plan(&self, packages: &[String], arch: &str) -> Result<JsonValue, String> {
+        self.plan_for_os(packages, arch, None)
+    }
+
+    pub fn plan_for_os(
+        &self,
+        packages: &[String],
+        arch: &str,
+        os_version: Option<&str>,
+    ) -> Result<JsonValue, String> {
         let guard = self.conn.lock().unwrap();
-        query::query_dependency_plan(&guard, packages, arch).map_err(|e| e.to_string())
+        query::query_dependency_plan_for_os(&guard, packages, arch, os_version)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn package_detail(
+        &self,
+        name_or_nevra: &str,
+        arch: &str,
+        os_version: Option<&str>,
+    ) -> Result<Option<JsonValue>, String> {
+        let guard = self.conn.lock().unwrap();
+        query::query_package_detail(&guard, name_or_nevra, arch, os_version)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn systemd_units_for_packages(
+        &self,
+        pkg_names: &[String],
+    ) -> std::collections::BTreeMap<String, Vec<String>> {
+        let guard = self.conn.lock().unwrap();
+        query::query_systemd_units_for_packages(&guard, pkg_names).unwrap_or_default()
+    }
+
+    pub fn direct_dep_names(
+        &self,
+        names: &[String],
+        arch: &str,
+    ) -> std::collections::HashMap<String, Vec<String>> {
+        let guard = self.conn.lock().unwrap();
+        query::query_direct_dep_names(&guard, names, arch).unwrap_or_default()
     }
 
     pub fn plan_host_bundle(
@@ -737,5 +788,277 @@ mod path_tests {
             .unwrap();
         assert!(store.remove_source("example").is_err());
         assert_eq!(fs::read_to_string(marker).unwrap(), "unchanged");
+    }
+
+    #[test]
+    fn resolves_file_provides_rich_deps_and_avoids_i686_leakage_for_x86_64() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("mock-ubi9");
+        let repodata_dir = repo_dir.join("repodata");
+        fs::create_dir_all(&repodata_dir).unwrap();
+
+        let primary_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm" packages="7">
+  <package type="rpm">
+    <name>bash</name><arch>x86_64</arch><version epoch="0" ver="5.1.8" rel="9.el9"/>
+    <location href="Packages/bash.rpm"/><size package="100"/>
+    <format><rpm:sourcerpm>bash-5.1.8-9.el9.src.rpm</rpm:sourcerpm>
+      <rpm:provides><rpm:entry name="bash" flags="EQ" epoch="0" ver="5.1.8" rel="9.el9"/></rpm:provides>
+      <file>/usr/bin/bash</file><file>/usr/bin/sh</file>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>perl-interpreter</name><arch>x86_64</arch><version epoch="4" ver="5.32.1" rel="484.el9_8"/>
+    <location href="Packages/perl-interpreter.rpm"/><size package="100"/>
+    <format><rpm:sourcerpm>perl-5.32.1-484.el9_8.src.rpm</rpm:sourcerpm>
+      <rpm:provides><rpm:entry name="perl-interpreter" flags="EQ" epoch="4" ver="5.32.1" rel="484.el9_8"/></rpm:provides>
+      <file>/usr/bin/perl</file>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>glibc-gconv-extra</name><arch>x86_64</arch><version epoch="0" ver="2.34" rel="290.el9_9"/>
+    <location href="Packages/glibc-gconv-extra.rpm"/><size package="100"/>
+    <format><rpm:sourcerpm>glibc-2.34-290.el9_9.src.rpm</rpm:sourcerpm>
+      <rpm:provides><rpm:entry name="glibc-gconv-extra(x86-64)" flags="EQ" epoch="0" ver="2.34" rel="290.el9_9"/></rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>redhat-rpm-config</name><arch>noarch</arch><version epoch="0" ver="207" rel="1.el9"/>
+    <location href="Packages/redhat-rpm-config.rpm"/><size package="100"/>
+    <format><rpm:sourcerpm>redhat-rpm-config-207-1.el9.src.rpm</rpm:sourcerpm>
+      <rpm:provides><rpm:entry name="redhat-rpm-config" flags="EQ" epoch="0" ver="207" rel="1.el9"/></rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>glibc</name><arch>i686</arch><version epoch="0" ver="2.34" rel="290.el9_9"/>
+    <location href="Packages/glibc.i686.rpm"/><size package="100"/>
+    <format><rpm:sourcerpm>glibc-2.34-290.el9_9.src.rpm</rpm:sourcerpm>
+      <rpm:provides><rpm:entry name="libc-core" flags="EQ" epoch="0" ver="2.34" rel="290.el9_9"/></rpm:provides>
+      <rpm:requires><rpm:entry name="only-x86-64-common"/></rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>glibc</name><arch>x86_64</arch><version epoch="0" ver="2.34" rel="290.el9_9"/>
+    <location href="Packages/glibc.x86_64.rpm"/><size package="100"/>
+    <format><rpm:sourcerpm>glibc-2.34-290.el9_9.src.rpm</rpm:sourcerpm>
+      <rpm:provides><rpm:entry name="libc-core" flags="EQ" epoch="0" ver="2.34" rel="290.el9_9"/></rpm:provides>
+      <rpm:requires>
+        <rpm:entry name="(glibc-gconv-extra(x86-64) = 2.34-290.el9_9 if redhat-rpm-config)"/>
+        <rpm:entry name="(/usr/bin/bash or /bin/bash)"/>
+        <rpm:entry name="/bin/sh"/>
+      </rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>perl-helper</name><arch>noarch</arch><version epoch="0" ver="1.0" rel="1.el9"/>
+    <location href="Packages/perl-helper.noarch.rpm"/><size package="100"/>
+    <format><rpm:sourcerpm>perl-helper-1.0-1.el9.src.rpm</rpm:sourcerpm>
+      <rpm:requires>
+        <rpm:entry name="/usr/bin/perl"/>
+        <rpm:entry name="libc-core"/>
+      </rpm:requires>
+    </format>
+  </package>
+</metadata>"#;
+        fs::write(repodata_dir.join("primary.xml"), primary_xml).unwrap();
+
+        let store = RepoCacheStore::open(tmp.path().join("cache")).unwrap();
+        let spec = RepoSourceSpec {
+            repo_id: "ubi9-test".into(),
+            source_url: repo_dir.to_string_lossy().into(),
+            priority: 10,
+            enabled: true,
+        };
+        store.sync_sources(&[spec], true).unwrap();
+
+        let plan = store.plan(&["perl-helper".to_string()], "x86_64").unwrap();
+        let missing = plan
+            .get("missing_dependencies")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert!(
+            missing.is_empty(),
+            "expected zero missing deps, got: {missing:?}"
+        );
+        let manifest = plan
+            .get("download_manifest")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        let nevras: Vec<String> = manifest.iter().map(|m| m.get_str("nevra")).collect();
+        assert!(
+            nevras.iter().all(|n| !n.ends_with(".i686")),
+            "x86_64 plan must not pull i686 packages: {nevras:?}"
+        );
+        assert!(nevras.iter().any(|n| n.starts_with("bash-")));
+        assert!(nevras.iter().any(|n| n.starts_with("perl-interpreter-")));
+        assert!(nevras
+            .iter()
+            .any(|n| n.starts_with("glibc-0:2.34-290.el9_9.x86_64")));
+    }
+
+    #[test]
+    fn sorts_by_latest_evr_and_prioritizes_target_rhel_release_backports() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("mock-multi-release");
+        let repodata_dir = repo_dir.join("repodata");
+        fs::create_dir_all(&repodata_dir).unwrap();
+
+        let primary_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm" packages="7">
+  <package type="rpm">
+    <name>docker-ce</name><arch>x86_64</arch><version epoch="3" ver="20.10.15" rel="3.el9"/>
+    <location href="Packages/docker-old.rpm"/><size package="100"/>
+    <format><rpm:sourcerpm>docker-ce.src.rpm</rpm:sourcerpm></format>
+  </package>
+  <package type="rpm">
+    <name>docker-ce</name><arch>x86_64</arch><version epoch="3" ver="28.1.1" rel="1.el9"/>
+    <location href="Packages/docker-new.rpm"/><size package="100"/>
+    <format><rpm:sourcerpm>docker-ce.src.rpm</rpm:sourcerpm></format>
+  </package>
+  <package type="rpm">
+    <name>openssl</name><arch>x86_64</arch><version epoch="1" ver="3.0.7" rel="27.el9_4"/>
+    <location href="Packages/openssl-94-old.rpm"/><size package="100"/>
+    <format><rpm:sourcerpm>openssl.src.rpm</rpm:sourcerpm></format>
+  </package>
+  <package type="rpm">
+    <name>openssl</name><arch>x86_64</arch><version epoch="1" ver="3.0.7" rel="28.el9_4"/>
+    <location href="Packages/openssl-94-new.rpm"/><size package="100"/>
+    <format><rpm:sourcerpm>openssl.src.rpm</rpm:sourcerpm></format>
+  </package>
+  <package type="rpm">
+    <name>openssl</name><arch>x86_64</arch><version epoch="1" ver="3.5.9" rel="1.el9_9"/>
+    <location href="Packages/openssl-99.rpm"/><size package="100"/>
+    <format><rpm:sourcerpm>openssl.src.rpm</rpm:sourcerpm></format>
+  </package>
+  <package type="rpm">
+    <name>maven</name><arch>noarch</arch><version epoch="1" ver="3.8.5" rel="6.module+el9.4.0+21292+f76c4bf2"/>
+    <location href="Packages/maven-94.rpm"/><size package="100"/>
+    <format><rpm:sourcerpm>maven.src.rpm</rpm:sourcerpm></format>
+  </package>
+  <package type="rpm">
+    <name>maven</name><arch>noarch</arch><version epoch="1" ver="3.9.9" rel="13.module+el9.8.0+24092+eb9f67d0"/>
+    <location href="Packages/maven-98.rpm"/><size package="100"/>
+    <format><rpm:sourcerpm>maven.src.rpm</rpm:sourcerpm></format>
+  </package>
+</metadata>"#;
+        fs::write(repodata_dir.join("primary.xml"), primary_xml).unwrap();
+
+        let store = RepoCacheStore::open(tmp.path().join("cache")).unwrap();
+        let spec = RepoSourceSpec {
+            repo_id: "multi-rel".into(),
+            source_url: repo_dir.to_string_lossy().into(),
+            priority: 10,
+            enabled: true,
+        };
+        store.sync_sources(&[spec], true).unwrap();
+
+        // Without OS version: latest EVR always wins (docker-ce 28.1.1, openssl 3.5.9).
+        let docker = store
+            .search_packages_for_os("docker-ce", None, Some("x86_64"), None, 5)
+            .unwrap();
+        assert_eq!(docker.as_array().unwrap()[0].get_str("version"), "28.1.1");
+
+        let openssl_latest = store
+            .search_packages_for_os("openssl", None, Some("x86_64"), None, 5)
+            .unwrap();
+        assert_eq!(
+            openssl_latest.as_array().unwrap()[0].get_str("release"),
+            "1.el9_9"
+        );
+
+        // With RHEL 9.4 selected: latest el9_4 backport (28.el9_4) beats both 27.el9_4 and 1.el9_9!
+        let openssl_94 = store
+            .search_packages_for_os("openssl", None, Some("x86_64"), Some("9.4"), 5)
+            .unwrap();
+        let first = &openssl_94.as_array().unwrap()[0];
+        assert_eq!(first.get_str("release"), "28.el9_4");
+        assert_eq!(first.get_str("release_match"), "exact");
+
+        // Modular el9.4.0 backport beats modular el9.8.0 when RHEL 9.4 is selected!
+        let maven_94 = store
+            .search_packages_for_os("maven", None, Some("x86_64"), Some("9.4"), 5)
+            .unwrap();
+        assert_eq!(maven_94.as_array().unwrap()[0].get_str("version"), "3.8.5");
+        assert_eq!(
+            maven_94.as_array().unwrap()[0].get_str("release_match"),
+            "exact"
+        );
+
+        // Dependency planning for RHEL 9.4 also selects the RHEL 9.4 backport package!
+        let plan_94 = store
+            .plan_for_os(&["openssl".to_string()], "x86_64", Some("9.4"))
+            .unwrap();
+        let nevra_94 = plan_94
+            .get("download_manifest")
+            .unwrap()
+            .as_array()
+            .unwrap()[0]
+            .get_str("nevra");
+        assert_eq!(nevra_94, "openssl-1:3.0.7-28.el9_4.x86_64");
+    }
+
+    #[test]
+    fn package_detail_returns_description_url_license_and_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("mock-detail");
+        let repodata_dir = repo_dir.join("repodata");
+        fs::create_dir_all(&repodata_dir).unwrap();
+
+        let primary_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm" packages="2">
+  <package type="rpm">
+    <name>libfoo</name><arch>x86_64</arch><version epoch="0" ver="1.2.3" rel="1.el9_4"/>
+    <summary>Fast Foo library</summary>
+    <description>Libfoo implements high-speed Foo processing for enterprise workloads.</description>
+    <url>https://example.org/libfoo</url>
+    <location href="Packages/libfoo.rpm"/><size package="2048"/>
+    <format>
+      <rpm:license>MIT</rpm:license>
+      <rpm:sourcerpm>libfoo-1.2.3-1.el9_4.src.rpm</rpm:sourcerpm>
+      <rpm:provides><rpm:entry name="libfoo.so.1()(64bit)"/></rpm:provides>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>foo-cli</name><arch>x86_64</arch><version epoch="0" ver="1.2.3" rel="1.el9_4"/>
+    <summary>Foo command line tool</summary>
+    <description>Command-line frontend for libfoo.</description>
+    <url>https://example.org/foo-cli</url>
+    <location href="Packages/foo-cli.rpm"/><size package="1024"/>
+    <format>
+      <rpm:license>Apache-2.0</rpm:license>
+      <rpm:sourcerpm>libfoo-1.2.3-1.el9_4.src.rpm</rpm:sourcerpm>
+      <rpm:requires><rpm:entry name="libfoo.so.1()(64bit)"/></rpm:requires>
+    </format>
+  </package>
+</metadata>"#;
+        fs::write(repodata_dir.join("primary.xml"), primary_xml).unwrap();
+
+        let store = RepoCacheStore::open(tmp.path().join("cache")).unwrap();
+        let spec = RepoSourceSpec {
+            repo_id: "detail-repo".into(),
+            source_url: repo_dir.to_string_lossy().into(),
+            priority: 10,
+            enabled: true,
+        };
+        store.sync_sources(&[spec], true).unwrap();
+
+        let detail = store
+            .package_detail("libfoo", "x86_64", Some("9.4"))
+            .unwrap()
+            .expect("libfoo detail");
+        assert_eq!(detail.get_str("summary"), "Fast Foo library");
+        assert_eq!(
+            detail.get_str("description"),
+            "Libfoo implements high-speed Foo processing for enterprise workloads."
+        );
+        assert_eq!(detail.get_str("url"), "https://example.org/libfoo");
+        assert_eq!(detail.get_str("license"), "MIT");
+        assert_eq!(detail.get_str("release_match"), "exact");
+        let revs = detail
+            .get("reverse_dependents")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].get_str("name"), "foo-cli");
     }
 }

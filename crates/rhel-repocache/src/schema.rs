@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS repo_packages (
     pkg_sha256    TEXT NOT NULL DEFAULT '',
     size_bytes    INTEGER NOT NULL DEFAULT 0,
     summary       TEXT NOT NULL DEFAULT '',
+    description   TEXT NOT NULL DEFAULT '',
+    url           TEXT NOT NULL DEFAULT '',
+    license       TEXT NOT NULL DEFAULT '',
     UNIQUE (repo_id, nevra),
     FOREIGN KEY (repo_id) REFERENCES repo_sources (repo_id) ON DELETE CASCADE
 );
@@ -162,11 +165,33 @@ pub fn open_repocache_db(path: &Path) -> Result<Connection> {
 
     conn.execute_batch(REPOCACHE_DDL)
         .context("failed to initialize optimized repocache v2 schema")?;
+    ensure_package_metadata_columns(&conn)?;
     conn.execute_batch(&format!(
         "PRAGMA user_version = {};",
         REPOCACHE_SCHEMA_VERSION
     ))?;
     Ok(conn)
+}
+
+/// Adds `description`, `url`, and `license` columns in-place to existing v2 catalogs
+/// without dropping cached tables.
+fn ensure_package_metadata_columns(conn: &Connection) -> Result<()> {
+    let mut existing = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(repo_packages)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for r in rows {
+            existing.insert(r?);
+        }
+    }
+    for col in ["description", "url", "license"] {
+        if !existing.contains(col) {
+            conn.execute_batch(&format!(
+                "ALTER TABLE repo_packages ADD COLUMN {col} TEXT NOT NULL DEFAULT '';"
+            ))?;
+        }
+    }
+    Ok(())
 }
 
 /// Refreshes SQLite query planner statistics (`sqlite_stat1`) after bulk repository ingestion.

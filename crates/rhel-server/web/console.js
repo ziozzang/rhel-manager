@@ -14,13 +14,26 @@ const state = {
   audit: null,
   repoSources: null,
   repoPackages: null,
+  lastRepoSettings: null,
+  lastUpdaterConfig: null,
   secDbJobs: null,
+  secDbImportStatus: null,
+  session: { authenticated: false, username: '', default_username: 'admin', password_login_enabled: false },
+  jobsRetired: false,
+  campaignsRetired: false,
   currentScanId: null,
   summary: null,
+  rawGraph: null,
   graph: null,
+  graphHopLimit: 2,
+  graphCollapseCore: true,
+  graphExpanded: new Set(),
+  focusedGraphId: null,
   impact: null,
   bundlePlan: null,
   selectedPkgs: new Set(),
+  standaloneTargets: new Set(),
+  standaloneCandidates: [],
   selectedJobId: null,
   filter: 'all'
 };
@@ -133,38 +146,144 @@ function syncTokenInputs() {
   }
 }
 
+function hasAccess(role) {
+  return Boolean(state.session?.authenticated || getToken(role));
+}
+
+function updateSessionUi() {
+  const authed = Boolean(state.session?.authenticated);
+  const enabled = Boolean(state.session?.password_login_enabled);
+  const userBox = byId('sessionUserBox');
+  const userLabel = byId('sessionUserLabel');
+  const openBtn = byId('openLoginBtn');
+  const overlay = byId('loginOverlay');
+  if (userBox) userBox.hidden = !authed;
+  if (userLabel) userLabel.textContent = authed ? '로그인: ' + state.session.username : '';
+  if (openBtn) openBtn.hidden = !enabled || authed;
+  if (overlay) overlay.hidden = !(enabled && !authed);
+  document.querySelectorAll('[data-token-box]').forEach(el => {
+    el.hidden = authed;
+  });
+  const loginUser = byId('loginUser');
+  if (loginUser && !loginUser.value && state.session?.default_username) {
+    loginUser.value = state.session.default_username;
+  }
+}
+
+function openLoginModal() {
+  const overlay = byId('loginOverlay');
+  if (overlay) {
+    overlay.hidden = false;
+    byId('loginError').textContent = '';
+    byId('loginPass')?.focus();
+  }
+}
+
+async function checkSession() {
+  try {
+    const res = await fetch('/api/v1/auth/me', { credentials: 'same-origin' });
+    if (res.ok) {
+      state.session = await res.json();
+    }
+  } catch { /* ignore */ }
+  updateSessionUi();
+}
+
+async function loginSession() {
+  const username = (byId('loginUser')?.value || '').trim();
+  const password = byId('loginPass')?.value || '';
+  const errBox = byId('loginError');
+  if (errBox) errBox.textContent = '';
+  if (!password) {
+    if (errBox) errBox.textContent = '비밀번호를 입력하세요.';
+    return;
+  }
+  const res = await fetch('/api/v1/auth/login', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'rhel-console' },
+    body: JSON.stringify({ username, password })
+  });
+  let data = null;
+  try { data = await res.json(); } catch { /* ignore */ }
+  if (!res.ok) {
+    if (errBox) errBox.textContent = (data && data.error) || '로그인에 실패했습니다.';
+    return;
+  }
+  if (byId('loginPass')) byId('loginPass').value = '';
+  state.session = {
+    ...state.session,
+    authenticated: true,
+    username: data.username || username || 'admin'
+  };
+  updateSessionUi();
+  notify(state.session.username + ' 계정으로 로그인되었습니다.');
+  await Promise.all([refreshAll(state.currentScanId), switchTab(currentView)]);
+}
+
+async function logoutSession() {
+  await fetch('/api/v1/auth/logout', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'X-Requested-With': 'rhel-console' }
+  });
+  state.session = { ...state.session, authenticated: false, username: '' };
+  state.admins = [];
+  state.repoSources = null;
+  state.secDbJobs = null;
+  updateSessionUi();
+  notify('로그아웃되었습니다.');
+}
+
 function adminHeaders(extra = {}) {
+  const base = { 'X-Requested-With': 'rhel-console', ...extra };
+  if (state.session?.authenticated) return base;
   const token = getToken('superadmin');
-  return token ? { ...extra, Authorization: 'Bearer ' + token } : extra;
+  return token ? { ...base, Authorization: 'Bearer ' + token } : base;
 }
 
 function apiFetch(path, options = {}) {
-  return fetch(path, { ...options, headers: { ...adminHeaders(), ...options.headers } });
+  return fetch(path, {
+    credentials: 'same-origin',
+    ...options,
+    headers: { ...adminHeaders(), ...options.headers }
+  });
 }
 
 function maintenanceHeaders(role, extra = {}) {
+  const base = { 'X-Requested-With': 'rhel-console', ...extra };
+  if (state.session?.authenticated) return base;
   const token = getToken(role);
-  return token ? { ...extra, Authorization: 'Bearer ' + token } : extra;
+  return token ? { ...base, Authorization: 'Bearer ' + token } : base;
 }
 
 // 저장소 관리·최고 관리자 권한이 필요한 요청의 공통 통로.
-// 토큰이 없거나 거부되면 한국어로 이유를 알려 주고 null을 돌려준다.
+// 세션 로그인 또는 토큰이 없거나 거부되면 한국어로 이유를 알려 주고 null을 돌려준다.
 async function maintenanceFetch(role, path, options = {}) {
-  const token = getToken(role);
-  if (!token) {
-    notify('운영 토큰이 필요합니다. "' + TOKEN_ROLES[role] + '" 입력칸에 토큰을 넣어 주세요.');
+  if (!hasAccess(role)) {
+    if (state.session?.password_login_enabled) {
+      openLoginModal();
+      notify('로그인이 필요합니다.');
+    } else {
+      notify('운영 토큰이 필요합니다. "' + TOKEN_ROLES[role] + '" 입력칸에 토큰을 넣어 주세요.');
+    }
     return null;
   }
   const res = await fetch(path, {
+    credentials: 'same-origin',
     ...options,
     headers: { ...maintenanceHeaders(role), ...(options.headers || {}) }
   });
   if (res.status === 401 || res.status === 403) {
     let detail = '';
     try { detail = (await res.json()).error || ''; } catch (e) { /* 본문 없음 */ }
+    if (res.status === 401 && state.session?.authenticated) {
+      state.session.authenticated = false;
+      updateSessionUi();
+    }
     const reason = res.status === 401
-      ? '운영 토큰이 필요합니다. 토큰이 비었거나 올바르지 않습니다. (401)'
-      : '이 토큰에는 이 작업을 할 권한이 없습니다. ' + TOKEN_ROLES[role] + '이(가) 맞는지 확인해 주세요. (403)';
+      ? '인증이 필요합니다. 다시 로그인하거나 토큰을 확인해 주세요. (401)'
+      : '이 계정/토큰에는 이 작업을 할 권한이 없습니다. (403)';
     notify(reason + (detail ? ' — ' + detail : ''));
     return null;
   }
@@ -194,10 +313,10 @@ async function switchTab(name) {
   byId('pageTitle').focus({ preventScroll: true });
   window.scrollTo(0, 0);
   clearTimeout(pollTimer);
-  if (name === 'repo' && getToken('reload')) await loadRepoSources();
+  if (name === 'repo' && hasAccess('reload')) await loadRepoSources();
   if (name === 'graph') renderGraph();
   if (name === 'secdb') {
-    await Promise.all([pollSecDbJobs(), loadSecDbImportStatus()]);
+    await Promise.all([pollSecDbJobs(), loadSecDbImportStatus(), loadSecDbCatalog()]);
   }
   if (name === 'hosts') await loadHostsAndAdmins();
   if (name === 'rollout') {
@@ -205,7 +324,7 @@ async function switchTab(name) {
     if (currentView === 'rollout') await planBundle();
   }
   if (name === 'audit') await loadAudit();
-  if (name === 'system' && getToken('superadmin')) await loadSystemStatus();
+  if (name === 'system' && hasAccess('superadmin')) await loadSystemStatus();
 }
 
 document.querySelectorAll('[data-tab]').forEach(tab => {
@@ -217,7 +336,7 @@ function reportRequestError() {
 }
 
 document.getElementById('hostSelect').addEventListener('change', (e) => {
-  loadScan(e.target.value);
+  if (e.target.value) loadScan(e.target.value).catch(reportRequestError);
 });
 
 document.getElementById('scanFileInput').addEventListener('change', async (e) => {
@@ -241,12 +360,21 @@ document.getElementById('scanFileInput').addEventListener('change', async (e) =>
     const text = await file.text();
     const res = await apiFetch('/api/v1/scans', {
       method: 'POST',
-      headers: adminHeaders({ 'Content-Type': 'application/json' }),
+      headers: adminHeaders({
+        'Content-Type': 'application/json',
+        'X-Filename': encodeURIComponent(file.name)
+      }),
       body: text
     });
-    if (!res.ok) { alert('스캔 JSON 업로드 실패: ' + await res.text()); return; }
+    if (!res.ok) {
+      let msg = '';
+      try { msg = (await res.json()).error || ''; } catch { msg = await res.text(); }
+      alert('스캔/SPDX 업로드 실패: ' + (msg || ('HTTP ' + res.status)));
+      e.target.value = '';
+      return;
+    }
     const created = await res.json();
-    notify(`스캔 업로드 완료 (${created.hostname})`);
+    notify(`스캔 업로드 완료 (${created.hostname}, 패키지 ${created.total_packages}개 / 취약 ${created.vulnerable_packages}건)`);
     await refreshAll(created.scan_id);
   }
   e.target.value = '';
@@ -261,23 +389,34 @@ async function refreshWorkspace() {
 }
 
 async function refreshAll(preferredScanId) {
-  const [health, scans, agents, jobs, campaigns] = await Promise.all([
-    apiFetch('/api/v1/health').then(r => r.json()),
-    apiFetch('/api/v1/scans').then(r => r.json()),
-    apiFetch('/api/v1/agents').then(r => r.json()),
-    apiFetch('/api/v1/jobs').then(r => r.json()),
-    apiFetch('/api/v1/campaigns').then(r => r.json())
+  const [healthRes, scansRes, agentsRes, jobsRes, campaignsRes] = await Promise.all([
+    apiFetch('/api/v1/health'),
+    apiFetch('/api/v1/scans'),
+    apiFetch('/api/v1/agents'),
+    apiFetch('/api/v1/jobs'),
+    apiFetch('/api/v1/campaigns')
   ]);
+  const safeJson = async r => { try { return await r.json(); } catch { return null; } };
+  const [health, scans, agents, jobs, campaigns] = await Promise.all([
+    safeJson(healthRes),
+    safeJson(scansRes),
+    safeJson(agentsRes),
+    safeJson(jobsRes),
+    safeJson(campaignsRes)
+  ]);
+  if (!healthRes.ok || !health) return;
 
   state.health = health;
-  state.scansAvailable = Array.isArray(scans);
-  state.agentsAvailable = Array.isArray(agents);
-  state.jobsAvailable = Array.isArray(jobs);
-  state.campaignsAvailable = Array.isArray(campaigns);
-  state.scans = Array.isArray(scans) ? scans : [];
-  state.agents = Array.isArray(agents) ? agents : [];
-  state.jobs = Array.isArray(jobs) ? jobs : [];
-  state.campaigns = Array.isArray(campaigns) ? campaigns : [];
+  state.scansAvailable = scansRes.ok && Array.isArray(scans);
+  state.agentsAvailable = agentsRes.ok && Array.isArray(agents);
+  state.jobsRetired = jobsRes.status === 410;
+  state.campaignsRetired = campaignsRes.status === 410;
+  state.jobsAvailable = jobsRes.ok && Array.isArray(jobs);
+  state.campaignsAvailable = campaignsRes.ok && Array.isArray(campaigns);
+  state.scans = state.scansAvailable ? scans : [];
+  state.agents = state.agentsAvailable ? agents : [];
+  state.jobs = state.jobsAvailable ? jobs : [];
+  state.campaigns = state.campaignsAvailable ? campaigns : [];
 
   const dbBadge = document.getElementById('daemonBadge');
   dbBadge.textContent = health.server_version ? 'v' + health.server_version : '확인 불가';
@@ -311,8 +450,10 @@ async function refreshAll(preferredScanId) {
   const rebootAgts = activeAgts.filter(a => a.reboot_required).length;
   document.getElementById('kpiAgents').textContent = state.agentsAvailable ? activeAgts.length : '—';
   document.getElementById('kpiAgentsSub').textContent = state.agentsAvailable ? `root 가능 ${rootAgts}대 · 재부팅 필요 ${rebootAgts}대` : '조회 권한 확인';
-  document.getElementById('kpiJobs').textContent = state.jobsAvailable ? state.jobs.length : '—';
-  document.getElementById('kpiCampaignsSub').textContent = state.campaignsAvailable ? `배포 캠페인 ${state.campaigns.length}건` : '조회 권한 확인';
+  document.getElementById('kpiJobs').textContent = state.jobsAvailable ? state.jobs.length : (state.jobsRetired ? '서명 배포' : '—');
+  document.getElementById('kpiCampaignsSub').textContent = state.campaignsAvailable
+    ? `배포 캠페인 ${state.campaigns.length}건`
+    : (state.campaignsRetired ? '노드 서명 배포(rhel-node-server)로 이관됨' : '조회 권한 확인');
 
   const sel = document.getElementById('hostSelect');
   const keepId = preferredScanId || state.currentScanId;
@@ -332,6 +473,7 @@ async function refreshAll(preferredScanId) {
   } else {
     sel.add(new Option(Array.isArray(scans) ? '등록된 스캔 없음' : '스캔 조회 권한 확인', ''));
     state.currentScanId = null;
+    state.rawGraph = null;
     state.graph = null;
     state.selectedPkgs.clear();
     state.bundlePlan = null;
@@ -359,13 +501,20 @@ async function loadScan(scanId, preserveSelection = false) {
     state.bundlePlan = null;
   }
 
-  const [summary, graph] = await Promise.all([
-    apiFetch(`/api/v1/scans/${scanId}/summary`).then(r => r.json()),
-    apiFetch(`/api/v1/scans/${scanId}/graph`).then(r => r.json())
+  const scanEnc = encodeURIComponent(scanId);
+  const [summaryRes, graphRes] = await Promise.all([
+    apiFetch(`/api/v1/scans/${scanEnc}/summary`),
+    apiFetch(`/api/v1/scans/${scanEnc}/graph`)
   ]);
+  if (!summaryRes.ok || !graphRes.ok) {
+    if (scanId === state.currentScanId) notify('스캔 상세 정보를 조회하지 못했습니다.');
+    return;
+  }
+  const [summary, graph] = await Promise.all([summaryRes.json(), graphRes.json()]);
   if (scanId !== state.currentScanId) return;
   state.summary = summary;
   if (changedScan) byId('impactPanel').innerHTML = initialImpactPanel;
+  state.rawGraph = null;
   state.graph = graph;
 
   const owner = (summary.meta && summary.meta.assigned_admin) ? summary.meta.assigned_admin : '미할당';
@@ -458,7 +607,7 @@ function renderFindings() {
     return `<tr>
       <td><input type="checkbox" aria-label="${escapeHtml(f.package_name)} 선택" ${escapeHtml(checked)} data-change="togglePkg" data-args="${escapeHtml(JSON.stringify([f.package_name]))}" /></td>
       <td><strong>${escapeHtml(f.package_name)}</strong><div style="font-size:11px;color:var(--muted);">Risk ${escapeHtml(f.risk_score)}</div></td>
-      <td class="mono">${escapeHtml(f.installed_evr)}<br/><span style="color:var(--safe);">→ ${escapeHtml(f.fixed_evr)}</span></td>
+      <td class="mono">${escapeHtml(f.installed_evr)}<br/>${f.fixed_evr ? `<span style="color:var(--safe);">→ ${escapeHtml(f.fixed_evr)}</span>` : `<span style="color:var(--muted);">수정 버전 미발행 (Track B)</span>`}</td>
       <td><span class="mono">${escapeHtml(f.advisory_id)}</span></td>
       <td><span class="pill ${escapeHtml(sevClass)}">${escapeHtml(f.severity)}</span> <span class="mono">${escapeHtml(f.max_cvss.toFixed(1))}</span></td>
       <td>${kevHtml}</td>
@@ -478,7 +627,60 @@ async function inspectSingleInGraph(pkgName) {
   updateSelectedKPI();
   await switchTab('graph');
   graphView.focus(pkgName, true);
+  loadPackageDetail(pkgName, state.summary?.arch || 'x86_64', state.summary?.os_version || '', 'pkgDetailCard');
   await runImpactForSelected();
+}
+
+function renderRestartImpactBox(ri, hostRunningServices = null) {
+  if (!ri) return '';
+  const scope = ri.restart_scope || 'none';
+  const meta = {
+    system_reboot: { label: '시스템 재부팅 필수', pill: 'pill-critical', color: 'var(--crit)' },
+    reboot_recommended: { label: '서비스 전체 재시작 / 재부팅 권장', pill: 'pill-important', color: 'var(--imp)' },
+    service_restart: { label: '서비스 재시작 필요 (재부팅 불필요)', pill: 'pill-important', color: 'var(--imp)' },
+    none: { label: '재부팅 · 서비스 재시작 불필요', pill: 'pill-safe', color: 'var(--safe)' }
+  }[scope] || { label: '영향 확인 필요', pill: 'pill-moderate', color: 'var(--muted)' };
+
+  const reasons = ri.reboot_reasons || [];
+  const reasonsHtml = reasons.length
+    ? `<ul style="margin:6px 0 6px 16px;padding:0;font-size:11.5px;color:var(--text);">${reasons.map(r => `<li style="margin:2px 0;">${escapeHtml(r)}</li>`).join('')}</ul>`
+    : '';
+
+  const runningHtml = Array.isArray(hostRunningServices) && hostRunningServices.length
+    ? `<div style="font-size:11.5px;font-weight:600;margin-top:6px;">호스트 실행 중 재시작 대상 서비스 (${hostRunningServices.length}개)</div>
+       <div class="chip-list" style="margin:4px 0;">${hostRunningServices.map(u => `<span class="chip mono">${escapeHtml(u)}</span>`).join('')}</div>`
+    : '';
+
+  const svcs = ri.impacted_services || [];
+  const inferredHtml = svcs.length
+    ? `<div style="font-size:11.5px;font-weight:600;margin-top:6px;">예상 영향 systemd 서비스 (${svcs.length}개)</div>
+       <div class="chip-list" style="margin:4px 0;">${svcs.map(s => {
+         if (typeof s === 'string') return `<span class="chip mono">${escapeHtml(s)}</span>`;
+         const srcs = (s.source_packages || []).join(', ');
+         return `<span class="chip" title="${escapeHtml(s.reason || '')}"><strong class="mono">${escapeHtml(s.unit)}</strong>${srcs ? ` <span style="color:var(--muted);">(${escapeHtml(srcs)})</span>` : ''}</span>`;
+       }).join('')}</div>`
+    : '';
+
+  const transReboots = ri.transitive_reboot_packages || [];
+  const transNote = (!ri.reboot_required && transReboots.length)
+    ? `<div style="font-size:11px;color:var(--muted);margin-top:6px;">참고: 대상 패키지만 단독 업그레이드할 때는 재부팅이 불필요하지만, 전체 의존성(${escapeHtml(transReboots.join(', '))})까지 함께 업그레이드하면 시스템 재부팅이 필요합니다.</div>`
+    : '';
+
+  const actionHtml = ri.recommended_action
+    ? `<div style="font-size:11.5px;margin-top:6px;padding:6px 8px;background:var(--panel);border-radius:4px;border:1px solid var(--border);">${escapeHtml(ri.recommended_action)}</div>`
+    : '';
+
+  return `<div style="border:1px solid ${meta.color};border-left:4px solid ${meta.color};border-radius:6px;padding:8px 10px;margin:8px 0 10px;background:var(--panel-alt);">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+      <strong style="font-size:12.5px;">재부팅 · 서비스 재시작 영향도</strong>
+      <span class="pill ${meta.pill}">${escapeHtml(meta.label)}</span>
+    </div>
+    ${reasonsHtml}
+    ${runningHtml}
+    ${inferredHtml}
+    ${actionHtml}
+    ${transNote}
+  </div>`;
 }
 
 // --- TAB 2: Graph, Impact & Removal Safety ---
@@ -489,7 +691,7 @@ async function runImpactForSelected() {
   const scan = state.currentScanId;
   const pkgs = Array.from(state.selectedPkgs);
   if (pkgs.length === 0 || !state.currentScanId) return;
-  const res = await apiFetch(`/api/v1/scans/${state.currentScanId}/impact`, {
+  const res = await apiFetch(`/api/v1/scans/${encodeURIComponent(state.currentScanId)}/impact`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ packages: pkgs })
@@ -502,17 +704,26 @@ async function runImpactForSelected() {
   renderGraph();
   const imp = state.impact;
   const chips = arr => (arr && arr.length) ? arr.map(x => `<span class="chip">${escapeHtml(x)}</span>`).join('') : '<span style="color:var(--muted);font-size:11.5px;">없음</span>';
+  const restartHtml = renderRestartImpactBox({
+    reboot_required: imp.reboot_required,
+    reboot_recommended: imp.reboot_recommended,
+    restart_scope: imp.restart_scope,
+    reboot_reasons: imp.reboot_reasons || [],
+    impacted_services: imp.inferred_services || [],
+    recommended_action: imp.recommended_action || ''
+  }, imp.impacted_services || []);
   document.getElementById('impactPanel').innerHTML = `
     <div class="card-title">
       <span>호스트 업그레이드 영향도</span>
       <span class="pill pill-important">위험도: ${escapeHtml(imp.risk_level)}</span>
     </div>
-    <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">${escapeHtml(imp.summary)}</div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">${escapeHtml(imp.summary)}</div>
+    ${restartHtml}
     <div style="font-size:12px;font-weight:600;">업그레이드 대상 (${escapeHtml(imp.target_packages.length)})</div>
     <div class="chip-list" style="margin-bottom:8px;">${chips(imp.target_packages)}</div>
     <div style="font-size:12px;font-weight:600;color:var(--blast);">역의존 패키지 (${escapeHtml(imp.reverse_dependents.length)})</div>
     <div class="chip-list" style="margin-bottom:8px;">${chips(imp.reverse_dependents)}</div>
-    <div style="font-size:12px;font-weight:600;color:var(--imp);">재시작 대상 systemd 서비스 (${escapeHtml((imp.impacted_services||[]).length)})</div>
+    <div style="font-size:12px;font-weight:600;color:var(--imp);">실행 중 재시작 대상 systemd 서비스 (${escapeHtml((imp.impacted_services||[]).length)})</div>
     <div class="chip-list" style="margin-bottom:8px;">${chips(imp.impacted_services)}</div>
     <div style="font-size:12px;font-weight:600;">권장 적용 순서</div>
     <div class="mono" style="color:var(--muted);margin-top:4px;">${escapeHtml((imp.upgrade_order||[]).join(' → '))}</div>
@@ -525,12 +736,17 @@ async function runRemovalImpactForSelected() {
     alert('제거 안전성을 검사할 패키지를 먼저 선택하세요.');
     return;
   }
-  const res = await apiFetch(`/api/v1/scans/${state.currentScanId}/removal-impact`, {
+  const res = await apiFetch(`/api/v1/scans/${encodeURIComponent(state.currentScanId)}/removal-impact`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ packages: pkgs })
   });
-  const rem = await res.json();
+  let rem = null;
+  try { rem = await res.json(); } catch { /* ignore */ }
+  if (!res.ok || !rem) {
+    notify((rem && rem.error) || '패키지 제거 안전성 조회 실패');
+    return;
+  }
   const badge = rem.safe_to_remove
     ? '<span class="pill pill-safe">안전 제거 가능</span>'
     : '<span class="pill pill-kev">제거 위험 / 보호됨</span>';
@@ -556,7 +772,7 @@ async function queryRepoBlastRadius() {
       `<div class="card-title">Sec-DB 전체 역의존 조회</div><div style="font-size:12px;color:var(--crit);">${escapeHtml(data.error)} (SQLite Sec-DB 활성화 시 지원됩니다)</div>`;
     return;
   }
-  const impacted = data.impacted_packages || [];
+  const impacted = data.impacted || data.impacted_packages || [];
   document.getElementById('impactPanel').innerHTML = `
     <div class="card-title">
       <span>Sec-DB 리포 전체 Blast Radius</span>
@@ -624,17 +840,19 @@ function createGraphView() {
       x += w + gutter;
     }
     worldW = Math.max(1, x - gutter + pad);
+    const edgeSet = new Set((graph?.edges || []).map(e => `${e.from}\u0000${e.to}`));
     for (const edge of graph?.edges || []) {
       const a = cardsById.get(edge.from), b = cardsById.get(edge.to);
       if (!a || !b) continue;
       a.neighbors.add(b.node.id);
       b.neighbors.add(a.node.id);
       const sameColumn = a.x === b.x;
+      const cycle = Boolean(edge.cycle) || sameColumn || edgeSet.has(`${edge.to}\u0000${edge.from}`);
       const x1 = a.x + (a.x <= b.x ? a.w : 0);
       const x2 = b.x + (b.x <= a.x ? b.w : 0);
       const bend = sameColumn ? x1 + 32 : (x1 + x2) / 2;
       const y1 = a.y + cardHeight / 2, y2 = b.y + cardHeight / 2;
-      links.push({ a, b, x1, x2, y1, y2, bend,
+      links.push({ a, b, x1, x2, y1, y2, bend, cycle,
         left: Math.min(x1, x2), right: Math.max(x1, x2, bend),
         top: Math.min(y1, y2), bottom: Math.max(y1, y2) });
     }
@@ -660,15 +878,35 @@ function createGraphView() {
   function status(message) {
     cache = null;
     const card = cardsById.get(focused);
+    state.focusedGraphId = card ? card.node.id : null;
+    const rerootBtn = byId('graphRerootBtn');
+    if (rerootBtn) {
+      const canReroot = Boolean(state.rawGraph?.standalone && card && !card.node.is_cluster && card.node.role !== 'target');
+      rerootBtn.hidden = !canReroot;
+      if (canReroot) rerootBtn.textContent = `${card.node.name} 기준으로 새 분석`;
+    }
     let summary = state.scansAvailable === false ? '스캔 조회 권한을 확인하세요.' : '표시할 패키지가 없습니다.';
-    if (cards.length) summary = `패키지 ${cards.length.toLocaleString()}개 · 연결 ${links.length.toLocaleString()}개`;
-    if (card) summary = `${card.node.name} · ${card.node.evr} · ${card.node.severity} · 직접 연결 ${card.neighbors.size}개`;
+    const meta = source?._meta;
+    const countText = cards.length
+      ? (meta
+          ? `표시 ${cards.length.toLocaleString()}/${meta.totalNodes.toLocaleString()}개 · 연결 ${links.length.toLocaleString()}/${meta.totalEdges.toLocaleString()}개${meta.collapsedCoreCount ? ` · Core/BaseOS ${meta.collapsedCoreCount}개 접힘` : ''}`
+          : `패키지 ${cards.length.toLocaleString()}개 · 연결 ${links.length.toLocaleString()}개`)
+      : '';
+    if (countText) summary = countText;
+    if (card) {
+      const cardText = card.node.is_cluster
+        ? `${card.node.name} · ${card.node.evr} · 직접 연결 ${card.neighbors.size}개`
+        : `${card.node.name} · ${card.node.evr} · ${card.node.severity} · 직접 연결 ${card.neighbors.size}개`;
+      summary = meta ? `${cardText} (${countText})` : cardText;
+    }
     byId('graphStatus').textContent = message || summary;
     byId('graphClear').disabled = !card && !state.selectedPkgs.size;
     const details = byId('graphNeighbors');
-    details.hidden = !card?.neighbors.size;
+    details.hidden = !card?.neighbors.size && !card?.node?.cluster_members?.length;
     details.open = false;
-    details.querySelector('p').textContent = card ? [...card.neighbors].join(', ') : '';
+    details.querySelector('p').textContent = card?.node?.cluster_members?.length
+      ? `접힌 Core/BaseOS (${card.node.cluster_members.length}개): ${card.node.cluster_members.join(', ')}`
+      : (card ? [...card.neighbors].join(', ') : '');
   }
 
   function invalidate() {
@@ -709,20 +947,45 @@ function createGraphView() {
     ctx.setTransform(sx, 0, 0, sy, -left * sx, -top * sy);
     const selected = cardsById.get(focused);
     // Batch strokes by colour, drawing highlighted links on top of other links.
-    for (const highlight of [false, true]) {
+    // Cycle / reciprocal edges are drawn subtly dashed unless actively highlighted.
+    // Activated (highlighted) links also render a directional arrowhead at the target end.
+    const activeLinks = [];
+    for (const [highlight, dashed] of [[false, true], [false, false], [true, false]]) {
       ctx.beginPath();
       for (const link of links) {
         if (link.left > right || link.right < left || link.top > bottom || link.bottom < top) continue;
-        const { a, b, x1, x2, y1, y2, bend } = link;
+        const { a, b, x1, x2, y1, y2, bend, cycle } = link;
         const active = selected ? a.node.id === focused || b.node.id === focused
           : targets.has(a.node.id) || targets.has(b.node.id) || reverse.has(a.node.id);
         if (active !== highlight) continue;
+        if (!highlight && Boolean(cycle) !== dashed) continue;
         ctx.moveTo(x1, y1);
         ctx.bezierCurveTo(bend, y1, bend, y2, x2, y2);
+        if (highlight) activeLinks.push(link);
       }
+      ctx.setLineDash(dashed ? [4, 4] : []);
+      ctx.globalAlpha = dashed ? 0.45 : 1;
       ctx.strokeStyle = highlight ? colors['graph-selected'] : selected ? colors.border : colors.edge;
-      ctx.lineWidth = highlight ? 2.4 : 1.25;
+      ctx.lineWidth = highlight ? 2.4 : dashed ? 1.0 : 1.25;
       ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+    if (scale >= 0.22 && activeLinks.length) {
+      const headLen = 9, headHalf = 4.4;
+      ctx.fillStyle = colors['graph-selected'];
+      ctx.beginPath();
+      for (const link of activeLinks) {
+        const dir = link.x2 >= link.bend ? 1 : -1;
+        const tipX = link.x2 - dir * 1.5;
+        const tipY = link.y2;
+        const baseX = tipX - dir * headLen;
+        ctx.moveTo(tipX, tipY);
+        ctx.lineTo(baseX, tipY - headHalf);
+        ctx.lineTo(baseX, tipY + headHalf);
+        ctx.closePath();
+      }
+      ctx.fill();
     }
     for (const card of cards) {
       const { node, x, y, w } = card;
@@ -742,11 +1005,13 @@ function createGraphView() {
       }
       ctx.fillStyle = colors.panel;
       ctx.strokeStyle = border;
-      ctx.lineWidth = primary || targets.has(node.id) ? 3 : 1.5;
+      ctx.lineWidth = primary || targets.has(node.id) ? 3 : node.is_cluster ? 2 : 1.5;
+      ctx.setLineDash(node.is_cluster ? [6, 3] : []);
       ctx.beginPath();
       ctx.roundRect(x, y, w, cardHeight, 7);
       ctx.fill();
       ctx.stroke();
+      ctx.setLineDash([]);
       ctx.fillStyle = color;
       ctx.beginPath();
       ctx.arc(x + 13, y + 17, 4.5, 0, 2 * Math.PI);
@@ -797,25 +1062,71 @@ function createGraphView() {
     invalidate();
   }
 
-  function suggestions() {
-    const term = query.value.trim().toLowerCase();
-    const matches = [];
-    for (const { node } of cardsById.values()) {
-      if (node.name.toLowerCase().includes(term)) matches.push(new Option(node.name, node.name));
-      if (matches.length === 30) break;
+  function fuzzyCardScore(term, name) {
+    const q = term.trim().toLowerCase();
+    const n = name.toLowerCase();
+    if (!q) return 1;
+    if (n === q) return 10000;
+    if (n.startsWith(q)) return 8000 - n.length;
+    const idx = n.indexOf(q);
+    if (idx !== -1) return 6000 - idx * 10 - n.length;
+    const tokens = q.split(/\s+/).filter(Boolean);
+    if (tokens.length > 1 && tokens.every(t => n.includes(t))) return 4500 - n.length;
+    let qi = 0, score = 0, prev = -2;
+    for (let i = 0; i < n.length && qi < q.length; i++) {
+      if (n[i] === q[qi]) {
+        if (i === 0 || n[i - 1] === '-' || n[i - 1] === '_' || n[i - 1] === '.') score += 25;
+        if (prev === i - 1) score += 20;
+        prev = i;
+        qi++;
+      }
     }
+    return qi === q.length ? 2500 + score - n.length : 0;
+  }
+
+  function rankCards(term) {
+    const out = [];
+    for (const card of cardsById.values()) {
+      const s = fuzzyCardScore(term, card.node.name);
+      if (s > 0) out.push([s, card]);
+    }
+    out.sort((a, b) => b[0] - a[0] || a[1].node.name.localeCompare(b[1].node.name));
+    return out.map(([, c]) => c);
+  }
+
+  function renderGraphMatches(matches) {
+    const box = byId('graphMatches');
+    if (!box) return;
+    if (!matches || matches.length <= 1) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = `<span>유사 일치 ${matches.length}개:</span>` + matches.slice(0, 14).map(c =>
+      `<button class="sm" data-click="focusGraphCard" data-args="${escapeHtml(JSON.stringify([c.node.id]))}">${escapeHtml(c.node.name)}</button>`
+    ).join('') + (matches.length > 14 ? `<span>외 ${matches.length - 14}개</span>` : '');
+  }
+
+  function suggestions() {
+    const term = query.value.trim();
+    const matches = rankCards(term).slice(0, 30).map(c => new Option(c.node.name, c.node.name));
     byId('graphNames').replaceChildren(...matches);
   }
 
   query.addEventListener('input', suggestions);
   byId('graphSearch').addEventListener('submit', event => {
     event.preventDefault();
-    const term = query.value.trim().toLowerCase();
+    const term = query.value.trim();
     if (!term) { query.focus(); return; }
-    const card = cards.find(c => c.node.name.toLowerCase() === term)
-      || cards.find(c => c.node.name.toLowerCase().includes(term));
-    if (!card) { status('일치하는 패키지가 없습니다.'); return; }
-    locate(card);
+    const matches = rankCards(term);
+    if (!matches.length) {
+      renderGraphMatches([]);
+      status('일치하는 패키지가 없습니다.');
+      return;
+    }
+    renderGraphMatches(matches);
+    locate(matches[0]);
     viewport.focus({ preventScroll: true });
   });
   byId('graphClear').addEventListener('click', () => {
@@ -941,21 +1252,653 @@ function createGraphView() {
   };
 }
 
+function projectStandaloneGraph(raw) {
+  if (!raw || !raw.standalone) return raw;
+  const allNodes = raw.nodes || [];
+  const allEdges = raw.edges || [];
+  const byIdMap = new Map(allNodes.map(n => [n.id, n]));
+  const adj = new Map();
+  for (const e of allEdges) {
+    if (!adj.has(e.from)) adj.set(e.from, new Set());
+    if (!adj.has(e.to)) adj.set(e.to, new Set());
+    adj.get(e.from).add(e.to);
+    adj.get(e.to).add(e.from);
+  }
+  const hopLimit = Number(state.graphHopLimit || 0);
+  const visibleIds = new Set();
+  for (const n of allNodes) {
+    if (hopLimit === 0 || n.role === 'target' || Number(n.distance ?? 99) <= hopLimit) {
+      visibleIds.add(n.id);
+    }
+  }
+  for (const expId of state.graphExpanded) {
+    if (byIdMap.has(expId)) {
+      visibleIds.add(expId);
+      for (const nb of (adj.get(expId) || [])) visibleIds.add(nb);
+    }
+  }
+
+  let nodes = allNodes.filter(n => visibleIds.has(n.id));
+  const coreCollapseOn = Boolean(state.graphCollapseCore);
+  const coreSet = new Set();
+  const coreMembers = [];
+  if (coreCollapseOn) {
+    const coreCands = nodes.filter(n => n.is_core && n.role !== 'target' && !state.graphExpanded.has(n.id));
+    if (coreCands.length >= 2) {
+      const sevOrder = { KEV: 5, Critical: 4, Important: 3, Moderate: 2, Low: 1, Safe: 0 };
+      let worstSev = 'Safe';
+      let minLayer = Infinity;
+      for (const c of coreCands) {
+        coreSet.add(c.id);
+        coreMembers.push(c.name);
+        if ((sevOrder[c.severity] || 0) > (sevOrder[worstSev] || 0)) worstSev = c.severity;
+        if (typeof c.layer === 'number' && c.layer < minLayer) minLayer = c.layer;
+      }
+      coreMembers.sort((a, b) => a.localeCompare(b));
+      nodes = nodes.filter(n => !coreSet.has(n.id));
+      nodes.push({
+        id: '__core_baseos__',
+        name: `Core / BaseOS 기반 (${coreMembers.length}개)`,
+        evr: '클릭해 펼치기',
+        severity: worstSev,
+        layer: Number.isFinite(minLayer) ? minLayer : 0,
+        role: 'cluster',
+        is_cluster: true,
+        cluster_members: coreMembers
+      });
+    }
+  }
+
+  // Re-pack layer indices so collapsed/filtered columns stay compact with no wide gaps.
+  const distinctLayers = [...new Set(nodes.map(n => n.layer))].sort((a, b) => a - b);
+  const layerMap = new Map(distinctLayers.map((l, idx) => [l, idx]));
+  const projectedNodes = nodes.map(n => ({ ...n, layer: layerMap.get(n.layer) ?? 0 }));
+  const keptSet = new Set(projectedNodes.map(n => n.id));
+  const rawEdgeKeys = new Set(allEdges.map(e => `${e.from}\u0000${e.to}`));
+  const seenProjEdges = new Set();
+  const projectedEdges = [];
+  for (const e of allEdges) {
+    if (!visibleIds.has(e.from) || !visibleIds.has(e.to)) continue;
+    const from = coreSet.has(e.from) ? '__core_baseos__' : e.from;
+    const to = coreSet.has(e.to) ? '__core_baseos__' : e.to;
+    if (from === to || !keptSet.has(from) || !keptSet.has(to)) continue;
+    const key = `${from}\u0000${to}`;
+    if (seenProjEdges.has(key)) continue;
+    seenProjEdges.add(key);
+    const cycle = rawEdgeKeys.has(`${e.to}\u0000${e.from}`);
+    projectedEdges.push({ from, to, cycle });
+  }
+
+  return {
+    scan_id: raw.scan_id,
+    standalone: true,
+    nodes: projectedNodes,
+    edges: projectedEdges,
+    _meta: {
+      totalNodes: allNodes.length,
+      totalEdges: allEdges.length,
+      collapsedCoreCount: coreMembers.length
+    }
+  };
+}
+
+function syncStandaloneGraphControls() {
+  const box = byId('graphFilterControls');
+  if (!box) return;
+  const active = Boolean(state.rawGraph?.standalone);
+  box.hidden = !active;
+  if (!active) return;
+  const hopSel = byId('graphHopLimit');
+  if (hopSel) hopSel.value = String(state.graphHopLimit);
+  const coreChk = byId('graphCollapseCore');
+  if (coreChk) coreChk.checked = Boolean(state.graphCollapseCore);
+}
+
+function applyStandaloneGraphFilters() {
+  const hopSel = byId('graphHopLimit');
+  const coreChk = byId('graphCollapseCore');
+  state.graphHopLimit = hopSel ? Number(hopSel.value) : 2;
+  state.graphCollapseCore = coreChk ? coreChk.checked : true;
+  if (!state.rawGraph?.standalone) return;
+  state.graph = projectStandaloneGraph(state.rawGraph);
+  renderGraph();
+}
+
+function resetStandaloneGraphExpansion() {
+  state.graphExpanded.clear();
+  state.graphHopLimit = 2;
+  state.graphCollapseCore = true;
+  syncStandaloneGraphControls();
+  if (!state.rawGraph?.standalone) return;
+  state.graph = projectStandaloneGraph(state.rawGraph);
+  renderGraph();
+  const targetNode = (state.graph.nodes || []).find(n => n.role === 'target');
+  if (graphView && targetNode) graphView.focus(targetNode.id, true);
+}
+
+async function rerootStandaloneFromFocused() {
+  const pkg = state.focusedGraphId;
+  if (!pkg || pkg === '__core_baseos__') return;
+  state.standaloneTargets.clear();
+  state.standaloneTargets.add(pkg);
+  byId('standalonePkgInput').value = pkg;
+  renderStandaloneSelectedChips();
+  await analyzeStandalonePackage();
+}
+
 let graphView;
 function renderGraph() {
+  syncStandaloneGraphControls();
   if (currentView !== 'graph') return;
   graphView ??= createGraphView();
   graphView.update();
 }
 
+let pkgDetailSeq = 0;
+
+function safeHttpUrl(raw) {
+  const s = String(raw || '').trim();
+  return /^https?:\/\//i.test(s) ? s : '';
+}
+
+function closePkgDetail(containerId) {
+  const el = byId(containerId || 'pkgDetailCard');
+  if (!el) return;
+  el.hidden = true;
+  el.innerHTML = '';
+}
+
+async function loadPackageDetail(nameOrNevra, arch, osVer, containerId = 'pkgDetailCard') {
+  const el = byId(containerId);
+  if (!el || !nameOrNevra || nameOrNevra === '__core_baseos__') return;
+  const seq = ++pkgDetailSeq;
+  const useArch = arch || byId('standaloneArch')?.value || state.summary?.arch || 'x86_64';
+  const useOs = (osVer !== undefined ? osVer : (byId('standaloneOsVer')?.value || state.summary?.os_version || '')).trim();
+  el.hidden = false;
+  el.innerHTML = `<div class="card-title"><span>패키지 상세 조회 중…</span><button class="sm" data-click="closePkgDetail" data-args="${escapeHtml(JSON.stringify([containerId]))}">닫기</button></div><div class="mono" style="font-size:12px;color:var(--muted);">${escapeHtml(nameOrNevra)}</div>`;
+  try {
+    const qs = `name=${encodeURIComponent(nameOrNevra)}&arch=${encodeURIComponent(useArch)}&os_version=${encodeURIComponent(useOs)}`;
+    const res = await apiFetch(`/api/v1/repocache/package-detail?${qs}`);
+    if (seq !== pkgDetailSeq) return;
+    if (!res.ok) {
+      el.innerHTML = `<div class="card-title"><span>${escapeHtml(nameOrNevra)}</span><button class="sm" data-click="closePkgDetail" data-args="${escapeHtml(JSON.stringify([containerId]))}">닫기</button></div><div style="font-size:12px;color:var(--muted);">동기화된 저장소에서 이 패키지의 상세 메타데이터를 찾지 못했습니다.</div>`;
+      return;
+    }
+    const d = await res.json();
+    if (seq !== pkgDetailSeq) return;
+    renderPackageDetail(el, d, containerId, useOs);
+  } catch {
+    if (seq === pkgDetailSeq) {
+      el.innerHTML = `<div class="card-title"><span>${escapeHtml(nameOrNevra)}</span><button class="sm" data-click="closePkgDetail" data-args="${escapeHtml(JSON.stringify([containerId]))}">닫기</button></div><div style="font-size:12px;color:var(--crit);">패키지 상세 조회 중 오류가 발생했습니다.</div>`;
+    }
+  }
+}
+
+function renderPackageDetail(el, d, containerId, osVer) {
+  const href = safeHttpUrl(d.url);
+  const sizeStr = d.size_bytes >= 1048576
+    ? `${(d.size_bytes / 1048576).toFixed(2)} MiB`
+    : `${((d.size_bytes || 0) / 1024).toFixed(1)} KiB`;
+  const relBadge = d.release_match === 'exact' && osVer
+    ? `<span class="pill pill-safe">RHEL ${escapeHtml(osVer)} 우선</span>`
+    : '';
+  const descText = (d.description || '').trim();
+  const sumText = (d.summary || '').trim();
+  const deps = d.direct_dependencies || [];
+  const revs = d.reverse_dependents || [];
+  const vers = d.available_versions || [];
+  const provs = d.provides || [];
+  const reqs = d.requires || [];
+
+  const depChips = deps.length
+    ? deps.slice(0, 24).map(x =>
+        `<button class="sm" title="${escapeHtml(x.via_capability || '')}" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([x.name, containerId]))}">${escapeHtml(x.name)}</button>`
+      ).join('') + (deps.length > 24 ? `<span style="font-size:11px;color:var(--muted);">외 ${deps.length - 24}개</span>` : '')
+    : '<span style="font-size:11.5px;color:var(--muted);">없음</span>';
+
+  const revChips = revs.length
+    ? revs.slice(0, 20).map(x =>
+        `<button class="sm" title="${escapeHtml(x.via_capability || '')}" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([x.name, containerId]))}">${escapeHtml(x.name)}</button>`
+      ).join('') + ((d.reverse_total_count || revs.length) > 20 ? `<span style="font-size:11px;color:var(--muted);">외 ${(d.reverse_total_count || revs.length) - 20}개</span>` : '')
+    : '<span style="font-size:11.5px;color:var(--muted);">없음</span>';
+
+  const verHtml = vers.length > 1
+    ? `<details style="margin-top:8px;">
+         <summary style="font-size:12px;font-weight:600;">저장소 내 다른 버전 (${d.total_versions || vers.length}개)</summary>
+         <div style="margin-top:4px;max-height:130px;overflow-y:auto;">${vers.map(v => {
+           const badge = v.selected ? '<span class="pill pill-safe">현재 선택</span>' : (v.release_match === 'exact' && osVer ? `<span class="pill pill-safe">RHEL ${escapeHtml(osVer)}</span>` : '');
+           return `<div class="mono" style="font-size:11px;margin:2px 0;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+             <button class="sm" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([v.nevra, containerId]))}">${escapeHtml(v.evr)}</button>
+             <span class="pill pill-dep">${escapeHtml(v.repo_id)}</span>${badge}
+           </div>`;
+         }).join('')}</div>
+       </details>`
+    : '';
+
+  const analyzeBtn = containerId === 'repoPkgDetailCard'
+    ? `<button class="sm primary" data-click="openStandaloneFromRepo" data-args="${escapeHtml(JSON.stringify([d.nevra || d.name, d.arch === 'noarch' ? 'x86_64' : d.arch]))}">의존성 그래프 분석</button>`
+    : `<button class="sm primary" data-click="pickAndAnalyzeStandalone" data-args="${escapeHtml(JSON.stringify([d.name]))}">이 패키지로 새 분석</button>`;
+
+  el.innerHTML = `
+    <div class="card-title">
+      <span>${escapeHtml(d.name)}</span>
+      <div class="toolbar-group">
+        ${analyzeBtn}
+        <button class="sm" data-click="closePkgDetail" data-args="${escapeHtml(JSON.stringify([containerId]))}">닫기</button>
+      </div>
+    </div>
+    <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:6px;">
+      <span class="pill pill-dep">${escapeHtml(d.repo_id)}</span>
+      <span class="mono" style="font-size:11.5px;color:var(--accent);">${escapeHtml(d.evr)}.${escapeHtml(d.arch)}</span>
+      ${relBadge}
+      ${d.license ? `<span class="pill" style="background:var(--panel-alt);color:var(--text);">${escapeHtml(d.license)}</span>` : ''}
+      <span style="font-size:11.5px;color:var(--muted);">${escapeHtml(sizeStr)}</span>
+    </div>
+    ${sumText ? `<div style="font-size:12.5px;font-weight:600;margin-bottom:6px;">${escapeHtml(sumText)}</div>` : ''}
+    <div style="font-size:12px;line-height:1.5;white-space:pre-wrap;background:var(--panel-alt);border:1px solid var(--border);border-radius:6px;padding:8px 10px;margin-bottom:8px;max-height:160px;overflow-y:auto;">${descText ? escapeHtml(descText) : '<span style="color:var(--muted);">상세 설명(Description)이 메타데이터에 기록되어 있지 않습니다.</span>'}</div>
+    <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px;">
+      SRPM: <span class="mono">${escapeHtml(d.srpm_name || '-')}</span>
+      ${href ? ` · 홈페이지: <a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(href)}</a>` : ''}
+    </div>
+    <div style="font-size:12px;font-weight:600;margin-top:6px;">직접 의존 패키지 (${deps.length}개)</div>
+    <div class="chip-list" style="margin:4px 0 6px;max-height:92px;overflow-y:auto;">${depChips}</div>
+    <div style="font-size:12px;font-weight:600;margin-top:6px;">직접 역의존 패키지 (${d.reverse_total_count || revs.length}개)</div>
+    <div class="chip-list" style="margin:4px 0 6px;max-height:92px;overflow-y:auto;">${revChips}</div>
+    ${verHtml}
+    <details style="margin-top:6px;">
+      <summary style="font-size:11.5px;color:var(--muted);">Provides (${d.provides_total || provs.length}) / Requires (${d.requires_total || reqs.length})</summary>
+      <div style="font-size:11px;font-weight:600;margin-top:4px;">Provides</div>
+      <div class="code-box" style="max-height:100px;">${provs.length ? escapeHtml(provs.join('\n')) : '(없음)'}</div>
+      <div style="font-size:11px;font-weight:600;margin-top:4px;">Requires</div>
+      <div class="code-box" style="max-height:100px;">${reqs.length ? escapeHtml(reqs.join('\n')) : '(없음)'}</div>
+    </details>
+  `;
+}
+
+function inspectPackageDetail(nameOrNevra, containerId) {
+  const targetBox = containerId || 'pkgDetailCard';
+  const arch = targetBox === 'repoPkgDetailCard'
+    ? (byId('repoPkgArchFilter')?.value || 'x86_64')
+    : (byId('standaloneArch')?.value || state.summary?.arch || 'x86_64');
+  const osVer = targetBox === 'repoPkgDetailCard'
+    ? (byId('repoPkgOsFilter')?.value || '')
+    : (byId('standaloneOsVer')?.value || state.summary?.os_version || '');
+  loadPackageDetail(nameOrNevra, arch, osVer, targetBox);
+}
+
 async function onGraphNodeClick(pkgName) {
+  if (state.rawGraph?.standalone) {
+    if (pkgName === '__core_baseos__') {
+      state.graphCollapseCore = false;
+      syncStandaloneGraphControls();
+      state.graph = projectStandaloneGraph(state.rawGraph);
+      renderGraph();
+      return;
+    }
+    state.graphExpanded.add(pkgName);
+    state.graph = projectStandaloneGraph(state.rawGraph);
+    renderGraph();
+    if (graphView) graphView.focus(pkgName, false);
+    loadPackageDetail(pkgName, byId('standaloneArch')?.value || 'x86_64', byId('standaloneOsVer')?.value || '', 'pkgDetailCard');
+    return;
+  }
   togglePkg(pkgName);
   const selected = state.selectedPkgs.has(pkgName);
   graphView.focus(selected ? pkgName : null);
   state.impact = null;
   renderGraph();
+  if (selected) {
+    loadPackageDetail(pkgName, state.summary?.arch || 'x86_64', state.summary?.os_version || '', 'pkgDetailCard');
+  } else {
+    closePkgDetail('pkgDetailCard');
+  }
   if (state.selectedPkgs.size) await runImpactForSelected();
   else clearSelection();
+}
+
+let standaloneSearchTimer;
+let standaloneSearchSeq = 0;
+
+function focusGraphCard(id) {
+  if (graphView) graphView.focus(id, true);
+}
+
+function renderStandaloneSelectedChips() {
+  const box = byId('standaloneSelectedChips');
+  if (!box) return;
+  const items = Array.from(state.standaloneTargets);
+  box.hidden = items.length === 0;
+  if (!items.length) { box.innerHTML = ''; return; }
+  box.innerHTML = `<span style="font-size:12px;color:var(--muted);">선택된 분석 대상 (${items.length}개):</span>` +
+    items.map(name =>
+      `<span class="chip"><strong>${escapeHtml(name)}</strong> <button class="sm" style="min-height:22px;padding:0 6px;margin-left:4px;" aria-label="${escapeHtml(name)} 선택 해제" data-click="toggleStandaloneTarget" data-args="${escapeHtml(JSON.stringify([name]))}">×</button></span>`
+    ).join('') +
+    `<button class="sm" data-click="clearStandaloneTargets">선택 비우기</button>`;
+}
+
+function renderStandaloneCandidates(list, note) {
+  const box = byId('standaloneCandidates');
+  if (!box) return;
+  state.standaloneCandidates = list || [];
+  if (!state.standaloneCandidates.length && !note) {
+    box.hidden = true;
+    box.innerHTML = '';
+    return;
+  }
+  box.hidden = false;
+  const header = note
+    ? `<div class="candidate-row" style="background:var(--panel-alt);color:var(--muted);">${escapeHtml(note)}</div>`
+    : '';
+  if (!state.standaloneCandidates.length) {
+    box.innerHTML = header + '<div class="candidate-row"><span class="candidate-meta">일치하는 패키지가 없습니다.</span></div>';
+    return;
+  }
+  const osVer = (byId('standaloneOsVer')?.value || '').trim();
+  const seenCandidateNames = new Set();
+  box.innerHTML = header + state.standaloneCandidates.map(p => {
+    const isDuplicateName = seenCandidateNames.has(p.name);
+    seenCandidateNames.add(p.name);
+    const targetKey = isDuplicateName && p.nevra ? p.nevra : p.name;
+    const picked = state.standaloneTargets.has(targetKey);
+    const relBadge = p.release_match === 'exact' && osVer
+      ? `<span class="pill pill-safe">RHEL ${escapeHtml(osVer)} 우선</span>`
+      : p.release_match === 'newer' && osVer
+        ? `<span class="pill pill-mod">상위 릴리즈</span>`
+        : '';
+    return `<div class="candidate-row">
+      <div>
+        <strong>${escapeHtml(p.name)}</strong>
+        <span class="pill pill-dep">${escapeHtml(p.repo_id || '')}</span>
+        ${relBadge}
+        <span class="mono candidate-meta">${escapeHtml(p.version || '')}-${escapeHtml(p.release || '')}.${escapeHtml(p.arch || '')}</span>
+        ${p.summary ? `<div class="candidate-meta">${escapeHtml(p.summary)}</div>` : ''}
+      </div>
+      <div class="toolbar-group">
+        <button class="sm" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([p.nevra || p.name, 'pkgDetailCard']))}">상세</button>
+        <button class="sm" aria-pressed="${picked ? 'true' : 'false'}" data-click="toggleStandaloneTarget" data-args="${escapeHtml(JSON.stringify([targetKey]))}">${picked ? '✓ 선택됨' : '+ 선택'}</button>
+        <button class="sm primary" data-click="pickAndAnalyzeStandalone" data-args="${escapeHtml(JSON.stringify([targetKey]))}">바로 분석</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function searchStandaloneCandidates() {
+  clearTimeout(standaloneSearchTimer);
+  const q = (byId('standalonePkgInput')?.value || '').trim();
+  if (!q) {
+    renderStandaloneCandidates([], '');
+    return;
+  }
+  standaloneSearchTimer = setTimeout(async () => {
+    const seq = ++standaloneSearchSeq;
+    const arch = byId('standaloneArch')?.value || 'x86_64';
+    const osVer = (byId('standaloneOsVer')?.value || '').trim();
+    try {
+      const qs = `q=${encodeURIComponent(q)}&arch=${encodeURIComponent(arch)}&os_version=${encodeURIComponent(osVer)}&limit=24`;
+      const res = await apiFetch(`/api/v1/repocache/packages?${qs}`);
+      if (seq !== standaloneSearchSeq || !res.ok) return;
+      const items = await res.json();
+      const osNote = osVer ? ` · RHEL ${osVer} 일치 우선 + 최신순` : ' · 최신 버전순';
+      renderStandaloneCandidates(Array.isArray(items) ? items : [], `퍼지 검색 후보 ${Array.isArray(items) ? items.length : 0}건${osNote}`);
+    } catch { /* ignore */ }
+  }, 150);
+}
+
+function toggleStandaloneTarget(name) {
+  if (state.standaloneTargets.has(name)) state.standaloneTargets.delete(name);
+  else state.standaloneTargets.add(name);
+  renderStandaloneSelectedChips();
+  if (state.standaloneCandidates.length) {
+    renderStandaloneCandidates(state.standaloneCandidates, `퍼지 검색 후보 ${state.standaloneCandidates.length}건 (선택 ${state.standaloneTargets.size}개)`);
+  }
+}
+
+function clearStandaloneTargets() {
+  state.standaloneTargets.clear();
+  renderStandaloneSelectedChips();
+  if (state.standaloneCandidates.length) {
+    renderStandaloneCandidates(state.standaloneCandidates, `퍼지 검색 후보 ${state.standaloneCandidates.length}건`);
+  }
+}
+
+async function pickAndAnalyzeStandalone(name) {
+  state.standaloneTargets.clear();
+  state.standaloneTargets.add(name);
+  byId('standalonePkgInput').value = name;
+  renderStandaloneSelectedChips();
+  await analyzeStandalonePackage();
+}
+
+async function analyzeStandalonePackage() {
+  const raw = (byId('standalonePkgInput')?.value || '').trim();
+  const typed = raw.split(',').map(s => s.trim()).filter(Boolean);
+  const packages = state.standaloneTargets.size > 0 ? Array.from(state.standaloneTargets) : typed;
+  if (!packages.length) {
+    notify('분석할 패키지를 검색해 선택하거나 이름을 입력하세요.');
+    return;
+  }
+  const os_version = (byId('standaloneOsVer')?.value || '9.4').trim() || '9.4';
+  const arch = byId('standaloneArch')?.value || 'x86_64';
+  const panel = byId('impactPanel');
+  panel.innerHTML = `<div class="card-title"><span>독립 패키지 빌드·영향도 분석 중…</span></div><div style="font-size:12px;color:var(--muted);">RHEL ${escapeHtml(os_version)} (${escapeHtml(arch)}) · ${escapeHtml(packages.join(', '))}</div>`;
+
+  const res = await apiFetch('/api/v1/repocache/analyze', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ packages, os_version, arch, max_depth: 5 })
+  });
+  let data = null;
+  try { data = await res.json(); } catch { /* ignore */ }
+  if (!res.ok || !data) {
+    panel.innerHTML = `<div class="card-title">독립 패키지 분석 실패</div><div style="font-size:12px;color:var(--crit);">${escapeHtml((data && data.error) || ('HTTP ' + res.status))}</div>`;
+    return;
+  }
+
+  const notFound = data.not_found_targets || [];
+  const suggestionMap = data.suggestions || {};
+  const mergedSuggestions = [];
+  const seenSug = new Set();
+  for (const nf of notFound) {
+    for (const item of (suggestionMap[nf] || [])) {
+      if (item.name && !seenSug.has(item.name)) {
+        seenSug.add(item.name);
+        mergedSuggestions.push(item);
+      }
+    }
+  }
+  if (mergedSuggestions.length) {
+    renderStandaloneCandidates(
+      mergedSuggestions,
+      `정확히 일치하지 않는 이름(${notFound.join(', ')})에 대한 유사 후보 ${mergedSuggestions.length}건입니다. 분석할 패키지를 선택하세요.`
+    );
+  }
+
+  state.rawGraph = data.graph || { scan_id: 'standalone:' + packages.join(','), standalone: true, nodes: [], edges: [] };
+  state.graphExpanded.clear();
+  state.graphHopLimit = 2;
+  state.graphCollapseCore = true;
+  state.graph = projectStandaloneGraph(state.rawGraph);
+  state.impact = {
+    target_packages: data.requested_packages || packages,
+    reverse_dependents: data.reverse_package_names || []
+  };
+  renderGraph();
+  const firstResolved = (data.download_manifest || []).find(x => x.reason === 'target')?.name;
+  if (graphView && firstResolved) graphView.focus(firstResolved, true);
+  if (firstResolved) {
+    loadPackageDetail(firstResolved, arch, os_version, 'pkgDetailCard');
+  }
+
+  const dl = data.download_manifest || [];
+  const srpms = data.build_srpms || [];
+  const rev = data.reverse_blast_radius || [];
+  const mis = data.missing_dependencies || [];
+  const misRes = data.missing_resolution || {};
+  const recRepos = (misRes.recommended_repos || []).filter(r => !r.already_enabled);
+  const reqExtraPkgs = misRes.required_packages || [];
+  const findings = data.findings || [];
+  const unfixedFindings = data.unfixed_findings || [];
+  const unfixedPackages = data.unfixed_packages || 0;
+  const osMismatch = data.os_version_mismatch || '';
+  const secdbImpacted = (data.secdb_blast_radius && data.secdb_blast_radius.impacted) || [];
+  const restartBoxHtml = renderRestartImpactBox(data.restart_impact);
+
+  const mismatchHtml = osMismatch
+    ? `<div style="font-size:12px;color:var(--imp);background:var(--panel-alt);border:1px solid var(--imp);border-radius:6px;padding:6px 8px;margin-bottom:8px;">⚠ ${escapeHtml(osMismatch)}</div>`
+    : '';
+  const notFoundHtml = notFound.length
+    ? `<div style="font-size:12px;color:var(--crit);margin-bottom:8px;">정확히 일치하지 않는 입력: ${notFound.map(x => `<code>${escapeHtml(x)}</code>`).join(', ')}${mergedSuggestions.length ? ' — 상단 유사 후보 목록에서 원하는 패키지를 선택하세요.' : ''}</div>`
+    : '';
+  const srpmHtml = srpms.length
+    ? srpms.slice(0, 60).map(s =>
+        `<span class="chip" title="${escapeHtml((s.packages || []).join(', '))}"><strong>${escapeHtml(s.srpm_name)}</strong> <span style="color:var(--muted);">(${escapeHtml((s.repo_ids || []).join(','))})</span></span>`
+      ).join('') + (srpms.length > 60 ? `<span class="chip">외 ${srpms.length - 60}개</span>` : '')
+    : '<span style="font-size:11.5px;color:var(--muted);">없음</span>';
+  const misHtml = mis.length
+    ? mis.slice(0, 40).map(m =>
+        `<div class="mono" style="font-size:11.5px;color:var(--crit);">${escapeHtml(m.package)} → ${escapeHtml(m.missing_capability)}${m.evr ? ' ' + escapeHtml(m.evr) : ''}</div>`
+      ).join('')
+    : '<span style="font-size:11.5px;color:var(--safe);">누락 없음 ✓</span>';
+  const misResolutionHtml = mis.length ? (() => {
+    const neededChips = reqExtraPkgs.length
+      ? `<div style="font-size:11.5px;font-weight:600;margin-top:6px;">함께 설치가 필요한 누락 패키지 (${reqExtraPkgs.length}개)</div>
+         <div class="chip-list" style="margin:4px 0;">${reqExtraPkgs.map(p => `<span class="chip mono">${escapeHtml(p)}</span>`).join('')}</div>`
+      : '';
+    const bulkBtn = recRepos.length > 1
+      ? `<button class="sm primary" data-click="resolveMissingWithRepos" data-args="${escapeHtml(JSON.stringify([recRepos]))}">권장 저장소 ${recRepos.length}개 한 번에 추가·동기화 후 재분석</button>`
+      : '';
+    const repoCards = recRepos.map(r => `
+      <div style="border-top:1px solid var(--border);padding-top:6px;margin-top:6px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+          <strong>${escapeHtml(r.name)}</strong>
+          <span class="pill pill-dep">${escapeHtml(r.repo_id)}</span>
+        </div>
+        <div style="font-size:11px;color:var(--muted);margin:2px 0;">${escapeHtml(r.reason || '')}</div>
+        <div class="mono" style="font-size:10.5px;color:var(--muted);word-break:break-all;">${escapeHtml(r.source_url)}</div>
+        <div class="chip-list" style="margin:4px 0;">${(r.provides_packages || []).map(p => `<span class="chip mono">${escapeHtml(p)}</span>`).join('')}</div>
+        <div class="toolbar-group" style="margin-top:4px;">
+          <button class="sm primary" data-click="resolveMissingWithRepos" data-args="${escapeHtml(JSON.stringify([[r]]))}">이 저장소 추가·동기화 후 재분석</button>
+          <button class="sm" data-click="prefillRecommendedRepo" data-args="${escapeHtml(JSON.stringify([r.repo_id, r.name, r.source_url, r.priority || 60]))}">저장소 탭에서 주소 수정 후 등록</button>
+        </div>
+      </div>`).join('');
+    const installBox = misRes.install_command
+      ? `<div style="font-size:11px;color:var(--muted);margin-top:6px;">필요 패키지 포함 설치 명령 참고:</div><div class="code-box" style="margin-top:2px;">${escapeHtml(misRes.install_command)}</div>`
+      : '';
+    return `<div id="missingResolutionBox" style="border:1px solid var(--crit);border-left:4px solid var(--crit);border-radius:6px;padding:8px 10px;margin:6px 0 8px;background:var(--panel-alt);">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+        <strong style="font-size:12px;">누락 의존성 해결 방안</strong>
+        ${bulkBtn}
+      </div>
+      ${neededChips}
+      ${repoCards || '<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">누락된 패키지를 제공하는 저장소(예: 사내 RHEL 전체 AppStream/CRB 또는 EPEL)를 [저장소 동기화] 탭에 등록·동기화하면 해결됩니다.</div>'}
+      ${installBox}
+    </div>`;
+  })() : '';
+  const revHtml = rev.length
+    ? rev.slice(0, 60).map(r =>
+        `<span class="chip">${escapeHtml(r.name)} <span style="color:var(--muted);">(d=${escapeHtml(r.depth)}, ${escapeHtml(r.repo_id || '')})</span></span>`
+      ).join('') + (rev.length > 60 ? `<span class="chip">외 ${rev.length - 60}개</span>` : '')
+    : '<span style="font-size:11.5px;color:var(--muted);">역의존 패키지 없음</span>';
+  const secdbRevNote = secdbImpacted.length
+    ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">Sec-DB 전체 역의존: <strong>${escapeHtml(data.secdb_blast_radius.total_impacted)}개</strong> (${secdbImpacted.slice(0, 12).map(p => escapeHtml(p.name)).join(', ')}${secdbImpacted.length > 12 ? ' …' : ''})</div>`
+    : '';
+  const findingHtml = findings.length
+    ? findings.slice(0, 30).map(f =>
+        `<div style="font-size:11.5px;margin:3px 0;"><span class="pill pill-${escapeHtml((f.has_kev ? 'kev' : f.severity || 'muted').toLowerCase())}">${escapeHtml(f.has_kev ? 'KEV' : f.severity)}</span> <strong>${escapeHtml(f.package_name)}</strong> <span class="mono">${escapeHtml(f.installed_evr)} → ${escapeHtml(f.fixed_evr)}</span> (${escapeHtml(f.advisory_id)})</div>`
+      ).join('') + (findings.length > 30 ? `<div style="font-size:11px;color:var(--muted);">외 ${findings.length - 30}건</div>` : '')
+    : '<span style="font-size:11.5px;color:var(--safe);">패치 가능한 미적용 RHSA 취약점 없음 ✓</span>';
+  const unfixedHtml = unfixedFindings.length
+    ? `<details style="margin-top:8px;">
+         <summary style="font-size:12px;font-weight:600;color:var(--muted);">수정 RPM 미발행 / 참고 공지 — Track B (${unfixedPackages}개 패키지 · ${unfixedFindings.length}건)</summary>
+         <div style="font-size:11px;color:var(--muted);margin:4px 0;">Red Hat에서 수정 RPM을 아직 발행하지 않았거나 Will-not-fix/보류 상태인 공지입니다.</div>
+         <div style="max-height:150px;overflow-y:auto;">${unfixedFindings.slice(0, 40).map(f =>
+           `<div style="font-size:11.5px;margin:3px 0;"><span class="pill pill-${escapeHtml((f.severity || 'muted').toLowerCase())}">${escapeHtml(f.severity || 'Notice')}</span> <strong>${escapeHtml(f.package_name)}</strong> <span class="mono">${escapeHtml(f.installed_evr)}</span> · <span style="color:var(--muted);">수정 버전 미발행</span> (${escapeHtml(f.advisory_id)})</div>`
+         ).join('')}${unfixedFindings.length > 40 ? `<div style="font-size:11px;color:var(--muted);">외 ${unfixedFindings.length - 40}건</div>` : ''}</div>
+       </details>`
+    : '';
+  const dlListHtml = dl.slice(0, 80).map(x =>
+    `<div class="mono" style="font-size:11px;">[${escapeHtml(x.repo_id)}] ${escapeHtml(x.nevra)} (${escapeHtml(x.reason)})</div>`
+  ).join('') + (dl.length > 80 ? `<div style="font-size:11px;color:var(--muted);">외 ${dl.length - 80}개 RPM</div>` : '');
+
+  panel.innerHTML = `
+    <div class="card-title">
+      <span>빌드·영향도 분석 결과</span>
+      <span class="pill pill-dep">RHEL ${escapeHtml(data.os_version)} · ${escapeHtml(data.arch)}</span>
+    </div>
+    <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+      대상: <code>${escapeHtml((data.requested_packages || []).join(', '))}</code> · 필요 RPM <strong>${dl.length}개</strong> (${((data.total_download_bytes || 0) / 1048576).toFixed(2)} MiB) · 빌드 SRPM <strong>${srpms.length}개</strong> · 역의존 <strong>${rev.length}개</strong> · 패치 필요 <strong>${data.vulnerable_packages || 0}개 패키지 (${findings.length}건)</strong>${unfixedFindings.length ? ` · 미발행 참고 <strong>${unfixedFindings.length}건</strong>` : ''}
+    </div>
+    ${mismatchHtml}
+    ${notFoundHtml}
+    ${restartBoxHtml}
+    <div style="font-size:12px;font-weight:600;margin-top:8px;">1. 빌드·설치 범위 — 소스 패키지(SRPM ${srpms.length}개)</div>
+    <div class="chip-list" style="margin:4px 0 8px;max-height:140px;overflow-y:auto;">${srpmHtml}</div>
+    <details style="margin-bottom:8px;">
+      <summary style="font-size:12px;font-weight:600;">필요 RPM 목록 전체 (${dl.length}개)</summary>
+      <div class="code-box" style="max-height:180px;">${dlListHtml || '(없음)'}</div>
+    </details>
+    <div style="font-size:12px;font-weight:600;margin-top:8px;">2. 누락된 의존성 (${mis.length}건)</div>
+    <div style="margin:4px 0 8px;max-height:110px;overflow-y:auto;">${misHtml}</div>
+    ${misResolutionHtml}
+    <div style="font-size:12px;font-weight:600;color:var(--imp);margin-top:8px;">3. 역방향 영향도 / 재빌드 검토 (${rev.length}개)</div>
+    <div class="chip-list" style="margin:4px 0 4px;max-height:140px;overflow-y:auto;">${revHtml}</div>
+    ${secdbRevNote}
+    <div style="font-size:12px;font-weight:600;color:var(--crit);margin-top:8px;">4. RHEL ${escapeHtml(data.os_version)} 기준 패치 가능 취약점 — Track A (${findings.length}건)</div>
+    <div style="margin-top:4px;max-height:150px;overflow-y:auto;">${findingHtml}</div>
+    ${unfixedHtml}
+  `;
+}
+
+async function resolveMissingWithRepos(repos) {
+  if (!Array.isArray(repos) || !repos.length) return;
+  const box = byId('missingResolutionBox');
+  const names = repos.map(r => r.repo_id).join(', ');
+  notify(`권장 저장소(${names}) 등록 및 동기화 중... (최초 1회 수십 초 소요)`);
+  if (box) {
+    box.innerHTML = `<div style="font-size:12px;font-weight:600;">저장소(${escapeHtml(names)}) 등록·동기화 및 의존성 그래프 재구축 중…</div><div style="font-size:11.5px;color:var(--muted);margin-top:4px;">동기화가 끝나면 현재 패키지 분석을 자동으로 다시 실행합니다.</div>`;
+  }
+  const sources = repos.map(r => ({
+    repo_id: r.repo_id,
+    name: r.name || r.repo_id,
+    source_url: r.source_url,
+    priority: Number(r.priority) || 60,
+    enabled: true
+  }));
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/sync', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ force: false, persist: true, sources })
+  });
+  if (!res) return;
+  let data = null;
+  try { data = await res.json(); } catch { /* ignore */ }
+  if (!res.ok) {
+    notify('저장소 동기화 실패: ' + ((data && data.error) || ('HTTP ' + res.status)));
+    await analyzeStandalonePackage();
+    return;
+  }
+  const syncedCount = (data?.synced_repos || []).reduce((acc, r) => acc + (r.pkg_count || 0), 0);
+  notify(`저장소(${names}) 동기화 완료 (${syncedCount.toLocaleString()}개 패키지 반영) — 재분석 실행 중`);
+  await Promise.all([loadRepoSources(), refreshAll(state.currentScanId)]);
+  await analyzeStandalonePackage();
+}
+
+async function prefillRecommendedRepo(id, name, url, prio) {
+  await switchTab('repo');
+  const details = document.querySelector('#tab-repo details.config');
+  if (details) details.open = true;
+  fillRepoPreset(id, name, url, prio);
+  byId('repoSyncUrl')?.focus();
+}
+
+async function openStandaloneFromRepo(pkgName, arch) {
+  state.standaloneTargets.clear();
+  state.standaloneTargets.add(pkgName);
+  byId('standalonePkgInput').value = pkgName;
+  if (arch && byId('standaloneArch')) byId('standaloneArch').value = arch;
+  renderStandaloneSelectedChips();
+  await switchTab('graph');
+  await analyzeStandalonePackage();
 }
 
 // --- TAB 3: External Sec-DB, External Repo Sync & Bundler ---
@@ -982,6 +1925,7 @@ async function loadRepoSources() {
 function renderRepoSettings(data) {
   document.getElementById('repoCfgPathBadge').textContent = data.config_path || 'data/config/repos.json';
   const st = data.settings || {};
+  state.lastRepoSettings = st;
   document.getElementById('cfgBaseUrl').value = st.default_base_url || '';
   document.getElementById('cfgTimeout').value = st.timeout_secs || 30;
   document.getElementById('cfgProxyUrl').value = st.proxy_url || '';
@@ -1036,6 +1980,7 @@ async function saveRepoServerSettings() {
     default_base_url: document.getElementById('cfgBaseUrl').value.trim(),
     timeout_secs: Number(document.getElementById('cfgTimeout').value) || 30,
     proxy_url: document.getElementById('cfgProxyUrl').value.trim(),
+    user_agent: (state.lastRepoSettings && state.lastRepoSettings.user_agent) || '',
     verify_tls: document.getElementById('cfgVerifyTls').checked,
     auto_sync_on_startup: document.getElementById('cfgAutoSync').checked
   };
@@ -1185,7 +2130,8 @@ async function searchRepoPackages() {
   const q = document.getElementById('repoPkgQuery').value.trim();
   const repo = document.getElementById('repoPkgRepoFilter').value;
   const arch = document.getElementById('repoPkgArchFilter').value;
-  const qs = `q=${encodeURIComponent(q)}&repo=${encodeURIComponent(repo)}&arch=${encodeURIComponent(arch)}&limit=60`;
+  const osVer = (document.getElementById('repoPkgOsFilter')?.value || '').trim();
+  const qs = `q=${encodeURIComponent(q)}&repo=${encodeURIComponent(repo)}&arch=${encodeURIComponent(arch)}&os_version=${encodeURIComponent(osVer)}&limit=60`;
   const res = await apiFetch(`/api/v1/repocache/packages?${qs}`);
   if (!res.ok) { notify('패키지 목록을 조회하지 못했습니다.'); return; }
   state.repoPackages = await res.json();
@@ -1195,36 +2141,62 @@ async function searchRepoPackages() {
 function renderRepoPackages() {
   if (!state.repoPackages) return;
   const items = listItems('repoPkgBody', state.repoPackages, p => p.name);
+  const osVer = (document.getElementById('repoPkgOsFilter')?.value || '').trim();
   const tbody = byId('repoPkgBody');
   if (!Array.isArray(items) || items.length === 0) {
     tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:16px;">조회된 패키지가 없습니다. 먼저 상단 리포지토리를 [동기화]하세요.</td></tr>';
     return;
   }
-  tbody.innerHTML = items.map(p => `<tr>
-    <td><strong>${escapeHtml(p.name)}</strong><div class="mono" style="color:var(--accent);">${escapeHtml(p.nevra)}</div></td>
+  tbody.innerHTML = items.map(p => {
+    const relBadge = p.release_match === 'exact' && osVer
+      ? ` <span class="pill pill-safe">RHEL ${escapeHtml(osVer)} 우선</span>`
+      : '';
+    return `<tr>
+    <td><strong>${escapeHtml(p.name)}</strong>${relBadge}<div class="mono" style="color:var(--accent);">${escapeHtml(p.nevra)}</div></td>
     <td><span class="pill pill-dep">${escapeHtml(p.repo_id)}</span></td>
     <td class="mono">${escapeHtml(((p.size_bytes||0)/1024).toFixed(1))} KB</td>
     <td class="mono">${escapeHtml((p.pkg_sha256||'').slice(0,14))}…</td>
     <td style="font-size:11.5px;">${escapeHtml(p.summary || '-')}<div class="mono" style="color:var(--muted);font-size:10.5px;">${escapeHtml(p.download_url || p.location_href)}</div></td>
-    <td><button class="sm" data-click="inspectRepoPkgPlan" data-args="${escapeHtml(JSON.stringify([p.name,p.arch === 'noarch' ? 'x86_64' : p.arch]))}">의존성 플랜</button></td>
-  </tr>`).join('');
+    <td><div class="toolbar-group"><button class="sm" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([p.nevra || p.name, 'repoPkgDetailCard']))}">상세</button><button class="sm" data-click="inspectRepoPkgPlan" data-args="${escapeHtml(JSON.stringify([p.nevra || p.name,p.arch === 'noarch' ? 'x86_64' : p.arch]))}">의존성 플랜</button></div></td>
+  </tr>`;
+  }).join('');
 }
 
 async function inspectRepoPkgPlan(pkgName, arch) {
+  const osVer = (document.getElementById('repoPkgOsFilter')?.value || '').trim();
   const res = await apiFetch('/api/v1/repocache/plan', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ packages: [pkgName], arch: arch || 'x86_64' })
+    body: JSON.stringify({ packages: [pkgName], arch: arch || 'x86_64', os_version: osVer })
   });
-  const plan = await res.json();
   const box = document.getElementById('repoPlanBox');
+  const actBox = document.getElementById('repoPlanActions');
   box.style.display = 'block';
+  let plan = null;
+  try { plan = await res.json(); } catch { /* ignore */ }
+  if (!res.ok || !plan) {
+    box.textContent = `[의존성 플랜 실패] ${(plan && plan.error) || ('HTTP ' + res.status)}`;
+    if (actBox) actBox.style.display = 'none';
+    return;
+  }
   const dl = plan.download_manifest || [];
   const rev = plan.reverse_blast_radius || [];
   const mis = plan.missing_dependencies || [];
+  const srpmSet = new Set(dl.map(x => x.srpm_name).filter(Boolean));
+  const revLine = rev.length
+    ? `\n역의존 영향 상위(일부): ${rev.slice(0, 10).map(r => `${r.name}(d=${r.depth})`).join(', ')}${rev.length > 10 ? ` 외 ${rev.length - 10}개` : ''}`
+    : '';
+  const misLine = mis.length
+    ? `\n미해결 의존성: ${mis.slice(0, 8).map(m => typeof m === 'string' ? m : `${m.package}→${m.missing_capability}`).join(', ')}${mis.length > 8 ? ` 외 ${mis.length - 8}건` : ''}`
+    : '';
   box.textContent =
-    `[${pkgName} 통합 리포 의존성 해석 결과] 총 필요 패키지: ${dl.length}개 (${((plan.total_download_bytes||0)/1024/1024).toFixed(2)} MB) | 역의존 영향: ${rev.length}개 | 미해결 의존성: ${mis.length}개\n` +
-    dl.slice(0, 12).map(x => `  - [${x.repo_id}] ${x.nevra} (${x.reason})`).join('\n');
+    `[${pkgName} 통합 리포 의존성 해석 결과] 필요 RPM: ${dl.length}개 (고유 SRPM ${srpmSet.size}개, ${((plan.total_download_bytes||0)/1024/1024).toFixed(2)} MB) | 역의존 영향: ${rev.length}개 | 미해결 의존성: ${mis.length}개\n` +
+    dl.slice(0, 15).map(x => `  - [${x.repo_id}] ${x.nevra} (${x.reason})`).join('\n') +
+    (dl.length > 15 ? `\n  ... 외 ${dl.length - 15}개` : '') + revLine + misLine;
+  if (actBox) {
+    actBox.style.display = 'flex';
+    actBox.innerHTML = `<button class="sm primary" data-click="openStandaloneFromRepo" data-args="${escapeHtml(JSON.stringify([pkgName, arch || 'x86_64']))}">의존성 그래프·SRPM 빌드 범위로 자세히 보기 →</button>`;
+  }
 }
 
 async function reloadLocalRepos() {
@@ -1249,7 +2221,7 @@ async function planBundle() {
     tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">취약점 판정에서 패치할 패키지를 먼저 선택하세요.</td></tr>';
     return;
   }
-  const res = await apiFetch(`/api/v1/scans/${state.currentScanId}/bundle/plan`, {
+  const res = await apiFetch(`/api/v1/scans/${encodeURIComponent(state.currentScanId)}/bundle/plan`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ packages: pkgs })
@@ -1284,13 +2256,14 @@ function renderBundleItems() {
 async function downloadBundle() {
   const pkgs = Array.from(state.selectedPkgs);
   if (pkgs.length === 0 || !state.currentScanId) { alert('패치할 패키지를 선택하세요.'); return; }
-  const res = await apiFetch(`/api/v1/scans/${state.currentScanId}/bundle/download`, {
+  const res = await apiFetch(`/api/v1/scans/${encodeURIComponent(state.currentScanId)}/bundle/download`, {
     method: 'POST',
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ packages: pkgs })
   });
   if (!res.ok) { alert('번들 다운로드 실패: ' + await res.text()); return; }
-  saveBlob(await res.blob(), 'rhel-patch-' + state.summary.hostname + '.tar.gz');
+  const hostName = (state.summary && state.summary.hostname) || state.currentScanId;
+  saveBlob(await res.blob(), 'rhel-patch-' + hostName + '.tar.gz');
 }
 
 function saveBlob(blob, filename) {
@@ -1306,6 +2279,15 @@ function saveBlob(blob, filename) {
 
 // --- TAB 4: Hosts, Agents & Admins ---
 async function loadHostsAndAdmins() {
+  if (hasAccess('superadmin')) {
+    try {
+      const res = await apiFetch('/api/v1/admins');
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data)) state.admins = data;
+      }
+    } catch { /* ignore */ }
+  }
   await refreshAll(state.currentScanId);
 }
 
@@ -1354,7 +2336,12 @@ async function issueEnrollmentToken() {
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ label, ttl_secs: 3600, max_uses: 10, default_admin })
   });
-  const data = await res.json();
+  let data = null;
+  try { data = await res.json(); } catch { /* ignore */ }
+  if (!res.ok || !data) {
+    notify('부트스트랩 토큰 발급 실패: ' + ((data && data.error) || ('HTTP ' + res.status)));
+    return;
+  }
   const box = document.getElementById('issuedTokenBox');
   box.style.display = 'block';
   box.textContent =
@@ -1399,7 +2386,7 @@ async function createAdminUser() {
 }
 
 async function deactivateAdmin(adminId) {
-  const res = await maintenanceFetch('superadmin', `/api/v1/admins/${adminId}/deactivate`, {
+  const res = await maintenanceFetch('superadmin', `/api/v1/admins/${encodeURIComponent(adminId)}/deactivate`, {
     method: 'POST'
   });
   if (!res) return;
@@ -1414,13 +2401,17 @@ function renderAdminsTable() {
   const tbody = document.getElementById('adminsBody');
   const rows = listItems('adminsBody', state.admins, a => a.username, a => [a.username, a.display_name, a.email, a.role]);
   if (!rows.length) { tbody.innerHTML = emptyRow(5, state.admins.length ? undefined : '관리자 목록 조회로 계정을 확인하세요.'); return; }
-  tbody.innerHTML = rows.map(a => `<tr>
+  const activeSupers = state.admins.filter(a => a.active && a.role === 'super_admin').length;
+  tbody.innerHTML = rows.map(a => {
+    const canDeactivate = a.active && !(a.role === 'super_admin' && activeSupers <= 1);
+    return `<tr>
     <td><strong>${escapeHtml(a.username)}</strong><div style="font-size:11px;color:var(--muted);">${escapeHtml(a.display_name)}</div></td>
     <td class="mono">${escapeHtml(a.email || '-')}</td>
     <td><span class="pill ${escapeHtml(a.role === 'super_admin' ? 'pill-muted' : 'pill-dep')}">${escapeHtml(a.role)}</span></td>
     <td><span class="pill ${escapeHtml(a.active ? 'pill-safe' : 'pill-muted')}">${escapeHtml(a.active ? '활성' : '비활성')}</span></td>
-    <td>${a.active && a.username !== 'ziozzang' ? `<button class="sm danger" data-click="deactivateAdmin" data-args="${escapeHtml(JSON.stringify([a.admin_id]))}">비활성화</button>` : '-'}</td>
-  </tr>`).join('');
+    <td>${canDeactivate ? `<button class="sm danger" data-click="deactivateAdmin" data-args="${escapeHtml(JSON.stringify([a.admin_id]))}">비활성화</button>` : '-'}</td>
+  </tr>`;
+  }).join('');
 }
 
 function renderAgentsTable() {
@@ -1471,18 +2462,22 @@ function renderAgentsTable() {
 }
 
 async function assignHostAdmin(agentId, adminUsername) {
-  const res = await apiFetch(`/api/v1/agents/${agentId}/assign-admin`, {
+  const res = await apiFetch(`/api/v1/agents/${encodeURIComponent(agentId)}/assign-admin`, {
     method: 'POST',
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ admin_username: adminUsername })
   });
-  if (!res.ok) { alert('담당 관리자 변경 실패: ' + await res.text()); return; }
+  if (!res.ok) {
+    renderAgentsTable();
+    notify('담당 관리자 변경 실패: ' + await res.text());
+    return;
+  }
   notify(`담당 관리자가 '${adminUsername || '미할당'}'(으)로 변경되었습니다.`);
   await refreshAll(state.currentScanId);
 }
 
 async function revokeAgent(agentId) {
-  const res = await apiFetch(`/api/v1/agents/${agentId}/revoke`, {
+  const res = await apiFetch(`/api/v1/agents/${encodeURIComponent(agentId)}/revoke`, {
     method: 'POST',
     headers: adminHeaders()
   });
@@ -1493,7 +2488,7 @@ async function revokeAgent(agentId) {
 
 async function removeAgent(agentId) {
   if (!confirm(`호스트 에이전트(${agentId})와 연결된 스캔을 제어판에서 영구 제거할까요?`)) return;
-  const res = await apiFetch(`/api/v1/agents/${agentId}?remove_scans=true`, {
+  const res = await apiFetch(`/api/v1/agents/${encodeURIComponent(agentId)}?remove_scans=true`, {
     method: 'DELETE',
     headers: adminHeaders()
   });
@@ -1505,7 +2500,7 @@ async function removeAgent(agentId) {
 async function removeCurrentScanOnly() {
   if (!state.currentScanId) return;
   if (!confirm(`현재 스캔(${state.currentScanId})을 삭제할까요?`)) return;
-  const res = await apiFetch(`/api/v1/scans/${state.currentScanId}`, {
+  const res = await apiFetch(`/api/v1/scans/${encodeURIComponent(state.currentScanId)}`, {
     method: 'DELETE',
     headers: adminHeaders()
   });
@@ -1526,7 +2521,11 @@ function renderCampaigns() {
   const box = document.getElementById('campaignsBox');
   if (!box) return;
   if (state.campaigns.length === 0) {
-    box.textContent = state.campaignsAvailable ? '생성된 배포 캠페인이 없습니다.' : '캠페인 조회 권한을 확인하세요.';
+    box.textContent = state.campaignsAvailable
+      ? '생성된 배포 캠페인이 없습니다.'
+      : (state.campaignsRetired
+        ? '미서명 캠페인 배포가 비활성화되었습니다. 승인된 서명 계획은 rhel-node-server를 통해 전달됩니다.'
+        : '캠페인 조회 권한을 확인하세요.');
     return;
   }
   const rows = listItems('campaignsBox', state.campaigns, c => c.name, c => [c.name, c.campaign_id, c.status]);
@@ -1573,7 +2572,11 @@ function renderJobsTable() {
   const tbody = document.getElementById('jobsBody');
   if (!tbody) return;
   if (state.jobs.length === 0) {
-    tbody.innerHTML = emptyRow(6, state.jobsAvailable ? '생성된 패치 작업이 없습니다.' : '패치 작업 조회 권한을 확인하세요.');
+    tbody.innerHTML = emptyRow(6, state.jobsAvailable
+      ? '생성된 패치 작업이 없습니다.'
+      : (state.jobsRetired
+        ? '미서명 원격 패치 작업이 비활성화되었습니다. 승인된 서명 계획(rhel-node-server)을 사용하세요.'
+        : '패치 작업 조회 권한을 확인하세요.'));
     return;
   }
   const rows = listItems('jobsBody', state.jobs, j => j.hostname, j => [j.hostname, j.job_id, j.status, ...(j.packages || [])]);
@@ -1701,10 +2704,13 @@ function renderAudit() {
 }
 
 // --- TAB 7: System Daemon Status & Self-Upgrade ---
+let systemRequest = 0;
 async function loadSystemStatus() {
+  const seq = ++systemRequest;
   const res = await maintenanceFetch('superadmin', '/api/v1/system/status');
   if (!res) return;
   const sys = await res.json();
+  if (seq !== systemRequest) return;
   if (!res.ok) { notify(sys.error); return; }
   renderSystemStatus(sys);
 }
@@ -1712,18 +2718,26 @@ async function loadSystemStatus() {
 function renderSystemStatus(sys) {
   const p = sys.privilege || {};
   const u = sys.updater || {};
+  state.lastUpdaterConfig = u;
 
   document.getElementById('updCfgPathBadge').textContent = sys.updater_config_path || 'data/config/updater.json';
   document.getElementById('updMode').value = u.mode || 'github';
   document.getElementById('updGithubRepo').value = u.github_repo || '';
   document.getElementById('updGithubToken').value = u.has_github_token ? '********' : '';
+  const clearTok = document.getElementById('updClearGithubToken');
+  if (clearTok) clearTok.checked = false;
   document.getElementById('updInternalUrl').value = u.internal_manifest_url || '';
   document.getElementById('updTimeout').value = u.timeout_secs || 15;
   document.getElementById('updProxyUrl').value = u.proxy_url || '';
+  const clearProxy = document.getElementById('updClearProxyUrl');
+  if (clearProxy) clearProxy.checked = false;
   document.getElementById('updVerifyTls').checked = u.verify_tls !== false;
   document.getElementById('updCheckStartup').checked = !!u.check_on_startup;
   document.getElementById('updPrerelease').checked = !!u.allow_prerelease;
 
+  const lastCheck = sys.last_update_check
+    ? `<div class="check-step"><span>최근 릴리스 확인</span><span class="mono">${escapeHtml(sys.last_update_check.skipped ? 'Skip됨' : `${sys.last_update_check.current_version} → ${sys.last_update_check.latest_version}`)} (${escapeHtml(sys.last_update_check.mode)})</span></div>`
+    : '';
   document.getElementById('sysStatusSteps').innerHTML = `
     <div class="check-step"><span>실행 바이너리 버전 / 플랫폼</span><span class="mono"><strong>v${escapeHtml(sys.version)}</strong> (${escapeHtml(sys.os)}/${escapeHtml(sys.arch)})</span></div>
     <div class="check-step"><span>활성 서버 PID & 바인드 주소</span><span class="mono">PID <strong>${escapeHtml(sys.pid)}</strong> · ${escapeHtml(sys.addr)}</span></div>
@@ -1731,17 +2745,22 @@ function renderSystemStatus(sys) {
     <div class="check-step"><span>콘솔/SSH 종료 후 세션 독립 유지 (<code>setsid</code> / <code>SIGHUP</code> 면역)</span><span class="pill ${escapeHtml(p.session_detached ? 'pill-safe' : 'pill-dep')}">${escapeHtml(p.session_detached ? 'Detached Daemon (TTY 분리됨)' : 'Foreground Console (SIGHUP 면역 활성)')}</span></div>
     <div class="check-step"><span>PID 파일 / 데몬 로그 경로</span><span class="mono">${escapeHtml(sys.pid_file)} · ${escapeHtml(sys.log_file)}</span></div>
     <div class="check-step"><span>롤백 백업 바이너리 (<code>.prev</code>) 보유</span><span class="pill ${escapeHtml(sys.has_rollback_backup ? 'pill-safe' : 'pill-muted')}">${escapeHtml(sys.has_rollback_backup ? '백업 있음' : '백업 없음')}</span></div>
+    ${lastCheck}
   `;
 }
 
 async function saveUpdaterConfig() {
+  const seq = ++systemRequest;
   const payload = {
     mode: document.getElementById('updMode').value,
+    github_api_base: (state.lastUpdaterConfig && state.lastUpdaterConfig.github_api_base) || '',
     github_repo: document.getElementById('updGithubRepo').value.trim(),
     github_token: document.getElementById('updGithubToken').value,
+    clear_github_token: !!document.getElementById('updClearGithubToken')?.checked,
     internal_manifest_url: document.getElementById('updInternalUrl').value.trim(),
     timeout_secs: Number(document.getElementById('updTimeout').value) || 15,
     proxy_url: document.getElementById('updProxyUrl').value.trim(),
+    clear_proxy_url: !!document.getElementById('updClearProxyUrl')?.checked,
     verify_tls: document.getElementById('updVerifyTls').checked,
     check_on_startup: document.getElementById('updCheckStartup').checked,
     allow_prerelease: document.getElementById('updPrerelease').checked
@@ -1753,6 +2772,7 @@ async function saveUpdaterConfig() {
   });
   if (!res) return;
   const data = await res.json();
+  if (seq !== systemRequest) return;
   if (!res.ok) { alert('릴리스 확인 설정 저장 실패: ' + (data.error || '')); return; }
   notify(`릴리스 확인 설정 저장 완료 (모드: ${payload.mode})`);
   renderSystemStatus(data);
@@ -1795,6 +2815,7 @@ const secDbJobPath = '/api/v1/secdb/jobs';
 const jobKinds = { build_all: '전체 만들기', sync: '증분 갱신', collect: '수집·내보내기' };
 const jobStates = {
   queued: ['대기', 'pill-muted'], running: ['진행 중', 'pill-important'],
+  cancelled: ['취소됨', 'pill-muted'],
   failed: ['실패', 'pill-kev'], succeeded: ['완료', 'pill-safe']
 };
 const feedFields = {
@@ -1823,6 +2844,7 @@ async function startSecDbJob(kind) {
     payload.rhel_versions = Array.from(document.querySelectorAll('.' + prefix + 'Ver:checked'), el => el.value);
     if (!payload.rhel_versions.length) { notify('RHEL 버전을 하나 이상 선택하세요.'); return; }
     payload.include_eus = byId(prefix + 'Eus').checked;
+    payload.auto_activate = !!byId(prefix + 'Activate')?.checked;
     if (kind === 'build_all') payload.arch = byId('secdbBuildArch').value;
     else Object.assign(payload, { since: byId('secdbSyncSince').value.trim(), db_path: byId('secdbSyncDbPath').value.trim() });
   }
@@ -1842,7 +2864,7 @@ async function pollSecDbJobs() {
     if (!document.hidden) await refreshSecDbJobs();
   } finally {
     clearTimeout(pollTimer);
-    if (currentView === 'secdb' && getToken('reload')) {
+    if (currentView === 'secdb' && hasAccess('reload')) {
       pollTimer = setTimeout(() => pollSecDbJobs().catch(reportRequestError), 5000);
     }
   }
@@ -1852,7 +2874,7 @@ async function refreshSecDbJobs() {
   const seq = ++jobsRequest;
   const box = byId('secdbJobsBox');
   const token = getToken('reload');
-  if (!token) { box.textContent = '접근 토큰에 저장소 토큰을 입력하면 작업 기록을 볼 수 있습니다.'; return; }
+  if (!hasAccess('reload')) { lastSecDbJobsHtml = ''; box.textContent = '로그인하거나 저장소 토큰을 입력하면 작업 기록을 볼 수 있습니다.'; return; }
   let jobs;
   try {
     const res = await maintenanceFetch('reload', secDbJobPath);
@@ -1863,7 +2885,7 @@ async function refreshSecDbJobs() {
   if (seq !== jobsRequest || token !== getToken('reload')) return;
   state.secDbJobs = jobs;
   if (Array.isArray(jobs)) renderSecDbJobs();
-  else box.textContent = '작업 기록을 조회할 수 없습니다. 접근 토큰을 확인하세요.';
+  else { lastSecDbJobsHtml = ''; box.textContent = '작업 기록을 조회할 수 없습니다. 접근 토큰을 확인하세요.'; }
 }
 
 function jobButton(action, args, label) {
@@ -1871,18 +2893,109 @@ function jobButton(action, args, label) {
     escapeHtml(JSON.stringify(args)) + '">' + escapeHtml(label) + '</button>';
 }
 
+function describeSecDbError(message) {
+  if (!message) return '보안 자료 처리에 실패했습니다.';
+  if (message.includes('invalid Sec-DB package')) {
+    return '서명된 .secdb 패키지 형식이 아닙니다. 미서명 .sqlite.zst 파일은 rhel-secdb export로 서명하거나 작업 목록의 [서명 후 바로 적용]을 사용하세요. (' + message + ')';
+  }
+  if (message.includes('signature verification rejected')) {
+    return '서명 검증에 실패했습니다. 신뢰 저장소(trust)의 서명 키, 유효 기간, 또는 순번(이전 적용 순번보다 커야 함)을 확인하세요. (' + message + ')';
+  }
+  if (message.includes('verifier unavailable')) {
+    return '서버에 신뢰 저장소(RHEL_TRUST_DIR 또는 ~/.config/rhel-manager/trust)가 연결되지 않았습니다. (' + message + ')';
+  }
+  if (message.includes('size limit exceeded')) {
+    return '파일 크기가 서버 허용 상한을 넘었습니다. (' + message + ')';
+  }
+  return message;
+}
+
+let lastSecDbJobsHtml = '';
+
 function renderSecDbJobs() {
   if (!state.secDbJobs) return;
   const jobs = listItems('secdbJobsBox', state.secDbJobs, j => j.job_id,
     j => [j.job_id, jobKinds[j.kind], jobStates[j.status]?.[0], j.error]);
-  byId('secdbJobsBox').innerHTML = jobs.map(j => {
+  const canPublish = state.secDbImportStatus?.signing_available === true;
+  const nextHtml = jobs.map(j => {
     const [status, cls] = jobStates[j.status] || [j.status, 'pill-muted'];
-    const artifacts = j.artifacts.map(a => jobButton('downloadSecDbArtifact', [j.job_id, a.name], a.name));
+    const sortedArtifacts = [...(j.artifacts || [])].sort((a, b) =>
+      Number(b.name.endsWith('.secdb')) - Number(a.name.endsWith('.secdb')) || a.name.localeCompare(b.name));
+    const artifacts = sortedArtifacts.map(a => jobButton('downloadSecDbArtifact', [j.job_id, a.name], a.name));
+    const hasDb = (j.artifacts || []).some(a =>
+      a.name.endsWith('.sqlite.zst') || a.name.endsWith('.sqlite') || a.name.endsWith('.json'));
+    const controls = [jobButton('showSecDbLog', [j.job_id], '로그 열기'), ...artifacts];
+    if (j.status === 'queued' || j.status === 'running') {
+      controls.push('<button class="sm danger" data-click="cancelSecDbJob" data-args="' +
+        escapeHtml(JSON.stringify([j.job_id])) + '"' + (j.cancel_requested ? ' disabled' : '') + '>' +
+        (j.cancel_requested ? '취소 요청 중…' : '작업 취소') + '</button>');
+    }
+    if (j.status === 'succeeded' && (j.kind === 'build_all' || j.kind === 'sync') && hasDb && canPublish) {
+      controls.push('<button class="sm primary" data-click="publishSecDbJob" data-args="' +
+        escapeHtml(JSON.stringify([j.job_id])) + '">서명 후 바로 적용</button>');
+    }
+    if (j.status === 'succeeded' || j.status === 'failed' || j.status === 'cancelled') {
+      controls.push('<button class="sm danger" data-click="deleteSecDbJob" data-args="' +
+        escapeHtml(JSON.stringify([j.job_id])) + '">삭제</button>');
+    }
     return '<div class="job-record"><strong>' + escapeHtml(jobKinds[j.kind] || j.kind) + '</strong> ' +
       '<span class="pill ' + cls + '">' + escapeHtml(status) + '</span><div class="mono">' + escapeHtml(j.job_id) +
       '</div><p>' + escapeHtml(j.error || (j.log_tail || []).at(-1) || '') + '</p><div class="toolbar-group">' +
-      [jobButton('showSecDbLog', [j.job_id], '로그 열기'), ...artifacts].join(' ') + '</div></div>';
+      controls.join(' ') + '</div></div>';
   }).join('') || (state.secDbJobs.length ? '검색 조건에 맞는 작업이 없습니다.' : '아직 보안 자료 작업이 없습니다.');
+  if (nextHtml !== lastSecDbJobsHtml) {
+    lastSecDbJobsHtml = nextHtml;
+    byId('secdbJobsBox').innerHTML = nextHtml;
+  }
+}
+
+async function cancelSecDbJob(id) {
+  const res = await maintenanceFetch('reload', secDbJobPath + '/' + encodeURIComponent(id) + '/cancel', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  });
+  if (!res) return;
+  let data = null;
+  try { data = await res.json(); } catch { /* ignore */ }
+  if (!res.ok) { notify(data?.error || '작업을 취소하지 못했습니다.'); return; }
+  notify(`작업 ${id} 취소를 요청했습니다.`);
+  lastSecDbJobsHtml = '';
+  await refreshSecDbJobs();
+}
+
+async function publishSecDbJob(id) {
+  const box = byId('secdbImportResult');
+  box.style.display = 'block';
+  box.textContent = id + ' 산출물에 서명하고 검증 후 반영하고 있습니다…';
+  const res = await maintenanceFetch('reload', secDbJobPath + '/' + encodeURIComponent(id) + '/publish', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  });
+  if (!res) return;
+  let data = null;
+  try { data = await res.json(); } catch { /* ignore */ }
+  if (!res.ok) {
+    box.textContent = describeSecDbError(data?.error || ('HTTP ' + res.status));
+    return;
+  }
+  box.textContent = `서명·검증 후 반영 완료 · 판본 ${data.version} (순번 #${data.sequence_number}, 패키지 ${data.package_artifact})`;
+  notify('보안 자료 서명 및 반영 완료');
+  await Promise.all([refreshAll(state.currentScanId), refreshSecDbJobs(), loadSecDbImportStatus(), loadSecDbCatalog()]);
+}
+
+async function deleteSecDbJob(id) {
+  if (!confirm(`작업 기록 '${id}'와 작업 폴더를 삭제할까요?`)) return;
+  const res = await maintenanceFetch('reload', secDbJobPath + '/' + encodeURIComponent(id), {
+    method: 'DELETE'
+  });
+  if (!res) return;
+  let data = null;
+  try { data = await res.json(); } catch { /* ignore */ }
+  if (!res.ok) { notify(data?.error || '작업 기록을 삭제하지 못했습니다.'); return; }
+  notify(`작업 기록 ${id} 삭제 완료`);
+  await refreshSecDbJobs();
 }
 
 async function showSecDbLog(id) {
@@ -1905,11 +3018,32 @@ function setImportReady(ready, message) {
   document.querySelectorAll('[data-import]').forEach(b => { b.disabled = !ready; });
 }
 
+async function loadSecDbCatalog() {
+  const select = byId('secdbEditions');
+  if (!select) return;
+  try {
+    const res = await fetch('/api/v1/secdb/catalog');
+    if (!res.ok) return;
+    const data = await res.json();
+    select.replaceChildren();
+    for (const item of (data.editions || [])) {
+      const option = new Option(item.version + ' · ' + item.sha256.slice(0, 12), item.sha256);
+      option.selected = item.sha256 === data.active;
+      select.add(option);
+    }
+    const empty = !select.length;
+    if (empty) select.add(new Option('보관된 서명 판본 없음', ''));
+    byId('secdbSwitchBtn').disabled = empty;
+    byId('secdbExportBtn').disabled = empty;
+  } catch { /* ignore */ }
+}
+
 async function loadSecDbImportStatus() {
   const token = getToken('reload');
   const seq = ++importRequest;
-  setImportReady(false, token ? '서명 검증기 확인 중…' : '접근 토큰에 저장소 토큰을 입력하세요.');
-  if (!token) return;
+  state.secDbImportStatus = null;
+  setImportReady(false, hasAccess('reload') ? '서명 검증기 확인 중…' : '로그인하거나 저장소 토큰을 입력하세요.');
+  if (!hasAccess('reload')) return;
   let status;
   try {
     const res = await maintenanceFetch('reload', '/api/v1/secdb/import-status');
@@ -1918,20 +3052,135 @@ async function loadSecDbImportStatus() {
     status = null;
   }
   if (seq !== importRequest || token !== getToken('reload')) return;
+  state.secDbImportStatus = status;
   const ready = status?.verifier_available === true;
-  setImportReady(ready, ready ? '검증기 연결됨 · 서명된 매니페스트를 선택하세요.' :
-    status ? '서명 검증기가 연결되어야 반입할 수 있습니다.' : '검증기 상태를 확인하지 못했습니다.');
+  const nextSeq = status?.next_sequence || 1;
+  const signNote = status?.signing_available
+    ? '서버 서명 키 연결됨 · 작업 목록에서 바로 서명 후 적용 가능'
+    : `다음 서명 순번 #${nextSeq} · 외부 서명(.secdb) 반입 또는 RHEL_SECDB_SIGNING_KEY 설정 필요`;
+  setImportReady(ready, ready
+    ? `검증기 연결됨 · ${signNote}`
+    : status
+      ? '서명 검증기가 연결되지 않았습니다 (RHEL_TRUST_DIR 또는 ~/.config/rhel-manager/trust 필요).'
+      : '검증기 상태를 확인하지 못했습니다.');
+  if (state.secDbJobs) renderSecDbJobs();
+}
+
+async function importSecDbPackage() {
+  const file = byId('secdbPackageFile').files[0];
+  if (!file) { notify('가져올 .secdb 파일을 선택하세요.'); return; }
+  const box = byId('secdbImportResult');
+  box.style.display = 'block';
+  box.textContent = '서명된 .secdb 패키지를 검증하고 반영하는 중…';
+  try {
+    const res = await maintenanceFetch('reload', '/api/v1/secdb/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file
+    });
+    if (!res) return;
+    let result = null;
+    try { result = await res.json(); } catch { /* ignore */ }
+    box.textContent = res.ok
+      ? `검증 후 반영됨 · ${result.version} (${result.backend}, ${result.advisory_count}건)`
+      : describeSecDbError(result?.error || ('HTTP ' + res.status));
+    if (res.ok) {
+      notify('서명된 보안 자료를 반영했습니다.');
+      await Promise.all([refreshAll(state.currentScanId), loadSecDbImportStatus(), loadSecDbCatalog()]);
+    }
+  } catch {
+    box.textContent = '반입 결과를 확인하지 못했습니다. 서버 연결을 확인하세요.';
+  }
+}
+
+async function refreshSecDbPackage() {
+  const file = byId('secdbRefreshName').value.trim();
+  if (!file) { notify('서버 반입 디렉터리의 .secdb 파일 이름을 입력하세요.'); return; }
+  const force = byId('secdbRefreshForce').checked;
+  const box = byId('secdbImportResult');
+  box.style.display = 'block';
+  box.textContent = `서버 디렉터리에서 '${file}'을(를) 검증하고 불러오는 중…`;
+  try {
+    const res = await maintenanceFetch('reload', '/api/v1/secdb/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ file, force })
+    });
+    if (!res) return;
+    let result = null;
+    try { result = await res.json(); } catch { /* ignore */ }
+    box.textContent = res.ok
+      ? `다시 읽기 완료 · ${result.version} (${result.backend}, ${result.advisory_count}건)`
+      : describeSecDbError(result?.error || ('HTTP ' + res.status));
+    if (res.ok) {
+      notify('서버 디렉터리의 보안 자료를 반영했습니다.');
+      await Promise.all([refreshAll(state.currentScanId), loadSecDbImportStatus(), loadSecDbCatalog()]);
+    }
+  } catch {
+    box.textContent = '다시 읽기 결과를 확인하지 못했습니다.';
+  }
+}
+
+async function switchSecDbEdition() {
+  const sha256 = byId('secdbEditions').value;
+  if (!sha256) { notify('전환할 판본이 없습니다.'); return; }
+  const box = byId('secdbImportResult');
+  box.style.display = 'block';
+  box.textContent = '선택한 판본으로 전환하는 중…';
+  const res = await maintenanceFetch('reload', '/api/v1/secdb/switch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sha256 })
+  });
+  if (!res) return;
+  let result = null;
+  try { result = await res.json(); } catch { /* ignore */ }
+  box.textContent = res.ok
+    ? `판본 전환 완료 · ${result.version} (${result.backend}, ${result.advisory_count}건)`
+    : describeSecDbError(result?.error || ('HTTP ' + res.status));
+  if (res.ok) {
+    notify('선택한 보안 자료 판본으로 전환했습니다.');
+    await Promise.all([refreshAll(state.currentScanId), loadSecDbCatalog()]);
+  }
+}
+
+async function exportSecDbEdition() {
+  const sha256 = byId('secdbEditions').value;
+  if (!sha256) { notify('내보낼 판본이 없습니다.'); return; }
+  const res = await maintenanceFetch('reload', '/api/v1/secdb/export?sha256=' + encodeURIComponent(sha256));
+  if (!res) return;
+  if (!res.ok) {
+    let result = null;
+    try { result = await res.json(); } catch { /* ignore */ }
+    notify(describeSecDbError(result?.error || ('HTTP ' + res.status)));
+    return;
+  }
+  saveBlob(await res.blob(), sha256.slice(0, 12) + '.secdb');
+  notify('서명된 .secdb 패키지를 내려받았습니다.');
 }
 
 async function importSecDb(mode) {
   const manifest = byId('secdbImportManifest').files[0];
   if (!manifest) { notify('서명된 매니페스트 파일을 선택하세요.'); return; }
-  const headers = { 'X-SecDB-Manifest': (await manifest.text()).trim() };
+  const rawManifest = (await manifest.text()).trim();
+  let compactManifest = rawManifest;
+  if (/[\r\n]/.test(rawManifest)) {
+    try { compactManifest = JSON.stringify(JSON.parse(rawManifest)); } catch {
+      notify('매니페스트 파일에 줄바꿈이 포함되어 있습니다. 단일 줄 서명 매니페스트나 .secdb 패키지를 사용하세요.');
+      return;
+    }
+  }
+  const headers = { 'X-SecDB-Manifest': compactManifest };
   let body;
   if (mode === 'upload') {
     const file = byId('secdbImportFile').files[0];
     if (!file) { notify('가져올 보안 자료 파일을 선택하세요.'); return; }
-    if (!window.crypto.subtle) { notify('파일 무결성 확인을 위해 HTTPS 또는 localhost로 접속하세요.'); return; }
+    const maxBytes = state.secDbImportStatus?.max_bytes;
+    if (maxBytes && file.size > maxBytes) {
+      notify(`파일 크기(${(file.size / 1048576).toFixed(1)} MiB)가 서버 상한(${(maxBytes / 1048576).toFixed(0)} MiB)을 초과합니다.`);
+      return;
+    }
+    if (!window.crypto.subtle) { notify('파일 무결성 확인을 위해 HTTPS/localhost를 쓰거나 상단의 .secdb 패키지 반입을 이용하세요.'); return; }
     body = await file.arrayBuffer();
     const hash = await crypto.subtle.digest('SHA-256', body);
     headers['X-SHA256'] = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
@@ -1945,9 +3194,13 @@ async function importSecDb(mode) {
   box.textContent = '서버에서 서명과 자료를 확인하고 있습니다…';
   try {
     const res = await maintenanceFetch('reload', '/api/v1/secdb/' + mode, { method: 'POST', headers, body });
-    const result = res ? await res.json() : null;
-    box.textContent = res?.ok ? '검증 후 반영됨 · ' + result.secdb_version : (result?.error || '반입 거부 · 서명과 접근 권한을 확인하세요.');
-    if (res?.ok) await refreshAll(state.currentScanId);
+    if (!res) return;
+    let result = null;
+    try { result = await res.json(); } catch { /* ignore */ }
+    box.textContent = res.ok
+      ? '검증 후 반영됨 · ' + result.secdb_version
+      : describeSecDbError(result?.error || ('HTTP ' + res.status));
+    if (res.ok) await Promise.all([refreshAll(state.currentScanId), loadSecDbImportStatus(), loadSecDbCatalog()]);
   } catch {
     box.textContent = '반입 결과를 확인하지 못했습니다. 서버 연결과 매니페스트 형식을 확인하세요.';
   }
@@ -1955,7 +3208,13 @@ async function importSecDb(mode) {
 
 
 const consoleActions = new Map(Object.entries({
-  startSecDbJob, refreshSecDbJobs, showSecDbLog, downloadSecDbArtifact, importSecDb, updateSecDbCollectForm,
+  analyzeStandalonePackage, openStandaloneFromRepo, resolveMissingWithRepos, prefillRecommendedRepo,
+  searchStandaloneCandidates, toggleStandaloneTarget, clearStandaloneTargets, pickAndAnalyzeStandalone, focusGraphCard,
+  applyStandaloneGraphFilters, resetStandaloneGraphExpansion, rerootStandaloneFromFocused,
+  inspectPackageDetail, closePkgDetail,
+  loginSession, logoutSession, openLoginModal,
+  startSecDbJob, refreshSecDbJobs, showSecDbLog, downloadSecDbArtifact, publishSecDbJob, cancelSecDbJob, deleteSecDbJob,
+  importSecDb, importSecDbPackage, refreshSecDbPackage, switchSecDbEdition, exportSecDbEdition, updateSecDbCollectForm,
   assignHostAdmin,
   clearSelection,
   createAdminUser,
@@ -2008,6 +3267,7 @@ function credentialChanged(role) {
   if (role === 'reload') {
     state.secDbJobs = null;
     state.repoSources = null;
+    lastSecDbJobsHtml = '';
     byId('secdbJobsBox').textContent = '작업 기록 확인 전';
     byId('secdbJobLog').hidden = true;
     byId('secdbJobLog').textContent = '';
@@ -2056,5 +3316,7 @@ for (const event of ['click', 'change', 'input', 'keydown']) {
 syncTokenInputs();
 setupListTools();
 updateSecDbCollectForm();
-refreshAll().catch(reportRequestError);
-if (getToken('reload')) loadRepoSources().catch(reportRequestError);
+checkSession().then(() => {
+  refreshAll().catch(reportRequestError);
+  if (hasAccess('reload')) loadRepoSources().catch(reportRequestError);
+});

@@ -10,9 +10,10 @@ use super::*;
 use std::collections::VecDeque;
 use std::io::Seek;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Weak;
+use std::time::Duration;
 
 /// 화면 표지에 실어 주는 로그 꼬리 줄 수.
 const TAIL_LINES: usize = 40;
@@ -26,7 +27,7 @@ const MAX_LOG_WIRE_BYTES: u64 = 1024 * 1024;
 const MAX_SYNC_DB_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
 const KINDS: [&str; 3] = ["build_all", "sync", "collect"];
-const FEEDS: [&str; 9] = [
+const FEEDS: [&str; 10] = [
     "csaf-vex-changes",
     "csaf-advisories-changes",
     "csaf-vex",
@@ -36,6 +37,7 @@ const FEEDS: [&str; 9] = [
     "epss",
     "osv",
     "rust-sec",
+    "go-vuln-db",
 ];
 const ARCHES: [&str; 4] = ["x86_64", "aarch64", "ppc64le", "s390x"];
 
@@ -56,6 +58,7 @@ pub(super) struct SecDbJobRunner {
 struct JobShared {
     record: RwLock<JobRecord>,
     tail: RwLock<VecDeque<String>>,
+    cancel_requested: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -90,6 +93,7 @@ struct JobParams {
     feed_date: String,
     feed_ecosystem: String,
     timeout_seconds: u64,
+    auto_activate: bool,
 }
 
 fn now_secs() -> u64 {
@@ -152,6 +156,7 @@ impl JobParams {
                 "timeout_seconds",
                 JsonValue::Number(self.timeout_seconds as f64),
             ),
+            ("auto_activate", JsonValue::Bool(self.auto_activate)),
         ])
     }
 
@@ -181,16 +186,18 @@ impl JobParams {
             feed_date: v.get_str("feed_date"),
             feed_ecosystem: v.get_str("feed_ecosystem"),
             timeout_seconds: v.get_f64("timeout_seconds") as u64,
+            auto_activate: v.get_bool("auto_activate"),
         }
     }
 }
 
 impl JobRecord {
-    fn to_json(&self, tail: Option<&VecDeque<String>>) -> JsonValue {
+    fn to_json(&self, tail: Option<&VecDeque<String>>, cancel_requested: bool) -> JsonValue {
         let mut entries = vec![
             ("job_id", JsonValue::String(self.job_id.clone())),
             ("kind", JsonValue::String(self.kind.clone())),
             ("status", JsonValue::String(self.status.clone())),
+            ("cancel_requested", JsonValue::Bool(cancel_requested)),
             ("created_at", JsonValue::Number(self.created_at as f64)),
             ("started_at", JsonValue::Number(self.started_at as f64)),
             ("finished_at", JsonValue::Number(self.finished_at as f64)),
@@ -276,7 +283,7 @@ impl JobRecord {
     }
 
     fn is_terminal(&self) -> bool {
-        self.status == "succeeded" || self.status == "failed"
+        matches!(self.status.as_str(), "succeeded" | "failed" | "cancelled")
     }
 }
 
@@ -349,6 +356,7 @@ impl SecDbJobRunner {
                 Arc::new(JobShared {
                     record: RwLock::new(record),
                     tail: RwLock::new(tail),
+                    cancel_requested: AtomicBool::new(false),
                 }),
             ));
         }
@@ -407,6 +415,7 @@ impl SecDbJobRunner {
         let shared = Arc::new(JobShared {
             record: RwLock::new(record.clone()),
             tail: RwLock::new(VecDeque::new()),
+            cancel_requested: AtomicBool::new(false),
         });
         {
             let mut jobs = self.jobs.write().unwrap();
@@ -427,7 +436,7 @@ impl SecDbJobRunner {
             persist_record(&job_dir, &r);
             return Err(r.error.clone());
         }
-        Ok(record.to_json(None))
+        Ok(record.to_json(None, false))
     }
 
     pub(super) fn list_json(&self) -> JsonValue {
@@ -436,11 +445,10 @@ impl SecDbJobRunner {
             .iter()
             .rev()
             .map(|shared| {
-                shared
-                    .record
-                    .read()
-                    .unwrap()
-                    .to_json(Some(&shared.tail.read().unwrap()))
+                shared.record.read().unwrap().to_json(
+                    Some(&shared.tail.read().unwrap()),
+                    shared.cancel_requested.load(Ordering::Acquire),
+                )
             })
             .collect();
         JsonValue::Array(items)
@@ -455,8 +463,63 @@ impl SecDbJobRunner {
             .iter()
             .find(|j| j.record.read().unwrap().job_id == job_id)?;
         let record = shared.record.read().unwrap();
-        let snapshot = record.to_json(Some(&shared.tail.read().unwrap()));
+        let snapshot = record.to_json(
+            Some(&shared.tail.read().unwrap()),
+            shared.cancel_requested.load(Ordering::Acquire),
+        );
         Some(snapshot)
+    }
+
+    pub(super) fn cancel_job(&self, job_id: &str) -> Result<JsonValue, String> {
+        if !valid_id(job_id) {
+            return Err("작업 번호 형식이 올바르지 않습니다.".to_string());
+        }
+        let shared = {
+            let jobs = self.jobs.read().unwrap();
+            jobs.iter()
+                .find(|j| j.record.read().unwrap().job_id == job_id)
+                .cloned()
+        }
+        .ok_or_else(|| "찾을 수 없는 작업 번호입니다.".to_string())?;
+
+        let job_dir = self.work_dir.join(job_id);
+        let was_queued = {
+            let mut record = shared.record.write().unwrap();
+            if record.is_terminal() {
+                return Err("이미 종료된 작업입니다.".to_string());
+            }
+            shared.cancel_requested.store(true, Ordering::Release);
+            if record.status == "queued" {
+                record.status = "cancelled".to_string();
+                record.finished_at = now_secs();
+                record.error = "사용자가 작업을 취소했습니다.".to_string();
+                persist_record(&job_dir, &record);
+                true
+            } else {
+                false
+            }
+        };
+
+        if was_queued {
+            append_log(
+                &job_dir,
+                &shared,
+                "[runner] 사용자가 대기 중인 작업을 취소했습니다.",
+            );
+        } else {
+            append_log(
+                &job_dir,
+                &shared,
+                "[runner] 사용자가 작업 취소를 요청했습니다. 실행 프로세스를 종료합니다...",
+            );
+        }
+
+        let snapshot = {
+            let record = shared.record.read().unwrap();
+            let tail = shared.tail.read().unwrap();
+            record.to_json(Some(&tail), shared.cancel_requested.load(Ordering::Acquire))
+        };
+        Ok(snapshot)
     }
 
     pub(super) fn log_text(&self, job_id: &str) -> Option<String> {
@@ -491,6 +554,89 @@ impl SecDbJobRunner {
         meta.is_file().then_some(path)
     }
 
+    /// 완료된 build_all / sync 작업에서 서명·반영할 수 있는 데이터베이스 산출물을 찾는다.
+    pub(super) fn publishable_artifact(
+        &self,
+        job_id: &str,
+        requested: Option<&str>,
+    ) -> Result<(PathBuf, String), String> {
+        if !valid_id(job_id) {
+            return Err("작업 번호 형식이 올바르지 않습니다.".to_string());
+        }
+        let jobs = self.jobs.read().unwrap();
+        let Some(shared) = jobs
+            .iter()
+            .find(|j| j.record.read().unwrap().job_id == job_id)
+        else {
+            return Err("찾을 수 없는 작업 번호입니다.".to_string());
+        };
+        let record = shared.record.read().unwrap();
+        if record.status != "succeeded" {
+            return Err("완료(succeeded)된 작업만 서명 후 적용할 수 있습니다.".to_string());
+        }
+        if !matches!(record.kind.as_str(), "build_all" | "sync") {
+            return Err(
+                "전체 만들기 또는 증분 갱신 작업만 보안 자료로 적용할 수 있습니다.".to_string(),
+            );
+        }
+        let is_db = |name: &str| {
+            name.ends_with(".sqlite.zst") || name.ends_with(".sqlite") || name.ends_with(".json")
+        };
+        let selected = if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+            if !valid_artifact_name(req) || !is_db(req) {
+                return Err("적용할 데이터베이스 산출물 이름이 올바르지 않습니다.".to_string());
+            }
+            record
+                .artifacts
+                .iter()
+                .find(|(n, _)| n == req)
+                .map(|(n, _)| n.clone())
+        } else {
+            record
+                .artifacts
+                .iter()
+                .find(|(n, _)| n.ends_with(".sqlite.zst"))
+                .or_else(|| {
+                    record
+                        .artifacts
+                        .iter()
+                        .find(|(n, _)| n.ends_with(".sqlite"))
+                })
+                .or_else(|| record.artifacts.iter().find(|(n, _)| n.ends_with(".json")))
+                .map(|(n, _)| n.clone())
+        };
+        let Some(name) = selected else {
+            return Err(
+                "이 작업에 적용 가능한 보안 자료(.sqlite.zst/.sqlite) 파일이 없습니다.".to_string(),
+            );
+        };
+        let path = self
+            .artifact_path(job_id, &name)
+            .ok_or_else(|| "산출물 파일을 찾을 수 없습니다.".to_string())?;
+        Ok((path, name))
+    }
+
+    pub(super) fn register_artifact(&self, job_id: &str, name: &str, bytes: u64) {
+        if !valid_id(job_id) || !valid_artifact_name(name) {
+            return;
+        }
+        let jobs = self.jobs.read().unwrap();
+        let Some(shared) = jobs
+            .iter()
+            .find(|j| j.record.read().unwrap().job_id == job_id)
+        else {
+            return;
+        };
+        let mut record = shared.record.write().unwrap();
+        if let Some(entry) = record.artifacts.iter_mut().find(|(n, _)| n == name) {
+            entry.1 = bytes;
+        } else {
+            record.artifacts.push((name.to_string(), bytes));
+            record.artifacts.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        persist_record(&self.work_dir.join(job_id), &record);
+    }
+
     pub(super) fn delete_job(&self, job_id: &str) -> Result<(), String> {
         if !valid_id(job_id) {
             return Err("작업 번호 형식이 올바르지 않습니다.".to_string());
@@ -523,10 +669,10 @@ fn audit_finish(state: Option<Arc<AppState>>, record: &JobRecord) {
     let Some(state) = state else {
         return;
     };
-    let outcome = if record.status == "succeeded" {
-        "ok"
-    } else {
-        "failed"
+    let outcome = match record.status.as_str() {
+        "succeeded" => "ok",
+        "cancelled" => "cancelled",
+        _ => "failed",
     };
     let detail = format!(
         "job_id={}, kind={}, exit_code={}, artifacts={}, bytes_total={}",
@@ -611,6 +757,7 @@ fn plan_job(
         include_eus,
         arch: arch.clone(),
         timeout_seconds: 600,
+        auto_activate: body.get_bool("auto_activate"),
         ..Default::default()
     };
     let mut command: Vec<String> = vec![builder_bin.to_string_lossy().into_owned()];
@@ -917,7 +1064,7 @@ fn read_last_lines(path: &Path, count: usize) -> VecDeque<String> {
 }
 
 fn persist_record(job_dir: &Path, record: &JobRecord) {
-    let snapshot = record.to_json(None);
+    let snapshot = record.to_json(None, false);
     let tmp = job_dir.join("job.json.tmp");
     if fs::write(&tmp, snapshot.to_json_string()).is_ok() {
         let _ = fs::rename(&tmp, job_dir.join("job.json"));
@@ -972,8 +1119,24 @@ struct Worker {
 impl Worker {
     fn run(&self, ticket: &Ticket) {
         let shared = &ticket.shared;
+        if shared.cancel_requested.load(Ordering::Acquire) {
+            let already_terminal = shared.record.read().unwrap().is_terminal();
+            if !already_terminal {
+                let job_id = shared.record.read().unwrap().job_id.clone();
+                self.finish_cancelled(
+                    ticket.state.upgrade(),
+                    shared,
+                    &self.work_dir.join(&job_id),
+                    None,
+                );
+            }
+            return;
+        }
         let (job_id, command, sync_source) = {
             let mut record = shared.record.write().unwrap();
+            if record.is_terminal() {
+                return;
+            }
             record.status = "running".to_string();
             record.started_at = now_secs();
             (
@@ -993,6 +1156,11 @@ impl Worker {
         if !sync_source.is_empty()
             && !self.prepare_sync_copy(ticket, shared, &job_dir, &sync_source)
         {
+            return;
+        }
+
+        if shared.cancel_requested.load(Ordering::Acquire) {
+            self.finish_cancelled(ticket.state.upgrade(), shared, &job_dir, None);
             return;
         }
 
@@ -1042,38 +1210,137 @@ impl Worker {
         if let Some(pipe) = child.stderr.take() {
             spawn_reader(&mut readers, pipe, "stderr", shared, &job_dir);
         }
+        let mut killed_for_cancel = false;
+        let status = loop {
+            if !killed_for_cancel && shared.cancel_requested.load(Ordering::Acquire) {
+                killed_for_cancel = true;
+                let _ = child.kill();
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => thread::sleep(Duration::from_millis(100)),
+                Err(error) => {
+                    for reader in readers {
+                        let _ = reader.join();
+                    }
+                    self.finish(
+                        ticket.state.upgrade(),
+                        shared,
+                        &job_dir,
+                        None,
+                        &format!("빌더 종료 상태를 확인하지 못했습니다: {error}"),
+                    );
+                    return;
+                }
+            }
+        };
         for reader in readers {
             let _ = reader.join();
         }
-        let status = match child.wait() {
-            Ok(status) => status,
-            Err(error) => {
-                self.finish(
-                    ticket.state.upgrade(),
-                    shared,
-                    &job_dir,
-                    None,
-                    &format!("빌더 종료 상태를 확인하지 못했습니다: {error}"),
-                );
-                return;
-            }
-        };
         let exit_code = status.code();
+        if killed_for_cancel || shared.cancel_requested.load(Ordering::Acquire) {
+            self.finish_cancelled(ticket.state.upgrade(), shared, &job_dir, exit_code);
+            return;
+        }
         if status.success() {
-            let artifacts = collect_artifacts(&job_dir);
+            let state_arc = ticket.state.upgrade();
+            let mut artifacts = collect_artifacts(&job_dir);
+            let (kind, auto_activate, actor) = {
+                let record = shared.record.read().unwrap();
+                (
+                    record.kind.clone(),
+                    record.params.auto_activate,
+                    record.created_by.clone(),
+                )
+            };
+            if matches!(kind.as_str(), "build_all" | "sync") {
+                if let Some(ref state) = state_arc {
+                    if state.signing_available() {
+                        let db_artifact = artifacts
+                            .iter()
+                            .find(|(n, _)| n.ends_with(".sqlite.zst"))
+                            .or_else(|| artifacts.iter().find(|(n, _)| n.ends_with(".sqlite")))
+                            .or_else(|| artifacts.iter().find(|(n, _)| n.ends_with(".json")))
+                            .map(|(n, _)| n.clone());
+                        if let Some(name) = db_artifact {
+                            let artifact_path = job_dir.join(&name);
+                            let base = name
+                                .strip_suffix(".sqlite.zst")
+                                .or_else(|| name.strip_suffix(".sqlite"))
+                                .or_else(|| name.strip_suffix(".json"))
+                                .unwrap_or(&name);
+                            let package_name = format!("{base}.secdb");
+                            let package_path = job_dir.join(&package_name);
+                            if auto_activate {
+                                match state.sign_and_publish_artifact(&artifact_path, &package_path)
+                                {
+                                    Ok(((version, _, _, digest, _), seq, _)) => {
+                                        state.audit.record(
+                                            &actor,
+                                            "secdb.job.publish",
+                                            "secdb",
+                                            "ok",
+                                            &format!(
+                                                "job_id={}, artifact={}, package={}, seq={}, sha256={}, auto=true",
+                                                job_id,
+                                                name,
+                                                package_name,
+                                                seq,
+                                                &digest[..16.min(digest.len())]
+                                            ),
+                                        );
+                                        append_log(
+                                            &job_dir,
+                                            shared,
+                                            &format!(
+                                                "[runner] 단일 서명 패키지 생성 및 서버 반영 완료: {package_name} (판본 {version}, 순번 #{seq})"
+                                            ),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        append_log(
+                                            &job_dir,
+                                            shared,
+                                            &format!(
+                                                "[runner] 자동 서명·반영 실패({err:?}): 원본 산출물은 유지됩니다."
+                                            ),
+                                        );
+                                    }
+                                }
+                            } else {
+                                match state.sign_artifact_to_package(&artifact_path, &package_path)
+                                {
+                                    Ok((_, _, seq, _)) => {
+                                        append_log(
+                                            &job_dir,
+                                            shared,
+                                            &format!(
+                                                "[runner] 단일 서명 패키지 생성 완료: {package_name} (순번 #{seq})"
+                                            ),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        append_log(
+                                            &job_dir,
+                                            shared,
+                                            &format!(
+                                                "[runner] 단일 서명 패키지 자동 생성 건너뜀({err:?}): 원본 산출물은 유지됩니다."
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                            artifacts = collect_artifacts(&job_dir);
+                        }
+                    }
+                }
+            }
             append_log(
                 &job_dir,
                 shared,
                 &format!("[runner] 작업 완료: 산출물 {}개", artifacts.len()),
             );
-            self.finish_with(
-                ticket.state.upgrade(),
-                shared,
-                &job_dir,
-                exit_code,
-                "",
-                artifacts,
-            );
+            self.finish_with(state_arc, shared, &job_dir, exit_code, "", artifacts);
         } else {
             let error = match exit_code {
                 Some(code) => format!(
@@ -1145,6 +1412,27 @@ impl Worker {
         error: &str,
     ) {
         self.finish_with(state, shared, job_dir, exit_code, error, Vec::new());
+    }
+
+    fn finish_cancelled(
+        &self,
+        state: Option<Arc<AppState>>,
+        shared: &Arc<JobShared>,
+        job_dir: &Path,
+        exit_code: Option<i32>,
+    ) {
+        {
+            let mut record = shared.record.write().unwrap();
+            record.exit_code = exit_code;
+            record.finished_at = now_secs();
+            record.status = "cancelled".to_string();
+            record.error = "사용자가 작업을 취소했습니다.".to_string();
+            record.artifacts = collect_artifacts(job_dir);
+        }
+        let record = shared.record.read().unwrap().clone();
+        append_log(job_dir, shared, "[runner] 작업이 취소되었습니다.");
+        persist_record(job_dir, &record);
+        audit_finish(state, &record);
     }
 
     fn finish_with(

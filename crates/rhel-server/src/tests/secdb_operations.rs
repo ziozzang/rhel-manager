@@ -186,3 +186,309 @@ fn signed_packages_refresh_from_disk_and_switch_live_scan_verdicts() {
     assert_eq!(switch(&sha256_hex(empty)), 400);
     assert_eq!(verdict(), findings);
 }
+
+#[test]
+fn secdb_job_publish_signs_verifies_and_activates_artifact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut state = configured(dir);
+
+    // Replace fixture builder with one that writes valid JSON Sec-DB output.
+    let builder = dir.join("publish-builder.sh");
+    fs::write(
+        &builder,
+        "#!/bin/sh\nset -e\nout=''\nfor a in \"$@\"; do\n  if [ \"$prev\" = '--output' ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\nif [ -n \"$out\" ]; then\n  printf '%s' '{\"version\":\"built-2026.12\",\"advisories\":[]}' > \"$out\"\nfi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+    state.secdb_jobs = SecDbJobRunner::new(builder, dir.join("secdb-jobs"));
+
+    // Trust store + delegated signing key.
+    let trust = dir.join("trust");
+    fs::create_dir(&trust).unwrap();
+    fs::set_permissions(&trust, fs::Permissions::from_mode(0o700)).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let validity = crypto::Validity {
+        created_at: now - 1,
+        expires_at: now + 600,
+    };
+    let root = signing_key();
+    let mut signer_seed = [0u8; 32];
+    fs::File::open("/dev/urandom")
+        .unwrap()
+        .read_exact(&mut signer_seed)
+        .unwrap();
+    let signer = crypto::SigningKey::from_bytes(&signer_seed);
+    let policy = crypto::KeyPolicy {
+        generation: 1,
+        validity,
+        active: [(crypto::key_id(&signer), crypto::Role::Bundle)].into(),
+        revoked: Default::default(),
+    }
+    .sign(&root)
+    .unwrap();
+    for (name, bytes) in [
+        (
+            "root.pub",
+            serde_json::to_value(crypto::key_id(&root))
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+        ),
+        ("policy.json", crypto::encode(&policy).unwrap()),
+    ] {
+        let path = trust.join(name);
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let key_path = dir.join("signing.seed");
+    fs::write(&key_path, signer_seed).unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    state.trust_dir = Some(trust.clone());
+    state.secdb_verifier = Some(Box::new(
+        rhel_trust_store::LocalPolicy::open(&trust).unwrap(),
+    ));
+    let state_no_key = Arc::new(state);
+
+    // 1) go-vuln-db feed is accepted by validation.
+    let (code, _) = response(
+        &state_no_key,
+        "POST",
+        "/api/v1/secdb/jobs",
+        RELOAD,
+        br#"{"kind":"collect","feed":"go-vuln-db"}"#,
+    );
+    assert_eq!(code, 201);
+
+    // 2) Enqueue a build_all job and wait for completion.
+    let (code, body) = response(
+        &state_no_key,
+        "POST",
+        "/api/v1/secdb/jobs",
+        RELOAD,
+        br#"{"kind":"build_all","rhel_versions":["9"]}"#,
+    );
+    assert_eq!(code, 201);
+    let created: Value = serde_json::from_str(&body).unwrap();
+    let job_id = created["job_id"].as_str().unwrap().to_string();
+    for _ in 0..100 {
+        let (_, j) = response(
+            &state_no_key,
+            "GET",
+            &format!("/api/v1/secdb/jobs/{job_id}"),
+            RELOAD,
+            b"",
+        );
+        let parsed: Value = serde_json::from_str(&j).unwrap();
+        if parsed["status"] == "succeeded" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    // 3) Without signing key configured, publish must fail closed with 503.
+    let (code, _) = response(
+        &state_no_key,
+        "POST",
+        &format!("/api/v1/secdb/jobs/{job_id}/publish"),
+        RELOAD,
+        b"{}",
+    );
+    assert_eq!(code, 503);
+
+    // 4) With signing key configured, publish signs, verifies, activates, and records .secdb artifact.
+    let mut state_with_key = configured(dir);
+    state_with_key.trust_dir = Some(trust.clone());
+    state_with_key.secdb_signing_key = Some(key_path);
+    state_with_key.secdb_verifier = Some(Box::new(
+        rhel_trust_store::LocalPolicy::open(&trust).unwrap(),
+    ));
+    state_with_key.secdb_jobs =
+        SecDbJobRunner::new(dir.join("publish-builder.sh"), dir.join("secdb-jobs"));
+    let state_with_key = Arc::new(state_with_key);
+
+    let (code, status_body) = response(
+        &state_with_key,
+        "GET",
+        "/api/v1/secdb/import-status",
+        RELOAD,
+        b"",
+    );
+    assert_eq!(code, 200);
+    let status_json: Value = serde_json::from_str(&status_body).unwrap();
+    assert_eq!(status_json["signing_available"], true);
+    assert_eq!(status_json["next_sequence"], 1);
+
+    let (code, pub_body) = response(
+        &state_with_key,
+        "POST",
+        &format!("/api/v1/secdb/jobs/{job_id}/publish"),
+        RELOAD,
+        b"{}",
+    );
+    assert_eq!(code, 200, "{pub_body}");
+    let published: Value = serde_json::from_str(&pub_body).unwrap();
+    assert_eq!(published["version"], "built-2026.12");
+    assert_eq!(published["sequence_number"], 1);
+    let pkg_name = published["package_artifact"].as_str().unwrap();
+    assert!(pkg_name.ends_with(".secdb"));
+
+    // The signed .secdb artifact is downloadable from the job endpoint.
+    let (code, pkg_bytes) = response(
+        &state_with_key,
+        "GET",
+        &format!("/api/v1/secdb/jobs/{job_id}/artifacts/{pkg_name}"),
+        RELOAD,
+        b"",
+    );
+    assert_eq!(code, 200);
+    assert!(delivery::split(pkg_bytes.as_bytes()).is_ok());
+
+    // Next sequence incremented to 2 and audit chain remains valid.
+    let (_, status_after) = response(
+        &state_with_key,
+        "GET",
+        "/api/v1/secdb/import-status",
+        RELOAD,
+        b"",
+    );
+    let status_after: Value = serde_json::from_str(&status_after).unwrap();
+    assert_eq!(status_after["next_sequence"], 2);
+
+    // 5) New build_all job with signing key automatically produces a single signed .secdb file and auto-activates when requested.
+    let (code, auto_body) = response(
+        &state_with_key,
+        "POST",
+        "/api/v1/secdb/jobs",
+        RELOAD,
+        br#"{"kind":"build_all","rhel_versions":["9"],"auto_activate":true}"#,
+    );
+    assert_eq!(code, 201);
+    let auto_id = serde_json::from_str::<Value>(&auto_body).unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut auto_job = Value::Null;
+    for _ in 0..100 {
+        let (_, j) = response(
+            &state_with_key,
+            "GET",
+            &format!("/api/v1/secdb/jobs/{auto_id}"),
+            RELOAD,
+            b"",
+        );
+        auto_job = serde_json::from_str(&j).unwrap();
+        if auto_job["status"] == "succeeded" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(auto_job["status"], "succeeded");
+    let auto_artifacts = auto_job["artifacts"].as_array().unwrap();
+    assert!(
+        auto_artifacts
+            .iter()
+            .any(|a| a["name"].as_str().unwrap_or("").ends_with(".secdb")),
+        "expected single signed .secdb artifact: {auto_artifacts:?}"
+    );
+    let (_, status_final) = response(
+        &state_with_key,
+        "GET",
+        "/api/v1/secdb/import-status",
+        RELOAD,
+        b"",
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&status_final).unwrap()["next_sequence"],
+        3
+    );
+    let (valid, _) = state_with_key.audit.verify_chain();
+    assert!(valid);
+}
+
+#[test]
+fn secdb_job_cancel_terminates_running_job_and_allows_delete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let stub = tmp.path().join("slow-secdb");
+    fs::write(&stub, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut state = configured(tmp.path());
+    state.secdb_jobs = SecDbJobRunner::new(stub, tmp.path().join("secdb-jobs"));
+    let state = Arc::new(state);
+
+    let (code, body) = response(
+        &state,
+        "POST",
+        "/api/v1/secdb/jobs",
+        RELOAD,
+        br#"{"kind":"build_all","rhel_versions":["9"]}"#,
+    );
+    assert_eq!(code, 201, "{body}");
+    let job_id = serde_json::from_str::<Value>(&body).unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wait briefly until the job is running.
+    for _ in 0..50 {
+        let (_, j) = response(
+            &state,
+            "GET",
+            &format!("/api/v1/secdb/jobs/{job_id}"),
+            RELOAD,
+            b"",
+        );
+        let v: Value = serde_json::from_str(&j).unwrap();
+        if v["status"] == "running" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let (cancel_code, cancel_body) = response(
+        &state,
+        "POST",
+        &format!("/api/v1/secdb/jobs/{job_id}/cancel"),
+        RELOAD,
+        b"{}",
+    );
+    assert_eq!(cancel_code, 200, "{cancel_body}");
+
+    let mut final_job = Value::Null;
+    for _ in 0..50 {
+        let (_, j) = response(
+            &state,
+            "GET",
+            &format!("/api/v1/secdb/jobs/{job_id}"),
+            RELOAD,
+            b"",
+        );
+        final_job = serde_json::from_str(&j).unwrap();
+        if final_job["status"] == "cancelled" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    assert_eq!(final_job["status"], "cancelled", "{final_job}");
+
+    // Cancelled job can be cleanly deleted afterwards.
+    let (del_code, del_body) = response(
+        &state,
+        "DELETE",
+        &format!("/api/v1/secdb/jobs/{job_id}"),
+        RELOAD,
+        b"",
+    );
+    assert_eq!(del_code, 200, "{del_body}");
+}

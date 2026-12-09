@@ -54,3 +54,48 @@ test('sorting and filtering repositories keep the full source list for the next 
   vm.runInContext("listFilters.clear(); renderRepoList()", context);
   assert.ok(rows.innerHTML.indexOf('<strong>rhel10') < rows.innerHTML.indexOf('<strong>rhel8'));
 });
+
+test('shipped index.html has unique DOM ids and balanced section tags', () => {
+  const html = readFileSync(new URL('../../crates/rhel-server/web/index.html', import.meta.url), 'utf8');
+  const seen = new Set();
+  for (const [, id] of html.matchAll(/\sid="([^"]+)"/g)) {
+    assert.ok(!seen.has(id), `duplicate id: ${id}`);
+    seen.add(id);
+  }
+  const opens = (html.match(/<section\b/g) || []).length;
+  const closes = (html.match(/<\/section>/g) || []).length;
+  assert.equal(opens, closes, `unbalanced <section> tags: ${opens} open vs ${closes} close`);
+});
+
+test('blast-radius view renders backend impacted packages array', async () => {
+  const fields = new Map();
+  const document = {
+    querySelectorAll: () => [],
+    addEventListener() {},
+    getElementById(id) {
+      if (!fields.has(id)) fields.set(id, { addEventListener() {}, value: '' });
+      return fields.get(id);
+    }
+  };
+  const fetch = async (url) => {
+    if (url.startsWith('/api/v1/secdb/blast-radius')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          total_impacted: 2,
+          impacted: [{ name: 'curl', depth: 1 }, { name: 'nginx', depth: 2 }]
+        })
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  const context = vm.createContext({ document, fetch });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+  document.getElementById('secdbBlastPkg').value = 'openssl-libs';
+  await vm.runInContext('queryRepoBlastRadius()', context);
+  const html = fields.get('impactPanel').innerHTML;
+  assert.ok(html.includes('curl (d=1)'));
+  assert.ok(html.includes('nginx (d=2)'));
+});

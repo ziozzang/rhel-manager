@@ -1,9 +1,12 @@
 mod http_limits;
 mod lifecycle;
 mod maintenance;
+mod sbom_import;
 mod scan_storage;
 mod secdb_import;
 mod secdb_jobs;
+mod standalone_analysis;
+mod web_auth;
 use maintenance::{Credentials, SecDbVerifier};
 mod updater;
 
@@ -70,6 +73,9 @@ struct AppState {
     last_update_check: RwLock<Option<UpdateCheckResult>>,
     repocache: RepoCacheStore,
     maintenance: Credentials,
+    web_auth: web_auth::WebAuth,
+    trust_dir: Option<PathBuf>,
+    secdb_signing_key: Option<PathBuf>,
     secdb_verifier: Option<Box<dyn SecDbVerifier>>,
     admins: AdminStore,
     auth: AuthStore,
@@ -661,6 +667,11 @@ fn main() {
     let mut cli_repo_sync = String::new();
     let mut cli_repo_query = String::new();
     let mut cli_repo_filter = String::new();
+    let mut web_user = env::var("RHEL_WEB_USER").unwrap_or_default();
+    let mut web_password = env::var("RHEL_WEB_PASSWORD").unwrap_or_default();
+    let mut secdb_signing_key = env::var_os("RHEL_SECDB_SIGNING_KEY")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
 
     let mut i = 1;
     while i < args.len() {
@@ -800,6 +811,18 @@ fn main() {
             }
             "--repo-id" if i + 1 < args.len() => {
                 cli_repo_filter = args[i + 1].clone();
+                i += 2;
+            }
+            "--secdb-signing-key" if i + 1 < args.len() => {
+                secdb_signing_key = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--web-user" if i + 1 < args.len() => {
+                web_user = args[i + 1].clone();
+                i += 2;
+            }
+            "--web-password" if i + 1 < args.len() => {
+                web_password = args[i + 1].clone();
                 i += 2;
             }
             _ => i += 1,
@@ -1251,7 +1274,23 @@ fn main() {
         std::process::exit(1);
     });
 
-    let trust_dir = env::var_os("RHEL_TRUST_DIR").map(PathBuf::from);
+    let trust_dir = match env::var_os("RHEL_TRUST_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => Some(PathBuf::from(dir)),
+        None => env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".config/rhel-manager/trust"))
+            .filter(|dir| dir.join("root.pub").is_file() && dir.join("policy.json").is_file()),
+    };
+    if secdb_signing_key.is_none() {
+        secdb_signing_key = trust_dir
+            .as_deref()
+            .and_then(|dir| dir.parent())
+            .map(|parent| parent.join("signing.seed"))
+            .filter(|path| {
+                rhel_trust_store::protected_file(path, 32, true)
+                    .map(|b| b.len() == 32)
+                    .unwrap_or(false)
+            });
+    }
     let verifier = trust_dir
         .as_deref()
         .map(rhel_trust_store::LocalPolicy::open)
@@ -1302,7 +1341,21 @@ fn main() {
         }
     }
 
+    let maintenance = Credentials::new(
+        &reload_token,
+        &env::var("RHEL_SUPER_ADMIN_TOKEN").unwrap_or_default(),
+        &env::var("RHEL_SUPER_ADMIN_USER").unwrap_or_default(),
+    );
+    let web_auth = web_auth::WebAuth::new(&web_user, &web_password);
     let admins = AdminStore::default();
+    if let Some(username) = maintenance.active_super_admin_user() {
+        let _ = admins.create_admin(username, username, "", "super_admin");
+    }
+    if let Some(username) = web_auth.configured_username() {
+        if admins.find_active_admin(username).is_none() {
+            let _ = admins.create_admin(username, username, "", "super_admin");
+        }
+    }
     let auth = AuthStore::new();
     for s in scans.values_mut() {
         let _ = admins.assign_host(&s.hostname, &s.meta.assigned_admin);
@@ -1359,11 +1412,10 @@ fn main() {
         updater_config_path: PathBuf::from(&updater_config_path),
         last_update_check: RwLock::new(initial_update_check),
         repocache,
-        maintenance: Credentials::new(
-            &reload_token,
-            &env::var("RHEL_SUPER_ADMIN_TOKEN").unwrap_or_default(),
-            &env::var("RHEL_SUPER_ADMIN_USER").unwrap_or_default(),
-        ),
+        maintenance,
+        web_auth,
+        trust_dir,
+        secdb_signing_key,
         secdb_verifier: verifier.map(|p| Box::new(p) as Box<dyn SecDbVerifier>),
         admins,
         auth,
@@ -1654,48 +1706,80 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
     let admin_actor = if let Some(agent) = &scan_agent {
         format!("agent:{}", agent.agent_id)
     } else if let Some((required, action)) = maintenance::policy(method, path) {
-        let token = if duplicate_authorization {
-            ""
-        } else {
-            &bearer_token
-        };
-        let actor = match state.maintenance.authenticate(token, &state.admins) {
-            Some((role, actor)) if role == required => actor,
-            Some((_, actor)) => {
+        let has_auth_header = duplicate_authorization || req_headers.contains_key("authorization");
+        let cookie_session = (!has_auth_header)
+            .then(|| {
+                req_headers
+                    .get("cookie")
+                    .and_then(|c| state.web_auth.authenticate_cookie(c))
+            })
+            .flatten();
+        let actor = if let Some(session) = cookie_session {
+            if method != "GET"
+                && req_headers.get("x-requested-with").map(String::as_str) != Some("rhel-console")
+            {
                 state.audit.record(
-                    &actor,
+                    &format!("web:{}", session.username),
                     action,
                     "server",
                     "denied",
-                    "maintenance role required",
+                    "missing CSRF header",
                 );
                 send_json(
                     &mut stream,
                     403,
                     &obj(vec![(
                         "error",
-                        JsonValue::String("maintenance role required".into()),
+                        JsonValue::String("missing CSRF header".into()),
                     )]),
                 );
                 return;
             }
-            None => {
-                state.audit.record(
-                    "unverified",
-                    action,
-                    "server",
-                    "denied",
-                    "maintenance access denied",
-                );
-                send_json(
-                    &mut stream,
-                    401,
-                    &obj(vec![(
-                        "error",
-                        JsonValue::String("maintenance access denied".into()),
-                    )]),
-                );
-                return;
+            format!("web:{}", session.username)
+        } else {
+            let token = if duplicate_authorization {
+                ""
+            } else {
+                &bearer_token
+            };
+            match state.maintenance.authenticate(token, &state.admins) {
+                Some((role, actor)) if role == required => actor,
+                Some((_, actor)) => {
+                    state.audit.record(
+                        &actor,
+                        action,
+                        "server",
+                        "denied",
+                        "maintenance role required",
+                    );
+                    send_json(
+                        &mut stream,
+                        403,
+                        &obj(vec![(
+                            "error",
+                            JsonValue::String("maintenance role required".into()),
+                        )]),
+                    );
+                    return;
+                }
+                None => {
+                    state.audit.record(
+                        "unverified",
+                        action,
+                        "server",
+                        "denied",
+                        "maintenance access denied",
+                    );
+                    send_json(
+                        &mut stream,
+                        401,
+                        &obj(vec![(
+                            "error",
+                            JsonValue::String("maintenance access denied".into()),
+                        )]),
+                    );
+                    return;
+                }
             }
         };
         let denied = match action {
@@ -1735,6 +1819,18 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
     } else {
         "anonymous".to_owned()
     };
+
+    let large_secdb_transfer = matches!(
+        (method, path),
+        ("POST", "/api/v1/secdb/import" | "/api/v1/secdb/upload") | ("GET", "/api/v1/secdb/export")
+    ) || (method == "GET"
+        && path.starts_with("/api/v1/secdb/jobs/")
+        && path.contains("/artifacts/"));
+    if large_secdb_transfer {
+        let transfer_timeout = std::time::Duration::from_secs(600);
+        reader.get_mut().extend_deadline(transfer_timeout);
+        let _ = stream.set_write_timeout(Some(limits.write_time.max(transfer_timeout)));
+    }
 
     if method == "GET" && path == "/api/v1/secdb/catalog" {
         secdb_import::handle(&state, &mut stream, "secdb.catalog", &admin_actor, &[]);
@@ -1812,6 +1908,118 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 "text/html; charset=utf-8",
                 INDEX_HTML.as_bytes(),
                 None,
+            );
+        }
+        ("GET", "/api/v1/auth/me") => {
+            let session = req_headers
+                .get("cookie")
+                .and_then(|c| state.web_auth.authenticate_cookie(c));
+            send_json(
+                &mut stream,
+                200,
+                &obj(vec![
+                    ("authenticated", JsonValue::Bool(session.is_some())),
+                    (
+                        "username",
+                        JsonValue::String(session.map(|s| s.username).unwrap_or_default()),
+                    ),
+                    (
+                        "default_username",
+                        JsonValue::String(
+                            state
+                                .web_auth
+                                .configured_username()
+                                .unwrap_or("admin")
+                                .to_string(),
+                        ),
+                    ),
+                    (
+                        "password_login_enabled",
+                        JsonValue::Bool(state.web_auth.enabled()),
+                    ),
+                ]),
+            );
+        }
+        ("POST", "/api/v1/auth/login") => {
+            if !state.web_auth.enabled() {
+                send_json(
+                    &mut stream,
+                    503,
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("웹 비밀번호 로그인이 설정되지 않았습니다.".into()),
+                    )]),
+                );
+                return;
+            }
+            let Ok(v) = json::parse(&body_str) else {
+                send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String("invalid json".into()))]),
+                );
+                return;
+            };
+            let user = v.get_str("username");
+            let pass = v.get_str("password");
+            match state.web_auth.login(&user, &pass) {
+                Ok((token, info)) => {
+                    state.audit.record(
+                        &format!("web:{}", info.username),
+                        "auth.login",
+                        "web",
+                        "ok",
+                        "session started",
+                    );
+                    let payload = obj(vec![
+                        ("authenticated", JsonValue::Bool(true)),
+                        ("username", JsonValue::String(info.username)),
+                    ]);
+                    send_response_with_cookie(
+                        &mut stream,
+                        200,
+                        "application/json; charset=utf-8",
+                        payload.to_json_pretty().as_bytes(),
+                        None,
+                        Some(&web_auth::session_cookie_header(&token)),
+                    );
+                }
+                Err(reason) => {
+                    state
+                        .audit
+                        .record("unverified", "auth.login", "web", "denied", reason);
+                    send_json(
+                        &mut stream,
+                        401,
+                        &obj(vec![(
+                            "error",
+                            JsonValue::String("아이디 또는 비밀번호가 올바르지 않습니다.".into()),
+                        )]),
+                    );
+                }
+            }
+        }
+        ("POST", "/api/v1/auth/logout") => {
+            if let Some(cookie) = req_headers.get("cookie") {
+                if let Some(session) = state.web_auth.authenticate_cookie(cookie) {
+                    state.audit.record(
+                        &format!("web:{}", session.username),
+                        "auth.logout",
+                        "web",
+                        "ok",
+                        "session ended",
+                    );
+                }
+                state.web_auth.logout(cookie);
+            }
+            let payload = obj(vec![("authenticated", JsonValue::Bool(false))]);
+            send_response_with_cookie(
+                &mut stream,
+                200,
+                "application/json; charset=utf-8",
+                payload.to_json_pretty().as_bytes(),
+                None,
+                Some(&web_auth::clear_cookie_header()),
             );
         }
         ("GET", "/api/v1/health") => {
@@ -2115,6 +2323,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         }
         // --- Sec-DB maintenance job queue (전체 만들기 · 증분 갱신 · 내보내기 수집) ---
         ("GET", "/api/v1/secdb/import-status") => {
+            let signing_available = state.secdb_verifier.is_some()
+                && state.trust_dir.is_some()
+                && state.secdb_signing_key.is_some();
             send_json(
                 &mut stream,
                 200,
@@ -2122,6 +2333,21 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     (
                         "verifier_available",
                         JsonValue::Bool(state.secdb_verifier.is_some()),
+                    ),
+                    ("signing_available", JsonValue::Bool(signing_available)),
+                    (
+                        "trust_dir",
+                        JsonValue::String(
+                            state
+                                .trust_dir
+                                .as_ref()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                        ),
+                    ),
+                    (
+                        "next_sequence",
+                        JsonValue::Number(state.next_sequence() as f64),
                     ),
                     (
                         "manifest_header",
@@ -2502,12 +2728,43 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let q = query.get("q").map(|s| s.as_str()).unwrap_or("");
             let repo = query.get("repo").map(|s| s.as_str());
             let arch = query.get("arch").map(|s| s.as_str());
+            let os_version = query
+                .get("os_version")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
             let limit = query
                 .get("limit")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(100);
-            match state.repocache.search_packages(q, repo, arch, limit) {
+            match state
+                .repocache
+                .search_packages_for_os(q, repo, arch, os_version, limit)
+            {
                 Ok(res) => send_json(&mut stream, 200, &res),
+                Err(e) => send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String(e))]),
+                ),
+            }
+        }
+        ("GET", "/api/v1/repocache/package-detail") => {
+            let name = query.get("name").map(|s| s.as_str()).unwrap_or("");
+            let arch = query.get("arch").map(|s| s.as_str()).unwrap_or("x86_64");
+            let os_version = query
+                .get("os_version")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            match state.repocache.package_detail(name, arch, os_version) {
+                Ok(Some(res)) => send_json(&mut stream, 200, &res),
+                Ok(None) => send_json(
+                    &mut stream,
+                    404,
+                    &obj(vec![(
+                        "error",
+                        JsonValue::String("저장소에서 해당 패키지를 찾지 못했습니다.".to_string()),
+                    )]),
+                ),
                 Err(e) => send_json(
                     &mut stream,
                     400,
@@ -2519,7 +2776,31 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
             let pkgs = v.get_string_vec("packages");
             let arch = v.get_str("arch");
-            match state.repocache.plan(&pkgs, &arch) {
+            let os_version_str = v.get_str("os_version");
+            let os_version = (!os_version_str.trim().is_empty()).then_some(os_version_str.as_str());
+            match state.repocache.plan_for_os(&pkgs, &arch, os_version) {
+                Ok(res) => send_json(&mut stream, 200, &res),
+                Err(e) => send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String(e))]),
+                ),
+            }
+        }
+        ("POST", "/api/v1/repocache/analyze") => {
+            let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
+            let pkgs = v.get_string_vec("packages");
+            let os_version = v.get_str("os_version");
+            let arch = v.get_str("arch");
+            let max_depth = {
+                let d = v.get_f64("max_depth") as usize;
+                if d == 0 {
+                    5
+                } else {
+                    d
+                }
+            };
+            match standalone_analysis::analyze(&state, &pkgs, &os_version, &arch, max_depth) {
                 Ok(res) => send_json(&mut stream, 200, &res),
                 Err(e) => send_json(
                     &mut stream,
@@ -2613,9 +2894,26 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         }
         ("POST", "/api/v1/scans") => {
             let actor = admin_actor.clone();
+            let hdr_host = req_headers.get("x-hostname").map(String::as_str);
+            let hdr_file = req_headers.get("x-filename").map(String::as_str);
 
-            match json::parse(&body_str).and_then(|v| HostScan::from_json(&v)) {
+            match json::parse(&body_str)
+                .and_then(|v| sbom_import::parse_scan_json(&v, hdr_host, hdr_file))
+            {
                 Ok(mut scan) => {
+                    // Enrich SBOM scans whose packages lack RPM requires edges using repocache.
+                    let needs_deps = !scan.packages.is_empty()
+                        && scan.packages.iter().all(|p| p.requires.is_empty());
+                    if needs_deps {
+                        let names: Vec<String> =
+                            scan.packages.iter().map(|p| p.name.clone()).collect();
+                        let dep_map = state.repocache.direct_dep_names(&names, &scan.arch);
+                        for pkg in &mut scan.packages {
+                            if let Some(deps) = dep_map.get(&pkg.name) {
+                                pkg.requires = deps.clone();
+                            }
+                        }
+                    }
                     let ts = unix_now();
                     if scan.scanned_at.is_empty() {
                         scan.scanned_at = format!("{}", ts);
@@ -3263,7 +3561,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             );
         }
         _ if path.starts_with("/api/v1/secdb/jobs/") => {
-            handle_secdb_job_action(&mut stream, method, path, &admin_actor, &state);
+            handle_secdb_job_action(&mut stream, method, path, &body_str, &admin_actor, &state);
         }
         _ if path.starts_with("/api/v1/jobs/") => {
             handle_job_action(
@@ -3295,6 +3593,7 @@ fn handle_secdb_job_action(
     stream: &mut TcpStream,
     method: &str,
     path: &str,
+    body_str: &str,
     admin_actor: &str,
     state: &Arc<AppState>,
 ) {
@@ -3379,6 +3678,108 @@ fn handle_secdb_job_action(
                 "application/octet-stream",
                 &format!("attachment; filename=\"{name}\""),
             );
+        }
+        ("POST", [job_id, "cancel"]) => match state.secdb_jobs.cancel_job(job_id) {
+            Ok(job) => {
+                state.audit.record(
+                    admin_actor,
+                    "secdb.job.cancel",
+                    "secdb",
+                    "ok",
+                    &format!("job_id={job_id}"),
+                );
+                send_json(stream, 200, &job);
+            }
+            Err(message) => {
+                let status = if message.contains("찾을 수 없는") {
+                    404
+                } else {
+                    400
+                };
+                state
+                    .audit
+                    .record(admin_actor, "secdb.job.cancel", "secdb", "denied", &message);
+                send_json(
+                    stream,
+                    status,
+                    &obj(vec![("error", JsonValue::String(message))]),
+                );
+            }
+        },
+        ("POST", [job_id, "publish"]) => {
+            let requested = json::parse(body_str)
+                .ok()
+                .map(|v| v.get_str("artifact"))
+                .filter(|s| !s.is_empty());
+            let (artifact_path, artifact_name) = match state
+                .secdb_jobs
+                .publishable_artifact(job_id, requested.as_deref())
+            {
+                Ok(found) => found,
+                Err(message) => {
+                    let status = if message.contains("찾을 수 없는") {
+                        404
+                    } else {
+                        400
+                    };
+                    state.audit.record(
+                        admin_actor,
+                        "secdb.job.publish",
+                        "secdb",
+                        "denied",
+                        &message,
+                    );
+                    send_json(
+                        stream,
+                        status,
+                        &obj(vec![("error", JsonValue::String(message))]),
+                    );
+                    return;
+                }
+            };
+            let base = artifact_name
+                .strip_suffix(".sqlite.zst")
+                .or_else(|| artifact_name.strip_suffix(".sqlite"))
+                .or_else(|| artifact_name.strip_suffix(".json"))
+                .unwrap_or(&artifact_name);
+            let package_name = format!("{base}.secdb");
+            let package_path = artifact_path.with_file_name(&package_name);
+            match state.sign_and_publish_artifact(&artifact_path, &package_path) {
+                Ok(((version, backend, count, digest, _), sequence, package_bytes)) => {
+                    state
+                        .secdb_jobs
+                        .register_artifact(job_id, &package_name, package_bytes);
+                    state.audit.record(
+                        admin_actor,
+                        "secdb.job.publish",
+                        "secdb",
+                        "ok",
+                        &format!(
+                            "job_id={}, artifact={}, package={}, seq={}, sha256={}",
+                            job_id,
+                            artifact_name,
+                            package_name,
+                            sequence,
+                            &digest[..16.min(digest.len())]
+                        ),
+                    );
+                    send_json(
+                        stream,
+                        200,
+                        &obj(vec![
+                            ("status", JsonValue::String("published".to_string())),
+                            ("version", JsonValue::String(version)),
+                            ("backend", JsonValue::String(backend)),
+                            ("advisory_count", JsonValue::Number(count as f64)),
+                            ("active", JsonValue::String(digest)),
+                            ("sequence_number", JsonValue::Number(sequence as f64)),
+                            ("source_artifact", JsonValue::String(artifact_name)),
+                            ("package_artifact", JsonValue::String(package_name)),
+                        ]),
+                    );
+                }
+                Err(e) => e.respond(stream, state, admin_actor, "secdb.job.publish"),
+            }
         }
         ("DELETE", [job_id]) => match state.secdb_jobs.delete_job(job_id) {
             Ok(()) => {
@@ -4246,6 +4647,24 @@ fn send_response(
     body: &[u8],
     content_disposition: Option<&str>,
 ) {
+    send_response_with_cookie(
+        stream,
+        status,
+        content_type,
+        body,
+        content_disposition,
+        None,
+    );
+}
+
+fn send_response_with_cookie(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    content_disposition: Option<&str>,
+    set_cookie: Option<&str>,
+) {
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -4270,6 +4689,9 @@ fn send_response(
     header.push_str("X-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n");
     if let Some(cd) = content_disposition {
         header.push_str(&format!("Content-Disposition: {}\r\n", cd));
+    }
+    if let Some(cookie) = set_cookie {
+        header.push_str(&format!("Set-Cookie: {}\r\n", cookie));
     }
     header.push_str("\r\n");
     let Ok(mut stream) = http_limits::ResponseWriter::new(stream) else {
@@ -4382,6 +4804,9 @@ mod tests {
             last_update_check: RwLock::new(None),
             repocache,
             maintenance: Credentials::new("", "", ""),
+            web_auth: web_auth::WebAuth::new("", ""),
+            trust_dir: None,
+            secdb_signing_key: None,
             secdb_verifier: None,
             admins: AdminStore::default(),
             auth: AuthStore::new(),

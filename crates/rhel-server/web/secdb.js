@@ -1,9 +1,34 @@
 const field = id => document.getElementById(id);
+let sessionAuthed = false;
 
-async function api(action, options) {
-  const response = await fetch('/api/v1/secdb/' + action, options);
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error || String(response.status));
+async function checkSession() {
+  try {
+    const res = await fetch('/api/v1/auth/me', { credentials: 'same-origin' });
+    if (res.ok) {
+      const me = await res.json();
+      sessionAuthed = Boolean(me.authenticated);
+      const label = field('credential')?.closest('label');
+      if (label) label.hidden = sessionAuthed;
+    }
+  } catch { /* ignore */ }
+}
+
+function authHeaders(extra = {}) {
+  const headers = { 'X-Requested-With': 'rhel-console', ...extra };
+  if (sessionAuthed) return headers;
+  const credential = field('credential');
+  if (credential && credential.value) {
+    headers.Authorization = 'Bearer ' + credential.value;
+    credential.value = '';
+  }
+  return headers;
+}
+
+async function api(action, options = {}) {
+  const response = await fetch('/api/v1/secdb/' + action, { credentials: 'same-origin', ...options });
+  let data = null;
+  try { data = await response.json(); } catch { /* non-JSON error */ }
+  if (!response.ok) throw new Error((data && data.error) || ('HTTP ' + response.status));
   return data;
 }
 
@@ -22,9 +47,7 @@ async function catalog() {
 }
 
 async function apply(action) {
-  const credential = field('credential');
-  const headers = { Authorization: 'Bearer ' + credential.value };
-  credential.value = '';
+  const headers = authHeaders();
   let body;
   if (action === 'import') {
     body = field('package').files[0];
@@ -44,16 +67,17 @@ function report(error) { field('message').textContent = error.message; }
 for (const action of ['import', 'refresh', 'switch']) {
   field(action).addEventListener('click', () => apply(action).catch(report));
 }
-catalog().catch(report);
+checkSession().then(() => catalog()).catch(report);
 window.addEventListener('focus', () => catalog().catch(report));
 
 field('export').addEventListener('click', async () => {
   try {
-    const credential = field('credential');
-    const headers = { Authorization: 'Bearer ' + credential.value };
-    credential.value = '';
+    const headers = authHeaders();
     const id = field('editions').value;
-    const response = await fetch('/api/v1/secdb/export?sha256=' + encodeURIComponent(id), { headers });
+    const response = await fetch('/api/v1/secdb/export?sha256=' + encodeURIComponent(id), {
+      credentials: 'same-origin',
+      headers
+    });
     if (!response.ok) throw new Error((await response.json()).error);
     const url = URL.createObjectURL(await response.blob());
     const link = document.createElement('a');

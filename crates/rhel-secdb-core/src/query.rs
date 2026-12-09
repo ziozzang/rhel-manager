@@ -236,7 +236,7 @@ pub(crate) fn legacy_rows(
         let severity = group[0].severity.clone();
         let cvss = group[0].cvss;
 
-        let candidates = group
+        let parsed_fixes: Vec<(&RawRow, crate::rpmver::Nevra)> = group
             .iter()
             .filter(|r| r.status == "fixed")
             .filter_map(|r| {
@@ -246,12 +246,36 @@ pub(crate) fn legacy_rows(
                 let compatible = fixed.arch == installed.arch
                     || (module_stream.is_none() && fixed.arch.is_empty());
                 (fixed.name == installed.name && compatible).then_some((r, fixed))
-            });
-        let selected_fix = candidates.max_by(|(a, x), (b, y)| {
-            crate::vendor::fix_priority(installed, x, y)
-                .then_with(|| a.fixed_nevra.cmp(&b.fixed_nevra))
-                .then_with(|| a.rhsa_id.cmp(&b.rhsa_id))
-        });
+            })
+            .collect();
+        // Legacy CSAF feeds occasionally emit both the binary epoch and an
+        // SRPM-inherited epoch for the exact same (version, release) build
+        // (e.g. `perl-AutoLoader-0:5.74-481.el9` and `perl-AutoLoader-4:5.74-481.el9`).
+        // When a candidate matching `installed.epoch` exists for the same
+        // (version, release), drop the mismatched-epoch duplicate so it cannot
+        // falsely outrank the real binary epoch.
+        let same_epoch_vr: HashSet<(&str, &str)> = parsed_fixes
+            .iter()
+            .filter(|(_, f)| f.epoch == installed.epoch)
+            .map(|(_, f)| (f.version.as_str(), f.release.as_str()))
+            .collect();
+        let selected_fix = parsed_fixes
+            .iter()
+            .filter(|(_, f)| {
+                f.epoch == installed.epoch
+                    || !same_epoch_vr.contains(&(f.version.as_str(), f.release.as_str()))
+            })
+            .max_by(|(a, x), (b, y)| {
+                crate::vendor::fix_priority(installed, x, y)
+                    .then_with(|| a.fixed_nevra.cmp(&b.fixed_nevra))
+                    .then_with(|| a.rhsa_id.cmp(&b.rhsa_id))
+            })
+            .map(|(r, f)| (*r, f));
+
+        let has_affected = group.iter().any(|r| r.status == "known_affected");
+        let has_not_affected = group.iter().any(|r| r.status == "known_not_affected");
+        let has_investigating = group.iter().any(|r| r.status == "under_investigation");
+
         let (verdict, best_fixed, best_rhsa) = if let Some((record, fixed)) = selected_fix {
             let comparison = label_compare(
                 (&installed.epoch, &installed.version, &installed.release),
@@ -263,11 +287,16 @@ pub(crate) fn legacy_rows(
                 Verdict::Fixed
             };
             (verdict, record.fixed_nevra.clone(), record.rhsa_id.clone())
-        } else if group.iter().any(|r| r.status == "known_affected") {
+        } else if has_affected && has_not_affected {
+            // Align with `vendor::Scope::evaluate`: contradictory VEX assertions
+            // on the exact same (cve, cpe, pkg, module_stream) cannot produce a
+            // definite Vulnerable verdict.
+            (Verdict::Unknown, String::new(), String::new())
+        } else if has_affected {
             (Verdict::Vulnerable, String::new(), String::new())
-        } else if group.iter().any(|r| r.status == "under_investigation") {
+        } else if has_investigating {
             (Verdict::UnderInvestigation, String::new(), String::new())
-        } else if group.iter().any(|r| r.status == "known_not_affected") {
+        } else if has_not_affected {
             (Verdict::NotAffected, String::new(), String::new())
         } else {
             (Verdict::Unknown, String::new(), String::new())
@@ -287,26 +316,35 @@ pub(crate) fn legacy_rows(
         });
     }
 
-    // Deduplicate generic parent CPEs (e.g. `cpe:/o:redhat:enterprise_linux:9` with no `::repo` suffix)
-    // when a more specific sub-CPE (e.g. `cpe:/o:redhat:enterprise_linux:9::baseos`) already provides
-    // a concrete `fixed_nevra` for the same (cve_id, module_stream).
-    let fixed_parents: HashSet<(String, String, String)> = results
+    // Deduplicate generic parent CPEs (e.g. `cpe:/o:redhat:enterprise_linux:9` or
+    // `cpe:/a:redhat:enterprise_linux:9` with no `::repo` suffix) when a more
+    // specific repo CPE for the same product stem (e.g. `::baseos`, `::appstream`,
+    // `::crb`) already provides a concrete `fixed_nevra`, `Fixed`, or `NotAffected`
+    // verdict for the same `(cve_id, module_stream)`.
+    let concrete_repo_stems: HashSet<(String, String, String)> = results
         .iter()
-        .filter(|r| !r.fixed_nevra.is_empty() && r.cpe.contains("::"))
-        .filter_map(|r| {
-            r.cpe.split_once("::").map(|(parent, _)| {
-                (
-                    r.cve_id.clone(),
-                    r.module_stream.clone(),
-                    parent.to_string(),
-                )
-            })
+        .filter(|r| {
+            r.cpe.contains("::")
+                && (!r.fixed_nevra.is_empty()
+                    || r.verdict == Verdict::Fixed
+                    || r.verdict == Verdict::NotAffected)
+        })
+        .map(|r| {
+            (
+                r.cve_id.clone(),
+                r.module_stream.clone(),
+                cpe_product_stem(&r.cpe).to_string(),
+            )
         })
         .collect();
 
     results.retain(|r| {
         if r.fixed_nevra.is_empty() && !r.cpe.contains("::") {
-            !fixed_parents.contains(&(r.cve_id.clone(), r.module_stream.clone(), r.cpe.clone()))
+            !concrete_repo_stems.contains(&(
+                r.cve_id.clone(),
+                r.module_stream.clone(),
+                cpe_product_stem(&r.cpe).to_string(),
+            ))
         } else {
             true
         }
@@ -491,4 +529,177 @@ pub fn find_pkg_ids_by_cve(conn: &Connection, cve_id: &str) -> Result<Vec<i64>> 
         ids.push(r?);
     }
     Ok(ids)
+}
+
+fn cpe_product_stem(cpe: &str) -> &str {
+    let parent = cpe.split_once("::").map(|(p, _)| p).unwrap_or(cpe);
+    parent
+        .strip_prefix("cpe:/o:")
+        .or_else(|| parent.strip_prefix("cpe:/a:"))
+        .unwrap_or(parent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::init_schema;
+
+    fn open_mem_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn
+    }
+
+    #[test]
+    fn legacy_cross_cpe_fixed_supersedes_generic_known_affected() {
+        let conn = open_mem_db();
+        conn.execute(
+            "INSERT INTO cves (cve_id, severity, cvss_v3_score) VALUES ('CVE-2022-3602', 'Important', 7.5)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO vuln_status (cve_id, cpe, pkg_name, module_stream, status, fixed_nevra, rhsa_id)
+             VALUES ('CVE-2022-3602', 'cpe:/a:redhat:enterprise_linux:9', 'openssl-libs', '', 'known_affected', '', '')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO vuln_status (cve_id, cpe, pkg_name, module_stream, status, fixed_nevra, rhsa_id)
+             VALUES ('CVE-2022-3602', 'cpe:/o:redhat:enterprise_linux:9::baseos', 'openssl-libs', '', 'fixed', 'openssl-libs-1:3.0.1-43.el9_0', 'RHSA-2022:7288')",
+            [],
+        )
+        .unwrap();
+
+        let res = check_package_cve(
+            &conn,
+            "openssl-libs-1:3.5.9-1.el9_9.x86_64",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].verdict, Verdict::Fixed);
+        assert_eq!(res[0].rhsa_id, "RHSA-2022:7288");
+    }
+
+    #[test]
+    fn legacy_conflicting_affected_and_not_affected_is_not_vulnerable() {
+        let conn = open_mem_db();
+        conn.execute(
+            "INSERT INTO cves (cve_id, severity, cvss_v3_score) VALUES ('CVE-2021-35942', 'Critical', 9.8)",
+            [],
+        )
+        .unwrap();
+        for status in ["known_affected", "known_not_affected"] {
+            conn.execute(
+                "INSERT INTO vuln_status (cve_id, cpe, pkg_name, module_stream, status, fixed_nevra, rhsa_id)
+                 VALUES ('CVE-2021-35942', 'cpe:/o:redhat:enterprise_linux:9', 'glibc', '', ?1, '', '')",
+                [status],
+            )
+            .unwrap();
+        }
+
+        let res =
+            check_package_cve(&conn, "glibc-0:2.34-290.el9_9.x86_64", None, None, None).unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].verdict, Verdict::Unknown);
+    }
+
+    #[test]
+    fn legacy_repo_not_affected_supersedes_generic_parent_affected() {
+        let conn = open_mem_db();
+        conn.execute(
+            "INSERT INTO cves (cve_id, severity, cvss_v3_score) VALUES ('CVE-2023-47038', 'Important', 7.8)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO vuln_status (cve_id, cpe, pkg_name, module_stream, status, fixed_nevra, rhsa_id)
+             VALUES ('CVE-2023-47038', 'cpe:/o:redhat:enterprise_linux:9', 'perl-Pod-Escapes', '', 'known_affected', '', '')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO vuln_status (cve_id, cpe, pkg_name, module_stream, status, fixed_nevra, rhsa_id)
+             VALUES ('CVE-2023-47038', 'cpe:/a:redhat:enterprise_linux:9::appstream', 'perl-Pod-Escapes', '', 'known_not_affected', '', '')",
+            [],
+        )
+        .unwrap();
+
+        let res = check_package_cve(
+            &conn,
+            "perl-Pod-Escapes-1:1.07-460.el9.noarch",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].verdict, Verdict::NotAffected);
+    }
+
+    #[test]
+    fn legacy_duplicate_epoch_prefers_matching_binary_epoch_without_masking_real_epoch_bump() {
+        let conn = open_mem_db();
+        conn.execute(
+            "INSERT INTO cves (cve_id, severity, cvss_v3_score) VALUES ('CVE-2023-47038', 'Important', 7.8)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO vuln_status (cve_id, cpe, pkg_name, module_stream, status, fixed_nevra, rhsa_id)
+             VALUES ('CVE-2023-47038', 'cpe:/a:redhat:enterprise_linux:9::appstream', 'perl-AutoLoader', '', 'fixed', 'perl-AutoLoader-0:5.74-481.el9', 'RHSA-2024:2228')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO vuln_status (cve_id, cpe, pkg_name, module_stream, status, fixed_nevra, rhsa_id)
+             VALUES ('CVE-2023-47038', 'cpe:/a:redhat:enterprise_linux:9::appstream', 'perl-AutoLoader', '', 'fixed', 'perl-AutoLoader-4:5.74-481.el9', 'RHSA-2024:2228')",
+            [],
+        )
+        .unwrap();
+
+        // Patched binary (epoch 0, rel 484.el9_8 > 481.el9) must be Fixed.
+        let fixed_res = check_package_cve(
+            &conn,
+            "perl-AutoLoader-0:5.74-484.el9_8.noarch",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(fixed_res.len(), 1);
+        assert_eq!(fixed_res[0].verdict, Verdict::Fixed);
+
+        // Older binary (epoch 0, rel 480.el9 < 481.el9) must still be Vulnerable.
+        let vuln_res = check_package_cve(
+            &conn,
+            "perl-AutoLoader-0:5.74-480.el9.noarch",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(vuln_res.len(), 1);
+        assert_eq!(vuln_res[0].verdict, Verdict::Vulnerable);
+
+        // Genuine epoch bump (only epoch 1 exists) must still flag epoch 0 as Vulnerable.
+        conn.execute(
+            "INSERT INTO cves (cve_id, severity, cvss_v3_score) VALUES ('CVE-2025-99999', 'Important', 7.5)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO vuln_status (cve_id, cpe, pkg_name, module_stream, status, fixed_nevra, rhsa_id)
+             VALUES ('CVE-2025-99999', 'cpe:/a:redhat:enterprise_linux:9::appstream', 'foo', '', 'fixed', 'foo-1:2.0-1.el9', 'RHSA-2025:0001')",
+            [],
+        )
+        .unwrap();
+        let bump_res =
+            check_package_cve(&conn, "foo-0:2.0-5.el9.x86_64", None, None, None).unwrap();
+        assert_eq!(bump_res.len(), 1);
+        assert_eq!(bump_res[0].verdict, Verdict::Vulnerable);
+    }
 }

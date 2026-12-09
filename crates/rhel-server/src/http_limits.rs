@@ -38,11 +38,11 @@ impl Limits {
             match env::var(name) {
                 Err(env::VarError::NotPresent) => Ok(default),
                 Ok(s) => s
-                    .parse::<u32>()
+                    .parse::<u64>()
                     .ok()
                     .filter(|v| *v > 0)
-                    .map(|v| v as usize)
-                    .ok_or_else(|| format!("{name} must be a positive 32-bit integer")),
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| format!("{name} must be a positive integer")),
                 Err(_) => Err(format!("invalid {name}")),
             }
         }
@@ -110,6 +110,15 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
 }
 
 pub(super) struct RequestReader(pub TcpStream, pub Instant);
+
+impl RequestReader {
+    pub fn extend_deadline(&mut self, min_duration: Duration) {
+        let candidate = Instant::now() + min_duration;
+        if candidate > self.1 {
+            self.1 = candidate;
+        }
+    }
+}
 
 impl Read for RequestReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {

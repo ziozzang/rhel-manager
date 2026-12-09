@@ -411,6 +411,125 @@ impl AppState {
         Ok(package)
     }
 
+    pub(super) fn signing_available(&self) -> bool {
+        self.secdb_verifier.is_some()
+            && self.trust_dir.is_some()
+            && self.secdb_signing_key.is_some()
+    }
+
+    pub(super) fn next_sequence(&self) -> u64 {
+        checkpoint(&self.scan_dir.join("secdb"))
+            .ok()
+            .flatten()
+            .map(|c| c.history.sequence_number().saturating_add(1).max(1))
+            .unwrap_or(1)
+    }
+
+    /// 데이터베이스 파일과 Ed25519 서명 매니페스트를 하나의 `.secdb` 패키지로 묶어 저장한다.
+    pub(super) fn sign_artifact_to_package(
+        &self,
+        artifact_path: &Path,
+        output_secdb_path: &Path,
+    ) -> Result<(Vec<u8>, String, u64, u64), ImportError> {
+        use rhel_crypto::{BundleManifest, Document, SigningKey, Validity};
+        use zeroize::Zeroizing;
+
+        let Some(trust_dir) = self.trust_dir.as_deref() else {
+            return Err(ImportError::Unavailable);
+        };
+        let Some(key_path) = self.secdb_signing_key.as_deref() else {
+            return Err(ImportError::Unavailable);
+        };
+        if self.secdb_verifier.is_none() {
+            return Err(ImportError::Unavailable);
+        }
+
+        let bytes = read_regular(artifact_path, false, true, delivery::MAX_DATABASE as u64)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|v| v.as_secs())
+            .map_err(|_| Failed("system clock unavailable"))?;
+        let policy = rhel_trust_store::LocalPolicy::open(trust_dir)
+            .and_then(|p| p.current(now))
+            .map_err(|_| Failed("trust policy unavailable"))?;
+        let seed = Zeroizing::new(
+            rhel_trust_store::protected_file(key_path, 32, true)
+                .map_err(|_| Failed("Sec-DB signing key unavailable or insecure permissions"))?,
+        );
+        let key_bytes: [u8; 32] = seed
+            .as_slice()
+            .try_into()
+            .map_err(|_| Failed("Sec-DB signing key must be 32 bytes"))?;
+        let signer = SigningKey::from_bytes(&key_bytes);
+
+        let current_history = checkpoint(&self.scan_dir.join("secdb"))
+            .map_err(|_| Failed("invalid Sec-DB checkpoint"))?
+            .map(|c| c.history)
+            .unwrap_or_default();
+        let sequence = current_history.sequence_number().saturating_add(1).max(1);
+        let created_at = now.max(current_history.created_at());
+        let policy_expiry = policy.checkpoint().policy.validity.expires_at;
+        let expires_at = created_at
+            .saturating_add(rhel_crypto::MAX_DOCUMENT_SECONDS)
+            .min(policy_expiry);
+        if expires_at <= created_at {
+            return Err(ImportError::Signature(maintenance::SignatureError::Expired));
+        }
+
+        let digest = rhel_crypto::sha256(&bytes);
+        let signed = BundleManifest {
+            snapshot_id: "secdb".into(),
+            sequence_number: sequence,
+            validity: Validity {
+                created_at,
+                expires_at,
+            },
+            blobs: [(digest, bytes.len() as u64)].into(),
+        }
+        .sign(&signer, policy.checkpoint().clone())
+        .map_err(|_| Failed("Sec-DB signing failed"))?;
+
+        let manifest_bytes =
+            rhel_crypto::encode(&signed).map_err(|_| Failed("Sec-DB manifest encoding failed"))?;
+        let manifest_str = std::str::from_utf8(&manifest_bytes)
+            .map_err(|_| Failed("Sec-DB manifest invalid"))?
+            .to_string();
+
+        // 작성 전에 동일 검증기로 서명 유효성을 확인한다.
+        self.require_secdb_verifier(&manifest_str)?
+            .verify(&bytes, &manifest_str, &current_history)
+            .map_err(ImportError::Signature)?;
+
+        let parent = parent_dir(output_secdb_path);
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|_| Failed("Sec-DB package staging failed"))?;
+        delivery::write(&mut tmp, &manifest_bytes, &bytes)
+            .map_err(|_| Failed("Sec-DB package write failed"))?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(|_| Failed("Sec-DB package sync failed"))?;
+        let package_len = tmp
+            .as_file()
+            .metadata()
+            .map(|m| m.len())
+            .unwrap_or((manifest_bytes.len() + 1 + bytes.len()) as u64);
+        tmp.persist(output_secdb_path)
+            .map_err(|_| Failed("Sec-DB package publication failed"))?;
+
+        Ok((bytes, manifest_str, sequence, package_len))
+    }
+
+    pub(super) fn sign_and_publish_artifact(
+        &self,
+        artifact_path: &Path,
+        output_secdb_path: &Path,
+    ) -> Result<(Publication, u64, u64), ImportError> {
+        let (bytes, manifest_str, sequence, package_len) =
+            self.sign_artifact_to_package(artifact_path, output_secdb_path)?;
+        let publication = self.upload_and_reload_secdb(&bytes, None, &manifest_str)?;
+        Ok((publication, sequence, package_len))
+    }
+
     fn catalog(&self) -> Result<serde_json::Value, ImportError> {
         let matcher = self.matcher.read().unwrap();
         let active = self.secdb_sha256.read().unwrap().clone();

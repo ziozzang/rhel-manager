@@ -220,6 +220,220 @@ pub fn query_repos_overview(
     ]))
 }
 
+fn fuzzy_score(query: &str, name: &str, srpm: &str, nevra: &str, summary: &str) -> Option<i32> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return Some(1);
+    }
+    let name_l = name.to_ascii_lowercase();
+    let srpm_l = srpm.to_ascii_lowercase();
+    let nevra_l = nevra.to_ascii_lowercase();
+    let sum_l = summary.to_ascii_lowercase();
+
+    if name_l == q {
+        return Some(10_000);
+    }
+    if name_l.starts_with(&q) {
+        return Some(8_000 - (name_l.len() as i32).min(500));
+    }
+    if let Some(pos) = name_l.find(&q) {
+        let boundary_bonus = if pos == 0
+            || matches!(
+                name_l.as_bytes().get(pos.saturating_sub(1)),
+                Some(b'-' | b'_' | b'.')
+            ) {
+            400
+        } else {
+            0
+        };
+        return Some(6_500 + boundary_bonus - (pos as i32 * 10) - (name_l.len() as i32).min(300));
+    }
+
+    // Multi-token AND match (e.g. "cuda 12", "python ssl", "kube api").
+    let tokens: Vec<&str> = q
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '/'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() > 1 {
+        let in_name = tokens.iter().all(|t| name_l.contains(t));
+        if in_name {
+            return Some(5_500 - (name_l.len() as i32).min(300));
+        }
+        let in_meta = tokens
+            .iter()
+            .all(|t| name_l.contains(t) || srpm_l.contains(t) || sum_l.contains(t));
+        if in_meta {
+            return Some(4_200 - (name_l.len() as i32).min(300));
+        }
+    }
+
+    if srpm_l.contains(&q) || nevra_l.contains(&q) {
+        return Some(4_000 - (name_l.len() as i32).min(300));
+    }
+
+    // Ordered character subsequence match on package name (e.g. "ossl" -> "openssl").
+    if let Some(sub) = subsequence_score(&q, &name_l) {
+        return Some(3_000 + sub - (name_l.len() as i32).min(300));
+    }
+
+    // Small typo tolerance (Levenshtein distance <= 2 for queries >= 4 chars).
+    if q.len() >= 4 {
+        let dist = bounded_edit_distance(&q, &name_l, 2);
+        if dist <= 2 {
+            return Some(2_500 - (dist as i32 * 400) - (name_l.len() as i32).min(200));
+        }
+        // Also check prefix of name for typos like "opensl" -> "openssl-libs".
+        if name_l.len() > q.len() {
+            let prefix_len = (q.len() + 1).min(name_l.len());
+            let pdist = bounded_edit_distance(&q, &name_l[..prefix_len], 1);
+            if pdist <= 1 {
+                return Some(2_200 - (name_l.len() as i32).min(200));
+            }
+        }
+    }
+
+    if q.len() >= 3 && sum_l.contains(&q) {
+        return Some(1_500 - (name_l.len() as i32).min(300));
+    }
+    None
+}
+
+fn subsequence_score(needle: &str, haystack: &str) -> Option<i32> {
+    let nb = needle.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return None;
+    }
+    let mut ni = 0usize;
+    let mut score: i32 = 0;
+    let mut prev_match: Option<usize> = None;
+    for (hi, &ch) in hb.iter().enumerate() {
+        if ch == nb[ni] {
+            if hi == 0 || matches!(hb[hi - 1], b'-' | b'_' | b'.') {
+                score += 25;
+            }
+            if prev_match == Some(hi.saturating_sub(1)) {
+                score += 20;
+            }
+            prev_match = Some(hi);
+            ni += 1;
+            if ni == nb.len() {
+                return Some(score - (hi as i32 * 2));
+            }
+        }
+    }
+    None
+}
+
+fn bounded_edit_distance(a: &str, b: &str, max_dist: usize) -> usize {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len().abs_diff(bb.len()) > max_dist {
+        return max_dist + 1;
+    }
+    let mut prev: Vec<usize> = (0..=bb.len()).collect();
+    let mut curr = vec![0usize; bb.len() + 1];
+    for (i, &ac) in ab.iter().enumerate() {
+        curr[0] = i + 1;
+        let mut row_min = curr[0];
+        for (j, &bc) in bb.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            row_min = row_min.min(curr[j + 1]);
+        }
+        if row_min > max_dist {
+            return max_dist + 1;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bb.len()]
+}
+
+/// Parses a target RHEL OS version string such as `"9.4"`, `"9"`, `"rhel9.4"`, or `"el9_4"`
+/// into `(major, Option<minor>)`.
+pub fn parse_target_os_version(raw: &str) -> Option<(u32, Option<u32>)> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("rhel")
+        .or_else(|| trimmed.strip_prefix("el"))
+        .unwrap_or(&trimmed)
+        .trim_start_matches(['-', '_', ' ']);
+    if let Some((maj, min)) = stripped.split_once(['.', '_']) {
+        let major = maj.parse::<u32>().ok()?;
+        let minor_part = min.split(['.', '_', '-', '+']).next()?;
+        let minor = minor_part.parse::<u32>().ok()?;
+        Some((major, Some(minor)))
+    } else {
+        let major = stripped.parse::<u32>().ok()?;
+        Some((major, None))
+    }
+}
+
+/// Extracts `(major, Option<minor>)` from an RPM release string, supporting both
+/// standard dist tags (`el9_4`, `el9_4.1`, `el9`) and modular dist tags
+/// (`module+el9.4.0+21292+f76c4bf2`).
+pub fn extract_release_el_version(release: &str) -> Option<(u32, Option<u32>)> {
+    let lower = release.to_ascii_lowercase();
+    // 1. Modular release tag: `module+el9.4.0+...` or `module_el9.4.0+...`
+    if let Some(idx) = lower.find("module+el").or_else(|| lower.find("module_el")) {
+        let rest = &lower[idx + "module+el".len()..];
+        let mut parts = rest.split(['.', '_', '+', '-']);
+        if let Some(maj) = parts.next().and_then(|s| s.parse::<u32>().ok()) {
+            let min = parts.next().and_then(|s| s.parse::<u32>().ok());
+            return Some((maj, min));
+        }
+    }
+    // 2. Standard dist tag: `.el9_4`, `.el9_4.1`, `.el9`, `el9_4`
+    for part in lower.split(['.', '+']) {
+        let Some(rest) = part.strip_prefix("el") else {
+            continue;
+        };
+        if let Some((maj, min)) = rest.split_once('_') {
+            if !maj.is_empty()
+                && !min.is_empty()
+                && maj.bytes().all(|b| b.is_ascii_digit())
+                && min.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Some((maj.parse().ok()?, Some(min.parse().ok()?)));
+            }
+        } else if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Some((rest.parse().ok()?, None));
+        }
+    }
+    None
+}
+
+/// Computes release priority rank (lower is better) for an RPM `release` relative to an
+/// optional target RHEL `(major, Option<minor>)`:
+/// - `0` (`"exact"`): exact minor backport/z-stream match (e.g. `el9_4` or `module+el9.4.0` for RHEL 9.4)
+/// - `1` (`"compatible"`): earlier minor / GA in same major (`el9_0`..`el9_3`, `el9`) or vendor-neutral RPM
+/// - `2` (`"newer"`): newer minor in same major (`el9_5`..`el9_9`) when no `<= target` build exists
+/// - `3` (`"other_major"`): different RHEL major version (`el8`, `el10`, ...)
+pub fn release_match_rank(
+    release: &str,
+    target_os: Option<(u32, Option<u32>)>,
+) -> (u8, &'static str) {
+    let Some((t_maj, t_min_opt)) = target_os else {
+        return (0, "");
+    };
+    let Some((r_maj, r_min_opt)) = extract_release_el_version(release) else {
+        return (1, "compatible");
+    };
+    if r_maj != t_maj {
+        return (3, "other_major");
+    }
+    match (t_min_opt, r_min_opt) {
+        (Some(tm), Some(rm)) if rm == tm => (0, "exact"),
+        (Some(tm), Some(rm)) if rm < tm => (1, "compatible"),
+        (Some(_), None) => (1, "compatible"),
+        (Some(_), Some(_)) => (2, "newer"),
+        (None, _) => (0, "exact"),
+    }
+}
+
 pub fn search_packages(
     conn: &Connection,
     query: &str,
@@ -227,53 +441,172 @@ pub fn search_packages(
     arch_filter: Option<&str>,
     limit: usize,
 ) -> Result<JsonValue> {
-    let like_pat = format!("%{}%", query.trim());
+    search_packages_with_os(conn, query, repo_filter, arch_filter, None, limit)
+}
+
+pub fn search_packages_with_os(
+    conn: &Connection,
+    query: &str,
+    repo_filter: Option<&str>,
+    arch_filter: Option<&str>,
+    os_version: Option<&str>,
+    limit: usize,
+) -> Result<JsonValue> {
+    let q = query.trim();
     let repo_f = repo_filter.unwrap_or("").trim();
     let arch_f = arch_filter.unwrap_or("").trim();
+    let target_os = os_version.and_then(parse_target_os_version);
+    let limit = limit.max(1);
 
     let mut stmt = conn.prepare(
         "SELECT p.pkg_id, p.repo_id, p.nevra, p.name, p.epoch, p.version, p.release, p.arch,
-                p.srpm_name, p.location_href, p.pkg_sha256, p.size_bytes, p.summary, s.source_url
+                p.srpm_name, p.location_href, p.pkg_sha256, p.size_bytes, p.summary, s.source_url,
+                s.priority
          FROM repo_packages p
          JOIN repo_sources s ON s.repo_id = p.repo_id
          WHERE s.enabled = 1
-           AND (?1 = '%%' OR p.name LIKE ?1 OR p.srpm_name LIKE ?1 OR p.nevra LIKE ?1)
-           AND (?2 = '' OR p.repo_id = ?2)
-           AND (?3 = '' OR p.arch = ?3 OR p.arch = 'noarch')
-         ORDER BY s.priority ASC, p.name ASC
-         LIMIT ?4",
+           AND (?1 = '' OR p.repo_id = ?1)
+           AND (?2 = '' OR p.arch = ?2 OR p.arch = 'noarch')",
     )?;
 
-    let rows = stmt.query_map(
-        params![like_pat, repo_f, arch_f, limit.max(1) as i64],
-        |r| {
-            let href: String = r.get(9)?;
-            let src_url: String = r.get(13)?;
-            let download_url = join_download_url(&src_url, &href);
-            Ok(obj(vec![
-                ("pkg_id", JsonValue::Number(r.get::<_, i64>(0)? as f64)),
-                ("repo_id", JsonValue::String(r.get(1)?)),
-                ("nevra", JsonValue::String(r.get(2)?)),
-                ("name", JsonValue::String(r.get(3)?)),
-                ("epoch", JsonValue::String(r.get(4)?)),
-                ("version", JsonValue::String(r.get(5)?)),
-                ("release", JsonValue::String(r.get(6)?)),
-                ("arch", JsonValue::String(r.get(7)?)),
-                ("srpm_name", JsonValue::String(r.get(8)?)),
-                ("location_href", JsonValue::String(href)),
-                ("download_url", JsonValue::String(download_url)),
-                ("pkg_sha256", JsonValue::String(r.get(10)?)),
-                ("size_bytes", JsonValue::Number(r.get::<_, i64>(11)? as f64)),
-                ("summary", JsonValue::String(r.get(12)?)),
-            ]))
-        },
-    )?;
-
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
+    struct ScoredRow {
+        fuzzy: i32,
+        rel_rank: u8,
+        priority: i32,
+        name: String,
+        epoch: String,
+        version: String,
+        release: String,
+        item: JsonValue,
     }
-    Ok(JsonValue::Array(out))
+
+    let mut scored: Vec<ScoredRow> = Vec::new();
+    let rows = stmt.query_map(params![repo_f, arch_f], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
+            r.get::<_, String>(9)?,
+            r.get::<_, String>(10)?,
+            r.get::<_, i64>(11)?,
+            r.get::<_, String>(12)?,
+            r.get::<_, String>(13)?,
+            r.get::<_, i32>(14)?,
+        ))
+    })?;
+
+    for row in rows {
+        let (
+            pkg_id,
+            repo_id,
+            nevra,
+            name,
+            epoch,
+            version,
+            release,
+            arch,
+            srpm_name,
+            href,
+            sha256,
+            size_bytes,
+            summary,
+            src_url,
+            priority,
+        ) = row?;
+        let fuzzy = if q.is_empty() {
+            1
+        } else {
+            let Some(score) = fuzzy_score(q, &name, &srpm_name, &nevra, &summary) else {
+                continue;
+            };
+            score
+        };
+        let (rel_rank, rel_label) = release_match_rank(&release, target_os);
+        let download_url = join_download_url(&src_url, &href);
+        let item = obj(vec![
+            ("pkg_id", JsonValue::Number(pkg_id as f64)),
+            ("repo_id", JsonValue::String(repo_id)),
+            ("nevra", JsonValue::String(nevra)),
+            ("name", JsonValue::String(name.clone())),
+            ("epoch", JsonValue::String(epoch.clone())),
+            ("version", JsonValue::String(version.clone())),
+            ("release", JsonValue::String(release.clone())),
+            ("arch", JsonValue::String(arch)),
+            ("srpm_name", JsonValue::String(srpm_name)),
+            ("location_href", JsonValue::String(href)),
+            ("download_url", JsonValue::String(download_url)),
+            ("pkg_sha256", JsonValue::String(sha256)),
+            ("size_bytes", JsonValue::Number(size_bytes as f64)),
+            ("summary", JsonValue::String(summary)),
+            ("score", JsonValue::Number(fuzzy as f64)),
+            ("release_match", JsonValue::String(rel_label.to_string())),
+        ]);
+        scored.push(ScoredRow {
+            fuzzy,
+            rel_rank,
+            priority,
+            name,
+            epoch,
+            version,
+            release,
+            item,
+        });
+    }
+
+    if q.is_empty() {
+        // Browse mode: group by package name first to pick each package's best
+        // (release-matched, then latest EVR) version, then place target-release matches
+        // at the top followed by alphabetical order.
+        scored.sort_by(|a, b| {
+            a.rel_rank
+                .cmp(&b.rel_rank)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| {
+                    compare_evr(
+                        &b.epoch, &b.version, &b.release, &a.epoch, &a.version, &a.release,
+                    )
+                })
+                .then_with(|| a.priority.cmp(&b.priority))
+        });
+    } else {
+        // Search mode: best fuzzy match first; for same relevance or multiple versions of the
+        // same package, prioritize target-release backport (`rel_rank`), then latest EVR
+        // (`compare_evr` descending), then repository priority.
+        scored.sort_by(|a, b| {
+            b.fuzzy
+                .cmp(&a.fuzzy)
+                .then_with(|| a.rel_rank.cmp(&b.rel_rank))
+                .then_with(|| {
+                    compare_evr(
+                        &b.epoch, &b.version, &b.release, &a.epoch, &a.version, &a.release,
+                    )
+                })
+                .then_with(|| a.priority.cmp(&b.priority))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+    }
+
+    // Prefer distinct package names first (each showing its release-matched / latest version)
+    // so historical builds of one package do not crowd out other matching packages.
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    for row in scored {
+        if seen_names.insert(row.name) {
+            primary.push(row.item);
+        } else {
+            secondary.push(row.item);
+        }
+    }
+    primary.extend(secondary);
+    primary.truncate(limit);
+    Ok(JsonValue::Array(primary))
 }
 
 /// Computes a full cross-repository transitive resolution plan, exact download manifest
@@ -283,6 +616,15 @@ pub fn query_dependency_plan(
     conn: &Connection,
     targets: &[String],
     arch: &str,
+) -> Result<JsonValue> {
+    query_dependency_plan_for_os(conn, targets, arch, None)
+}
+
+pub fn query_dependency_plan_for_os(
+    conn: &Connection,
+    targets: &[String],
+    arch: &str,
+    os_version: Option<&str>,
 ) -> Result<JsonValue> {
     let arch = if arch.trim().is_empty() {
         "x86_64"
@@ -303,7 +645,7 @@ pub fn query_dependency_plan(
     let mut not_found: Vec<String> = Vec::new();
 
     for t in targets {
-        if let Some(best_id) = pick_best_pkg_id(conn, t, arch)? {
+        if let Some(best_id) = pick_best_pkg_id_for_os(conn, t, arch, os_version)? {
             seed_ids.push((best_id, "target".to_string()));
         } else {
             not_found.push(t.clone());
@@ -343,7 +685,8 @@ pub fn query_dependency_plan(
          FROM repo_resolved_deps d
          JOIN repo_packages sp ON sp.pkg_id = d.src_pkg_id
          JOIN repo_packages dp ON dp.pkg_id = d.dst_pkg_id
-         WHERE d.src_pkg_id = ?1",
+         WHERE d.src_pkg_id = ?1
+           AND (dp.arch = ?2 OR dp.arch = 'noarch' OR dp.arch = '')",
     )?;
 
     let mut mis_stmt = conn.prepare_cached(
@@ -354,7 +697,7 @@ pub fn query_dependency_plan(
     )?;
 
     while let Some(curr_id) = queue.pop_front() {
-        let dep_rows = dep_stmt.query_map(params![curr_id], |r| {
+        let dep_rows = dep_stmt.query_map(params![curr_id, arch], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -463,7 +806,8 @@ pub fn query_dependency_plan(
         "SELECT sp.pkg_id, sp.name, sp.repo_id, sp.nevra, sp.epoch, sp.version, sp.release, d.via_cap
          FROM repo_resolved_deps d
          JOIN repo_packages sp ON sp.pkg_id = d.src_pkg_id
-         WHERE d.dst_pkg_id = ?1",
+         WHERE d.dst_pkg_id = ?1
+           AND (sp.arch = ?2 OR sp.arch = 'noarch' OR sp.arch = '')",
     )?;
     let seed_set: BTreeSet<i64> = seed_ids.iter().map(|(id, _)| *id).collect();
     let mut rev_queue: VecDeque<(i64, usize)> = seed_set.iter().map(|&id| (id, 0)).collect();
@@ -473,7 +817,7 @@ pub fn query_dependency_plan(
         if depth >= 6 {
             continue;
         }
-        let rows = rev_stmt.query_map(params![cid], |r| {
+        let rows = rev_stmt.query_map(params![cid, arch], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -519,6 +863,51 @@ pub fn query_dependency_plan(
         ("missing_dependencies", JsonValue::Array(missing.clone())),
         ("missing_providers", JsonValue::Array(missing)),
     ]))
+}
+
+/// Look up direct resolved dependency package names from enabled repos to enrich SBOM scans
+/// that only record installed packages without RPM requires edges.
+pub fn query_direct_dep_names(
+    conn: &Connection,
+    names: &[String],
+    arch: &str,
+) -> Result<HashMap<String, Vec<String>>> {
+    let arch = if arch.trim().is_empty() {
+        "x86_64"
+    } else {
+        arch.trim()
+    };
+    let mut out = HashMap::new();
+    let mut dep_stmt = conn.prepare_cached(
+        "SELECT DISTINCT dp.name
+         FROM repo_resolved_deps d
+         JOIN repo_packages dp ON dp.pkg_id = d.dst_pkg_id
+         WHERE d.src_pkg_id = ?1
+           AND (dp.arch = ?2 OR dp.arch = 'noarch' OR dp.arch = '')",
+    )?;
+    for name in names {
+        if out.contains_key(name) {
+            continue;
+        }
+        let Some(pkg_id) = pick_best_pkg_id(conn, name, arch)? else {
+            continue;
+        };
+        let mut deps = Vec::new();
+        for dep in dep_stmt
+            .query_map(params![pkg_id, arch], |r| r.get::<_, String>(0))?
+            .flatten()
+        {
+            if dep != *name {
+                deps.push(dep);
+            }
+        }
+        if !deps.is_empty() {
+            deps.sort();
+            deps.dedup();
+            out.insert(name.clone(), deps);
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Clone)]
@@ -584,11 +973,13 @@ pub fn plan_host_bundle(
          WHERE pr.pkg_id = ?1",
     )?;
 
+    let scan_os = (!scan.os_version.trim().is_empty()).then_some(scan.os_version.as_str());
     while let Some((pkg_name, reason)) = queue.pop_front() {
         if !visited.insert(pkg_name.clone()) {
             continue;
         }
-        let Some(cand) = best_candidate_from_sqlite(conn, &pkg_name, host_arch)? else {
+        let Some(cand) = best_candidate_from_sqlite_for_os(conn, &pkg_name, host_arch, scan_os)?
+        else {
             if !installed.contains_key(pkg_name.as_str()) || reason == "target" {
                 missing_set.insert(pkg_name);
             }
@@ -801,11 +1192,13 @@ fn ensure_cached_rpm_payload(
     Ok((dest, sha, bytes.len() as u64))
 }
 
-fn best_candidate_from_sqlite(
+fn best_candidate_from_sqlite_for_os(
     conn: &Connection,
     name_or_nevra: &str,
     arch: &str,
+    os_version: Option<&str>,
 ) -> Result<Option<SqlitePkgCandidate>> {
+    let target_os = os_version.and_then(parse_target_os_version);
     let mut stmt = conn.prepare_cached(
         "SELECT p.pkg_id, p.repo_id, s.source_url, s.kind, s.priority,
                 p.name, p.epoch, p.version, p.release, p.arch,
@@ -837,11 +1230,15 @@ fn best_candidate_from_sqlite(
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     cands.sort_by(|a, b| {
-        a.priority.cmp(&b.priority).then_with(|| {
-            compare_evr(
-                &b.epoch, &b.version, &b.release, &a.epoch, &a.version, &a.release,
-            )
-        })
+        release_match_rank(&a.release, target_os)
+            .0
+            .cmp(&release_match_rank(&b.release, target_os).0)
+            .then_with(|| {
+                compare_evr(
+                    &b.epoch, &b.version, &b.release, &a.epoch, &a.version, &a.release,
+                )
+            })
+            .then_with(|| a.priority.cmp(&b.priority))
     });
     Ok(cands.into_iter().next())
 }
@@ -958,7 +1355,16 @@ fn format_cap_display(name: &str, flag: &str, evr: &str) -> String {
 }
 
 fn pick_best_pkg_id(conn: &Connection, name_or_nevra: &str, arch: &str) -> Result<Option<i64>> {
-    Ok(best_candidate_from_sqlite(conn, name_or_nevra, arch)?.map(|c| c.pkg_id))
+    pick_best_pkg_id_for_os(conn, name_or_nevra, arch, None)
+}
+
+fn pick_best_pkg_id_for_os(
+    conn: &Connection,
+    name_or_nevra: &str,
+    arch: &str,
+    os_version: Option<&str>,
+) -> Result<Option<i64>> {
+    Ok(best_candidate_from_sqlite_for_os(conn, name_or_nevra, arch, os_version)?.map(|c| c.pkg_id))
 }
 
 fn join_download_url(source_url: &str, href: &str) -> String {
@@ -970,4 +1376,296 @@ fn join_download_url(source_url: &str, href: &str) -> String {
         source_url.trim_end_matches('/'),
         href.trim_start_matches('/')
     )
+}
+
+/// Returns rich metadata (`summary`, `description`, `url`, `license`, `srpm_name`,
+/// direct dependencies, direct reverse dependents, provides/requires, and other
+/// available versions) for a single package identified by name or NEVRA.
+pub fn query_package_detail(
+    conn: &Connection,
+    name_or_nevra: &str,
+    arch: &str,
+    os_version: Option<&str>,
+) -> Result<Option<JsonValue>> {
+    let query = name_or_nevra.trim();
+    if query.is_empty() {
+        return Ok(None);
+    }
+    let arch = if arch.trim().is_empty() {
+        "x86_64"
+    } else {
+        arch.trim()
+    };
+    let Some(cand) = best_candidate_from_sqlite_for_os(conn, query, arch, os_version)? else {
+        return Ok(None);
+    };
+
+    let (srpm_name, summary, description, url, license, nevra): (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    ) = conn.query_row(
+        "SELECT srpm_name, summary, description, url, license, nevra
+         FROM repo_packages
+         WHERE pkg_id = ?1",
+        params![cand.pkg_id],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        },
+    )?;
+
+    let target_os = os_version.and_then(parse_target_os_version);
+    let (_, rel_label) = release_match_rank(&cand.release, target_os);
+
+    // Direct forward dependencies (deduplicated by target package name).
+    let mut direct_deps: Vec<JsonValue> = Vec::new();
+    let mut seen_dep_names: BTreeSet<String> = BTreeSet::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT dp.name, dp.repo_id, dp.nevra, d.via_cap
+             FROM repo_resolved_deps d
+             JOIN repo_packages dp ON dp.pkg_id = d.dst_pkg_id
+             WHERE d.src_pkg_id = ?1
+               AND (dp.arch = ?2 OR dp.arch = 'noarch' OR dp.arch = '')
+             ORDER BY dp.name ASC",
+        )?;
+        let rows = stmt.query_map(params![cand.pkg_id, arch], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for r in rows {
+            let (dname, drepo, dnevra, via_cap) = r?;
+            if dname != cand.name && seen_dep_names.insert(dname.clone()) {
+                direct_deps.push(obj(vec![
+                    ("name", JsonValue::String(dname)),
+                    ("repo_id", JsonValue::String(drepo)),
+                    ("nevra", JsonValue::String(dnevra)),
+                    ("via_capability", JsonValue::String(via_cap)),
+                ]));
+            }
+        }
+    }
+
+    // Direct 1-hop reverse dependents (deduplicated by source package name).
+    let mut reverse_deps: Vec<JsonValue> = Vec::new();
+    let mut seen_rev_names: BTreeSet<String> = BTreeSet::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT sp.name, sp.repo_id, sp.nevra, d.via_cap
+             FROM repo_resolved_deps d
+             JOIN repo_packages sp ON sp.pkg_id = d.src_pkg_id
+             WHERE d.dst_pkg_id = ?1
+               AND (sp.arch = ?2 OR sp.arch = 'noarch' OR sp.arch = '')
+             ORDER BY sp.name ASC",
+        )?;
+        let rows = stmt.query_map(params![cand.pkg_id, arch], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for r in rows {
+            let (sname, srepo, snevra, via_cap) = r?;
+            if sname != cand.name && seen_rev_names.insert(sname.clone()) {
+                reverse_deps.push(obj(vec![
+                    ("name", JsonValue::String(sname)),
+                    ("repo_id", JsonValue::String(srepo)),
+                    ("nevra", JsonValue::String(snevra)),
+                    ("via_capability", JsonValue::String(via_cap)),
+                ]));
+            }
+        }
+    }
+    let reverse_total_count = reverse_deps.len();
+    reverse_deps.truncate(50);
+
+    // Provides & Requires capabilities.
+    let mut provides: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.name, c.flag, c.evr
+             FROM repo_pkg_provides pp
+             JOIN repo_capabilities c ON c.cap_id = pp.cap_id
+             WHERE pp.pkg_id = ?1
+             ORDER BY c.name ASC",
+        )?;
+        for r in stmt.query_map(params![cand.pkg_id], |r| {
+            Ok(format_cap_display(
+                &r.get::<_, String>(0)?,
+                &r.get::<_, String>(1)?,
+                &r.get::<_, String>(2)?,
+            ))
+        })? {
+            provides.push(r?);
+        }
+    }
+    let provides_total = provides.len();
+    provides.truncate(80);
+
+    let mut requires: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.name, c.flag, c.evr
+             FROM repo_pkg_requires pr
+             JOIN repo_capabilities c ON c.cap_id = pr.cap_id
+             WHERE pr.pkg_id = ?1
+             ORDER BY c.name ASC",
+        )?;
+        for r in stmt.query_map(params![cand.pkg_id], |r| {
+            Ok(format_cap_display(
+                &r.get::<_, String>(0)?,
+                &r.get::<_, String>(1)?,
+                &r.get::<_, String>(2)?,
+            ))
+        })? {
+            requires.push(r?);
+        }
+    }
+    let requires_total = requires.len();
+    requires.truncate(80);
+
+    // Other available versions of the same package name in enabled repos.
+    let mut all_versions: Vec<(u8, String, String, String, i32, JsonValue)> = Vec::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT p.pkg_id, p.repo_id, p.nevra, p.epoch, p.version, p.release, p.arch, s.priority
+             FROM repo_packages p
+             JOIN repo_sources s ON s.repo_id = p.repo_id
+             WHERE s.enabled = 1
+               AND p.name = ?1
+               AND (p.arch = ?2 OR p.arch = 'noarch' OR ?2 = '')",
+        )?;
+        let rows = stmt.query_map(params![cand.name, arch], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, i32>(7)?,
+            ))
+        })?;
+        for r in rows {
+            let (pid, repo_id, v_nevra, ep, ver, rel, v_arch, prio) = r?;
+            let (r_rank, r_lbl) = release_match_rank(&rel, target_os);
+            let item = obj(vec![
+                ("pkg_id", JsonValue::Number(pid as f64)),
+                ("repo_id", JsonValue::String(repo_id)),
+                ("nevra", JsonValue::String(v_nevra)),
+                ("evr", JsonValue::String(format!("{ep}:{ver}-{rel}"))),
+                ("arch", JsonValue::String(v_arch)),
+                ("release_match", JsonValue::String(r_lbl.to_string())),
+                ("selected", JsonValue::Bool(pid == cand.pkg_id)),
+            ]);
+            all_versions.push((r_rank, ep, ver, rel, prio, item));
+        }
+    }
+    all_versions.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| compare_evr(&b.1, &b.2, &b.3, &a.1, &a.2, &a.3))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+    let total_versions = all_versions.len();
+    let other_versions: Vec<JsonValue> = all_versions
+        .into_iter()
+        .take(15)
+        .map(|(_, _, _, _, _, item)| item)
+        .collect();
+
+    let download_url = join_download_url(&cand.source_url, &cand.location_href);
+
+    Ok(Some(obj(vec![
+        ("pkg_id", JsonValue::Number(cand.pkg_id as f64)),
+        ("repo_id", JsonValue::String(cand.repo_id.clone())),
+        ("nevra", JsonValue::String(nevra)),
+        ("name", JsonValue::String(cand.name.clone())),
+        ("epoch", JsonValue::String(cand.epoch.clone())),
+        ("version", JsonValue::String(cand.version.clone())),
+        ("release", JsonValue::String(cand.release.clone())),
+        ("evr", JsonValue::String(cand.evr())),
+        ("arch", JsonValue::String(cand.arch.clone())),
+        ("srpm_name", JsonValue::String(srpm_name)),
+        ("size_bytes", JsonValue::Number(cand.size_bytes as f64)),
+        ("pkg_sha256", JsonValue::String(cand.pkg_sha256.clone())),
+        (
+            "location_href",
+            JsonValue::String(cand.location_href.clone()),
+        ),
+        ("download_url", JsonValue::String(download_url)),
+        ("release_match", JsonValue::String(rel_label.to_string())),
+        ("summary", JsonValue::String(summary)),
+        ("description", JsonValue::String(description)),
+        ("url", JsonValue::String(url)),
+        ("license", JsonValue::String(license)),
+        ("direct_dependencies", JsonValue::Array(direct_deps)),
+        ("reverse_dependents", JsonValue::Array(reverse_deps)),
+        (
+            "reverse_total_count",
+            JsonValue::Number(reverse_total_count as f64),
+        ),
+        ("provides", str_array(&provides)),
+        ("provides_total", JsonValue::Number(provides_total as f64)),
+        ("requires", str_array(&requires)),
+        ("requires_total", JsonValue::Number(requires_total as f64)),
+        ("available_versions", JsonValue::Array(other_versions)),
+        ("total_versions", JsonValue::Number(total_versions as f64)),
+    ])))
+}
+
+/// Discovers systemd `.service` unit names shipped under `/etc/systemd/system/` or
+/// `/usr/lib/systemd/system/` by the given package names in enabled repositories.
+pub fn query_systemd_units_for_packages(
+    conn: &Connection,
+    pkg_names: &[String],
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT c.name
+         FROM repo_packages p
+         JOIN repo_sources s ON s.repo_id = p.repo_id
+         JOIN repo_pkg_provides pp ON pp.pkg_id = p.pkg_id
+         JOIN repo_capabilities c ON c.cap_id = pp.cap_id
+         WHERE s.enabled = 1
+           AND p.name = ?1
+           AND c.name LIKE '%/systemd/system/%.service%'",
+    )?;
+    for name in pkg_names {
+        if out.contains_key(name) {
+            continue;
+        }
+        let rows = stmt.query_map(params![name], |r| r.get::<_, String>(0))?;
+        for cap in rows.flatten() {
+            if let Some(after) = cap.split("/systemd/system/").nth(1) {
+                let first_seg = after.split('/').next().unwrap_or("");
+                let unit = first_seg.strip_suffix(".d").unwrap_or(first_seg);
+                if unit.ends_with(".service") && !unit.contains('@') {
+                    out.entry(name.clone())
+                        .or_default()
+                        .insert(unit.to_string());
+                }
+            }
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|(k, v)| (k, v.into_iter().collect()))
+        .collect())
 }

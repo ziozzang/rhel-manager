@@ -23,6 +23,7 @@ use rhel_secdb_core::rpmver::{check_evr_match, normalize_evr, parse_nevra};
 use rusqlite::{params, Connection};
 
 use crate::config::RepoConnectionSettings;
+use crate::richdep::{eval_rich_expr, is_rich_dep, parse_rich_dep, usrmove_alias, CapReq};
 use crate::schema::optimize_repocache_db;
 
 #[derive(Debug, Clone)]
@@ -656,6 +657,9 @@ struct PkgBuilder {
     pkg_sha256: String,
     size_bytes: i64,
     summary: String,
+    description: String,
+    url: String,
+    license: String,
     provides: Vec<CapEntry>,
     requires: Vec<CapEntry>,
 }
@@ -740,8 +744,8 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
     {
         let mut pkg_stmt = tx.prepare_cached(
             "INSERT OR REPLACE INTO repo_packages
-               (repo_id, nevra, name, epoch, version, release, arch, srpm_name, location_href, pkg_sha256, size_bytes, summary)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+               (repo_id, nevra, name, epoch, version, release, arch, srpm_name, location_href, pkg_sha256, size_bytes, summary, description, url, license)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              RETURNING pkg_id",
         )?;
         let mut cap_stmt = tx.prepare_cached(
@@ -808,6 +812,20 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
                         "name" if in_pkg => cur.name = element(&mut xml, e.name())?,
                         "arch" if in_pkg => cur.arch = element(&mut xml, e.name())?,
                         "summary" if in_pkg => cur.summary = element(&mut xml, e.name())?,
+                        "description" if in_pkg => cur.description = element(&mut xml, e.name())?,
+                        "url" if in_pkg => cur.url = element(&mut xml, e.name())?,
+                        "license" if in_pkg => cur.license = element(&mut xml, e.name())?,
+                        "file" if in_pkg => {
+                            let file_path = element(&mut xml, e.name())?;
+                            let trimmed = file_path.trim();
+                            if trimmed.starts_with('/') {
+                                cur.provides.push(CapEntry {
+                                    name: trimmed.to_string(),
+                                    flag: None,
+                                    evr: String::new(),
+                                });
+                            }
+                        }
                         "sourcerpm" if in_pkg => {
                             let srpm = element(&mut xml, e.name())?;
                             cur.srpm_name = parse_nevra(&srpm).map(|n| n.name).unwrap_or(srpm);
@@ -902,6 +920,9 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
                                     cur.pkg_sha256,
                                     cur.size_bytes,
                                     cur.summary,
+                                    cur.description,
+                                    cur.url,
+                                    cur.license,
                                 ],
                                 |r| r.get(0),
                             )?;
@@ -1147,13 +1168,66 @@ pub fn rebuild_cross_repo_graph(conn: &mut Connection) -> Result<(usize, usize)>
 
     for list in providers.values_mut() {
         list.sort_by(|a, b| {
-            a.priority.cmp(&b.priority).then_with(|| {
-                compare_evr(
-                    &b.epoch, &b.version, &b.release, &a.epoch, &a.version, &a.release,
-                )
-            })
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| {
+                    compare_evr(
+                        &b.epoch, &b.version, &b.release, &a.epoch, &a.version, &a.release,
+                    )
+                })
+                .then_with(|| arch_rank(&a.arch).cmp(&arch_rank(&b.arch)))
+                .then_with(|| a.pkg_id.cmp(&b.pkg_id))
         });
     }
+
+    // Collect distinct non-noarch native architectures present in enabled repos so
+    // `noarch` packages resolve their best provider per target architecture rather
+    // than locking onto whichever arch (e.g. `i686`) happened to appear first.
+    let mut native_arches: Vec<String> = pkg_arch
+        .values()
+        .filter(|a| !a.is_empty() && a.as_str() != "noarch")
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    native_arches.sort_by(|a, b| arch_rank(a).cmp(&arch_rank(b)).then_with(|| a.cmp(b)));
+    if native_arches.is_empty() {
+        native_arches.push("noarch".to_string());
+    }
+
+    let lookup_matching = |src_arch: &str,
+                           scope_arch: Option<&str>,
+                           cap_name: &str,
+                           flag_opt: Option<&str>,
+                           req_evr: &str|
+     -> Vec<i64> {
+        let mut out = Vec::new();
+        let try_name = |name: &str, acc: &mut Vec<i64>| {
+            if let Some(cands) = providers.get(name) {
+                for cand in cands {
+                    if !arch_ok(src_arch, &cand.arch) {
+                        continue;
+                    }
+                    if let Some(sa) = scope_arch {
+                        if !arch_ok(sa, &cand.arch) {
+                            continue;
+                        }
+                    }
+                    if !check_evr_match(&cand.cap_evr, flag_opt, req_evr) {
+                        continue;
+                    }
+                    acc.push(cand.pkg_id);
+                }
+            }
+        };
+        try_name(cap_name, &mut out);
+        if out.is_empty() && cap_name.starts_with('/') {
+            if let Some(alias) = usrmove_alias(cap_name) {
+                try_name(&alias, &mut out);
+            }
+        }
+        out
+    };
 
     let mut resolved: Vec<(i64, i64, String)> = Vec::new();
     let mut missing: Vec<(i64, String, String, String)> = Vec::new();
@@ -1191,23 +1265,55 @@ pub fn rebuild_cross_repo_graph(conn: &mut Connection) -> Result<(usize, usize)>
                 Some(flag.as_str())
             };
 
+            let scopes: Vec<Option<&str>> = if src_arch == "noarch" {
+                native_arches.iter().map(|a| Some(a.as_str())).collect()
+            } else {
+                vec![Some(src_arch.as_str())]
+            };
+
+            if is_rich_dep(&cap_name) {
+                if let Some(expr) = parse_rich_dep(&cap_name) {
+                    let mut any_satisfied = false;
+                    for scope in &scopes {
+                        let ev = eval_rich_expr(&expr, &|req: &CapReq| {
+                            lookup_matching(
+                                src_arch,
+                                *scope,
+                                &req.name,
+                                req.flag.as_deref(),
+                                &req.evr,
+                            )
+                        });
+                        if ev.satisfied {
+                            any_satisfied = true;
+                            for (dst_id, via_cap) in ev.providers {
+                                if dst_id != src_id {
+                                    let key = (src_id, dst_id, via_cap);
+                                    if seen_edges.insert(key.clone()) {
+                                        resolved.push(key);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !any_satisfied {
+                        missing.push((src_id, cap_name, flag, req_evr));
+                    }
+                    continue;
+                }
+            }
+
             let mut matched = false;
-            if let Some(cands) = providers.get(&cap_name) {
-                for cand in cands {
-                    if !arch_ok(src_arch, &cand.arch) {
-                        continue;
-                    }
-                    if !check_evr_match(&cand.cap_evr, flag_opt, &req_evr) {
-                        continue;
-                    }
+            for scope in &scopes {
+                let cands = lookup_matching(src_arch, *scope, &cap_name, flag_opt, &req_evr);
+                if let Some(&best_id) = cands.first() {
                     matched = true;
-                    if cand.pkg_id != src_id {
-                        let key = (src_id, cand.pkg_id, cap_name.clone());
+                    if best_id != src_id {
+                        let key = (src_id, best_id, cap_name.clone());
                         if seen_edges.insert(key.clone()) {
                             resolved.push(key);
                         }
                     }
-                    break;
                 }
             }
             if !matched {
@@ -1240,6 +1346,19 @@ pub fn rebuild_cross_repo_graph(conn: &mut Connection) -> Result<(usize, usize)>
 
 pub(crate) fn arch_ok(a: &str, b: &str) -> bool {
     a == b || a == "noarch" || b == "noarch" || a.is_empty() || b.is_empty()
+}
+
+fn arch_rank(arch: &str) -> u8 {
+    match arch {
+        "noarch" => 0,
+        "x86_64" => 1,
+        "aarch64" => 2,
+        "ppc64le" => 3,
+        "s390x" => 4,
+        "i686" => 5,
+        "i386" => 6,
+        _ => 7,
+    }
 }
 
 fn parse_cap_entry(e: &BytesStart<'_>) -> Option<CapEntry> {

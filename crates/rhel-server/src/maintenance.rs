@@ -43,6 +43,12 @@ impl Credentials {
         }
     }
 
+    pub(super) fn active_super_admin_user(&self) -> Option<&str> {
+        self.super_admin
+            .is_some()
+            .then_some(self.super_admin_user.as_str())
+    }
+
     pub(super) fn authenticate(&self, token: &str, admins: &AdminStore) -> Option<(Role, String)> {
         let supplied = sha256_hex(token.as_bytes());
         let matches = |digest: &String| {
@@ -77,6 +83,10 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
         ("POST", "/api/v1/secdb/jobs") => "secdb.job.create",
         ("GET", "/api/v1/secdb/jobs" | "/api/v1/secdb/import-status") => "secdb.job.read",
         ("DELETE", p) if p.starts_with("/api/v1/secdb/jobs/") => "secdb.job.delete",
+        ("POST", p) if p.starts_with("/api/v1/secdb/jobs/") && p.ends_with("/cancel") => {
+            "secdb.job.cancel"
+        }
+        ("POST", p) if p.starts_with("/api/v1/secdb/jobs/") => "secdb.job.publish",
         ("GET", p) if p.starts_with("/api/v1/secdb/jobs/") => "secdb.job.read",
         ("POST", "/api/v1/repos/reload") => "repos.reload",
         ("POST", "/api/v1/repocache/sync") => "repocache.sync",
@@ -110,9 +120,13 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
             | "/api/v1/secdb/catalog"
             | "/api/v1/secdb/blast-radius"
             | "/api/v1/repocache/packages"
+            | "/api/v1/repocache/package-detail"
             | "/api/v1/repocache/sources",
         )
-        | ("POST", "/api/v1/repos/resolve-deps" | "/api/v1/repocache/plan") => return None,
+        | (
+            "POST",
+            "/api/v1/repos/resolve-deps" | "/api/v1/repocache/plan" | "/api/v1/repocache/analyze",
+        ) => return None,
         ("GET", "/api/v1/repocache/config") => "repocache.config.read",
         ("POST", "/api/v1/agents/enroll") => return None, // one-time enrollment credential in body
         (_, p) => match p.strip_prefix("/api/v1/")?.split('/').next()? {
