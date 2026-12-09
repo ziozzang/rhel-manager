@@ -203,6 +203,49 @@ impl RepoServerConfig {
             priority: 45,
             enabled: false,
         });
+        repos.push(RepoEntryConfig {
+            repo_id: "cuda-rhel9".to_string(),
+            name: "NVIDIA CUDA RHEL 9 (External)".to_string(),
+            source_url: "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64"
+                .to_string(),
+            priority: 40,
+            enabled: false,
+        });
+        repos.push(RepoEntryConfig {
+            repo_id: "docker".to_string(),
+            name: "Docker CE RHEL/CentOS 9 (External)".to_string(),
+            source_url: "https://download.docker.com/linux/centos/9/x86_64/stable/".to_string(),
+            priority: 40,
+            enabled: false,
+        });
+        repos.push(RepoEntryConfig {
+            repo_id: "k8s-1.37".to_string(),
+            name: "Kubernetes v1.37 (External)".to_string(),
+            source_url: "https://pkgs.k8s.io/core:/stable:/v1.37/rpm/".to_string(),
+            priority: 40,
+            enabled: false,
+        });
+        repos.push(RepoEntryConfig {
+            repo_id: "el9-baseos".to_string(),
+            name: "EL9 전체 BaseOS (AlmaLinux 9 호환)".to_string(),
+            source_url: "https://repo.almalinux.org/almalinux/9/BaseOS/x86_64/os".to_string(),
+            priority: 55,
+            enabled: false,
+        });
+        repos.push(RepoEntryConfig {
+            repo_id: "el9-appstream".to_string(),
+            name: "EL9 전체 AppStream (AlmaLinux 9 호환)".to_string(),
+            source_url: "https://repo.almalinux.org/almalinux/9/AppStream/x86_64/os".to_string(),
+            priority: 60,
+            enabled: false,
+        });
+        repos.push(RepoEntryConfig {
+            repo_id: "el9-crb".to_string(),
+            name: "EL9 전체 CRB (AlmaLinux 9 호환)".to_string(),
+            source_url: "https://repo.almalinux.org/almalinux/9/CRB/x86_64/os".to_string(),
+            priority: 65,
+            enabled: false,
+        });
 
         Self {
             settings: RepoConnectionSettings::default(),
