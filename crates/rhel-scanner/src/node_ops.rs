@@ -96,6 +96,8 @@ pub struct ActionPlan {
     pub services: Vec<String>,
     #[serde(default)]
     pub service_op: String,
+    #[serde(default)]
+    pub gpg_keys_pem: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -898,17 +900,49 @@ fn read_latest_dnf_tx_id() -> String {
     String::new()
 }
 
-fn write_stage_repo_file(repos_d_dir: &Path, stage_repo_dir: &Path) -> Result<()> {
+fn write_stage_repo_file(
+    repos_d_dir: &Path,
+    stage_repo_dir: &Path,
+    gpg_keys_pem: &[String],
+) -> Result<()> {
     fs::create_dir_all(repos_d_dir)?;
     let canon_repo = stage_repo_dir.canonicalize()?;
     let mut content = format!(
         "[rhelmgr-stage]\nname=RHEL Manager Signed Stage Repo\nbaseurl=file://{}\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=0\nskip_if_unavailable=0\n",
         canon_repo.display()
     );
-    let gpg_key = Path::new("/etc/pki/rpm-gpg/RPM-GPG-KEY-redhat-release");
-    if gpg_key.is_file() {
-        content.push_str("gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-redhat-release\n");
+
+    let mut gpg_urls: Vec<String> = Vec::new();
+    let redhat_key = Path::new("/etc/pki/rpm-gpg/RPM-GPG-KEY-redhat-release");
+    if redhat_key.is_file() {
+        gpg_urls.push("file:///etc/pki/rpm-gpg/RPM-GPG-KEY-redhat-release".to_string());
     }
+
+    if !gpg_keys_pem.is_empty() {
+        let keys_dir = canon_repo.join("gpg-keys");
+        fs::create_dir_all(&keys_dir)?;
+        for (idx, raw_pem) in gpg_keys_pem.iter().enumerate() {
+            let trimmed = raw_pem.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('\0')
+                || !trimmed.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----")
+                || !trimmed.contains("-----END PGP PUBLIC KEY BLOCK-----")
+            {
+                continue;
+            }
+            let key_path = keys_dir.join(format!("key-{idx}.asc"));
+            fs::write(&key_path, format!("{trimmed}\n"))?;
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644))?;
+            gpg_urls.push(format!("file://{}", key_path.display()));
+        }
+    }
+
+    if !gpg_urls.is_empty() {
+        content.push_str("gpgkey=");
+        content.push_str(&gpg_urls.join("\n       "));
+        content.push('\n');
+    }
+
     fs::write(repos_d_dir.join("rhelmgr-stage.repo"), content)?;
     Ok(())
 }
@@ -1407,7 +1441,9 @@ fn execute_verified_plan(
 
     match plan.action_kind.as_str() {
         "pkg_install" | "pkg_upgrade" | "pkg_downgrade" | "pkg_reinstall" => {
-            if let Err(e) = write_stage_repo_file(&stage_repos_d, &stage_repo_dir) {
+            if let Err(e) =
+                write_stage_repo_file(&stage_repos_d, &stage_repo_dir, &plan.gpg_keys_pem)
+            {
                 final_status = "failed".to_string();
                 error_reason = format!("write stage repo file: {e}");
                 logs.push("execute", "stderr", &error_reason);
@@ -1459,7 +1495,9 @@ fn execute_verified_plan(
             );
         }
         "os_minor_upgrade" => {
-            if let Err(e) = write_stage_repo_file(&stage_repos_d, &stage_repo_dir) {
+            if let Err(e) =
+                write_stage_repo_file(&stage_repos_d, &stage_repo_dir, &plan.gpg_keys_pem)
+            {
                 final_status = "failed".to_string();
                 error_reason = format!("write stage repo file: {e}");
                 logs.push("execute", "stderr", &error_reason);
@@ -1708,6 +1746,7 @@ mod tests {
             config_files: vec![],
             services: vec![],
             service_op: String::new(),
+            gpg_keys_pem: vec![],
         }
     }
 
@@ -1928,5 +1967,26 @@ mod tests {
         assert!(!cas_tmp.join(format!("{expected_sha}.part")).exists());
 
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn write_stage_repo_file_embeds_signed_third_party_gpg_keys_with_gpgcheck_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repos_d = tmp.path().join("repos.d");
+        let stage_repo = tmp.path().join("stage-repo");
+        fs::create_dir_all(&stage_repo).unwrap();
+        let keys = vec![
+            "-----BEGIN PGP PUBLIC KEY BLOCK-----\nFAKE-TEMURIN-KEY\n-----END PGP PUBLIC KEY BLOCK-----"
+                .to_string(),
+            "not-a-valid-key".to_string(),
+        ];
+        write_stage_repo_file(&repos_d, &stage_repo, &keys).unwrap();
+        let repo_txt = fs::read_to_string(repos_d.join("rhelmgr-stage.repo")).unwrap();
+        assert!(repo_txt.contains("gpgcheck=1"));
+        assert!(repo_txt.contains("gpgkey="));
+        assert!(repo_txt.contains("gpg-keys/key-0.asc"));
+        assert!(!repo_txt.contains("key-1.asc"));
+        let staged_key = fs::read_to_string(stage_repo.join("gpg-keys").join("key-0.asc")).unwrap();
+        assert!(staged_key.contains("FAKE-TEMURIN-KEY"));
     }
 }

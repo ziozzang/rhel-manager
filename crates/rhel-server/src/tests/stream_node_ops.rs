@@ -703,6 +703,12 @@ fn mirror_repos_endpoint_lists_and_categorizes_published_repos() {
     let xz_search: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(xz_search["count"], 1);
     assert_eq!(xz_search["packages"][0]["name"], "htop");
+    fs::create_dir_all(mirror.join("keys")).unwrap();
+    fs::write(
+        mirror.join("keys").join("epel-xz-test.gpg"),
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\nTESTKEYDATA\n-----END PGP PUBLIC KEY BLOCK-----\n",
+    )
+    .unwrap();
     let xz_job = serde_json::json!({
         "action_kind": "pkg_install",
         "repos": ["epel-xz-test"],
@@ -716,4 +722,12 @@ fn mirror_repos_endpoint_lists_and_categorizes_published_repos() {
         xz_job.to_string().as_bytes(),
     );
     assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+    let job_val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let plan_str = job_val["signed_envelope_json"]["plan_json"]
+        .as_str()
+        .unwrap();
+    let plan_val: serde_json::Value = serde_json::from_str(plan_str).unwrap();
+    let keys = plan_val["gpg_keys_pem"].as_array().unwrap();
+    assert_eq!(keys.len(), 1);
+    assert!(keys[0].as_str().unwrap().contains("TESTKEYDATA"));
 }

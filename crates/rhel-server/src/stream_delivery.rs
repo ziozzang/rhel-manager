@@ -87,6 +87,8 @@ pub struct ActionPlan {
     pub services: Vec<String>,
     #[serde(default)]
     pub service_op: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpg_keys_pem: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
