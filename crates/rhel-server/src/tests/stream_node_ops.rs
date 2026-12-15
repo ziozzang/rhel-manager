@@ -894,3 +894,178 @@ fn repo_packages_and_installed_vulns_match_cve_and_resolution() {
     assert_eq!(fixed_cand["resolves_cve_count"], 1);
     assert_eq!(fixed_cand["resolves_cves"][0], "CVE-2023-38545");
 }
+
+#[test]
+fn plan_preview_resolves_batch_dependencies_cve_and_protected_guard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mirror = tmp.path().join("mirror");
+    let docker_ce = b"fake-docker-ce-rpm-bytes";
+    let docker_cli = b"fake-docker-cli-rpm-bytes";
+    let containerd = b"fake-containerd-rpm-bytes";
+    let fixed_curl = b"fake-curl-fixed-rpm-bytes";
+    let sha_ce = put_pool_blob(&mirror, docker_ce);
+    let sha_cli = put_pool_blob(&mirror, docker_cli);
+    let sha_ctd = put_pool_blob(&mirror, containerd);
+    let sha_curl = put_pool_blob(&mirror, fixed_curl);
+
+    let xml = format!(
+        r#"
+  <package type="rpm">
+    <name>docker-ce</name><arch>x86_64</arch><version epoch="3" ver="27.3.1" rel="1.el9"/>
+    <checksum type="sha256" pkgid="YES">{sha_ce}</checksum>
+    <size package="{len_ce}"/>
+    <location href="Packages/docker-ce-27.3.1-1.el9.x86_64.rpm"/>
+    <format>
+      <rpm:provides><rpm:entry name="docker-ce" flags="EQ" epoch="3" ver="27.3.1" rel="1.el9"/></rpm:provides>
+      <rpm:requires><rpm:entry name="containerd.io"/><rpm:entry name="docker-ce-cli"/></rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>docker-ce-cli</name><arch>x86_64</arch><version epoch="1" ver="27.3.1" rel="1.el9"/>
+    <checksum type="sha256" pkgid="YES">{sha_cli}</checksum>
+    <size package="{len_cli}"/>
+    <location href="Packages/docker-ce-cli-27.3.1-1.el9.x86_64.rpm"/>
+    <format><rpm:provides><rpm:entry name="docker-ce-cli"/></rpm:provides><rpm:requires/></format>
+  </package>
+  <package type="rpm">
+    <name>containerd.io</name><arch>x86_64</arch><version epoch="0" ver="1.7.22" rel="3.1.el9"/>
+    <checksum type="sha256" pkgid="YES">{sha_ctd}</checksum>
+    <size package="{len_ctd}"/>
+    <location href="Packages/containerd.io-1.7.22-3.1.el9.x86_64.rpm"/>
+    <format><rpm:provides><rpm:entry name="containerd.io"/></rpm:provides><rpm:requires/></format>
+  </package>
+  <package type="rpm">
+    <name>curl</name><arch>x86_64</arch><version epoch="0" ver="7.76.1" rel="29.el9_4"/>
+    <checksum type="sha256" pkgid="YES">{sha_curl}</checksum>
+    <size package="{len_curl}"/>
+    <location href="Packages/curl-7.76.1-29.el9_4.x86_64.rpm"/>
+    <format><rpm:provides><rpm:entry name="curl"/></rpm:provides><rpm:requires/></format>
+  </package>"#,
+        len_ce = docker_ce.len(),
+        len_cli = docker_cli.len(),
+        len_ctd = containerd.len(),
+        len_curl = fixed_curl.len(),
+    );
+    write_synthetic_mirror_repo(&mirror, "docker-batch-test", &xml);
+
+    let state = Arc::new(configured_with_mirror(tmp.path()));
+    let (agent_id, agent_tok, _) = enroll_test_agent(&state, "basket-host");
+    let agt_hdr = format!("Authorization: Bearer {agent_tok}\r\n");
+
+    let snap = serde_json::json!({
+        "hostname": "basket-host",
+        "os_name": "Red Hat Enterprise Linux",
+        "os_version": "9.4",
+        "arch": "x86_64",
+        "packages": [
+            { "name": "curl", "epoch": "0", "version": "7.76.1", "release": "20.el9", "arch": "x86_64" }
+        ]
+    });
+    let (code, _, _) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/agents/{agent_id}/snapshot"),
+        &agt_hdr,
+        snap.to_string().as_bytes(),
+    );
+    assert_eq!(code, 201);
+
+    // 1. Batch install preview resolves docker-ce + docker-ce-cli + curl AND automatically pulls containerd.io + CVE fix!
+    let req = serde_json::json!({
+        "action_kind": "pkg_install",
+        "repos": ["docker-batch-test"],
+        "packages": ["docker-ce", "docker-ce-cli", "curl"]
+    });
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/node-ops/agents/{agent_id}/plan-preview"),
+        ADMIN,
+        req.to_string().as_bytes(),
+    );
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    let pv: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(pv["ready"], true);
+    assert_eq!(pv["requested_count"], 3);
+    assert_eq!(pv["dependency_count"], 1);
+    assert_eq!(pv["total_packages"], 4);
+    assert!(pv["total_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(pv["total_resolves_cves"][0], "CVE-2023-38545");
+    let items = pv["items"].as_array().unwrap();
+    let dep = items
+        .iter()
+        .find(|i| i["name"] == "containerd.io")
+        .expect("auto dependency containerd.io");
+    assert_eq!(dep["requested"], false);
+    assert_eq!(dep["change"], "install");
+
+    // 2. Remove preview flags protected packages cleanly without creating a job.
+    let rm_req = serde_json::json!({
+        "action_kind": "pkg_remove",
+        "packages": ["glibc", "curl"]
+    });
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/node-ops/agents/{agent_id}/plan-preview"),
+        ADMIN,
+        rm_req.to_string().as_bytes(),
+    );
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    let rm_pv: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rm_pv["ready"], false);
+    assert_eq!(rm_pv["blocked_protected"][0], "glibc");
+
+    // 3. Batch multi-server dispatch auto-adapts RHEL minor EUS repos per host OS while keeping shared repos.
+    let (agent2_id, _, _) = enroll_test_agent(&state, "basket-host-2");
+    // Enroll helper uses 9.2; test auto_match_os_repos replacing 9.4 baseos with 9.2 baseos while keeping docker-batch-test!
+    let baseos_rpm = b"fake-92-baseos";
+    let baseos_sha = put_pool_blob(&mirror, baseos_rpm);
+    let baseos_xml = format!(
+        r#"<package type="rpm"><name>dummy-base</name><arch>x86_64</arch><version epoch="0" ver="1.0" rel="1.el9_2"/><checksum type="sha256" pkgid="YES">{baseos_sha}</checksum><size package="{}"/><location href="Packages/dummy.rpm"/><format><rpm:provides><rpm:entry name="dummy-base"/></rpm:provides><rpm:requires/></format></package>"#,
+        baseos_rpm.len()
+    );
+    write_synthetic_mirror_repo(&mirror, "rhel-9.2-eus-baseos-x86_64", &baseos_xml);
+    write_synthetic_mirror_repo(&mirror, "rhel-9.2-eus-appstream-x86_64", &baseos_xml);
+    write_synthetic_mirror_repo(&mirror, "rhel-9.4-eus-baseos-x86_64", &baseos_xml);
+    write_synthetic_mirror_repo(&mirror, "rhel-9.4-eus-appstream-x86_64", &baseos_xml);
+
+    let batch_req = serde_json::json!({
+        "batch_reason": "multi-server docker batch",
+        "auto_match_os_repos": true,
+        "targets": [
+            {
+                "agent_id": agent_id,
+                "action_kind": "pkg_install",
+                "repos": ["rhel-9.2-eus-baseos-x86_64", "docker-batch-test"],
+                "packages": ["docker-ce", "docker-ce-cli"]
+            },
+            {
+                "agent_id": agent2_id,
+                "action_kind": "pkg_install",
+                "repos": ["rhel-9.4-eus-baseos-x86_64", "docker-batch-test"],
+                "packages": ["docker-ce", "docker-ce-cli"]
+            }
+        ]
+    });
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        "/api/v1/node-ops/batch-jobs",
+        ADMIN,
+        batch_req.to_string().as_bytes(),
+    );
+    assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+    let bv: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(bv["batch_id"].as_str().unwrap().starts_with("nbatch-"));
+    assert_eq!(bv["total"], 2);
+    assert_eq!(bv["succeeded"], 2);
+    assert_eq!(bv["failed"], 0);
+    // agent_id (9.4 snapshot) auto-matched 9.4 repos + docker-batch-test; agent2_id (9.2) auto-matched 9.2 repos + docker-batch-test!
+    let repos0 = bv["results"][0]["repos"].as_array().unwrap();
+    assert!(repos0.iter().any(|r| r == "rhel-9.4-eus-baseos-x86_64"));
+    assert!(repos0.iter().any(|r| r == "docker-batch-test"));
+    let repos1 = bv["results"][1]["repos"].as_array().unwrap();
+    assert!(repos1.iter().any(|r| r == "rhel-9.2-eus-baseos-x86_64"));
+    assert!(repos1.iter().any(|r| r == "docker-batch-test"));
+}

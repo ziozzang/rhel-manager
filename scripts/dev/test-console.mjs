@@ -889,7 +889,18 @@ test('Patch planner approval queue renders safely without innerHTML and triggers
       return { ok: true, status: 200, async json() { return { ok: true }; } };
     }
     if (url.startsWith('/api/v1/node-ops/')) {
-      return { ok: true, status: 200, async json() { return { jobs: [], logs: [] }; } };
+      if (url === '/api/v1/agents') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return [
+            { agent_id: 'agt-92', hostname: 'ubi92', os_version: '9.2', arch: 'x86_64', revoked: false },
+            { agent_id: 'agt-94', hostname: 'ubi94', os_version: '9.4', arch: 'x86_64', revoked: false }
+          ];
+        }
+      };
+    }
+    return { ok: true, status: 200, async json() { return { jobs: [], logs: [] }; } };
     }
     return { ok: true, status: 200, async json() { return {}; } };
   };
@@ -1288,6 +1299,17 @@ test('checkbox repo picker and 1-click OS minor upgrade controls work safely wit
     if (url === '/api/v1/node-ops/agents/agt-94/jobs' && options.method === 'POST') {
       return { ok: true, status: 201, async json() { return { job_id: 'njob-000105' }; } };
     }
+    if (url === '/api/v1/agents') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return [
+            { agent_id: 'agt-92', hostname: 'ubi92', os_version: '9.2', arch: 'x86_64', revoked: false },
+            { agent_id: 'agt-94', hostname: 'ubi94', os_version: '9.4', arch: 'x86_64', revoked: false }
+          ];
+        }
+      };
+    }
     return { ok: true, status: 200, async json() { return { jobs: [], logs: [] }; } };
   };
 
@@ -1402,6 +1424,7 @@ test('Trust PKI tab renders Root chain, GPG keyring pinning, and internal RPM si
       addEventListener() {},
       setAttribute() {},
       removeAttribute() {},
+      focus() {},
       querySelector() { return null; },
       querySelectorAll() { return []; }
     };
@@ -1524,6 +1547,7 @@ test('Package Ops displays real-time CVE matches, upgrade resolution, and vuln-o
       addEventListener() {},
       setAttribute() {},
       removeAttribute() {},
+      focus() {},
       querySelector() { return null; },
       querySelectorAll() { return []; }
     };
@@ -1658,4 +1682,451 @@ test('Package Ops displays real-time CVE matches, upgrade resolution, and vuln-o
   const mirrorText = fields.get('pkgOpsMirrorBody').textContent;
   assert.ok(mirrorText.includes('CVE 1건'));
   assert.ok(mirrorText.includes('업그레이드 시 CVE 1건 해소'));
+});
+
+test('Package Ops basket collects multi-package batches, previews dependencies & CVEs, and dispatches one atomic job without innerHTML', async () => {
+  let basketInnerHtmlSets = 0;
+  function makeNode(tag, trackInner = false) {
+    const children = [];
+    let text = '';
+    return {
+      tagName: tag.toUpperCase(),
+      value: '',
+      className: '',
+      hidden: false,
+      disabled: false,
+      checked: false,
+      title: '',
+      style: {},
+      dataset: {},
+      children,
+      get textContent() { return text + children.map(c => c.textContent || '').join(''); },
+      set textContent(v) { text = String(v); children.length = 0; },
+      get innerHTML() { return ''; },
+      set innerHTML(_v) { if (trackInner) basketInnerHtmlSets += 1; },
+      add(opt) { children.push(opt); },
+      appendChild(c) { children.push(c); return c; },
+      append(...xs) { xs.forEach(x => { if (x) children.push(x); }); },
+      replaceChildren(...xs) { text = ''; children.length = 0; xs.forEach(x => { if (x) children.push(x); }); },
+      addEventListener() {},
+      setAttribute() {},
+      removeAttribute() {},
+      focus() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; }
+    };
+  }
+
+  const fields = new Map();
+  const trackIds = new Set([
+    'pkgOpsBasketChips', 'pkgOpsBasketBadge', 'pkgOpsBasketPreviewSummary',
+    'pkgOpsBasketPreviewBody', 'pkgOpsBasketStatus'
+  ]);
+  const document = {
+    getElementById(id) {
+      if (!fields.has(id)) fields.set(id, makeNode('div', trackIds.has(id)));
+      return fields.get(id);
+    },
+    createElement(tag) { return makeNode(tag, true); },
+    createTextNode(t) { return { textContent: String(t) }; },
+    querySelectorAll() { return []; },
+    addEventListener() {}
+  };
+
+  const calls = [];
+  const fetch = async (url, options = {}) => {
+    calls.push({ url, method: options.method || 'GET', body: options.body || null });
+    if (url === '/api/v1/node-ops/agents/agt-94/plan-preview' && options.method === 'POST') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            action_kind: 'pkg_install',
+            ready: true,
+            gpg_ok: true,
+            gpg_key_count: 2,
+            requested_count: 3,
+            dependency_count: 1,
+            total_packages: 4,
+            total_bytes: 52428800,
+            total_resolves_cves: ['CVE-2023-38545'],
+            items: [
+              { name: 'docker-ce', arch: 'x86_64', requested: true, change: 'install', installed_evr: '', target_evr: '3:27.3.1-1.el9', size: 25000000, cve_count: 0, cves: [], resolves_cves: [] },
+              { name: 'docker-ce-cli', arch: 'x86_64', requested: true, change: 'install', installed_evr: '', target_evr: '1:27.3.1-1.el9', size: 15000000, cve_count: 0, cves: [], resolves_cves: [] },
+              { name: 'docker-compose-plugin', arch: 'x86_64', requested: true, change: 'install', installed_evr: '', target_evr: '0:2.29.7-1.el9', size: 12000000, cve_count: 0, cves: [], resolves_cves: [] },
+              { name: 'containerd.io', arch: 'x86_64', requested: false, change: 'install', installed_evr: '', target_evr: '0:1.7.22-3.1.el9', size: 428800, cve_count: 0, cves: [], resolves_cves: [] }
+            ]
+          };
+        }
+      };
+    }
+    if (url === '/api/v1/node-ops/agents/agt-94/jobs' && options.method === 'POST') {
+      return { ok: true, status: 201, async json() { return { job_id: 'njob-000201' }; } };
+    }
+    if (url === '/api/v1/agents') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return [
+            { agent_id: 'agt-92', hostname: 'ubi92', os_version: '9.2', arch: 'x86_64', revoked: false },
+            { agent_id: 'agt-94', hostname: 'ubi94', os_version: '9.4', arch: 'x86_64', revoked: false }
+          ];
+        }
+      };
+    }
+    return { ok: true, status: 200, async json() { return { jobs: [], logs: [] }; } };
+  };
+
+  const context = vm.createContext({
+    document,
+    fetch,
+    URLSearchParams,
+    Option: function(text, value) { return { text, value, textContent: text }; },
+    clearTimeout() {},
+    setTimeout() {},
+    window: { scrollTo() {} }
+  });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+  vm.runInContext('setToken("superadmin", "tok-test")', context);
+  vm.runInContext(`state.agents = [{ agent_id: 'agt-94', hostname: 'ubi94-test-node', os_version: '9.4', arch: 'x86_64', revoked: false }];`, context);
+  document.getElementById('pkgOpsAgentSelect').value = 'agt-94';
+  vm.runInContext(`setMirrorRepoSelection('pkgOps', ['rhel-9.4-eus-baseos-x86_64'], false);`, context);
+
+  basketInnerHtmlSets = 0;
+  vm.runInContext(`
+    togglePkgOpsBasketItem('pkg_install', 'docker-ce', '3:27.3.1-1.el9', 'docker-ce-el9-x86_64', 0);
+    togglePkgOpsBasketItem('pkg_install', 'docker-ce-cli', '1:27.3.1-1.el9', 'docker-ce-el9-x86_64', 0);
+    togglePkgOpsBasketItem('pkg_install', 'docker-compose-plugin', '0:2.29.7-1.el9', 'docker-ce-el9-x86_64', 0);
+  `, context);
+  assert.equal(basketInnerHtmlSets, 0, 'Basket renderer must never assign innerHTML');
+  assert.ok(fields.get('pkgOpsBasketBadge').textContent.includes('3개 담김'));
+  assert.ok(fields.get('pkgOpsBasketChips').textContent.includes('docker-compose-plugin'));
+
+  // Preview dependencies and CVEs for the whole basket.
+  await vm.runInContext('previewPkgOpsBasket()', context);
+  assert.equal(basketInnerHtmlSets, 0, 'Basket preview renderer must never assign innerHTML');
+  const pvCall = calls.find(c => c.url === '/api/v1/node-ops/agents/agt-94/plan-preview');
+  assert.ok(pvCall);
+  const pvReq = JSON.parse(pvCall.body);
+  assert.deepEqual(pvReq.packages, ['docker-ce', 'docker-ce-cli', 'docker-compose-plugin']);
+  assert.ok(pvReq.repos.includes('docker-ce-el9-x86_64'));
+  assert.ok(fields.get('pkgOpsBasketPreviewSummary').textContent.includes('자동 의존성 1개'));
+  assert.ok(fields.get('pkgOpsBasketPreviewBody').textContent.includes('containerd.io'));
+
+  // Execute the basket as ONE atomic signed job, then verify basket clears automatically.
+  await vm.runInContext('executePkgOpsBasket()', context);
+  const jobCall = calls.find(c => c.url === '/api/v1/node-ops/agents/agt-94/jobs' && c.method === 'POST');
+  assert.ok(jobCall);
+  const jobReq = JSON.parse(jobCall.body);
+  assert.equal(jobReq.action_kind, 'pkg_install');
+  assert.deepEqual(jobReq.packages, ['docker-ce', 'docker-ce-cli', 'docker-compose-plugin']);
+  assert.ok(fields.get('pkgOpsBasketBadge').textContent.includes('0개 담김'));
+
+  // One-click "add all vulnerable installed packages" populates pkg_upgrade basket.
+  vm.runInContext(`
+    state.pkgOpsInstalled = [
+      { name: 'curl', epoch: '0', version: '7.76.1', release: '20.el9', arch: 'x86_64' },
+      { name: 'jq', epoch: '0', version: '1.6', release: '14.el9', arch: 'x86_64' }
+    ];
+    state.pkgOpsInstalledVulns = {
+      curl: { cve_count: 2, max_severity: 'Critical', has_kev: true, cves: [{ cve_id: 'CVE-2023-38545' }] }
+    };
+    addVulnInstalledToBasket();
+  `, context);
+  assert.ok(fields.get('pkgOpsBasketBadge').textContent.includes('1개 담김'));
+  assert.ok(fields.get('pkgOpsBasketBadge').textContent.includes('일괄 업그레이드'));
+  assert.ok(fields.get('pkgOpsBasketChips').textContent.includes('curl'));
+  assert.ok(!fields.get('pkgOpsBasketChips').textContent.includes('jq'));
+});
+
+test('Fleet CVE basket groups multi-CVE fixes per server into one atomic transaction per host without innerHTML', async () => {
+  let fleetBasketInnerHtml = 0;
+  function makeNode(tag, trackInner = false) {
+    const children = [];
+    let text = '';
+    return {
+      tagName: tag.toUpperCase(),
+      value: '',
+      className: '',
+      hidden: false,
+      disabled: false,
+      checked: false,
+      title: '',
+      style: {},
+      dataset: {},
+      children,
+      get textContent() { return text + children.map(c => c.textContent || '').join(''); },
+      set textContent(v) { text = String(v); children.length = 0; },
+      get innerHTML() { return ''; },
+      set innerHTML(_v) { if (trackInner) fleetBasketInnerHtml += 1; },
+      appendChild(c) { children.push(c); return c; },
+      append(...xs) { xs.forEach(x => { if (x) children.push(x); }); },
+      replaceChildren(...xs) { text = ''; children.length = 0; xs.forEach(x => { if (x) children.push(x); }); },
+      addEventListener() {},
+      setAttribute() {},
+      removeAttribute() {},
+      focus() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; }
+    };
+  }
+
+  const fields = new Map();
+  const trackIds = new Set(['fleetBasketBody', 'fleetBasketBadge', 'fleetBasketStatus', 'fleetCveBody', 'fleetImpactHostsBody']);
+  const document = {
+    getElementById(id) {
+      if (!fields.has(id)) fields.set(id, makeNode('div', trackIds.has(id)));
+      return fields.get(id);
+    },
+    createElement(tag) { return makeNode(tag, true); },
+    createTextNode(t) { return { textContent: String(t) }; },
+    querySelectorAll() { return []; },
+    addEventListener() {}
+  };
+
+  const calls = [];
+  const fetch = async (url, options = {}) => {
+    calls.push({ url, method: options.method || 'GET', body: options.body || null });
+    if (url.endsWith('/plan-preview') && options.method === 'POST') {
+      const req = JSON.parse(options.body);
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            action_kind: 'pkg_upgrade',
+            ready: true,
+            gpg_ok: true,
+            gpg_key_count: 2,
+            requested_count: req.packages.length,
+            dependency_count: 1,
+            total_packages: req.packages.length + 1,
+            total_bytes: 2097152,
+            total_resolves_cves: ['CVE-2024-2398', 'CVE-2024-0727'],
+            items: []
+          };
+        }
+      };
+    }
+    if (url === '/api/v1/vulns/remediate' && options.method === 'POST') {
+      return { ok: true, status: 201, async json() { return { ok: true, job_id: 'njob-000301' }; } };
+    }
+    return { ok: true, status: 200, async json() { return { jobs: [] }; } };
+  };
+
+  const context = vm.createContext({
+    document,
+    fetch,
+    URLSearchParams,
+    clearTimeout() {},
+    setTimeout() {},
+    window: { scrollTo() {} }
+  });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+  vm.runInContext('setToken("superadmin", "tok-test")', context);
+
+  vm.runInContext(`
+    state.fleetCves = {
+      total_cves: 2, active_cves: 2, excepted_cves: 0, kev_cves: 1, track_a_cves: 2, track_b_cves: 0, affected_hosts_total: 2,
+      items: [
+        {
+          cve_id: 'CVE-2024-2398', advisory_id: 'RHSA-2024:5529', severity: 'Important', max_cvss: 8.6, max_epss: 0.4, has_kev: true,
+          track: 'A', packages: ['curl-minimal'], affected_hosts_count: 2,
+          affected_hosts: [
+            { agent_id: 'agt-1', hostname: 'ubi92', os_version: '9.2', package_name: 'curl-minimal', track: 'A', excepted: false },
+            { agent_id: 'agt-2', hostname: 'ubi94', os_version: '9.4', package_name: 'curl-minimal', track: 'A', excepted: false }
+          ]
+        },
+        {
+          cve_id: 'CVE-2024-0727', advisory_id: 'RHSA-2024:2890', severity: 'Critical', max_cvss: 9.1, max_epss: 0.5, has_kev: false,
+          track: 'A', packages: ['openssl-libs', 'curl-minimal'], affected_hosts_count: 1,
+          affected_hosts: [
+            { agent_id: 'agt-1', hostname: 'ubi92', os_version: '9.2', package_name: 'openssl-libs', track: 'A', excepted: false },
+            { agent_id: 'agt-1', hostname: 'ubi92', os_version: '9.2', package_name: 'curl-minimal', track: 'A', excepted: false }
+          ]
+        }
+      ]
+    };
+  `, context);
+
+  fleetBasketInnerHtml = 0;
+  vm.runInContext('addFilteredFleetCvesToBasket()', context);
+  assert.equal(fleetBasketInnerHtml, 0, 'Fleet CVE basket must never assign innerHTML');
+  assert.ok(fields.get('fleetBasketBadge').textContent.includes('서버 2대'));
+  assert.ok(fields.get('fleetBasketBadge').textContent.includes('패키지 3개'));
+  assert.ok(fields.get('fleetBasketBadge').textContent.includes('CVE 2건'));
+
+  await vm.runInContext('previewFleetBasket()', context);
+  assert.equal(calls.filter(c => c.url.endsWith('/plan-preview')).length, 2);
+  assert.ok(fields.get('fleetBasketBody').textContent.includes('예상 CVE 2건 해소'));
+
+  await vm.runInContext('executeFleetBasket()', context);
+  const remCalls = calls.filter(c => c.url === '/api/v1/vulns/remediate' && c.method === 'POST');
+  assert.equal(remCalls.length, 2, 'must dispatch exactly 1 atomic job per server, not 1 per CVE');
+  const agt1Call = remCalls.map(c => JSON.parse(c.body)).find(b => b.agent_id === 'agt-1');
+  assert.deepEqual(agt1Call.packages, ['curl-minimal', 'openssl-libs']);
+  assert.ok(fields.get('fleetBasketBadge').textContent.includes('비어 있음'));
+
+  // Canary mode in Fleet CVE basket dispatches only the 1st server and leaves the 2nd waiting.
+  vm.runInContext('addFilteredFleetCvesToBasket()', context);
+  document.getElementById('fleetBasketRolloutMode').value = 'canary';
+  const beforeCanary = calls.filter(c => c.url === '/api/v1/vulns/remediate').length;
+  await vm.runInContext('executeFleetBasket()', context);
+  const afterCanary = calls.filter(c => c.url === '/api/v1/vulns/remediate').length;
+  assert.equal(afterCanary - beforeCanary, 1, 'canary mode must dispatch 1st server only');
+  assert.ok(fields.get('fleetBasketBadge').textContent.includes('서버 1대'), '2nd server must remain in basket');
+
+  // Row-level multi-host patch button ("N대 전체 패치") dispatches to ALL affected servers for that CVE, not just the 1st!
+  assert.ok(fields.get('fleetCveBody').textContent.includes('2대 전체 패치'));
+  const beforeRowAll = calls.filter(c => c.url === '/api/v1/vulns/remediate').length;
+  await vm.runInContext('remediateFleetCveAll("CVE-2024-2398")', context);
+  const afterRowAll = calls.filter(c => c.url === '/api/v1/vulns/remediate').length;
+  assert.equal(afterRowAll - beforeRowAll, 2, 'row patch button must dispatch to all affected hosts');
+});
+
+test('Package Ops multi-server basket dispatches parallel batch-jobs and canary-first rollout cleanly', async () => {
+  let multiInnerHtml = 0;
+  function makeNode(tag, trackInner = false) {
+    const children = [];
+    let text = '';
+    return {
+      tagName: tag.toUpperCase(),
+      value: '',
+      className: '',
+      hidden: false,
+      disabled: false,
+      checked: true,
+      title: '',
+      style: {},
+      dataset: {},
+      children,
+      get textContent() { return text + children.map(c => c.textContent || '').join(''); },
+      set textContent(v) { text = String(v); children.length = 0; },
+      get innerHTML() { return ''; },
+      set innerHTML(_v) { if (trackInner) multiInnerHtml += 1; },
+      add(opt) { children.push(opt); },
+      appendChild(c) { children.push(c); return c; },
+      append(...xs) { xs.forEach(x => { if (x) children.push(x); }); },
+      replaceChildren(...xs) { text = ''; children.length = 0; xs.forEach(x => { if (x) children.push(x); }); },
+      addEventListener() {},
+      setAttribute() {},
+      removeAttribute() {},
+      focus() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; }
+    };
+  }
+
+  const fields = new Map();
+  const trackIds = new Set(['pkgOpsMultiAgentList', 'pkgOpsTargetServersBadge', 'pkgOpsBasketMultiPreviewBody']);
+  const document = {
+    getElementById(id) {
+      if (!fields.has(id)) fields.set(id, makeNode('div', trackIds.has(id)));
+      return fields.get(id);
+    },
+    createElement(tag) { return makeNode(tag, true); },
+    createTextNode(t) { return { textContent: String(t) }; },
+    querySelectorAll() { return []; },
+    addEventListener() {}
+  };
+
+  const calls = [];
+  const fetch = async (url, options = {}) => {
+    calls.push({ url, method: options.method || 'GET', body: options.body || null });
+    if (url.endsWith('/plan-preview') && options.method === 'POST') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            agent_id: url.includes('agt-92') ? 'agt-92' : 'agt-94',
+            hostname: url.includes('agt-92') ? 'ubi92' : 'ubi94',
+            os_version: url.includes('agt-92') ? '9.2' : '9.4',
+            repos: ['docker-ce-el9-x86_64'],
+            requested_count: 2,
+            dependency_count: 1,
+            total_packages: 3,
+            total_bytes: 1048576,
+            gpg_ok: true,
+            total_resolves_cves: [],
+            items: []
+          };
+        }
+      };
+    }
+    if (url === '/api/v1/node-ops/batch-jobs' && options.method === 'POST') {
+      const req = JSON.parse(options.body);
+      return {
+        ok: true, status: 201,
+        async json() {
+          return {
+            batch_id: 'nbatch-100',
+            total: req.targets.length,
+            succeeded: req.targets.length,
+            failed: 0,
+            results: req.targets.map((t, i) => ({ agent_id: t.agent_id, hostname: t.agent_id, ok: true, job_id: `njob-00040${i}` }))
+          };
+        }
+      };
+    }
+    if (url === '/api/v1/agents') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return [
+            { agent_id: 'agt-92', hostname: 'ubi92', os_version: '9.2', arch: 'x86_64', revoked: false },
+            { agent_id: 'agt-94', hostname: 'ubi94', os_version: '9.4', arch: 'x86_64', revoked: false }
+          ];
+        }
+      };
+    }
+    return { ok: true, status: 200, async json() { return { jobs: [], logs: [] }; } };
+  };
+
+  const context = vm.createContext({
+    document,
+    fetch,
+    URLSearchParams,
+    Option: function(text, value) { return { text, value, textContent: text }; },
+    clearTimeout() {},
+    setTimeout() {},
+    window: { scrollTo() {} }
+  });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+  vm.runInContext('setToken("superadmin", "tok-test")', context);
+  vm.runInContext(`
+    state.agents = [
+      { agent_id: 'agt-92', hostname: 'ubi92', os_version: '9.2', arch: 'x86_64', revoked: false },
+      { agent_id: 'agt-94', hostname: 'ubi94', os_version: '9.4', arch: 'x86_64', revoked: false }
+    ];
+    syncPkgOpsAgentSelect();
+    selectPkgOpsTargetAgents('all');
+    togglePkgOpsBasketItem('pkg_install', 'docker-ce', '3:27.3.1-1.el9', 'docker-ce-el9-x86_64', 0);
+    togglePkgOpsBasketItem('pkg_install', 'docker-compose-plugin', '0:2.29.7-1.el9', 'docker-ce-el9-x86_64', 0);
+  `, context);
+
+  assert.equal(multiInnerHtml, 0, 'Multi-server selector must never assign innerHTML');
+  assert.ok(fields.get('pkgOpsTargetServersBadge').textContent.includes('2대 선택'));
+
+  await vm.runInContext('previewPkgOpsBasket()', context);
+  assert.equal(calls.filter(c => c.url.endsWith('/plan-preview')).length, 2);
+  assert.ok(fields.get('pkgOpsBasketMultiPreviewBody').textContent.includes('ubi92'));
+  assert.ok(fields.get('pkgOpsBasketMultiPreviewBody').textContent.includes('ubi94'));
+
+  // Canary mode dispatches 1st server only, leaving 2nd server selected!
+  document.getElementById('pkgOpsRolloutMode').value = 'canary';
+  await vm.runInContext('executePkgOpsBasket()', context);
+  const canaryCall = calls.find(c => c.url === '/api/v1/node-ops/batch-jobs');
+  assert.ok(canaryCall);
+  assert.equal(JSON.parse(canaryCall.body).targets.length, 1);
+  assert.ok(fields.get('pkgOpsTargetServersBadge').textContent.includes('1대 선택'));
+
+  // Re-select all & parallel mode dispatches both servers in one batch-jobs call!
+  vm.runInContext("selectPkgOpsTargetAgents('all')", context);
+  document.getElementById('pkgOpsRolloutMode').value = 'parallel';
+  await vm.runInContext('executePkgOpsBasket()', context);
+  const batchCalls = calls.filter(c => c.url === '/api/v1/node-ops/batch-jobs');
+  assert.equal(batchCalls.length, 2);
+  assert.equal(JSON.parse(batchCalls[1].body).targets.length, 2);
 });

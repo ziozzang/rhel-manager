@@ -1,6 +1,6 @@
 //! HTTP handlers and signed action plan builder for `/api/v1/node-ops/*` endpoints.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::net::TcpStream;
 use std::path::Path;
@@ -1053,8 +1053,14 @@ pub(super) fn handle_node_ops_route(
                 Err(e) => send_error(stream, 500, &e),
             }
         }
+        ("POST", ["batch-jobs"]) => {
+            handle_create_batch_node_jobs(stream, body, admin_actor, state);
+        }
         ("POST", ["agents", agent_id, "jobs"]) => {
             handle_create_node_job(stream, agent_id, body, admin_actor, state);
+        }
+        ("POST", ["agents", agent_id, "plan-preview"]) => {
+            handle_plan_preview(stream, agent_id, body, state);
         }
         ("GET", ["agents", agent_id, "next"]) => {
             let Some(agent) = authorize_agent(stream, agent_id, scan_agent) else {
@@ -1488,4 +1494,600 @@ fn create_signed_node_job(
             },
         )
         .map_err(|e| CreateNodeJobError::Http(500, e))
+}
+
+#[derive(Debug, Deserialize)]
+struct PlanPreviewPayload {
+    action_kind: String,
+    #[serde(default)]
+    repos: Vec<String>,
+    #[serde(default)]
+    packages: Vec<String>,
+    #[serde(default)]
+    auto_match_os_repos: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchNodeJobsPayload {
+    #[serde(default)]
+    batch_reason: String,
+    #[serde(default)]
+    auto_match_os_repos: bool,
+    #[serde(default)]
+    targets: Vec<BatchNodeJobTarget>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchNodeJobTarget {
+    agent_id: String,
+    action_kind: String,
+    #[serde(default)]
+    repos: Vec<String>,
+    #[serde(default)]
+    packages: Vec<String>,
+    #[serde(default)]
+    allow_erasing: bool,
+    #[serde(default)]
+    target_releasever: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    expires_in_secs: Option<u64>,
+}
+
+fn is_rhel_base_minor_repo(repo_id: &str) -> bool {
+    let low = repo_id.to_ascii_lowercase();
+    low.starts_with("rhel-9.")
+        && (low.contains("-baseos-")
+            || low.contains("-appstream-")
+            || low.contains("-codeready-builder-"))
+}
+
+fn default_eus_repos_for_agent(os_version: &str, arch: &str, include_crb: bool) -> Vec<String> {
+    let ar = if arch.trim().is_empty() {
+        "x86_64"
+    } else {
+        arch.trim()
+    };
+    let mut parts = os_version.trim().split('.');
+    let major = parts.next().unwrap_or("9");
+    let minor = parts.next().unwrap_or("");
+    let prefix = if major == "9" && matches!(minor, "2" | "4" | "6" | "8") {
+        format!("rhel-9.{minor}-eus")
+    } else {
+        format!("rhel-{major}")
+    };
+    let mut out = vec![
+        format!("{prefix}-baseos-{ar}"),
+        format!("{prefix}-appstream-{ar}"),
+    ];
+    if include_crb {
+        out.push(format!("{prefix}-codeready-builder-{ar}"));
+    }
+    out
+}
+
+fn adapt_repos_for_agent_os(
+    repos: &[String],
+    os_version: &str,
+    arch: &str,
+    auto_match_os_repos: bool,
+) -> Vec<String> {
+    if repos.is_empty() {
+        return default_eus_repos_for_agent(os_version, arch, false);
+    }
+    if !auto_match_os_repos {
+        return repos.to_vec();
+    }
+    let has_rhel_minor = repos.iter().any(|r| is_rhel_base_minor_repo(r));
+    let include_crb = repos
+        .iter()
+        .any(|r| r.to_ascii_lowercase().contains("-codeready-builder-"));
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    if has_rhel_minor {
+        for r in default_eus_repos_for_agent(os_version, arch, include_crb) {
+            if seen.insert(r.clone()) {
+                out.push(r);
+            }
+        }
+    }
+    for r in repos {
+        if has_rhel_minor && is_rhel_base_minor_repo(r) {
+            continue;
+        }
+        if seen.insert(r.clone()) {
+            out.push(r.clone());
+        }
+    }
+    if out.is_empty() {
+        return default_eus_repos_for_agent(os_version, arch, false);
+    }
+    out
+}
+
+fn handle_create_batch_node_jobs(
+    stream: &mut TcpStream,
+    body: &[u8],
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let req: BatchNodeJobsPayload = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            send_error(stream, 400, &format!("invalid batch jobs json: {e}"));
+            return;
+        }
+    };
+    if req.targets.is_empty() {
+        send_error(stream, 400, "targets array must not be empty");
+        return;
+    }
+    if req.targets.len() > 200 {
+        send_error(stream, 400, "batch limit is 200 targets per request");
+        return;
+    }
+
+    let batch_id = format!("nbatch-{}-{}", unix_now(), req.targets.len());
+    let mut results: Vec<Value> = Vec::with_capacity(req.targets.len());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+
+    for target in req.targets {
+        let agt = state.auth.get_agent(&target.agent_id);
+        let (hostname, os_ver, arch) = agt
+            .as_ref()
+            .map(|a| (a.hostname.clone(), a.os_version.clone(), a.arch.clone()))
+            .unwrap_or_else(|| (target.agent_id.clone(), String::new(), "x86_64".to_string()));
+
+        let effective_repos = if matches!(
+            target.action_kind.as_str(),
+            "pkg_install" | "pkg_upgrade" | "pkg_downgrade" | "pkg_reinstall"
+        ) {
+            adapt_repos_for_agent_os(&target.repos, &os_ver, &arch, req.auto_match_os_repos)
+        } else {
+            target.repos.clone()
+        };
+
+        let base_reason = if !target.reason.trim().is_empty() {
+            target.reason.trim().to_string()
+        } else if !req.batch_reason.trim().is_empty() {
+            req.batch_reason.trim().to_string()
+        } else {
+            format!("batch:{}:{}", target.action_kind, target.packages.join(","))
+        };
+        let tagged_reason = format!("[{batch_id}] {base_reason}");
+
+        let job_req = CreateNodeJobPayload {
+            action_kind: target.action_kind.clone(),
+            reason: tagged_reason,
+            repos: effective_repos.clone(),
+            packages: target.packages.clone(),
+            allow_erasing: target.allow_erasing,
+            target_releasever: target.target_releasever.clone(),
+            config_files: Vec::new(),
+            services: Vec::new(),
+            service_op: String::new(),
+            expires_in_secs: target.expires_in_secs,
+        };
+
+        match create_signed_node_job(state, &target.agent_id, admin_actor, job_req) {
+            Ok(job) => {
+                succeeded += 1;
+                results.push(json!({
+                    "agent_id": target.agent_id,
+                    "hostname": hostname,
+                    "os_version": os_ver,
+                    "ok": true,
+                    "job_id": job.job_id,
+                    "repos": effective_repos,
+                    "error": "",
+                }));
+            }
+            Err(err) => {
+                failed += 1;
+                let msg = match err {
+                    CreateNodeJobError::Protected(blocked) => {
+                        format!("protected_package: removal of {:?} is blocked", blocked)
+                    }
+                    CreateNodeJobError::Http(_, m) => m,
+                };
+                results.push(json!({
+                    "agent_id": target.agent_id,
+                    "hostname": hostname,
+                    "os_version": os_ver,
+                    "ok": false,
+                    "job_id": "",
+                    "repos": effective_repos,
+                    "error": msg,
+                }));
+            }
+        }
+    }
+
+    state.audit.record(
+        admin_actor,
+        "node_ops.batch.create",
+        &batch_id,
+        if failed == 0 { "ok" } else { "partial" },
+        &format!(
+            "total={} succeeded={} failed={}",
+            results.len(),
+            succeeded,
+            failed
+        ),
+    );
+
+    let status_code = if succeeded > 0 { 201 } else { 400 };
+    send_serde_json(
+        stream,
+        status_code,
+        &json!({
+            "batch_id": batch_id,
+            "total": results.len(),
+            "succeeded": succeeded,
+            "failed": failed,
+            "results": results,
+        }),
+    );
+}
+
+fn handle_plan_preview(stream: &mut TcpStream, agent_id: &str, body: &[u8], state: &AppState) {
+    if StorageName::new(agent_id).is_err() {
+        send_error(stream, 400, "invalid agent_id");
+        return;
+    }
+    let Some(agent) = state.auth.get_agent(agent_id) else {
+        send_error(stream, 404, "agent not found");
+        return;
+    };
+    if agent.revoked {
+        send_error(stream, 400, "agent is revoked");
+        return;
+    }
+    let req: PlanPreviewPayload = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            send_error(stream, 400, &format!("invalid plan preview json: {e}"));
+            return;
+        }
+    };
+    if req.packages.is_empty() {
+        send_error(stream, 400, "packages array must not be empty");
+        return;
+    }
+
+    let installed_snapshot = extract_installed_packages_from_snapshot(state, agent_id);
+    let installed_slice = installed_snapshot.as_deref().unwrap_or(&[]);
+    let mut installed_by_name: BTreeMap<String, &InstalledPackage> = BTreeMap::new();
+    for p in installed_slice {
+        if p.name != "gpg-pubkey" {
+            installed_by_name.entry(p.name.clone()).or_insert(p);
+        }
+    }
+    let (os_version, target_arch, installed_vulns_by_pkg) =
+        if let Some((ov, ar, _, map)) = summarize_agent_installed_vulns(state, agent_id) {
+            (
+                if ov.is_empty() {
+                    agent.os_version.clone()
+                } else {
+                    ov
+                },
+                if ar.is_empty() {
+                    agent.arch.clone()
+                } else {
+                    ar
+                },
+                map,
+            )
+        } else {
+            (
+                agent.os_version.clone(),
+                agent.arch.clone(),
+                BTreeMap::new(),
+            )
+        };
+
+    match req.action_kind.as_str() {
+        "pkg_remove" => {
+            let blocked: Vec<String> = req
+                .packages
+                .iter()
+                .filter(|p| is_protected_package(p))
+                .cloned()
+                .collect();
+            let mut items: Vec<Value> = Vec::new();
+            for spec in &req.packages {
+                let name = parse_nevra(spec)
+                    .map(|p| p.name)
+                    .unwrap_or_else(|| spec.trim().to_string());
+                let inst = installed_by_name.get(&name).copied();
+                let inst_evr = inst.map(|p| p.evr()).unwrap_or_default();
+                let arch = inst.map(|p| p.arch.clone()).unwrap_or_default();
+                let protected = is_protected_package(spec) || is_protected_package(&name);
+                let cv = installed_vulns_by_pkg
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_default();
+                items.push(json!({
+                    "name": name,
+                    "requested": true,
+                    "change": if inst.is_some() { "remove" } else { "not_installed" },
+                    "installed_evr": inst_evr,
+                    "target_evr": "",
+                    "arch": arch,
+                    "size": 0u64,
+                    "protected": protected,
+                    "cve_count": cv.cve_ids.len(),
+                    "max_severity": cv.max_severity,
+                    "has_kev": cv.has_kev,
+                    "cves": cv.cves,
+                    "resolves_cve_count": 0usize,
+                    "resolves_cves": Vec::<String>::new(),
+                }));
+            }
+            send_serde_json(
+                stream,
+                200,
+                &json!({
+                    "agent_id": agent.agent_id,
+                    "hostname": agent.hostname,
+                    "os_version": os_version,
+                    "action_kind": req.action_kind,
+                    "ready": blocked.is_empty(),
+                    "blocked_protected": blocked,
+                    "gpg_ok": true,
+                    "gpg_key_count": 0usize,
+                    "gpg_error": "",
+                    "total_packages": items.len(),
+                    "requested_count": items.len(),
+                    "dependency_count": 0usize,
+                    "total_bytes": 0u64,
+                    "total_resolves_cves": Vec::<String>::new(),
+                    "remaining_cves_count": 0usize,
+                    "items": items,
+                }),
+            );
+        }
+        "pkg_install" | "pkg_upgrade" | "pkg_downgrade" | "pkg_reinstall" => {
+            let effective_repos = adapt_repos_for_agent_os(
+                &req.repos,
+                &os_version,
+                &target_arch,
+                req.auto_match_os_repos,
+            );
+            let external_sources = configured_external_sources(state);
+            let plan = match resolve_package_action_with_sources(
+                &state.stream_gateway,
+                &effective_repos,
+                &req.packages,
+                &req.action_kind,
+                &agent.arch,
+                installed_slice,
+                &external_sources,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    send_error(stream, 400, &e);
+                    return;
+                }
+            };
+
+            let now = unix_now();
+            let (gpg_ok, gpg_key_count, gpg_error) = match state
+                .trust_pki
+                .verify_and_collect_gpg_keys(
+                    state.stream_gateway.mirror_root(),
+                    &effective_repos,
+                    now,
+                ) {
+                Ok(keys) => (true, keys.len(), String::new()),
+                Err(e) => (false, 0, e),
+            };
+
+            let mut requested_names: HashSet<String> = HashSet::new();
+            for spec in &req.packages {
+                let s = spec.trim();
+                if !s.is_empty() {
+                    requested_names.insert(s.to_string());
+                    if let Some(parsed) = parse_nevra(s) {
+                        requested_names.insert(parsed.name);
+                    }
+                }
+            }
+
+            struct ResolvedRow {
+                name: String,
+                epoch: String,
+                version: String,
+                release: String,
+                arch: String,
+                evr: String,
+                nevra: String,
+                filename: String,
+                size: u64,
+                requested: bool,
+                installed_evr: String,
+                change: &'static str,
+            }
+
+            let mut rows: Vec<ResolvedRow> = Vec::with_capacity(plan.selected_nevras.len());
+            for (idx, nevra) in plan.selected_nevras.iter().enumerate() {
+                let blob = plan.blobs.get(idx);
+                let size = blob.map(|b| b.size).unwrap_or(0);
+                let filename = blob.map(|b| b.filename.clone()).unwrap_or_default();
+                let Some(parsed) = parse_nevra(nevra) else {
+                    continue;
+                };
+                let epoch = if parsed.epoch.is_empty() {
+                    "0".to_string()
+                } else {
+                    parsed.epoch
+                };
+                let evr = format!("{}:{}-{}", epoch, parsed.version, parsed.release);
+                let requested = requested_names.contains(&parsed.name)
+                    || requested_names.contains(nevra.as_str());
+                let inst_evr = installed_by_name
+                    .get(&parsed.name)
+                    .map(|p| p.evr())
+                    .unwrap_or_default();
+                let change = if inst_evr.is_empty() {
+                    "install"
+                } else if inst_evr == evr {
+                    "same"
+                } else {
+                    "upgrade"
+                };
+                rows.push(ResolvedRow {
+                    name: parsed.name,
+                    epoch,
+                    version: parsed.version,
+                    release: parsed.release,
+                    arch: parsed.arch,
+                    evr,
+                    nevra: nevra.clone(),
+                    filename,
+                    size,
+                    requested,
+                    installed_evr: inst_evr,
+                    change,
+                });
+            }
+
+            // Sort requested packages first, then automatic dependencies alphabetically.
+            rows.sort_by(|a, b| {
+                b.requested
+                    .cmp(&a.requested)
+                    .then_with(|| a.name.cmp(&b.name))
+                    .then_with(|| a.arch.cmp(&b.arch))
+            });
+
+            // Match every resolved package in the transaction against Sec-DB for target OS version.
+            let cand_scan = HostScan {
+                scan_id: "plan-preview".to_string(),
+                hostname: agent.hostname.clone(),
+                os_name: "Red Hat Enterprise Linux".to_string(),
+                os_version: os_version.clone(),
+                arch: target_arch.clone(),
+                kernel: String::new(),
+                scanned_at: String::new(),
+                scanner_version: String::new(),
+                meta: TargetMeta::default(),
+                packages: rows
+                    .iter()
+                    .map(|r| InstalledPackage {
+                        source_rpm: None,
+                        name: r.name.clone(),
+                        epoch: r.epoch.clone(),
+                        version: r.version.clone(),
+                        release: r.release.clone(),
+                        arch: r.arch.clone(),
+                        install_time: String::new(),
+                        provides: Vec::new(),
+                        requires: Vec::new(),
+                    })
+                    .collect(),
+                services: Vec::new(),
+            };
+            let cand_summary = state.matcher.read().unwrap().analyze(&cand_scan);
+            let mut cand_vulns: BTreeMap<(String, String, String), PkgCveSummary> = BTreeMap::new();
+            for f in &cand_summary.findings {
+                cand_vulns
+                    .entry((
+                        f.package_name.clone(),
+                        f.installed_evr.clone(),
+                        f.arch.clone(),
+                    ))
+                    .or_default()
+                    .absorb(f);
+            }
+
+            let mut total_resolves_set: BTreeSet<String> = BTreeSet::new();
+            let mut remaining_cves_set: BTreeSet<String> = BTreeSet::new();
+            let mut requested_count = 0usize;
+            let mut dependency_count = 0usize;
+            let mut total_bytes = 0u64;
+
+            let items: Vec<Value> = rows
+                .into_iter()
+                .map(|r| {
+                    if r.requested {
+                        requested_count += 1;
+                    } else {
+                        dependency_count += 1;
+                    }
+                    total_bytes = total_bytes.saturating_add(r.size);
+                    let cv = cand_vulns
+                        .get(&(r.name.clone(), r.evr.clone(), r.arch.clone()))
+                        .cloned()
+                        .unwrap_or_default();
+                    for cid in &cv.cve_ids {
+                        remaining_cves_set.insert(cid.clone());
+                    }
+                    let resolves_cves: Vec<String> = installed_vulns_by_pkg
+                        .get(&r.name)
+                        .map(|inst| {
+                            inst.cve_ids
+                                .iter()
+                                .filter(|cid| !cv.cve_set.contains(*cid))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for cid in &resolves_cves {
+                        total_resolves_set.insert(cid.clone());
+                    }
+                    json!({
+                        "name": r.name,
+                        "nevra": r.nevra,
+                        "filename": r.filename,
+                        "arch": r.arch,
+                        "requested": r.requested,
+                        "change": r.change,
+                        "installed_evr": r.installed_evr,
+                        "target_evr": r.evr,
+                        "size": r.size,
+                        "protected": false,
+                        "cve_count": cv.cve_ids.len(),
+                        "max_severity": cv.max_severity,
+                        "has_kev": cv.has_kev,
+                        "fixed_evr": cv.fixed_evr,
+                        "cves": cv.cves,
+                        "resolves_cve_count": resolves_cves.len(),
+                        "resolves_cves": resolves_cves,
+                    })
+                })
+                .collect();
+
+            let total_resolves_cves: Vec<String> = total_resolves_set.into_iter().collect();
+            send_serde_json(
+                stream,
+                200,
+                &json!({
+                    "agent_id": agent.agent_id,
+                    "hostname": agent.hostname,
+                    "os_version": os_version,
+                    "action_kind": req.action_kind,
+                    "repos": effective_repos,
+                    "ready": gpg_ok,
+                    "blocked_protected": Vec::<String>::new(),
+                    "gpg_ok": gpg_ok,
+                    "gpg_key_count": gpg_key_count,
+                    "gpg_error": gpg_error,
+                    "total_packages": items.len(),
+                    "requested_count": requested_count,
+                    "dependency_count": dependency_count,
+                    "total_bytes": total_bytes,
+                    "total_resolves_cves": total_resolves_cves,
+                    "remaining_cves_count": remaining_cves_set.len(),
+                    "items": items,
+                }),
+            );
+        }
+        _ => send_error(
+            stream,
+            400,
+            "plan-preview supports pkg_install, pkg_upgrade, pkg_downgrade, pkg_reinstall, pkg_remove",
+        ),
+    }
 }

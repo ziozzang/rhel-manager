@@ -712,8 +712,43 @@
         <input type="text" id="fleetSearchInput" aria-label="CVE / Advisory / 패키지 / 호스트 검색" placeholder="CVE / Advisory / 패키지 / 호스트 검색" data-input="renderFleetCves" data-enter="loadFleetCves" style="width:260px;" />
       </div>
       <div class="toolbar-group">
+        <button type="button" data-click="addFilteredFleetCvesToBasket">필터된 수정 대상 모두 담기</button>
         <button class="primary" data-click="loadFleetCves">전체 보안버그 조회</button>
       </div>
+    </div>
+
+    <div class="card card-pad" id="fleetBasketCard">
+      <div class="card-title">
+        <span>보안 패치 장바구니 (서버별 단일 트랜잭션 일괄 패치)</span>
+        <div class="toolbar-group">
+          <span class="pill pill-muted" id="fleetBasketBadge">비어 있음</span>
+          <select id="fleetBasketRolloutMode" aria-label="보안 패치 동시 배포 방식">
+            <option value="parallel">전체 서버 동시 배포</option>
+            <option value="canary">선발대 1대 먼저 배포 (카나리)</option>
+          </select>
+          <button type="button" class="sm" id="fleetBasketPreviewBtn" data-click="previewFleetBasket" disabled>의존성 · CVE 미리보기</button>
+          <button type="button" class="sm primary" id="fleetBasketExecuteBtn" data-click="executeFleetBasket" disabled>장바구니 일괄 패치 실행</button>
+          <button type="button" class="sm" data-click="clearFleetBasket">비우기</button>
+        </div>
+      </div>
+      <div class="form-row" style="gap:8px;margin-bottom:8px;">
+        <input type="text" id="fleetBasketReason" aria-label="보안 패치 장바구니 사유" placeholder="일괄 패치 사유 (선택, 예: 12월 KEV·Critical 보안 일괄 패치)" style="flex:1;" />
+      </div>
+      <div id="fleetBasketStatus" style="font-size:12px;color:var(--muted);margin-bottom:8px;" role="status">
+        아래 보안버그 표나 서버별 상세에서 <strong>+ 담기</strong>를 누르면 서버별로 패키지가 자동 병합되어 서버당 1개의 DNF 트랜잭션으로 일괄 패치할 수 있습니다.
+      </div>
+      <div id="fleetBasketTableWrap" class="table-scroll" style="max-height:300px;" tabindex="0" hidden><table>
+        <thead>
+          <tr>
+            <th>대상 서버 (OS)</th>
+            <th>묶음 패치 패키지 (개별 제외 가능)</th>
+            <th>해소 대상 CVE</th>
+            <th>의존성 · 용량 미리보기</th>
+            <th>작업</th>
+          </tr>
+        </thead>
+        <tbody id="fleetBasketBody"></tbody>
+      </table></div>
     </div>
 
     <div class="card">
@@ -741,6 +776,7 @@
         <span>선택 CVE 배포 임팩트 상세 (서버별 영향 분석)</span>
         <div class="toolbar-group">
           <span class="pill" id="fleetImpactBadge">CVE를 선택하세요</span>
+          <button type="button" id="fleetImpactBasketBtn" class="sm" data-click="addSelectedFleetCveToBasket" disabled>+ 이 CVE 모두 담기</button>
           <button id="fleetImpactBatchBtn" class="sm primary" data-click="remediateFleetCveAll" disabled>영향 서버 전체 패치 실행</button>
         </div>
       </div>
@@ -1215,16 +1251,90 @@
       <div id="pkgOpsOsUpgradeStatus" style="font-size:12px;color:var(--muted);margin-top:8px;" role="status"></div>
     </div>
 
+    <div class="card card-pad" id="pkgOpsBasketCard">
+      <div class="card-title">
+        <span>패키지 작업 장바구니 (단일 DNF 트랜잭션 묶음 실행)</span>
+        <div class="toolbar-group">
+          <span class="pill pill-muted" id="pkgOpsBasketBadge">0개 담김</span>
+          <select id="pkgOpsBasketAction" aria-label="장바구니 작업 유형" data-change="onPkgOpsBasketActionChange">
+            <option value="pkg_install">신규 설치 (미설치 설치 · 기존 업그레이드 포함)</option>
+            <option value="pkg_upgrade">일괄 업그레이드 (함께 버전 올리기)</option>
+            <option value="pkg_remove">일괄 제거</option>
+          </select>
+          <button type="button" class="sm" data-click="clearPkgOpsBasket">비우기</button>
+        </div>
+      </div>
+      <div id="pkgOpsBasketChips" class="chip-list" style="margin-bottom:10px;min-height:28px;">
+        <span style="font-size:12.5px;color:var(--muted);">아래 검색 결과나 설치 목록에서 <strong>+ 담기</strong>를 눌러 함께 처리할 패키지(예: <code>docker-ce</code>, <code>docker-ce-cli</code>, <code>docker-compose-plugin</code>)를 담으세요. 하나의 DNF 트랜잭션으로 의존성을 맞춰 한 번에 설치·업그레이드합니다.</span>
+      </div>
+      <div style="margin-bottom:10px;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--panel-alt);">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:6px;">
+          <span style="font-size:12px;font-weight:600;">동시 적용 대상 서버 <span id="pkgOpsTargetServersBadge" class="pill pill-dep" style="margin-left:4px;">1대 선택</span></span>
+          <div class="toolbar-group">
+            <button type="button" class="sm" data-click="selectPkgOpsTargetAgents" data-args='["current"]'>현재 서버만</button>
+            <button type="button" class="sm" data-click="selectPkgOpsTargetAgents" data-args='["same_os"]'>같은 OS만</button>
+            <button type="button" class="sm" data-click="selectPkgOpsTargetAgents" data-args='["all"]'>전체 활성 서버</button>
+            <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;cursor:pointer;margin-left:4px;">
+              <input type="checkbox" id="pkgOpsAutoMatchOsRepo" checked />
+              <span>서버별 OS 리포 자동 맞춤</span>
+            </label>
+            <select id="pkgOpsRolloutMode" aria-label="다중 서버 배포 방식" style="font-size:11.5px;">
+              <option value="parallel">전체 동시 배포 (병렬)</option>
+              <option value="canary">선발대 1대 먼저 (카나리)</option>
+            </select>
+          </div>
+        </div>
+        <div id="pkgOpsMultiAgentList" class="chip-list"></div>
+      </div>
+      <div class="form-row" style="gap:8px;align-items:center;margin-bottom:6px;">
+        <input type="text" id="pkgOpsBasketReason" aria-label="장바구니 작업 사유" placeholder="작업 사유 (선택, 예: Docker CE + Compose 묶음 설치 / 보안 일괄 업그레이드)" style="flex:1;" />
+        <button type="button" id="pkgOpsBasketPreviewBtn" data-click="previewPkgOpsBasket" disabled>의존성 · CVE 미리보기</button>
+        <button type="button" id="pkgOpsBasketExecuteBtn" class="primary" data-click="executePkgOpsBasket" disabled>장바구니 일괄 실행</button>
+      </div>
+      <div id="pkgOpsBasketStatus" style="font-size:12px;color:var(--muted);" role="status"></div>
+      <div id="pkgOpsBasketMultiPreviewBox" hidden style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);">
+        <div style="font-size:12px;font-weight:600;margin-bottom:6px;">다중 서버별 미리보기 요약</div>
+        <div class="table-scroll" style="max-height:200px;" tabindex="0"><table>
+          <thead>
+            <tr>
+              <th>대상 서버 (OS)</th>
+              <th>적용 리포지토리</th>
+              <th>패키지 (요청 + 의존성)</th>
+              <th>총 용량</th>
+              <th>CVE 해소 · GPG</th>
+            </tr>
+          </thead>
+          <tbody id="pkgOpsBasketMultiPreviewBody"></tbody>
+        </table></div>
+      </div>
+      <div id="pkgOpsBasketPreviewBox" hidden style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);">
+        <div id="pkgOpsBasketPreviewSummary" class="chip-list" style="margin-bottom:8px;"></div>
+        <div class="table-scroll" style="max-height:300px;" tabindex="0"><table>
+          <thead>
+            <tr>
+              <th>패키지명</th>
+              <th>구분</th>
+              <th>버전 전환 (현재 → 타겟)</th>
+              <th>용량</th>
+              <th>보안 (CVE)</th>
+            </tr>
+          </thead>
+          <tbody id="pkgOpsBasketPreviewBody"></tbody>
+        </table></div>
+      </div>
+    </div>
+
     <div class="grid-2">
       <div class="card card-pad" style="margin-bottom:0;">
         <div class="card-title">특정 패키지 신규 설치 / 강제 업그레이드</div>
         <div class="form-row" style="gap:8px;margin-bottom:10px;">
-          <input type="text" id="pkgOpsInstallInput" aria-label="설치 또는 업그레이드할 패키지 이름" placeholder="패키지명 입력 (쉼표/공백 구분, 예: jq, tree)" style="flex:1;" data-enter="submitPkgOpsInstall" />
-          <button class="primary" data-click="submitPkgOpsInstall">신규 설치</button>
-          <button data-click="submitPkgOpsUpgrade">강제 업그레이드</button>
+          <input type="text" id="pkgOpsInstallInput" aria-label="설치 또는 업그레이드할 패키지 이름" placeholder="패키지명 입력 (쉼표/공백 구분, 예: docker-ce, docker-ce-cli, docker-compose-plugin)" style="flex:1;" data-enter="addInputToPkgOpsBasket" />
+          <button type="button" data-click="addInputToPkgOpsBasket">+ 장바구니</button>
+          <button class="primary" data-click="submitPkgOpsInstall">즉시 설치</button>
+          <button data-click="submitPkgOpsUpgrade">즉시 업그레이드</button>
         </div>
         <div class="form-row" style="gap:8px;margin-bottom:8px;">
-          <input type="search" id="pkgOpsMirrorQuery" aria-label="리포 캐시 패키지 검색" placeholder="저장소에서 패키지 검색 (예: jq, tree, curl, nginx)" style="flex:1;" data-enter="searchPkgOpsMirror" />
+          <input type="search" id="pkgOpsMirrorQuery" aria-label="리포 캐시 패키지 검색" placeholder="저장소에서 패키지 검색 (예: docker, jq, curl, nginx)" style="flex:1;" data-enter="searchPkgOpsMirror" />
           <button data-click="searchPkgOpsMirror">저장소 검색</button>
         </div>
         <div class="table-scroll" style="max-height:460px;" tabindex="0"><table>
@@ -1238,7 +1348,7 @@
             </tr>
           </thead>
           <tbody id="pkgOpsMirrorBody">
-            <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:18px;">위 검색창에서 설치할 패키지를 찾거나, 이름을 직접 입력해 <strong>신규 설치</strong>를 누르세요. 검색 시 Sec-DB·KEV 기준으로 CVE 매칭을 자동 검사합니다.</td></tr>
+            <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:18px;">위 검색창에서 설치할 패키지를 찾거나, 이름을 직접 입력해 <strong>+ 장바구니</strong> 또는 <strong>즉시 설치</strong>를 누르세요. 검색 시 Sec-DB·KEV 기준으로 CVE 매칭을 자동 검사합니다.</td></tr>
           </tbody>
         </table></div>
       </div>
@@ -1248,12 +1358,13 @@
           <span>선택 서버 설치 패키지 (업그레이드 · 제거)</span>
           <span class="pill" id="pkgOpsInstalledCount">0개</span>
         </div>
-        <div class="form-row" style="gap:8px;margin-bottom:8px;">
-          <input type="search" id="pkgOpsInstalledFilter" aria-label="설치된 패키지 검색" placeholder="설치된 패키지 이름/버전/CVE 필터 (예: jq, curl, CVE-2024)" style="flex:1;" data-input="renderPkgOpsInstalled" />
+        <div class="form-row" style="gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+          <input type="search" id="pkgOpsInstalledFilter" aria-label="설치된 패키지 검색" placeholder="설치된 패키지 이름/버전/CVE 필터 (예: jq, curl, CVE-2024)" style="flex:1;min-width:180px;" data-input="renderPkgOpsInstalled" />
           <label style="display:inline-flex;align-items:center;gap:5px;white-space:nowrap;cursor:pointer;">
             <input type="checkbox" id="pkgOpsVulnOnly" data-change="renderPkgOpsInstalled" />
             <span>CVE 있는 패키지만</span>
           </label>
+          <button type="button" class="sm primary" data-click="addVulnInstalledToBasket">CVE 취약 패키지 모두 담기</button>
         </div>
         <div class="table-scroll" style="max-height:500px;" tabindex="0"><table>
           <thead>

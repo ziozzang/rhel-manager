@@ -40,6 +40,10 @@ const state = {
   fleetCves: null,
   fleetExceptions: [],
   selectedFleetCveId: null,
+  fleetBasket: {
+    entries: [],
+    previews: {}
+  },
   nodeOpsJobs: [],
   selectedNodeOpsJobId: null,
   selectedHostAgentId: null,
@@ -47,6 +51,14 @@ const state = {
   pkgOpsInstalled: [],
   pkgOpsInstalledVulns: {},
   pkgOpsMirrorResults: [],
+  pkgOpsBasket: {
+    action: 'pkg_install',
+    items: [],
+    preview: null,
+    multiPreviews: []
+  },
+  pkgOpsTargetAgents: new Set(),
+  pkgOpsMultiAgentsUserEdited: false,
   mirrorRepos: [],
   mirrorReposLoaded: false,
   pkgOpsSelectedRepos: new Set(),
@@ -4147,19 +4159,26 @@ function renderFleetCves() {
     });
     actionWrap.appendChild(excBtn);
 
-    const patchTarget = hostsList.find(h => h.agent_id && h.track === 'A' && !h.excepted)
-      || hostsList.find(h => h.agent_id);
-    if (patchTarget && item.track === 'A') {
-      const targetPkgs = [...new Set(hostsList
-        .filter(h => h.agent_id === patchTarget.agent_id && h.track === 'A' && !h.excepted && h.package_name)
-        .map(h => h.package_name))];
+    const patchableHosts = hostsList.filter(h => h.agent_id && h.track === 'A' && !h.excepted && h.package_name);
+    if (patchableHosts.length > 0 && item.track === 'A') {
+      const uniqueAgents = [...new Set(patchableHosts.map(h => h.agent_id))];
+      const uniqueNames = [...new Set(patchableHosts.map(h => h.hostname || h.agent_id))];
+      const inBasket = isFleetCveFullyInBasket(item);
+      actionWrap.appendChild(domEl('button', {
+        type: 'button',
+        className: inBasket ? 'sm primary' : 'sm',
+        text: inBasket ? '✓ 담김' : '+ 담기',
+        title: inBasket ? '보안 패치 장바구니에서 제외' : `영향 서버 ${uniqueAgents.length}대의 수정 패키지를 장바구니에 담기`,
+        dataset: { click: 'toggleFleetCveBasket', args: JSON.stringify([item.cve_id || '']) }
+      }));
       const patchBtn = domEl('button', {
         type: 'button',
         className: 'sm primary',
-        text: '스트림 패치',
+        text: uniqueAgents.length > 1 ? `${uniqueAgents.length}대 전체 패치` : '스트림 패치',
+        title: `영향 서버 ${uniqueAgents.length}대(${uniqueNames.join(', ')})에 동시 스트림 패치 실행`,
         dataset: {
-          click: 'remediateFleetCve',
-          args: JSON.stringify([patchTarget.agent_id, item.cve_id || '', item.advisory_id || '', targetPkgs])
+          click: 'remediateFleetCveAll',
+          args: JSON.stringify([item.cve_id || ''])
         }
       });
       actionWrap.appendChild(patchBtn);
@@ -4171,6 +4190,7 @@ function renderFleetCves() {
   });
 
   tbody.replaceChildren(...rows);
+  renderFleetBasket();
   renderFleetImpactDetail();
 }
 
@@ -4231,6 +4251,7 @@ function renderFleetImpactDetail() {
   const badge = byId('fleetImpactBadge');
   const summary = byId('fleetImpactSummary');
   const batchBtn = byId('fleetImpactBatchBtn');
+  const basketBtn = byId('fleetImpactBasketBtn');
   if (!tbody) return;
   const items = (state.fleetCves && state.fleetCves.items) || [];
   const selected = items.find(i => i.cve_id === state.selectedFleetCveId) || null;
@@ -4238,6 +4259,7 @@ function renderFleetImpactDetail() {
     if (badge) badge.textContent = 'CVE를 선택하세요';
     if (summary) summary.textContent = '위 표에서 CVE의 임팩트 상세를 누르면 서버별 배포 영향과 패치 시 해소되는 CVE 목록을 확인할 수 있습니다.';
     if (batchBtn) batchBtn.disabled = true;
+    if (basketBtn) basketBtn.disabled = true;
     const tr = domEl('tr');
     const td = domEl('td', { text: '상단 CVE 표에서 항목을 선택하면 서버별 배포 임팩트와 해소되는 CVE 목록이 표시됩니다.' });
     td.colSpan = 8;
@@ -4275,6 +4297,13 @@ function renderFleetImpactDetail() {
     batchBtn.textContent = patchableAgents.length > 0
       ? `영향 서버 ${patchableAgents.length}대 전체 패치 실행`
       : '패치 가능한 에이전트 없음 (Track B)';
+  }
+  if (basketBtn) {
+    basketBtn.disabled = patchableAgents.length === 0;
+    const allIn = patchableAgents.length > 0 && isFleetCveFullyInBasket(selected);
+    basketBtn.textContent = allIn
+      ? `✓ 이 CVE ${patchableAgents.length}대 담김`
+      : `+ 이 CVE ${patchableAgents.length}대 담기`;
   }
 
   if (hosts.length === 0) {
@@ -4352,6 +4381,17 @@ function renderFleetImpactDetail() {
     const tdAct = domEl('td');
     const actBtns = domEl('div', { className: 'toolbar-group' });
     if (h.agent_id && h.track === 'A' && !h.excepted) {
+      const hostInBasket = isInFleetBasket(h.agent_id, h.package_name);
+      actBtns.appendChild(domEl('button', {
+        type: 'button',
+        className: hostInBasket ? 'sm primary' : 'sm',
+        text: hostInBasket ? '✓ 담김' : '+ 담기',
+        title: hostInBasket ? '보안 패치 장바구니에서 제외' : '이 서버의 패치 패키지를 장바구니에 담기',
+        dataset: {
+          click: 'toggleFleetHostBasket',
+          args: JSON.stringify([selected.cve_id || '', h.agent_id, h.package_name || ''])
+        }
+      }));
       actBtns.appendChild(domEl('button', {
         type: 'button',
         className: 'sm primary',
@@ -4406,9 +4446,10 @@ async function upgradeHostMinorFromFleet(agentId, targetReleasever, cveId) {
   if (out.job_id) await inspectNodeOpsJob(out.job_id);
 }
 
-async function remediateFleetCveAll() {
+async function remediateFleetCveAll(cveId = '') {
   const items = (state.fleetCves && state.fleetCves.items) || [];
-  const selected = items.find(i => i.cve_id === state.selectedFleetCveId);
+  const targetCve = String(cveId || state.selectedFleetCveId || '').trim();
+  const selected = items.find(i => i.cve_id === targetCve);
   if (!selected) {
     notify('먼저 패치할 CVE를 선택하세요.');
     return;
@@ -4416,16 +4457,17 @@ async function remediateFleetCveAll() {
   const byAgent = new Map();
   for (const h of (selected.affected_hosts || [])) {
     if (!h.agent_id || h.track !== 'A' || h.excepted) continue;
-    if (!byAgent.has(h.agent_id)) byAgent.set(h.agent_id, new Set());
-    if (h.package_name) byAgent.get(h.agent_id).add(h.package_name);
+    if (!byAgent.has(h.agent_id)) {
+      byAgent.set(h.agent_id, { hostname: h.hostname || h.agent_id, pkgs: new Set() });
+    }
+    if (h.package_name) byAgent.get(h.agent_id).pkgs.add(h.package_name);
   }
   if (byAgent.size === 0) {
     notify('패치 가능한 등록 에이전트가 없습니다.');
     return;
   }
-  let okCount = 0;
-  let lastJobId = '';
-  for (const [agentId, pkgSet] of byAgent.entries()) {
+  const entries = [...byAgent.entries()];
+  const results = await Promise.all(entries.map(async ([agentId, info]) => {
     const res = await maintenanceFetch('superadmin', '/api/v1/vulns/remediate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -4433,19 +4475,424 @@ async function remediateFleetCveAll() {
         agent_id: agentId,
         cve_id: selected.cve_id || '',
         advisory_id: selected.advisory_id || '',
-        packages: [...pkgSet]
+        packages: [...info.pkgs]
       })
     });
-    if (res && res.ok) {
-      const out = await res.json().catch(() => ({}));
-      okCount += 1;
-      if (out.job_id) lastJobId = out.job_id;
+    if (!res) return { hostname: info.hostname, ok: false, error: '인증 취소' };
+    const out = await res.json().catch(() => ({}));
+    return res.ok
+      ? { hostname: info.hostname, ok: true, jobId: out.job_id || '' }
+      : { hostname: info.hostname, ok: false, error: out.error || `HTTP ${res.status}` };
+  }));
+  const okList = results.filter(r => r.ok);
+  const failList = results.filter(r => !r.ok);
+  const lastJobId = okList.length > 0 ? okList[okList.length - 1].jobId : '';
+  if (okList.length > 0) {
+    state.selectedNodeOpsJobId = lastJobId || state.selectedNodeOpsJobId;
+    const failNote = failList.length > 0
+      ? ` · 실패 ${failList.length}대 (${failList.map(f => `${f.hostname}: ${f.error}`).join(', ')})`
+      : '';
+    notify(`${selected.cve_id}: 영향 서버 ${okList.length}/${entries.length}대에 동시 서명 스트림 패치 작업을 등록했습니다.${failNote}`);
+    await Promise.all([loadFleetCves(), loadNodeOpsJobs()]);
+  } else if (failList.length > 0) {
+    notify(`${selected.cve_id} 패치 실패: ${failList.map(f => `${f.hostname}: ${f.error}`).join(' / ')}`);
+  }
+}
+
+function fleetBasketKey(agentId, pkgName) {
+  return `${String(agentId || '').trim()}::${String(pkgName || '').trim()}`;
+}
+
+function isInFleetBasket(agentId, pkgName) {
+  const key = fleetBasketKey(agentId, pkgName);
+  return (state.fleetBasket?.entries || []).some(e => e.key === key);
+}
+
+function isFleetCveFullyInBasket(item) {
+  if (!item) return false;
+  const targets = (item.affected_hosts || []).filter(h => h && h.agent_id && h.track === 'A' && !h.excepted && h.package_name);
+  if (targets.length === 0) return false;
+  return targets.every(h => isInFleetBasket(h.agent_id, h.package_name));
+}
+
+function upsertFleetBasketTarget(item, hostRow) {
+  if (!hostRow || !hostRow.agent_id || !hostRow.package_name || hostRow.track !== 'A' || hostRow.excepted) {
+    return false;
+  }
+  const key = fleetBasketKey(hostRow.agent_id, hostRow.package_name);
+  const entries = state.fleetBasket.entries;
+  let existing = entries.find(e => e.key === key);
+  const cveId = String(item?.cve_id || '').trim();
+  const advId = String(hostRow.advisory_id || item?.advisory_id || '').trim();
+  if (!existing) {
+    existing = {
+      key,
+      agent_id: hostRow.agent_id,
+      hostname: hostRow.hostname || hostRow.agent_id,
+      os_version: hostRow.os_version || '',
+      os_distro: hostRow.os_distro || hostRow.os_version || '',
+      package_name: hostRow.package_name,
+      cves: [],
+      advisories: [],
+      has_kev: false,
+      reboot_required: false,
+      upgrade_minor: ''
+    };
+    entries.push(existing);
+  }
+  if (cveId && !existing.cves.includes(cveId)) existing.cves.push(cveId);
+  if (advId && !existing.advisories.includes(advId)) existing.advisories.push(advId);
+  if (item?.has_kev) existing.has_kev = true;
+  if (hostRow.reboot_required) existing.reboot_required = true;
+  if (hostRow.upgrade_minor && !existing.upgrade_minor) existing.upgrade_minor = hostRow.upgrade_minor;
+  delete state.fleetBasket.previews[hostRow.agent_id];
+  return true;
+}
+
+function toggleFleetCveBasket(cveId) {
+  const items = (state.fleetCves && state.fleetCves.items) || [];
+  const item = items.find(i => i.cve_id === cveId);
+  if (!item) return;
+  const targets = (item.affected_hosts || []).filter(h => h && h.agent_id && h.track === 'A' && !h.excepted && h.package_name);
+  if (targets.length === 0) {
+    notify('패치 가능한 등록 에이전트 대상이 없습니다.');
+    return;
+  }
+  if (isFleetCveFullyInBasket(item)) {
+    const removeKeys = new Set(targets.map(h => fleetBasketKey(h.agent_id, h.package_name)));
+    state.fleetBasket.entries = state.fleetBasket.entries.filter(e => !removeKeys.has(e.key));
+    targets.forEach(h => { delete state.fleetBasket.previews[h.agent_id]; });
+  } else {
+    targets.forEach(h => upsertFleetBasketTarget(item, h));
+  }
+  renderFleetCves();
+}
+
+function toggleFleetHostBasket(cveId, agentId, pkgName) {
+  const key = fleetBasketKey(agentId, pkgName);
+  const idx = state.fleetBasket.entries.findIndex(e => e.key === key);
+  if (idx >= 0) {
+    state.fleetBasket.entries.splice(idx, 1);
+    delete state.fleetBasket.previews[agentId];
+    renderFleetCves();
+    return;
+  }
+  const items = (state.fleetCves && state.fleetCves.items) || [];
+  const item = items.find(i => i.cve_id === cveId);
+  const hostRow = item && (item.affected_hosts || []).find(h => h.agent_id === agentId && h.package_name === pkgName);
+  if (!hostRow) return;
+  upsertFleetBasketTarget(item, hostRow);
+  renderFleetCves();
+}
+
+function addSelectedFleetCveToBasket() {
+  if (!state.selectedFleetCveId) {
+    notify('먼저 CVE를 선택하세요.');
+    return;
+  }
+  toggleFleetCveBasket(state.selectedFleetCveId);
+}
+
+function addFilteredFleetCvesToBasket() {
+  const data = state.fleetCves;
+  if (!data || !Array.isArray(data.items) || data.items.length === 0) {
+    notify('먼저 전체 보안버그를 조회하세요.');
+    return;
+  }
+  const q = (byId('fleetSearchInput')?.value || '').trim().toLowerCase();
+  const visible = data.items.filter(item => {
+    if (!q) return true;
+    const hostNames = (item.affected_hosts || []).map(h => `${h.hostname || ''} ${h.agent_id || ''}`).join(' ');
+    const hay = [item.cve_id || '', item.advisory_id || '', ...(item.packages || []), hostNames].join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+  let addedTargets = 0;
+  for (const item of visible) {
+    if (item.track !== 'A') continue;
+    for (const h of (item.affected_hosts || [])) {
+      if (upsertFleetBasketTarget(item, h)) addedTargets += 1;
     }
   }
-  if (okCount > 0) {
+  if (addedTargets === 0) {
+    notify('현재 필터 조건에 담을 수 있는 Track A 수정 대상이 없습니다.');
+    return;
+  }
+  renderFleetCves();
+  const groups = groupFleetBasketByAgent();
+  notify(`보안 패치 장바구니에 서버 ${groups.length}대 · 패키지 ${state.fleetBasket.entries.length}개를 담았습니다.`);
+}
+
+function removeFleetBasketPkg(agentId, pkgName) {
+  const key = fleetBasketKey(agentId, pkgName);
+  state.fleetBasket.entries = state.fleetBasket.entries.filter(e => e.key !== key);
+  delete state.fleetBasket.previews[agentId];
+  renderFleetCves();
+}
+
+function removeFleetBasketAgent(agentId) {
+  state.fleetBasket.entries = state.fleetBasket.entries.filter(e => e.agent_id !== agentId);
+  delete state.fleetBasket.previews[agentId];
+  renderFleetCves();
+}
+
+function clearFleetBasket() {
+  state.fleetBasket.entries = [];
+  state.fleetBasket.previews = {};
+  const st = byId('fleetBasketStatus');
+  if (st) st.textContent = '보안 패치 장바구니를 비웠습니다.';
+  renderFleetCves();
+}
+
+function groupFleetBasketByAgent() {
+  const map = new Map();
+  for (const e of (state.fleetBasket?.entries || [])) {
+    if (!map.has(e.agent_id)) {
+      map.set(e.agent_id, {
+        agent_id: e.agent_id,
+        hostname: e.hostname || e.agent_id,
+        os_version: e.os_version || '',
+        os_distro: e.os_distro || e.os_version || '',
+        entries: [],
+        packages: [],
+        cveSet: new Set(),
+        has_kev: false,
+        reboot_required: false,
+        upgrade_minors: new Set()
+      });
+    }
+    const g = map.get(e.agent_id);
+    g.entries.push(e);
+    g.packages.push(e.package_name);
+    (e.cves || []).forEach(c => g.cveSet.add(c));
+    if (e.has_kev) g.has_kev = true;
+    if (e.reboot_required) g.reboot_required = true;
+    if (e.upgrade_minor) g.upgrade_minors.add(e.upgrade_minor);
+  }
+  return Array.from(map.values()).map(g => ({
+    ...g,
+    packages: [...new Set(g.packages)].sort(),
+    cves: [...g.cveSet].sort(),
+    upgrade_minors: [...g.upgrade_minors].sort()
+  }));
+}
+
+function renderFleetBasket() {
+  const badge = byId('fleetBasketBadge');
+  const prevBtn = byId('fleetBasketPreviewBtn');
+  const execBtn = byId('fleetBasketExecuteBtn');
+  const wrap = byId('fleetBasketTableWrap');
+  const tbody = byId('fleetBasketBody');
+  const groups = groupFleetBasketByAgent();
+  const totalPkgs = (state.fleetBasket?.entries || []).length;
+  const allCves = new Set();
+  groups.forEach(g => g.cves.forEach(c => allCves.add(c)));
+
+  if (badge) {
+    badge.textContent = groups.length > 0
+      ? `서버 ${groups.length}대 · 패키지 ${totalPkgs}개 · CVE ${allCves.size}건`
+      : '비어 있음';
+    badge.className = groups.length > 0 ? 'pill pill-dep' : 'pill pill-muted';
+  }
+  if (prevBtn) prevBtn.disabled = groups.length === 0;
+  if (execBtn) {
+    execBtn.disabled = groups.length === 0;
+    execBtn.textContent = groups.length > 0
+      ? `장바구니 일괄 패치 실행 (서버 ${groups.length}대)`
+      : '장바구니 일괄 패치 실행';
+  }
+  if (wrap) wrap.hidden = groups.length === 0;
+  if (!tbody) return;
+  if (groups.length === 0) {
+    tbody.replaceChildren();
+    return;
+  }
+
+  const rows = groups.map(g => {
+    const tr = domEl('tr');
+    const tdHost = domEl('td', {},
+      domEl('strong', { text: g.hostname }),
+      domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `${g.os_distro || g.os_version || 'RHEL'} · ${g.agent_id}` })
+    );
+    if (g.reboot_required) {
+      tdHost.appendChild(domEl('span', { className: 'pill pill-critical', style: 'font-size:10.5px;margin-top:3px;', text: '재부팅 필요 포함' }));
+    }
+    if (g.upgrade_minors.length > 0) {
+      tdHost.appendChild(domEl('span', { className: 'pill pill-important', style: 'font-size:10.5px;margin-top:3px;margin-left:4px;', text: `판올림 필요 (${g.upgrade_minors.join(', ')})` }));
+    }
+
+    const chipWrap = domEl('div', { className: 'chip-list' });
+    for (const e of g.entries) {
+      const tip = `${e.package_name}\n관련 CVE (${(e.cves || []).length}건): ${(e.cves || []).join(', ')}`;
+      const chip = domEl('span', { className: 'chip chip-removable has-tip', title: tip });
+      chip.appendChild(domEl('span', { className: 'mono', text: e.package_name }));
+      chip.appendChild(domEl('button', {
+        type: 'button',
+        className: 'chip-remove-btn',
+        title: `${e.package_name} 제외`,
+        text: '×',
+        dataset: { click: 'removeFleetBasketPkg', args: JSON.stringify([g.agent_id, e.package_name]) }
+      }));
+      chipWrap.appendChild(chip);
+    }
+    const tdPkgs = domEl('td', {}, chipWrap);
+
+    const cveTip = `대상 CVE (${g.cves.length}건):\n${g.cves.slice(0, 35).join('\n')}${g.cves.length > 35 ? `\n… 외 ${g.cves.length - 35}건` : ''}`;
+    const tdCves = domEl('td', { title: cveTip },
+      domEl('span', { className: g.has_kev ? 'pill pill-kev has-tip' : 'pill pill-important has-tip', title: cveTip, text: `CVE ${g.cves.length}건${g.has_kev ? ' · KEV 포함' : ''}` }),
+      domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: g.cves.slice(0, 2).join(', ') + (g.cves.length > 2 ? ` 외 ${g.cves.length - 2}` : '') })
+    );
+
+    const pv = state.fleetBasket.previews[g.agent_id];
+    const tdPreview = domEl('td');
+    if (pv && pv.error) {
+      tdPreview.appendChild(domEl('span', { className: 'pill pill-critical has-tip', title: pv.error, text: '미리보기 오류' }));
+      tdPreview.appendChild(domEl('div', { style: 'font-size:11px;color:var(--crit);margin-top:2px;', text: pv.error }));
+    } else if (pv) {
+      const resCnt = Array.isArray(pv.total_resolves_cves) ? pv.total_resolves_cves.length : 0;
+      const depTip = (pv.items || []).map(i => `${i.requested ? '[요청]' : '[의존성]'} ${i.name}: ${i.installed_evr || '(신규)'} → ${i.target_evr}`).join('\n');
+      tdPreview.appendChild(domEl('span', {
+        className: pv.gpg_ok === false ? 'pill pill-critical has-tip' : 'pill pill-safe has-tip',
+        title: depTip,
+        text: `총 ${pv.total_packages || 0}개 (의존성 +${pv.dependency_count || 0}) · ${formatPlannerBytes(pv.total_bytes || 0)}`
+      }));
+      tdPreview.appendChild(domEl('div', {
+        className: 'mono',
+        style: 'font-size:11px;color:var(--muted);margin-top:2px;',
+        text: `${resCnt > 0 ? `예상 CVE ${resCnt}건 해소 · ` : ''}${pv.gpg_ok === false ? 'GPG 차단' : 'GPG 확인'}`
+      }));
+    } else {
+      tdPreview.appendChild(domEl('span', { style: 'font-size:11.5px;color:var(--muted);', text: '미리보기 전' }));
+    }
+
+    const act = domEl('div', { className: 'toolbar-group' });
+    act.appendChild(domEl('button', {
+      type: 'button',
+      className: 'sm',
+      text: '미리보기',
+      dataset: { click: 'previewFleetBasket', args: JSON.stringify([g.agent_id]) }
+    }));
+    act.appendChild(domEl('button', {
+      type: 'button',
+      className: 'sm primary',
+      text: '이 서버 실행',
+      dataset: { click: 'executeFleetBasket', args: JSON.stringify([g.agent_id]) }
+    }));
+    act.appendChild(domEl('button', {
+      type: 'button',
+      className: 'sm danger',
+      text: '제외',
+      dataset: { click: 'removeFleetBasketAgent', args: JSON.stringify([g.agent_id]) }
+    }));
+    tr.append(tdHost, tdPkgs, tdCves, tdPreview, domEl('td', {}, act));
+    return tr;
+  });
+  tbody.replaceChildren(...rows);
+}
+
+async function previewFleetBasket(singleAgentId = '') {
+  const groups = groupFleetBasketByAgent().filter(g => !singleAgentId || g.agent_id === singleAgentId);
+  if (groups.length === 0) {
+    notify('미리보기할 보안 패치 대상이 없습니다.');
+    return;
+  }
+  const st = byId('fleetBasketStatus');
+  if (st) st.textContent = `서버 ${groups.length}대의 묶음 패치 의존성과 CVE 해소 효과를 계산 중...`;
+  for (const g of groups) {
+    const repos = defaultReposForOsVersion(g.os_version).split(/[\s,]+/).filter(Boolean);
+    const res = await maintenanceFetch('superadmin', `/api/v1/node-ops/agents/${encodeURIComponent(g.agent_id)}/plan-preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action_kind: 'pkg_upgrade',
+        repos,
+        packages: g.packages
+      })
+    });
+    if (!res) continue;
+    const out = await res.json().catch(() => ({}));
+    state.fleetBasket.previews[g.agent_id] = res.ok
+      ? out
+      : { error: out.error || `HTTP ${res.status}` };
+  }
+  if (st) st.textContent = `서버 ${groups.length}대 의존성 · CVE 미리보기 완료 (마우스를 올리면 자동 포함되는 의존성 목록이 표시됩니다).`;
+  renderFleetBasket();
+}
+
+async function executeFleetBasket(singleAgentId = '') {
+  const allGroups = groupFleetBasketByAgent().filter(g => !singleAgentId || g.agent_id === singleAgentId);
+  if (allGroups.length === 0) {
+    notify('실행할 보안 패치 장바구니 항목이 없습니다.');
+    return;
+  }
+  const rolloutMode = singleAgentId ? 'parallel' : (byId('fleetBasketRolloutMode')?.value || 'parallel');
+  const groups = (rolloutMode === 'canary' && allGroups.length > 1) ? [allGroups[0]] : allGroups;
+  const st = byId('fleetBasketStatus');
+  const customReason = (byId('fleetBasketReason')?.value || '').trim();
+  const okAgents = [];
+  const failedMsgs = [];
+  let lastJobId = '';
+
+  if (st) {
+    st.textContent = rolloutMode === 'canary' && allGroups.length > 1
+      ? `선발대(카나리) 1대(${groups[0].hostname})에 보안 패치를 먼저 등록 중... (남은 ${allGroups.length - 1}대 대기)`
+      : `서버 ${groups.length}대에 동시 단일 트랜잭션 보안 패치 작업을 등록 중...`;
+  }
+  const outcomes = await Promise.all(groups.map(async g => {
+    const cvePreview = g.cves.slice(0, 5).join(', ') + (g.cves.length > 5 ? ` 외 ${g.cves.length - 5}건` : '');
+    const reason = customReason
+      ? `${customReason} (${cvePreview})`
+      : `fleet-basket: ${cvePreview} (${g.packages.length} pkgs)`;
+    const res = await maintenanceFetch('superadmin', '/api/v1/vulns/remediate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        agent_id: g.agent_id,
+        cve_id: g.cves[0] || '',
+        packages: g.packages,
+        reason
+      })
+    });
+    if (!res) return { g, ok: false, error: '인증 취소' };
+    const out = await res.json().catch(() => ({}));
+    return res.ok
+      ? { g, ok: true, jobId: out.job_id || '' }
+      : { g, ok: false, error: out.error || `HTTP ${res.status}` };
+  }));
+
+  for (const r of outcomes) {
+    if (r.ok) {
+      okAgents.push(r.g.agent_id);
+      if (r.jobId) lastJobId = r.jobId;
+    } else {
+      failedMsgs.push(`${r.g.hostname}: ${r.error}`);
+    }
+  }
+
+  if (okAgents.length > 0) {
+    const doneSet = new Set(okAgents);
+    state.fleetBasket.entries = state.fleetBasket.entries.filter(e => !doneSet.has(e.agent_id));
+    okAgents.forEach(aid => { delete state.fleetBasket.previews[aid]; });
     state.selectedNodeOpsJobId = lastJobId || state.selectedNodeOpsJobId;
-    notify(`${selected.cve_id}: 영향 서버 ${okCount}대에 서명 스트림 패치 작업을 등록했습니다.`);
-    await Promise.all([loadFleetCves(), loadNodeOpsJobs()]);
+  }
+  const remainingCount = groupFleetBasketByAgent().length;
+  if (st) {
+    if (failedMsgs.length > 0) {
+      st.textContent = `등록 완료 ${okAgents.length}대 · 실패 ${failedMsgs.length}대 (${failedMsgs.join(' / ')})`;
+    } else if (rolloutMode === 'canary' && remainingCount > 0) {
+      st.textContent = `선발대 ${groups[0].hostname} 등록 완료 (Job: ${lastJobId || '-'}). 결과 확인 후 남은 ${remainingCount}대에 다시 실행하세요.`;
+    } else {
+      st.textContent = `서버 ${okAgents.length}대에 동시 단일 트랜잭션 보안 패치 작업을 등록했습니다 (최근 Job: ${lastJobId || '-'}).`;
+    }
+  }
+  renderFleetCves();
+  if (okAgents.length > 0) {
+    notify(rolloutMode === 'canary' && remainingCount > 0
+      ? `선발대 1대 등록 완료 (남은 ${remainingCount}대 대기 중)`
+      : `서버 ${okAgents.length}대에 동시 보안 패치 작업을 등록했습니다.`);
+    await loadNodeOpsJobs();
+  }
+  if (failedMsgs.length > 0) {
+    notify(`일부 서버 실패: ${failedMsgs[0]}`);
   }
 }
 
@@ -5017,7 +5464,94 @@ function syncPkgOpsAgentSelect() {
   } else {
     renderMirrorRepoPicker('pkgOps', false);
   }
+  if (!state.pkgOpsMultiAgentsUserEdited && sel.value) {
+    state.pkgOpsTargetAgents = new Set([sel.value]);
+  } else {
+    const activeIds = new Set(active.map(a => a.agent_id));
+    state.pkgOpsTargetAgents = new Set([...state.pkgOpsTargetAgents].filter(id => activeIds.has(id)));
+    if (state.pkgOpsTargetAgents.size === 0 && sel.value) {
+      state.pkgOpsTargetAgents.add(sel.value);
+    }
+  }
+  renderPkgOpsMultiAgentList();
   renderOsUpgradeControls('pkgOps');
+}
+
+function getSelectedPkgOpsTargetAgents() {
+  const active = (state.agents || []).filter(a => !a.revoked);
+  const activeIds = new Set(active.map(a => a.agent_id));
+  const picked = [...(state.pkgOpsTargetAgents || [])].filter(id => activeIds.has(id));
+  if (picked.length > 0) return picked;
+  const cur = (byId('pkgOpsAgentSelect')?.value || '').trim();
+  return cur ? [cur] : [];
+}
+
+function renderPkgOpsMultiAgentList() {
+  const box = byId('pkgOpsMultiAgentList');
+  const badge = byId('pkgOpsTargetServersBadge');
+  const active = (state.agents || []).filter(a => !a.revoked);
+  const selected = new Set(getSelectedPkgOpsTargetAgents());
+  if (badge) {
+    badge.textContent = `${selected.size}대 선택`;
+    badge.className = selected.size > 1 ? 'pill pill-safe' : 'pill pill-dep';
+  }
+  if (!box) return;
+  if (active.length === 0) {
+    box.replaceChildren(domEl('span', { style: 'font-size:12px;color:var(--muted);', text: '활성 에이전트가 없습니다.' }));
+    return;
+  }
+  const nodes = active.map(a => {
+    const checked = selected.has(a.agent_id);
+    return domEl('button', {
+      type: 'button',
+      className: checked ? 'sm primary' : 'sm',
+      title: `${a.hostname || a.agent_id} (RHEL ${a.os_version || '?'} · ${a.agent_id})`,
+      text: `${checked ? '✓ ' : ''}${a.hostname || a.agent_id} (${a.os_version || '?'})`,
+      dataset: { click: 'togglePkgOpsTargetAgent', args: JSON.stringify([a.agent_id]) }
+    });
+  });
+  box.replaceChildren(...nodes);
+}
+
+function togglePkgOpsTargetAgent(agentId) {
+  const id = String(agentId || '').trim();
+  if (!id) return;
+  state.pkgOpsMultiAgentsUserEdited = true;
+  if (state.pkgOpsTargetAgents.has(id)) {
+    state.pkgOpsTargetAgents.delete(id);
+  } else {
+    state.pkgOpsTargetAgents.add(id);
+  }
+  if (state.pkgOpsTargetAgents.size === 0) {
+    const cur = (byId('pkgOpsAgentSelect')?.value || '').trim();
+    if (cur) state.pkgOpsTargetAgents.add(cur);
+  }
+  state.pkgOpsBasket.preview = null;
+  state.pkgOpsBasket.multiPreviews = [];
+  renderPkgOpsMultiAgentList();
+  renderPkgOpsBasket();
+}
+
+function selectPkgOpsTargetAgents(mode) {
+  const active = (state.agents || []).filter(a => !a.revoked);
+  const curId = (byId('pkgOpsAgentSelect')?.value || '').trim();
+  const curAgt = active.find(a => a.agent_id === curId);
+  if (mode === 'all') {
+    state.pkgOpsMultiAgentsUserEdited = true;
+    state.pkgOpsTargetAgents = new Set(active.map(a => a.agent_id));
+  } else if (mode === 'same_os' && curAgt) {
+    state.pkgOpsMultiAgentsUserEdited = true;
+    state.pkgOpsTargetAgents = new Set(
+      active.filter(a => String(a.os_version || '') === String(curAgt.os_version || '')).map(a => a.agent_id)
+    );
+  } else {
+    state.pkgOpsMultiAgentsUserEdited = false;
+    state.pkgOpsTargetAgents = curId ? new Set([curId]) : new Set();
+  }
+  state.pkgOpsBasket.preview = null;
+  state.pkgOpsBasket.multiPreviews = [];
+  renderPkgOpsMultiAgentList();
+  renderPkgOpsBasket();
 }
 
 function setPkgOpsRepoPreset(preset) {
@@ -5032,6 +5566,13 @@ async function onPkgOpsAgentChange() {
     state.pkgOpsReposInitialized = true;
     setMirrorRepoSelection('pkgOps', defaults, false);
   }
+  if (aid && !state.pkgOpsMultiAgentsUserEdited) {
+    state.pkgOpsTargetAgents = new Set([aid]);
+  }
+  state.pkgOpsBasket.preview = null;
+  state.pkgOpsBasket.multiPreviews = [];
+  renderPkgOpsMultiAgentList();
+  renderPkgOpsBasket();
   await loadPkgOpsInstalled();
 }
 
@@ -5168,11 +5709,22 @@ function renderPkgOpsInstalled() {
     const tr = domEl('tr');
     const evr = `${p.epoch || 0}:${p.version || ''}-${p.release || ''}`;
     const v = vulnMap[p.name] || null;
+    const inBasket = isInPkgOpsBasket(p.name);
     const tdName = domEl('td', {}, domEl('strong', { className: 'mono', text: p.name }));
     const tdEvr = domEl('td', { className: 'mono', text: evr });
     const tdArch = domEl('td', { className: 'mono', text: p.arch || 'x86_64' });
     const tdCve = buildPkgCveCell(p.name, v);
     const act = domEl('div', { className: 'toolbar-group' });
+    act.appendChild(domEl('button', {
+      type: 'button',
+      className: inBasket ? 'sm primary' : 'sm',
+      text: inBasket ? '✓ 담김' : '+ 담기',
+      title: inBasket ? '장바구니에서 제거' : '업그레이드 장바구니에 담기',
+      dataset: {
+        click: 'togglePkgOpsBasketItem',
+        args: JSON.stringify(['pkg_upgrade', p.name, evr, '', Number(v?.cve_count || 0)])
+      }
+    }));
     act.appendChild(domEl('button', {
       type: 'button',
       className: (v && Number(v.cve_count || 0) > 0) ? 'sm primary' : 'sm',
@@ -5193,6 +5745,553 @@ function renderPkgOpsInstalled() {
     return tr;
   });
   tbody.replaceChildren(...rows);
+}
+
+function renderPkgOpsMirrorRows() {
+  const tbody = byId('pkgOpsMirrorBody');
+  if (!tbody) return;
+  const items = state.pkgOpsMirrorResults || [];
+  if (items.length === 0) return;
+  const rows = items.map(p => {
+    const tr = domEl('tr');
+    const name = p.name || '';
+    const evr = p.evr || `${p.epoch || 0}:${p.version || ''}-${p.release || ''}`;
+    const repoName = p.repo_name || p.repo || '';
+    const inBasket = isInPkgOpsBasket(name);
+    const tdCve = buildPkgCveCell(name, p, p.resolves_cves || []);
+    const act = domEl('div', { className: 'toolbar-group' });
+    act.appendChild(domEl('button', {
+      type: 'button',
+      className: inBasket ? 'sm primary' : 'sm',
+      text: inBasket ? '✓ 담김' : '+ 담기',
+      title: inBasket ? '장바구니에서 제거' : '설치 장바구니에 담기',
+      dataset: {
+        click: 'togglePkgOpsBasketItem',
+        args: JSON.stringify(['pkg_install', name, evr, repoName, Number(p.cve_count || 0)])
+      }
+    }));
+    act.appendChild(domEl('button', {
+      type: 'button',
+      className: 'sm primary',
+      text: '설치',
+      dataset: { click: 'runPkgOpsRowAction', args: JSON.stringify(['pkg_install', name]) }
+    }));
+    act.appendChild(domEl('button', {
+      type: 'button',
+      className: 'sm',
+      text: '업그레이드',
+      dataset: { click: 'runPkgOpsRowAction', args: JSON.stringify(['pkg_upgrade', name]) }
+    }));
+    tr.append(
+      domEl('td', {}, domEl('strong', { className: 'mono', text: name })),
+      domEl('td', { className: 'mono', text: evr }),
+      domEl('td', { className: 'mono', text: repoName || '-' }),
+      tdCve,
+      domEl('td', {}, act)
+    );
+    return tr;
+  });
+  tbody.replaceChildren(...rows);
+}
+
+function pkgOpsBasketActionLabel(action) {
+  if (action === 'pkg_upgrade') return '일괄 업그레이드';
+  if (action === 'pkg_remove') return '일괄 제거';
+  return '신규 설치(통합)';
+}
+
+function isInPkgOpsBasket(pkgName) {
+  const target = String(pkgName || '').trim();
+  if (!target) return false;
+  return (state.pkgOpsBasket?.items || []).some(it => it.name === target);
+}
+
+function resolveBasketRepos(aid) {
+  const agt = (state.agents || []).find(a => a.agent_id === aid);
+  const picked = getSelectedMirrorRepos('pkgOps');
+  const set = new Set(picked);
+  for (const it of (state.pkgOpsBasket?.items || [])) {
+    if (it.repo_name) set.add(it.repo_name);
+  }
+  if (set.size > 0) return Array.from(set);
+  return defaultReposForOsVersion(agt?.os_version).split(/[\s,]+/).filter(Boolean);
+}
+
+function renderPkgOpsBasket() {
+  const basket = state.pkgOpsBasket || { action: 'pkg_install', items: [], preview: null };
+  const items = basket.items || [];
+  const badge = byId('pkgOpsBasketBadge');
+  const sel = byId('pkgOpsBasketAction');
+  const chips = byId('pkgOpsBasketChips');
+  const previewBtn = byId('pkgOpsBasketPreviewBtn');
+  const execBtn = byId('pkgOpsBasketExecuteBtn');
+  const previewBox = byId('pkgOpsBasketPreviewBox');
+  const previewSummary = byId('pkgOpsBasketPreviewSummary');
+  const previewBody = byId('pkgOpsBasketPreviewBody');
+
+  if (sel && sel.value !== basket.action) sel.value = basket.action;
+  if (badge) {
+    badge.textContent = items.length > 0
+      ? `${items.length}개 담김 · ${pkgOpsBasketActionLabel(basket.action)}`
+      : '0개 담김';
+    badge.className = items.length > 0 ? 'pill pill-dep' : 'pill pill-muted';
+  }
+  const targetCount = getSelectedPkgOpsTargetAgents().length;
+  if (previewBtn) previewBtn.disabled = items.length === 0;
+  if (execBtn) {
+    execBtn.disabled = items.length === 0;
+    const serverTag = targetCount > 1 ? `서버 ${targetCount}대 · ` : '';
+    execBtn.textContent = items.length > 0
+      ? `장바구니 일괄 실행 (${serverTag}${items.length}개 · ${pkgOpsBasketActionLabel(basket.action)})`
+      : '장바구니 일괄 실행';
+  }
+
+  if (chips) {
+    if (items.length === 0) {
+      chips.replaceChildren(domEl('span', {
+        style: 'font-size:12.5px;color:var(--muted);',
+        text: "아래 검색 결과나 설치 목록에서 '+ 담기'를 눌러 함께 처리할 패키지(예: docker-ce, docker-ce-cli, docker-compose-plugin)를 담으세요. 하나의 DNF 트랜잭션으로 의존성을 맞춰 한 번에 설치·업그레이드합니다."
+      }));
+    } else {
+      const chipNodes = items.map(it => {
+        const meta = [it.evr, it.repo_name].filter(Boolean).join(' · ');
+        const chip = domEl('span', { className: 'chip chip-removable', title: meta || it.name });
+        chip.appendChild(domEl('span', { className: 'mono', text: it.name }));
+        if (it.cve_count > 0) {
+          chip.appendChild(domEl('span', {
+            className: 'pill pill-important',
+            style: 'font-size:10px;padding:1px 5px;margin-left:4px;',
+            text: `CVE ${it.cve_count}`
+          }));
+        }
+        chip.appendChild(domEl('button', {
+          type: 'button',
+          className: 'chip-remove-btn',
+          title: `${it.name} 빼기`,
+          text: '×',
+          dataset: { click: 'removePkgOpsBasketItem', args: JSON.stringify([it.name]) }
+        }));
+        return chip;
+      });
+      chips.replaceChildren(...chipNodes);
+    }
+  }
+
+  const multiBox = byId('pkgOpsBasketMultiPreviewBox');
+  const multiBody = byId('pkgOpsBasketMultiPreviewBody');
+  const multiList = Array.isArray(basket.multiPreviews) ? basket.multiPreviews : [];
+  if (multiBox) {
+    multiBox.hidden = multiList.length < 2;
+    if (multiBody && multiList.length >= 2) {
+      const mRows = multiList.map(mp => {
+        const tr = domEl('tr');
+        const tdHost = domEl('td', {},
+          domEl('strong', { text: mp.hostname || mp.agent_id }),
+          domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `RHEL ${mp.os_version || '?'} · ${mp.agent_id}` })
+        );
+        if (mp.error) {
+          tr.append(
+            tdHost,
+            domEl('td', { text: '-' }),
+            domEl('td', {}, domEl('span', { className: 'pill pill-critical', text: '오류' })),
+            domEl('td', { text: '-' }),
+            domEl('td', { style: 'color:var(--crit);font-size:11.5px;', text: mp.error })
+          );
+          return tr;
+        }
+        const resCnt = Array.isArray(mp.total_resolves_cves) ? mp.total_resolves_cves.length : 0;
+        tr.append(
+          tdHost,
+          domEl('td', { className: 'mono', style: 'font-size:11px;', text: (mp.repos || []).join(', ') || '-' }),
+          domEl('td', { className: 'mono', text: `${mp.requested_count || 0} + 의존성 ${mp.dependency_count || 0} (총 ${mp.total_packages || 0})` }),
+          domEl('td', { className: 'mono', text: formatPlannerBytes(mp.total_bytes || 0) }),
+          domEl('td', {},
+            domEl('span', {
+              className: mp.gpg_ok === false ? 'pill pill-critical' : 'pill pill-safe',
+              text: `${resCnt > 0 ? `CVE ${resCnt}건 해소 · ` : ''}${mp.gpg_ok === false ? 'GPG 차단' : 'GPG 확인'}`
+            })
+          )
+        );
+        return tr;
+      });
+      multiBody.replaceChildren(...mRows);
+    }
+  }
+
+  const pv = basket.preview;
+  if (!previewBox) return;
+  if (!pv) {
+    previewBox.hidden = true;
+    return;
+  }
+  previewBox.hidden = false;
+  if (previewSummary) {
+    const badges = [
+      domEl('span', { className: 'pill pill-dep', text: `직접 요청 ${pv.requested_count || 0}개` }),
+      domEl('span', { className: 'pill pill-muted', text: `자동 의존성 ${pv.dependency_count || 0}개` }),
+      domEl('span', { className: 'pill pill-muted', text: `총 ${pv.total_packages || 0}개 RPM · ${formatPlannerBytes(pv.total_bytes || 0)}` })
+    ];
+    const resolvesCnt = Array.isArray(pv.total_resolves_cves) ? pv.total_resolves_cves.length : 0;
+    if (resolvesCnt > 0) {
+      badges.push(domEl('span', {
+        className: 'pill pill-safe has-tip',
+        title: `해소 예상 CVE:\n${pv.total_resolves_cves.slice(0, 30).join(', ')}`,
+        text: `예상 CVE ${resolvesCnt}건 해소`
+      }));
+    }
+    if (pv.gpg_ok === false) {
+      badges.push(domEl('span', {
+        className: 'pill pill-critical has-tip',
+        title: pv.gpg_error || 'GPG 키 검증 실패',
+        text: `GPG 서명 차단: ${pv.gpg_error || '미승인 키'}`
+      }));
+    } else if (pv.action_kind !== 'pkg_remove') {
+      badges.push(domEl('span', {
+        className: 'pill pill-safe',
+        text: `GPG 서명 확인 (${pv.gpg_key_count || 0}개 키)`
+      }));
+    }
+    if (Array.isArray(pv.blocked_protected) && pv.blocked_protected.length > 0) {
+      badges.push(domEl('span', {
+        className: 'pill pill-critical',
+        text: `보호 패키지 제거 차단: ${pv.blocked_protected.join(', ')}`
+      }));
+    }
+    previewSummary.replaceChildren(...badges);
+  }
+  if (previewBody) {
+    const pvItems = Array.isArray(pv.items) ? pv.items : [];
+    const pvRows = pvItems.map(it => {
+      const tr = domEl('tr');
+      const kindPill = it.requested
+        ? domEl('span', { className: 'pill pill-dep', text: '직접 요청' })
+        : domEl('span', { className: 'pill pill-muted', text: '자동 의존성' });
+      const verText = it.change === 'remove'
+        ? `${it.installed_evr || '-'} → 제거`
+        : it.change === 'not_installed'
+          ? '미설치'
+          : it.installed_evr
+            ? `${it.installed_evr} → ${it.target_evr}`
+            : `(신규) → ${it.target_evr}`;
+      const tdCve = buildPkgCveCell(it.name || '', it, it.resolves_cves || []);
+      tr.append(
+        domEl('td', {}, domEl('strong', { className: 'mono', text: `${it.name || ''}${it.arch ? `.${it.arch}` : ''}` })),
+        domEl('td', {}, kindPill),
+        domEl('td', { className: 'mono', text: verText }),
+        domEl('td', { className: 'mono', text: it.size ? formatPlannerBytes(it.size) : '-' }),
+        tdCve
+      );
+      return tr;
+    });
+    previewBody.replaceChildren(...pvRows);
+  }
+}
+
+function togglePkgOpsBasketItem(actionKind, pkgName, evr = '', repoName = '', cveCount = 0) {
+  const name = String(pkgName || '').trim();
+  if (!name) return;
+  const basket = state.pkgOpsBasket;
+  const idx = basket.items.findIndex(it => it.name === name);
+  if (idx >= 0) {
+    basket.items.splice(idx, 1);
+    basket.preview = null;
+    renderPkgOpsBasket();
+    renderPkgOpsMirrorRows();
+    renderPkgOpsInstalled();
+    return;
+  }
+  if (actionKind === 'pkg_remove' && isProtectedPackageName(name)) {
+    notify(`보호 패키지 '${name}'는 제거 장바구니에 담을 수 없습니다.`);
+    return;
+  }
+  if (basket.items.length === 0) {
+    basket.action = actionKind;
+  } else if (
+    (basket.action === 'pkg_remove' && actionKind !== 'pkg_remove') ||
+    (basket.action !== 'pkg_remove' && actionKind === 'pkg_remove')
+  ) {
+    notify('제거 장바구니와 설치/업그레이드 장바구니는 분리해서 실행해야 합니다. 먼저 비우거나 모드를 변경하세요.');
+    return;
+  } else if (basket.action === 'pkg_upgrade' && actionKind === 'pkg_install') {
+    basket.action = 'pkg_install';
+    notify("신규 설치와 업그레이드가 함께 담겨 '신규 설치(통합)' 모드로 전환했습니다.");
+  }
+  basket.items.push({
+    name,
+    evr: String(evr || ''),
+    repo_name: String(repoName || ''),
+    cve_count: Number(cveCount || 0)
+  });
+  basket.preview = null;
+  if (repoName && !state.pkgOpsSelectedRepos.has(repoName)) {
+    const merged = Array.from(new Set([...getSelectedMirrorRepos('pkgOps'), repoName]));
+    setMirrorRepoSelection('pkgOps', merged, true);
+  }
+  renderPkgOpsBasket();
+  renderPkgOpsMirrorRows();
+  renderPkgOpsInstalled();
+}
+
+function removePkgOpsBasketItem(pkgName) {
+  const name = String(pkgName || '').trim();
+  state.pkgOpsBasket.items = (state.pkgOpsBasket.items || []).filter(it => it.name !== name);
+  state.pkgOpsBasket.preview = null;
+  renderPkgOpsBasket();
+  renderPkgOpsMirrorRows();
+  renderPkgOpsInstalled();
+}
+
+function clearPkgOpsBasket() {
+  state.pkgOpsBasket.items = [];
+  state.pkgOpsBasket.preview = null;
+  state.pkgOpsBasket.multiPreviews = [];
+  const st = byId('pkgOpsBasketStatus');
+  if (st) st.textContent = '';
+  renderPkgOpsBasket();
+  renderPkgOpsMirrorRows();
+  renderPkgOpsInstalled();
+}
+
+function onPkgOpsBasketActionChange() {
+  const next = byId('pkgOpsBasketAction')?.value || 'pkg_install';
+  state.pkgOpsBasket.action = next;
+  state.pkgOpsBasket.preview = null;
+  if (next === 'pkg_remove') {
+    const before = state.pkgOpsBasket.items.length;
+    state.pkgOpsBasket.items = state.pkgOpsBasket.items.filter(it => !isProtectedPackageName(it.name));
+    if (state.pkgOpsBasket.items.length < before) {
+      notify('보호 패키지는 일괄 제거 대상에서 자동으로 제외했습니다.');
+    }
+  }
+  renderPkgOpsBasket();
+  renderPkgOpsMirrorRows();
+  renderPkgOpsInstalled();
+}
+
+function addInputToPkgOpsBasket() {
+  const input = byId('pkgOpsInstallInput');
+  const raw = (input?.value || '').trim();
+  const names = raw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+  if (names.length === 0) {
+    notify('장바구니에 담을 패키지 이름을 입력하세요.');
+    return;
+  }
+  const action = state.pkgOpsBasket.items.length > 0 && state.pkgOpsBasket.action !== 'pkg_remove'
+    ? state.pkgOpsBasket.action
+    : 'pkg_install';
+  let added = 0;
+  for (const name of names) {
+    if (!isInPkgOpsBasket(name)) {
+      togglePkgOpsBasketItem(action, name, '', '', 0);
+      added += 1;
+    }
+  }
+  if (input && added > 0) input.value = '';
+  if (added > 0) notify(`장바구니에 ${added}개 패키지를 담았습니다.`);
+}
+
+function addVulnInstalledToBasket() {
+  const vulnMap = state.pkgOpsInstalledVulns || {};
+  const q = (byId('pkgOpsInstalledFilter')?.value || '').trim().toLowerCase();
+  const candidates = (state.pkgOpsInstalled || []).filter(p => {
+    const v = vulnMap[p.name];
+    if (!v || Number(v.cve_count || 0) <= 0) return false;
+    if (!q) return true;
+    const evr = `${p.epoch || 0}:${p.version || ''}-${p.release || ''}`;
+    const cveText = Array.isArray(v.cves) ? v.cves.map(c => c.cve_id || '').join(' ').toLowerCase() : '';
+    return String(p.name).toLowerCase().includes(q) || evr.toLowerCase().includes(q) || cveText.includes(q);
+  });
+  if (candidates.length === 0) {
+    notify('담을 수 있는 CVE 취약 설치 패키지가 없습니다.');
+    return;
+  }
+  if (state.pkgOpsBasket.items.length > 0 && state.pkgOpsBasket.action === 'pkg_remove') {
+    state.pkgOpsBasket.items = [];
+  }
+  if (state.pkgOpsBasket.items.length === 0) {
+    state.pkgOpsBasket.action = 'pkg_upgrade';
+  }
+  let added = 0;
+  for (const p of candidates) {
+    if (isInPkgOpsBasket(p.name)) continue;
+    const evr = `${p.epoch || 0}:${p.version || ''}-${p.release || ''}`;
+    const v = vulnMap[p.name];
+    state.pkgOpsBasket.items.push({
+      name: p.name,
+      evr,
+      repo_name: '',
+      cve_count: Number(v?.cve_count || 0)
+    });
+    added += 1;
+  }
+  state.pkgOpsBasket.preview = null;
+  renderPkgOpsBasket();
+  renderPkgOpsInstalled();
+  notify(`CVE 취약 패키지 ${added}개를 업그레이드 장바구니에 담았습니다.`);
+}
+
+async function previewPkgOpsBasket() {
+  const targetIds = getSelectedPkgOpsTargetAgents();
+  const st = byId('pkgOpsBasketStatus');
+  const items = state.pkgOpsBasket?.items || [];
+  if (targetIds.length === 0) {
+    notify('대상 서버를 먼저 선택하세요.');
+    return;
+  }
+  if (items.length === 0) {
+    notify('장바구니에 패키지를 먼저 담으세요.');
+    return;
+  }
+  const action = state.pkgOpsBasket.action || 'pkg_install';
+  const packages = items.map(it => it.name);
+  const autoMatch = Boolean(byId('pkgOpsAutoMatchOsRepo')?.checked ?? true);
+
+  if (targetIds.length === 1) {
+    const aid = targetIds[0];
+    const repos = action === 'pkg_remove' ? [] : resolveBasketRepos(aid);
+    if (st) st.textContent = `${packages.length}개 패키지의 의존성과 CVE 해소 효과를 계산하는 중...`;
+    const res = await maintenanceFetch('superadmin', `/api/v1/node-ops/agents/${encodeURIComponent(aid)}/plan-preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action_kind: action, repos, packages, auto_match_os_repos: autoMatch })
+    });
+    if (!res) return;
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = out.error || `의존성 미리보기 실패 (HTTP ${res.status})`;
+      state.pkgOpsBasket.preview = null;
+      state.pkgOpsBasket.multiPreviews = [];
+      if (st) st.textContent = '미리보기 오류: ' + msg;
+      renderPkgOpsBasket();
+      notify(msg);
+      return;
+    }
+    state.pkgOpsBasket.preview = out;
+    state.pkgOpsBasket.multiPreviews = [];
+    const resCveCnt = Array.isArray(out.total_resolves_cves) ? out.total_resolves_cves.length : 0;
+    if (st) {
+      st.textContent = `미리보기 완료: 직접 요청 ${out.requested_count || 0}개 + 자동 의존성 ${out.dependency_count || 0}개 (총 ${formatPlannerBytes(out.total_bytes || 0)}${resCveCnt > 0 ? `, CVE ${resCveCnt}건 해소 예상` : ''})`;
+    }
+    renderPkgOpsBasket();
+    return;
+  }
+
+  if (st) st.textContent = `서버 ${targetIds.length}대의 의존성과 CVE 해소 효과를 동시 계산 중...`;
+  const baseRepos = action === 'pkg_remove' ? [] : resolveBasketRepos(targetIds[0]);
+  const multi = await Promise.all(targetIds.map(async aid => {
+    const agt = (state.agents || []).find(a => a.agent_id === aid);
+    const res = await maintenanceFetch('superadmin', `/api/v1/node-ops/agents/${encodeURIComponent(aid)}/plan-preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action_kind: action, repos: baseRepos, packages, auto_match_os_repos: autoMatch })
+    });
+    if (!res) return { agent_id: aid, hostname: agt?.hostname || aid, os_version: agt?.os_version || '', error: '요청 취소' };
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return { agent_id: aid, hostname: agt?.hostname || aid, os_version: agt?.os_version || '', error: out.error || `HTTP ${res.status}` };
+    }
+    return out;
+  }));
+  state.pkgOpsBasket.multiPreviews = multi;
+  state.pkgOpsBasket.preview = multi.find(m => !m.error) || null;
+  const okCnt = multi.filter(m => !m.error).length;
+  if (st) st.textContent = `다중 서버 미리보기 완료: ${okCnt}/${targetIds.length}대 준비됨 (아래 표에서 서버별 리포·의존성·용량·CVE 해소를 확인하세요).`;
+  renderPkgOpsBasket();
+}
+
+async function executePkgOpsBasket() {
+  const targetIds = getSelectedPkgOpsTargetAgents();
+  const items = state.pkgOpsBasket?.items || [];
+  if (targetIds.length === 0) {
+    notify('대상 서버를 먼저 선택하세요.');
+    return;
+  }
+  if (items.length === 0) {
+    notify('장바구니에 패키지를 먼저 담으세요.');
+    return;
+  }
+  const action = state.pkgOpsBasket.action || 'pkg_install';
+  const packages = items.map(it => it.name);
+  const customReason = (byId('pkgOpsBasketReason')?.value || '').trim();
+  const reason = customReason || `pkg-basket:${action}:${packages.join(',')}`;
+
+  if (targetIds.length === 1) {
+    const aid = targetIds[0];
+    const repos = action === 'pkg_remove' ? [] : resolveBasketRepos(aid);
+    const ok = await dispatchPkgOps(action, packages, { repos, reason });
+    if (ok) {
+      clearPkgOpsBasket();
+      const reasonEl = byId('pkgOpsBasketReason');
+      if (reasonEl) reasonEl.value = '';
+    }
+    return;
+  }
+
+  const rolloutMode = byId('pkgOpsRolloutMode')?.value || 'parallel';
+  const autoMatch = Boolean(byId('pkgOpsAutoMatchOsRepo')?.checked ?? true);
+  const runIds = rolloutMode === 'canary' ? [targetIds[0]] : targetIds;
+  const baseRepos = action === 'pkg_remove' ? [] : resolveBasketRepos(runIds[0]);
+  const st = byId('pkgOpsBasketStatus');
+
+  if (st) {
+    st.textContent = rolloutMode === 'canary'
+      ? `선발대 1대 먼저 배포 등록 중... (총 ${targetIds.length}대 중 1대)`
+      : `서버 ${runIds.length}대에 동시 서명 작업을 일괄 등록 중...`;
+  }
+  const payload = {
+    batch_reason: reason,
+    auto_match_os_repos: autoMatch,
+    targets: runIds.map(aid => ({
+      agent_id: aid,
+      action_kind: action,
+      repos: baseRepos,
+      packages,
+      reason
+    }))
+  };
+  const res = await maintenanceFetch('superadmin', '/api/v1/node-ops/batch-jobs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = out.error || `다중 서버 배포 실패 (HTTP ${res.status})`;
+    if (st) st.textContent = '오류: ' + msg;
+    notify(msg);
+    return;
+  }
+  const okResults = (out.results || []).filter(r => r.ok);
+  const failResults = (out.results || []).filter(r => !r.ok);
+  const lastJob = okResults.length > 0 ? okResults[okResults.length - 1].job_id : '';
+  if (lastJob) state.selectedNodeOpsJobId = lastJob;
+
+  if (rolloutMode === 'canary' && okResults.length > 0) {
+    state.pkgOpsTargetAgents.delete(runIds[0]);
+    state.pkgOpsBasket.preview = null;
+    state.pkgOpsBasket.multiPreviews = [];
+    renderPkgOpsMultiAgentList();
+    renderPkgOpsBasket();
+    const remain = getSelectedPkgOpsTargetAgents().length;
+    if (st) st.textContent = `선발대 ${okResults[0].hostname} 등록됨 (${okResults[0].job_id}). 결과 확인 후 남은 ${remain}대에 다시 실행하세요.`;
+    notify(`선발대 1대 배포 등록 완료 (${okResults[0].job_id})`);
+    await loadNodeOpsJobs();
+    return;
+  }
+
+  if (st) {
+    st.textContent = `일괄 배포 등록 [${out.batch_id || ''}]: 성공 ${out.succeeded || 0}대 · 실패 ${out.failed || 0}대`
+      + (failResults.length > 0 ? ` (${failResults.map(f => `${f.hostname}: ${f.error}`).join(' / ')})` : '');
+  }
+  notify(`서버 ${out.succeeded || 0}/${out.total || runIds.length}대에 동시 배포 작업을 등록했습니다.`);
+  if ((out.failed || 0) === 0) {
+    clearPkgOpsBasket();
+    const reasonEl = byId('pkgOpsBasketReason');
+    if (reasonEl) reasonEl.value = '';
+  }
+  await switchTab('rollout');
+  if (lastJob) await inspectNodeOpsJob(lastJob);
 }
 
 async function searchPkgOpsMirror() {
@@ -5244,48 +6343,23 @@ async function searchPkgOpsMirror() {
     tbody.replaceChildren(tr);
     return;
   }
-  const rows = items.map(p => {
-    const tr = domEl('tr');
-    const name = p.name || '';
-    const evr = p.evr || `${p.epoch || 0}:${p.version || ''}-${p.release || ''}`;
-    const tdCve = buildPkgCveCell(name, p, p.resolves_cves || []);
-    const act = domEl('div', { className: 'toolbar-group' });
-    act.appendChild(domEl('button', {
-      type: 'button',
-      className: 'sm primary',
-      text: '설치',
-      dataset: { click: 'runPkgOpsRowAction', args: JSON.stringify(['pkg_install', name]) }
-    }));
-    act.appendChild(domEl('button', {
-      type: 'button',
-      className: 'sm',
-      text: '업그레이드',
-      dataset: { click: 'runPkgOpsRowAction', args: JSON.stringify(['pkg_upgrade', name]) }
-    }));
-    tr.append(
-      domEl('td', {}, domEl('strong', { className: 'mono', text: name })),
-      domEl('td', { className: 'mono', text: evr }),
-      domEl('td', { className: 'mono', text: p.repo_name || p.repo || '-' }),
-      tdCve,
-      domEl('td', {}, act)
-    );
-    return tr;
-  });
-  tbody.replaceChildren(...rows);
+  renderPkgOpsMirrorRows();
 }
 
-async function dispatchPkgOps(actionKind, packages) {
+async function dispatchPkgOps(actionKind, packages, opts = {}) {
   const aid = (byId('pkgOpsAgentSelect')?.value || '').trim();
   const statusEl = byId('pkgOpsStatus');
   if (!aid) {
     notify('대상 서버를 먼저 선택하세요.');
-    return;
+    return false;
   }
   if (!packages || packages.length === 0) {
     notify('패키지 이름을 하나 이상 입력하세요.');
-    return;
+    return false;
   }
-  const pickedRepos = getSelectedMirrorRepos('pkgOps');
+  const pickedRepos = Array.isArray(opts.repos) && opts.repos.length > 0
+    ? opts.repos
+    : getSelectedMirrorRepos('pkgOps');
   const agt = (state.agents || []).find(a => a.agent_id === aid);
   const repos = pickedRepos.length > 0
     ? pickedRepos
@@ -5294,7 +6368,7 @@ async function dispatchPkgOps(actionKind, packages) {
   const payload = {
     action_kind: actionKind,
     packages,
-    reason: `pkg-ops:${actionKind}:${packages.join(',')}`
+    reason: opts.reason || `pkg-ops:${actionKind}:${packages.join(',')}`
   };
   if (actionKind !== 'pkg_remove') {
     payload.repos = repos;
@@ -5306,13 +6380,13 @@ async function dispatchPkgOps(actionKind, packages) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload)
   });
-  if (!res) return;
+  if (!res) return false;
   const out = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg = out.error || `요청 실패 (HTTP ${res.status})`;
     if (statusEl) statusEl.textContent = '오류: ' + msg;
     notify(msg);
-    return;
+    return false;
   }
   const jobId = out.job_id || '';
   state.selectedNodeOpsJobId = jobId || state.selectedNodeOpsJobId;
@@ -5320,6 +6394,7 @@ async function dispatchPkgOps(actionKind, packages) {
   notify(`서명 작업 등록됨: ${jobId} (${actionKind})`);
   await switchTab('rollout');
   if (jobId) await inspectNodeOpsJob(jobId);
+  return true;
 }
 
 async function submitPkgOpsInstall() {
@@ -6551,12 +7626,31 @@ const consoleActions = new Map(Object.entries({
   revokeFleetException,
   remediateFleetCve,
   remediateFleetCveAll,
+  toggleFleetCveBasket,
+  toggleFleetHostBasket,
+  addSelectedFleetCveToBasket,
+  addFilteredFleetCvesToBasket,
+  removeFleetBasketPkg,
+  removeFleetBasketAgent,
+  clearFleetBasket,
+  previewFleetBasket,
+  executeFleetBasket,
   upgradeHostMinorFromFleet,
   selectFleetCveImpact,
   renderFleetCves,
   submitPkgOpsInstall,
   submitPkgOpsUpgrade,
   runPkgOpsRowAction,
+  togglePkgOpsBasketItem,
+  removePkgOpsBasketItem,
+  clearPkgOpsBasket,
+  onPkgOpsBasketActionChange,
+  addInputToPkgOpsBasket,
+  addVulnInstalledToBasket,
+  previewPkgOpsBasket,
+  executePkgOpsBasket,
+  togglePkgOpsTargetAgent,
+  selectPkgOpsTargetAgents,
   setPkgOpsRepoPreset,
   toggleMirrorRepo,
   filterMirrorRepoPicker,
