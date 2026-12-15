@@ -1,6 +1,7 @@
 """Exercise the embedded console with synthetic graph API responses. Pass the rhel-sec-server binary."""
 
 from pathlib import Path
+import re
 import sys
 from tempfile import TemporaryDirectory
 
@@ -202,6 +203,41 @@ def exercise(origin):
         canvas.press("Escape")
         expect(clear).to_be_disabled()
         expect(status).to_contain_text("2,000개")
+
+        # Exercise dependency graph fullscreen toggle (button, F shortcut, and Escape).
+        search.fill("pkg-1999")
+        search.press("Enter")
+        canvas.press("Enter")
+        expect(page.locator("#kpiSelected")).to_have_text("1")
+
+        fs_btn = page.locator("#graphFullscreen")
+        graph_card = page.locator("#graphCard")
+        expect(fs_btn).to_have_attribute("aria-pressed", "false")
+        expect(fs_btn).to_have_text("전체 화면")
+        normal_height = canvas.bounding_box()["height"]
+
+        fs_btn.click()
+        expect(fs_btn).to_have_attribute("aria-pressed", "true")
+        expect(fs_btn).to_have_text("전체 화면 닫기")
+        expect(graph_card).to_have_class(re.compile(r"graph-card-fullscreen"))
+        fs_height = canvas.bounding_box()["height"]
+        assert fs_height > normal_height, f"expected fullscreen viewport height > {normal_height}, got {fs_height}"
+
+        # Escape closes fullscreen first without clearing the active selection.
+        page.keyboard.press("Escape")
+        expect(fs_btn).to_have_attribute("aria-pressed", "false")
+        expect(fs_btn).to_have_text("전체 화면")
+        expect(graph_card).not_to_have_class(re.compile(r"graph-card-fullscreen"))
+        expect(page.locator("#kpiSelected")).to_have_text("1")
+        canvas.press("Escape")
+        expect(clear).to_be_disabled()
+
+        canvas.focus()
+        canvas.press("f")
+        expect(fs_btn).to_have_attribute("aria-pressed", "true")
+        canvas.press("f")
+        expect(fs_btn).to_have_attribute("aria-pressed", "false")
+
         page.set_viewport_size({"width": 420, "height": 800})
         page.emulate_media(color_scheme="dark")
         page.get_by_role("button", name="화면에 맞추기").click()

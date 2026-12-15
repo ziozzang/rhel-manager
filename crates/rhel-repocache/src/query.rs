@@ -30,7 +30,18 @@ pub struct RepoCatalogStats {
     pub capability_count: usize,
     pub resolved_edges: usize,
     pub missing_deps: usize,
+    pub module_streams_count: usize,
+    pub advisories_count: usize,
     pub db_size_bytes: u64,
+}
+
+fn format_build_time_iso(build_time: i64) -> String {
+    if build_time <= 0 {
+        return String::new();
+    }
+    jiff::Timestamp::from_second(build_time)
+        .map(|ts| ts.to_string())
+        .unwrap_or_default()
 }
 
 pub fn query_catalog_stats(conn: &Connection, db_path: &Path) -> Result<RepoCatalogStats> {
@@ -60,6 +71,20 @@ pub fn query_catalog_stats(conn: &Connection, db_path: &Path) -> Result<RepoCata
     let missing_deps: i64 = conn
         .query_row("SELECT COUNT(*) FROM repo_missing_deps", [], |r| r.get(0))
         .unwrap_or(0);
+    let module_streams_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM repo_module_streams m JOIN repo_sources s ON s.repo_id = m.repo_id WHERE s.enabled = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let advisories_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM repo_advisories a JOIN repo_sources s ON s.repo_id = a.repo_id WHERE s.enabled = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
     let db_size_bytes = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
 
     Ok(RepoCatalogStats {
@@ -68,15 +93,21 @@ pub fn query_catalog_stats(conn: &Connection, db_path: &Path) -> Result<RepoCata
         capability_count: capability_count.max(0) as usize,
         resolved_edges: resolved_edges.max(0) as usize,
         missing_deps: missing_deps.max(0) as usize,
+        module_streams_count: module_streams_count.max(0) as usize,
+        advisories_count: advisories_count.max(0) as usize,
         db_size_bytes,
     })
 }
 
 pub fn query_sources(conn: &Connection) -> Result<JsonValue> {
     let mut stmt = conn.prepare(
-        "SELECT repo_id, source_url, kind, priority, enabled, primary_sha256, pkg_count, synced_at
-         FROM repo_sources
-         ORDER BY priority ASC, repo_id ASC",
+        "SELECT s.repo_id, s.source_url, s.kind, s.priority, s.enabled,
+                s.primary_sha256, s.modules_sha256, s.updateinfo_sha256,
+                s.pkg_count, s.synced_at,
+                (SELECT COUNT(*) FROM repo_module_streams m WHERE m.repo_id = s.repo_id),
+                (SELECT COUNT(*) FROM repo_advisories a WHERE a.repo_id = s.repo_id)
+         FROM repo_sources s
+         ORDER BY s.priority ASC, s.repo_id ASC",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok(obj(vec![
@@ -86,8 +117,18 @@ pub fn query_sources(conn: &Connection) -> Result<JsonValue> {
             ("priority", JsonValue::Number(r.get::<_, i32>(3)? as f64)),
             ("enabled", JsonValue::Bool(r.get::<_, i32>(4)? != 0)),
             ("primary_sha256", JsonValue::String(r.get(5)?)),
-            ("pkg_count", JsonValue::Number(r.get::<_, i64>(6)? as f64)),
-            ("synced_at", JsonValue::String(r.get(7)?)),
+            ("modules_sha256", JsonValue::String(r.get(6)?)),
+            ("updateinfo_sha256", JsonValue::String(r.get(7)?)),
+            ("pkg_count", JsonValue::Number(r.get::<_, i64>(8)? as f64)),
+            ("synced_at", JsonValue::String(r.get(9)?)),
+            (
+                "module_streams_count",
+                JsonValue::Number(r.get::<_, i64>(10)? as f64),
+            ),
+            (
+                "advisories_count",
+                JsonValue::Number(r.get::<_, i64>(11)? as f64),
+            ),
         ]))
     })?;
     let mut out = Vec::new();
@@ -107,7 +148,7 @@ pub fn query_repos_overview(
     let stats = query_catalog_stats(conn, db_path)?;
     let mut stmt = conn.prepare(
         "SELECT p.pkg_id, p.repo_id, p.name, p.epoch, p.version, p.release, p.arch,
-                p.location_href, p.size_bytes, p.pkg_sha256
+                p.location_href, p.size_bytes, p.pkg_sha256, p.build_time
          FROM repo_packages p
          JOIN repo_sources s ON s.repo_id = p.repo_id
          WHERE s.enabled = 1
@@ -138,6 +179,7 @@ pub fn query_repos_overview(
         String,
         i64,
         String,
+        i64,
     );
     let raw_rows: Vec<PackageRow> = stmt
         .query_map(params![limit.max(1) as i64], |r| {
@@ -152,12 +194,13 @@ pub fn query_repos_overview(
                 r.get(7)?,
                 r.get(8)?,
                 r.get(9)?,
+                r.get(10)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     let mut pkgs = Vec::with_capacity(raw_rows.len());
-    for (pid, repo_id, name, epoch, version, release, arch, href, sz, sha) in raw_rows {
+    for (pid, repo_id, name, epoch, version, release, arch, href, sz, sha, build_time) in raw_rows {
         let mut provides = Vec::new();
         for pr in prov_stmt.query_map(params![pid], |r| {
             Ok(format_cap_display(
@@ -188,6 +231,11 @@ pub fn query_repos_overview(
             ("relative_path", JsonValue::String(href)),
             ("size_bytes", JsonValue::Number(sz as f64)),
             ("sha256", JsonValue::String(sha)),
+            ("build_time", JsonValue::Number(build_time as f64)),
+            (
+                "build_time_iso",
+                JsonValue::String(format_build_time_iso(build_time)),
+            ),
             ("provides", str_array(&provides)),
             ("requires", str_array(&requires)),
         ]));
@@ -214,6 +262,14 @@ pub fn query_repos_overview(
         (
             "resolved_dependency_edges",
             JsonValue::Number(stats.resolved_edges as f64),
+        ),
+        (
+            "module_streams_count",
+            JsonValue::Number(stats.module_streams_count as f64),
+        ),
+        (
+            "advisories_count",
+            JsonValue::Number(stats.advisories_count as f64),
         ),
         ("repos", str_array(&stats.enabled_repos)),
         ("packages", JsonValue::Array(pkgs)),
@@ -461,7 +517,7 @@ pub fn search_packages_with_os(
     let mut stmt = conn.prepare(
         "SELECT p.pkg_id, p.repo_id, p.nevra, p.name, p.epoch, p.version, p.release, p.arch,
                 p.srpm_name, p.location_href, p.pkg_sha256, p.size_bytes, p.summary, s.source_url,
-                s.priority
+                s.priority, p.build_time
          FROM repo_packages p
          JOIN repo_sources s ON s.repo_id = p.repo_id
          WHERE s.enabled = 1
@@ -498,6 +554,7 @@ pub fn search_packages_with_os(
             r.get::<_, String>(12)?,
             r.get::<_, String>(13)?,
             r.get::<_, i32>(14)?,
+            r.get::<_, i64>(15)?,
         ))
     })?;
 
@@ -518,6 +575,7 @@ pub fn search_packages_with_os(
             summary,
             src_url,
             priority,
+            build_time,
         ) = row?;
         let fuzzy = if q.is_empty() {
             1
@@ -543,6 +601,11 @@ pub fn search_packages_with_os(
             ("download_url", JsonValue::String(download_url)),
             ("pkg_sha256", JsonValue::String(sha256)),
             ("size_bytes", JsonValue::Number(size_bytes as f64)),
+            ("build_time", JsonValue::Number(build_time as f64)),
+            (
+                "build_time_iso",
+                JsonValue::String(format_build_time_iso(build_time)),
+            ),
             ("summary", JsonValue::String(summary)),
             ("score", JsonValue::Number(fuzzy as f64)),
             ("release_match", JsonValue::String(rel_label.to_string())),
@@ -741,7 +804,7 @@ pub fn query_dependency_plan_for_os(
 
     let mut pkg_stmt = conn.prepare_cached(
         "SELECT p.pkg_id, p.repo_id, p.nevra, p.name, p.epoch, p.version, p.release, p.arch,
-                p.srpm_name, p.location_href, p.pkg_sha256, p.size_bytes, s.source_url
+                p.srpm_name, p.location_href, p.pkg_sha256, p.size_bytes, s.source_url, p.build_time
          FROM repo_packages p
          JOIN repo_sources s ON s.repo_id = p.repo_id
          WHERE p.pkg_id = ?1",
@@ -768,6 +831,8 @@ pub fn query_dependency_plan_for_os(
             let sha: String = r.get(10)?;
             let sz: i64 = r.get(11)?;
             let src_url: String = r.get(12)?;
+            let build_time: i64 = r.get(13)?;
+            let build_time_iso = format_build_time_iso(build_time);
             total_bytes += sz;
             let evr_str = format!("{}:{}-{}", epoch, ver, rel);
 
@@ -785,6 +850,8 @@ pub fn query_dependency_plan_for_os(
                 ),
                 ("pkg_sha256", JsonValue::String(sha)),
                 ("size_bytes", JsonValue::Number(sz as f64)),
+                ("build_time", JsonValue::Number(build_time as f64)),
+                ("build_time_iso", JsonValue::String(build_time_iso.clone())),
             ]);
             let r_obj = obj(vec![
                 ("name", JsonValue::String(name)),
@@ -792,6 +859,8 @@ pub fn query_dependency_plan_for_os(
                 ("evr", JsonValue::String(evr_str)),
                 ("arch", JsonValue::String(p_arch)),
                 ("reason", JsonValue::String(reason.clone())),
+                ("build_time", JsonValue::Number(build_time as f64)),
+                ("build_time_iso", JsonValue::String(build_time_iso)),
             ]);
             Ok((m_obj, r_obj))
         })?;
@@ -1400,15 +1469,17 @@ pub fn query_package_detail(
         return Ok(None);
     };
 
-    let (srpm_name, summary, description, url, license, nevra): (
+    let (srpm_name, summary, description, url, license, nevra, build_time, file_time): (
         String,
         String,
         String,
         String,
         String,
         String,
+        i64,
+        i64,
     ) = conn.query_row(
-        "SELECT srpm_name, summary, description, url, license, nevra
+        "SELECT srpm_name, summary, description, url, license, nevra, build_time, file_time
          FROM repo_packages
          WHERE pkg_id = ?1",
         params![cand.pkg_id],
@@ -1420,6 +1491,8 @@ pub fn query_package_detail(
                 r.get(3)?,
                 r.get(4)?,
                 r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
             ))
         },
     )?;
@@ -1544,7 +1617,7 @@ pub fn query_package_detail(
     let mut all_versions: Vec<(u8, String, String, String, i32, JsonValue)> = Vec::new();
     {
         let mut stmt = conn.prepare_cached(
-            "SELECT p.pkg_id, p.repo_id, p.nevra, p.epoch, p.version, p.release, p.arch, s.priority
+            "SELECT p.pkg_id, p.repo_id, p.nevra, p.epoch, p.version, p.release, p.arch, s.priority, p.build_time
              FROM repo_packages p
              JOIN repo_sources s ON s.repo_id = p.repo_id
              WHERE s.enabled = 1
@@ -1561,10 +1634,11 @@ pub fn query_package_detail(
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
                 r.get::<_, i32>(7)?,
+                r.get::<_, i64>(8)?,
             ))
         })?;
         for r in rows {
-            let (pid, repo_id, v_nevra, ep, ver, rel, v_arch, prio) = r?;
+            let (pid, repo_id, v_nevra, ep, ver, rel, v_arch, prio, v_bt) = r?;
             let (r_rank, r_lbl) = release_match_rank(&rel, target_os);
             let item = obj(vec![
                 ("pkg_id", JsonValue::Number(pid as f64)),
@@ -1573,6 +1647,11 @@ pub fn query_package_detail(
                 ("evr", JsonValue::String(format!("{ep}:{ver}-{rel}"))),
                 ("arch", JsonValue::String(v_arch)),
                 ("release_match", JsonValue::String(r_lbl.to_string())),
+                ("build_time", JsonValue::Number(v_bt as f64)),
+                (
+                    "build_time_iso",
+                    JsonValue::String(format_build_time_iso(v_bt)),
+                ),
                 ("selected", JsonValue::Bool(pid == cand.pkg_id)),
             ]);
             all_versions.push((r_rank, ep, ver, rel, prio, item));
@@ -1604,6 +1683,12 @@ pub fn query_package_detail(
         ("arch", JsonValue::String(cand.arch.clone())),
         ("srpm_name", JsonValue::String(srpm_name)),
         ("size_bytes", JsonValue::Number(cand.size_bytes as f64)),
+        ("build_time", JsonValue::Number(build_time as f64)),
+        (
+            "build_time_iso",
+            JsonValue::String(format_build_time_iso(build_time)),
+        ),
+        ("file_time", JsonValue::Number(file_time as f64)),
         ("pkg_sha256", JsonValue::String(cand.pkg_sha256.clone())),
         (
             "location_href",
@@ -1668,4 +1753,435 @@ pub fn query_systemd_units_for_packages(
         .into_iter()
         .map(|(k, v)| (k, v.into_iter().collect()))
         .collect())
+}
+
+pub fn query_module_streams(conn: &Connection, repo_id_filter: Option<&str>) -> Result<JsonValue> {
+    let repo_f = repo_id_filter.unwrap_or("").trim();
+    let mut stmt = conn.prepare(
+        "SELECT m.repo_id, m.module_name, m.stream, m.version, m.context, m.arch, m.is_default
+         FROM repo_module_streams m
+         JOIN repo_sources s ON s.repo_id = m.repo_id
+         WHERE s.enabled = 1
+           AND (?1 = '' OR m.repo_id = ?1)
+         ORDER BY m.module_name ASC, m.stream ASC, m.version DESC, m.repo_id ASC",
+    )?;
+    let mut art_stmt = conn.prepare_cached(
+        "SELECT nevra FROM repo_module_artifacts
+         WHERE repo_id = ?1 AND module_name = ?2 AND stream = ?3
+           AND version = ?4 AND context = ?5 AND arch = ?6
+         ORDER BY nevra ASC",
+    )?;
+
+    let rows: Vec<(String, String, String, String, String, String, i32)> = stmt
+        .query_map(params![repo_f], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for (repo_id, module_name, stream, version, context, arch, is_default) in rows {
+        let artifacts: Vec<String> = art_stmt
+            .query_map(
+                params![repo_id, module_name, stream, version, context, arch],
+                |r| r.get::<_, String>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        out.push(obj(vec![
+            ("repo_id", JsonValue::String(repo_id)),
+            ("module_name", JsonValue::String(module_name)),
+            ("stream", JsonValue::String(stream)),
+            ("version", JsonValue::String(version)),
+            ("context", JsonValue::String(context)),
+            ("arch", JsonValue::String(arch)),
+            ("is_default", JsonValue::Bool(is_default != 0)),
+            ("artifact_count", JsonValue::Number(artifacts.len() as f64)),
+            ("artifacts", str_array(&artifacts)),
+        ]));
+    }
+    Ok(JsonValue::Array(out))
+}
+
+pub fn query_advisories(
+    conn: &Connection,
+    repo_id_filter: Option<&str>,
+    cve_filter: Option<&str>,
+    limit: usize,
+) -> Result<JsonValue> {
+    let repo_f = repo_id_filter.unwrap_or("").trim();
+    let cve_f = cve_filter.unwrap_or("").trim();
+    let eff_limit = if limit == 0 { 100 } else { limit.min(5000) };
+
+    let mut stmt = conn.prepare(
+        "SELECT a.repo_id, a.advisory_id, a.adv_type, a.severity, a.title, a.issued_at, a.updated_at
+         FROM repo_advisories a
+         JOIN repo_sources s ON s.repo_id = a.repo_id
+         WHERE s.enabled = 1
+           AND (?1 = '' OR a.repo_id = ?1)
+           AND (?2 = '' OR EXISTS (
+               SELECT 1 FROM repo_advisory_cves c
+               WHERE c.repo_id = a.repo_id
+                 AND c.advisory_id = a.advisory_id
+                 AND UPPER(c.cve_id) = UPPER(?2)
+           ))
+         ORDER BY a.updated_at DESC, a.issued_at DESC, a.advisory_id DESC
+         LIMIT ?3",
+    )?;
+    let mut cve_stmt = conn.prepare_cached(
+        "SELECT cve_id FROM repo_advisory_cves
+         WHERE repo_id = ?1 AND advisory_id = ?2
+         ORDER BY cve_id ASC",
+    )?;
+    let mut pkg_stmt = conn.prepare_cached(
+        "SELECT pkg_name, epoch, version, release, arch, filename
+         FROM repo_advisory_packages
+         WHERE repo_id = ?1 AND advisory_id = ?2
+         ORDER BY pkg_name ASC, arch ASC, filename ASC",
+    )?;
+
+    let rows: Vec<(String, String, String, String, String, String, String)> = stmt
+        .query_map(params![repo_f, cve_f, eff_limit as i64], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for (repo_id, advisory_id, adv_type, severity, title, issued_at, updated_at) in rows {
+        let cves: Vec<String> = cve_stmt
+            .query_map(params![repo_id, advisory_id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let packages: Vec<JsonValue> = pkg_stmt
+            .query_map(params![repo_id, advisory_id], |r| {
+                Ok(obj(vec![
+                    ("pkg_name", JsonValue::String(r.get(0)?)),
+                    ("epoch", JsonValue::String(r.get(1)?)),
+                    ("version", JsonValue::String(r.get(2)?)),
+                    ("release", JsonValue::String(r.get(3)?)),
+                    ("arch", JsonValue::String(r.get(4)?)),
+                    ("filename", JsonValue::String(r.get(5)?)),
+                ]))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        out.push(obj(vec![
+            ("repo_id", JsonValue::String(repo_id)),
+            ("advisory_id", JsonValue::String(advisory_id)),
+            ("adv_type", JsonValue::String(adv_type)),
+            ("severity", JsonValue::String(severity)),
+            ("title", JsonValue::String(title)),
+            ("issued_at", JsonValue::String(issued_at)),
+            ("updated_at", JsonValue::String(updated_at)),
+            ("cves", str_array(&cves)),
+            ("packages", JsonValue::Array(packages)),
+        ]));
+    }
+    Ok(JsonValue::Array(out))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRepoProfile {
+    pub os_version: String,
+    pub major: u32,
+    pub minor: Option<u32>,
+    pub eus: bool,
+    pub arch: String,
+    pub extra_tags: Vec<String>,
+    pub repo_ids: Vec<String>,
+    pub core_repos: Vec<String>,
+    pub addon_repos: Vec<String>,
+    pub fallback_used: bool,
+    pub notes: Vec<String>,
+}
+
+impl HostRepoProfile {
+    pub fn to_json(&self) -> JsonValue {
+        obj(vec![
+            ("os_version", JsonValue::String(self.os_version.clone())),
+            ("major", JsonValue::Number(self.major as f64)),
+            (
+                "minor",
+                self.minor
+                    .map(|m| JsonValue::Number(m as f64))
+                    .unwrap_or(JsonValue::Null),
+            ),
+            ("eus", JsonValue::Bool(self.eus)),
+            ("arch", JsonValue::String(self.arch.clone())),
+            ("extra_tags", str_array(&self.extra_tags)),
+            ("repo_ids", str_array(&self.repo_ids)),
+            ("core_repos", str_array(&self.core_repos)),
+            ("addon_repos", str_array(&self.addon_repos)),
+            ("fallback_used", JsonValue::Bool(self.fallback_used)),
+            ("notes", str_array(&self.notes)),
+        ])
+    }
+}
+
+fn is_core_rhel_repo(repo_id: &str) -> bool {
+    let lower = repo_id.to_ascii_lowercase();
+    lower.starts_with("rhel-")
+        && (lower.contains("-baseos-")
+            || lower.contains("-appstream-")
+            || lower.contains("-codeready-builder-"))
+}
+
+fn extract_repo_el_major_minor(repo_id: &str) -> Option<(u32, Option<u32>)> {
+    let lower = repo_id.to_ascii_lowercase();
+    for seg in lower.split('-') {
+        if let Some(rest) = seg.strip_prefix("rhel").or_else(|| seg.strip_prefix("el")) {
+            if !rest.is_empty() {
+                if let Some((maj, min)) = rest.split_once('.') {
+                    if let (Ok(m), Ok(n)) = (maj.parse::<u32>(), min.parse::<u32>()) {
+                        return Some((m, Some(n)));
+                    }
+                } else if let Ok(m) = rest.parse::<u32>() {
+                    return Some((m, None));
+                }
+            }
+        }
+    }
+    // Check `epel-9-x86_64` or `rhel-9-...` style where major is its own hyphen segment.
+    let segs: Vec<&str> = lower.split('-').collect();
+    for win in segs.windows(2) {
+        if matches!(win[0], "epel" | "rhel" | "el") {
+            if let Ok(m) = win[1].parse::<u32>() {
+                return Some((m, None));
+            }
+        }
+    }
+    None
+}
+
+fn is_addon_compatible_with_os(
+    repo_id: &str,
+    major: u32,
+    minor_opt: Option<u32>,
+    arch: &str,
+) -> bool {
+    if is_core_rhel_repo(repo_id) {
+        return false;
+    }
+    let lower = repo_id.to_ascii_lowercase();
+    let known_arches = ["x86_64", "aarch64", "ppc64le", "s390x"];
+    let has_known_arch = known_arches
+        .iter()
+        .any(|a| lower.ends_with(&format!("-{a}")) || lower.contains(&format!("-{a}-")));
+    if has_known_arch {
+        let arch_l = arch.to_ascii_lowercase();
+        if !lower.ends_with(&format!("-{arch_l}")) && !lower.contains(&format!("-{arch_l}-")) {
+            return false;
+        }
+    }
+    if let Some((r_maj, r_min_opt)) = extract_repo_el_major_minor(&lower) {
+        if r_maj != major {
+            return false;
+        }
+        if let Some(r_min) = r_min_opt {
+            if minor_opt != Some(r_min) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn normalize_profile_tag(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    for prefix in ["addon:", "addon=", "repo:", "repo=", "product=", "product:"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return rest.trim().to_string();
+        }
+    }
+    lower
+}
+
+fn addon_matches_tag(repo_id: &str, tag: &str) -> bool {
+    if tag.is_empty() {
+        return false;
+    }
+    if tag == "*" || tag == "all" || tag == "addons" || tag == "all-addons" {
+        return true;
+    }
+    let lower = repo_id.to_ascii_lowercase();
+    match tag {
+        "epel" => lower.starts_with("epel-"),
+        "cuda" | "gpu" => lower.starts_with("cuda-"),
+        "nvidia" => lower.starts_with("cuda-") || lower.starts_with("nvidia-"),
+        "docker" | "docker-ce" => lower.starts_with("docker-"),
+        "doca" => lower.starts_with("doca-"),
+        "k8s" | "kubernetes" => lower.starts_with("k8s-"),
+        "pgdg" | "postgres" | "postgresql" => lower.starts_with("pgdg-"),
+        "temurin" | "java" | "jdk" => lower.starts_with("temurin-"),
+        "nodesource" | "nodejs" => lower.starts_with("nodesource-"),
+        _ => {
+            lower == tag
+                || lower.starts_with(&format!("{tag}-"))
+                || lower.contains(&format!("-{tag}-"))
+                || (tag.starts_with("node") && lower.starts_with(&format!("nodesource-{tag}")))
+        }
+    }
+}
+
+pub fn resolve_host_repo_profile(
+    conn: &Connection,
+    os_version: &str,
+    eus: bool,
+    extra_tags: &[String],
+) -> Result<HostRepoProfile> {
+    let (major, minor_opt) = parse_target_os_version(os_version)
+        .ok_or_else(|| anyhow!("invalid os_version '{}'", os_version))?;
+
+    let mut arch = "x86_64".to_string();
+    let mut normalized_tags = Vec::new();
+    for raw in extra_tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(a) = lower
+            .strip_prefix("arch=")
+            .or_else(|| lower.strip_prefix("arch:"))
+        {
+            if !a.trim().is_empty() {
+                arch = a.trim().to_string();
+                continue;
+            }
+        }
+        normalized_tags.push(normalize_profile_tag(trimmed));
+    }
+
+    let enabled_repos: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT repo_id FROM repo_sources WHERE enabled = 1 ORDER BY priority ASC, repo_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    let enabled_set: BTreeSet<&str> = enabled_repos.iter().map(String::as_str).collect();
+
+    let pick_first = |candidates: Vec<String>| -> Option<String> {
+        candidates
+            .into_iter()
+            .find(|c| enabled_set.contains(c.as_str()))
+    };
+
+    let mut core_repos = Vec::new();
+    let mut notes = Vec::new();
+    let mut fallback_used = false;
+
+    let (baseos_cands, appstream_cands, crb_cands) = match minor_opt {
+        Some(minor) if eus => (
+            vec![
+                format!("rhel-{major}.{minor}-eus-baseos-{arch}"),
+                format!("rhel-{major}.{minor}-baseos-{arch}"),
+                format!("rhel-{major}-baseos-{arch}"),
+            ],
+            vec![
+                format!("rhel-{major}.{minor}-eus-appstream-{arch}"),
+                format!("rhel-{major}.{minor}-appstream-{arch}"),
+                format!("rhel-{major}-appstream-{arch}"),
+            ],
+            vec![
+                format!("rhel-{major}.{minor}-eus-codeready-builder-{arch}"),
+                format!("rhel-{major}.{minor}-codeready-builder-{arch}"),
+                format!("rhel-{major}-codeready-builder-{arch}"),
+            ],
+        ),
+        Some(minor) => (
+            vec![
+                format!("rhel-{major}.{minor}-baseos-{arch}"),
+                format!("rhel-{major}-baseos-{arch}"),
+            ],
+            vec![
+                format!("rhel-{major}.{minor}-appstream-{arch}"),
+                format!("rhel-{major}-appstream-{arch}"),
+            ],
+            vec![
+                format!("rhel-{major}.{minor}-codeready-builder-{arch}"),
+                format!("rhel-{major}-codeready-builder-{arch}"),
+            ],
+        ),
+        None => (
+            vec![format!("rhel-{major}-baseos-{arch}")],
+            vec![format!("rhel-{major}-appstream-{arch}")],
+            vec![format!("rhel-{major}-codeready-builder-{arch}")],
+        ),
+    };
+
+    if let Some(chosen) = pick_first(baseos_cands.clone()) {
+        if chosen != baseos_cands[0] {
+            fallback_used = true;
+            notes.push(format!(
+                "BaseOS fell back from {} to {}",
+                baseos_cands[0], chosen
+            ));
+        }
+        core_repos.push(chosen);
+    }
+    if let Some(chosen) = pick_first(appstream_cands.clone()) {
+        if chosen != appstream_cands[0] {
+            fallback_used = true;
+            notes.push(format!(
+                "AppStream fell back from {} to {}",
+                appstream_cands[0], chosen
+            ));
+        }
+        core_repos.push(chosen);
+    }
+    if let Some(chosen) = pick_first(crb_cands) {
+        core_repos.push(chosen);
+    }
+
+    let mut addon_repos = Vec::new();
+    if !normalized_tags.is_empty() {
+        for repo_id in &enabled_repos {
+            if !is_addon_compatible_with_os(repo_id, major, minor_opt, &arch) {
+                continue;
+            }
+            if normalized_tags
+                .iter()
+                .any(|t| addon_matches_tag(repo_id, t))
+            {
+                addon_repos.push(repo_id.clone());
+            }
+        }
+    }
+
+    let mut repo_ids = core_repos.clone();
+    for a in &addon_repos {
+        if !repo_ids.contains(a) {
+            repo_ids.push(a.clone());
+        }
+    }
+
+    Ok(HostRepoProfile {
+        os_version: os_version.trim().to_string(),
+        major,
+        minor: minor_opt,
+        eus,
+        arch,
+        extra_tags: extra_tags.to_vec(),
+        repo_ids,
+        core_repos,
+        addon_repos,
+        fallback_used,
+        notes,
+    })
 }

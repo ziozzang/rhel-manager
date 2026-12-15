@@ -17,7 +17,7 @@ use rhel_core::storage_path::{safe_join, StorageName};
 use rusqlite::{params, Connection};
 
 use crate::config::RepoConnectionSettings;
-use crate::query::RepoCatalogStats;
+use crate::query::{HostRepoProfile, RepoCatalogStats};
 use crate::schema::open_repocache_db;
 use crate::sync::{
     probe_repo_source, rebuild_cross_repo_graph, sync_repo_source_with_settings, RepoSourceSpec,
@@ -98,6 +98,14 @@ impl RepoCacheStore {
                 ("cache_hit", JsonValue::Bool(out.cache_hit)),
                 ("primary_sha256", JsonValue::String(out.primary_sha256)),
                 ("pkg_count", JsonValue::Number(out.pkg_count as f64)),
+                (
+                    "module_streams_count",
+                    JsonValue::Number(out.module_streams_count as f64),
+                ),
+                (
+                    "advisories_count",
+                    JsonValue::Number(out.advisories_count as f64),
+                ),
             ]));
         }
 
@@ -227,6 +235,39 @@ impl RepoCacheStore {
     pub fn list_sources(&self) -> Result<JsonValue, String> {
         let guard = self.conn.lock().unwrap();
         query::query_sources(&guard).map_err(|e| e.to_string())
+    }
+
+    pub fn list_module_streams(&self, repo_id_filter: Option<&str>) -> Result<JsonValue, String> {
+        if let Some(id) = repo_id_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            StorageName::new(id).map_err(|e| e.to_string())?;
+        }
+        let guard = self.conn.lock().unwrap();
+        query::query_module_streams(&guard, repo_id_filter).map_err(|e| e.to_string())
+    }
+
+    pub fn list_advisories(
+        &self,
+        repo_id_filter: Option<&str>,
+        cve_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<JsonValue, String> {
+        if let Some(id) = repo_id_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            StorageName::new(id).map_err(|e| e.to_string())?;
+        }
+        let guard = self.conn.lock().unwrap();
+        query::query_advisories(&guard, repo_id_filter, cve_filter, limit)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn resolve_host_repo_profile(
+        &self,
+        os_version: &str,
+        eus: bool,
+        extra_tags: &[String],
+    ) -> Result<HostRepoProfile, String> {
+        let guard = self.conn.lock().unwrap();
+        query::resolve_host_repo_profile(&guard, os_version, eus, extra_tags)
+            .map_err(|e| e.to_string())
     }
 
     pub fn search_packages(
@@ -1060,5 +1101,847 @@ mod path_tests {
             .unwrap();
         assert_eq!(revs.len(), 1);
         assert_eq!(revs[0].get_str("name"), "foo-cli");
+    }
+}
+
+#[cfg(test)]
+mod w01_tests {
+    use super::*;
+    use crate::config::{discover_local_mirror_repos, mirror_repo_priority};
+    use flate2::{write::GzEncoder, Compression};
+    use rhel_core::sha256::sha256_hex;
+    use std::fs;
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn zstd_bytes(raw: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(raw, 3).unwrap()
+    }
+
+    fn xz_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut enc = liblzma::write::XzEncoder::new(Vec::new(), 1);
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn bz2_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    struct RepodataFixture<'a> {
+        data_type: &'a str,
+        filename: &'a str,
+        compressed: &'a [u8],
+        open_bytes: &'a [u8],
+    }
+
+    fn write_repomd_repo(repo_dir: &Path, entries: &[RepodataFixture<'_>]) {
+        let repodata = repo_dir.join("repodata");
+        fs::create_dir_all(&repodata).unwrap();
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<repomd xmlns="http://linux.duke.edu/metadata/repo">
+  <revision>1710000123</revision>
+"#,
+        );
+        for item in entries {
+            fs::write(repodata.join(item.filename), item.compressed).unwrap();
+            let sha = sha256_hex(item.compressed);
+            let open_sha = sha256_hex(item.open_bytes);
+            xml.push_str(&format!(
+                r#"  <data type="{}">
+    <checksum type="sha256">{}</checksum>
+    <open-checksum type="sha256">{}</open-checksum>
+    <location href="repodata/{}"/>
+    <timestamp>1710000123</timestamp>
+    <size>{}</size>
+    <open-size>{}</open-size>
+  </data>
+"#,
+                item.data_type,
+                sha,
+                open_sha,
+                item.filename,
+                item.compressed.len(),
+                item.open_bytes.len()
+            ));
+        }
+        xml.push_str("</repomd>\n");
+        fs::write(repodata.join("repomd.xml"), xml).unwrap();
+    }
+
+    #[test]
+    fn ingests_modules_yaml_defaults_updateinfo_and_build_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let appstream = tmp.path().join("rhel-9.4-appstream-x86_64");
+        let docker = tmp.path().join("docker-ce-el9-x86_64");
+        let extra_xz = tmp.path().join("custom-xz-repo");
+
+        let primary_appstream = r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm" packages="2">
+  <package type="rpm">
+    <name>ruby</name><arch>x86_64</arch><version epoch="0" ver="3.3.1" rel="2.el9_4"/>
+    <checksum type="sha256">1111aaaa</checksum>
+    <time file="1710000100" build="1710000000"/>
+    <size package="102400"/>
+    <location href="Packages/ruby-3.3.1-2.el9_4.x86_64.rpm"/>
+    <format>
+      <rpm:license>MIT</rpm:license>
+      <rpm:sourcerpm>ruby-3.3.1-2.el9_4.src.rpm</rpm:sourcerpm>
+      <rpm:provides><rpm:entry name="ruby" flags="EQ" epoch="0" ver="3.3.1" rel="2.el9_4"/></rpm:provides>
+      <rpm:requires><rpm:entry name="ruby-libs"/></rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>ruby-libs</name><arch>x86_64</arch><version epoch="0" ver="3.3.1" rel="2.el9_4"/>
+    <checksum type="sha256">2222bbbb</checksum>
+    <time file="0" build="0"/>
+    <size package="204800"/>
+    <location href="Packages/ruby-libs-3.3.1-2.el9_4.x86_64.rpm"/>
+    <format>
+      <rpm:provides><rpm:entry name="ruby-libs"/></rpm:provides>
+    </format>
+  </package>
+</metadata>"#;
+
+        let modules_yaml = r#"---
+document: modulemd
+version: 2
+data:
+  name: ruby
+  stream: "3.3"
+  version: 9040020240503183840
+  context: "9"
+  arch: x86_64
+  artifacts:
+    rpms:
+    - ruby-0:3.3.1-2.el9_4.x86_64
+    - ruby-libs-0:3.3.1-2.el9_4.x86_64
+---
+document: modulemd
+version: 2
+data:
+  name: nodejs
+  stream: 18
+  version: 9040020240101010101
+  context: 200e0407
+  arch: x86_64
+  artifacts:
+    rpms:
+    - nodejs-1:18.19.0-1.el9_4.x86_64
+---
+document: modulemd-defaults
+version: 1
+data:
+  module: ruby
+  stream: "3.3"
+  profiles:
+    "3.3": [common]
+---
+document: modulemd-defaults
+version: 1
+data:
+  module: nodejs
+  profiles:
+    "18": [common]
+"#;
+
+        let updateinfo_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<updates>
+  <update status="final" type="security" version="2" from="release-engineering@redhat.com">
+    <id>RHSA-2024:3100</id>
+    <issued date="2024-05-15 10:00:00 UTC" />
+    <title>Important: ruby security update</title>
+    <severity>Important</severity>
+    <updated date="2024-05-15 10:05:00 UTC" />
+    <references>
+      <reference id="CVE-2024-1234" title="CVE-2024-1234" type="cve" href="https://access.redhat.com/security/cve/CVE-2024-1234" />
+      <reference id="CVE-2024-5678" title="CVE-2024-5678" type="cve" href="https://access.redhat.com/security/cve/CVE-2024-5678" />
+      <reference id="RHSA-2024:3100" type="self" />
+    </references>
+    <pkglist>
+      <collection short="rhel-9.4-appstream">
+        <name>Red Hat Enterprise Linux AppStream</name>
+        <package name="ruby" version="3.3.1" release="2.el9_4" epoch="0" arch="x86_64">
+          <filename>ruby-3.3.1-2.el9_4.x86_64.rpm</filename>
+        </package>
+      </collection>
+    </pkglist>
+  </update>
+  <update status="final" type="bugfix" version="1">
+    <id>RHBA-2024:3101</id>
+    <issued date="2024-05-16" />
+    <title>nodejs bug fix update</title>
+    <severity>None</severity>
+    <pkglist>
+      <collection short="rhel-9.4-appstream">
+        <package name="nodejs" version="18.19.0" release="1.el9_4" epoch="1" arch="x86_64" />
+      </collection>
+    </pkglist>
+  </update>
+</updates>"#;
+
+        let primary_appstream_gz = gzip_bytes(primary_appstream.as_bytes());
+        let modules_xz = xz_bytes(modules_yaml.as_bytes());
+        let updateinfo_zst = zstd_bytes(updateinfo_xml.as_bytes());
+        write_repomd_repo(
+            &appstream,
+            &[
+                RepodataFixture {
+                    data_type: "primary",
+                    filename: "primary.xml.gz",
+                    compressed: &primary_appstream_gz,
+                    open_bytes: primary_appstream.as_bytes(),
+                },
+                RepodataFixture {
+                    data_type: "modules",
+                    filename: "modules.yaml.xz",
+                    compressed: &modules_xz,
+                    open_bytes: modules_yaml.as_bytes(),
+                },
+                RepodataFixture {
+                    data_type: "updateinfo",
+                    filename: "updateinfo.xml.zst",
+                    compressed: &updateinfo_zst,
+                    open_bytes: updateinfo_xml.as_bytes(),
+                },
+            ],
+        );
+
+        let primary_docker = r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common" packages="1">
+  <package type="rpm">
+    <name>docker-ce</name><arch>x86_64</arch><version epoch="3" ver="28.1.1" rel="1.el9"/>
+    <checksum type="sha256">3333cccc</checksum>
+    <time file="1715000100" build="1715000000"/>
+    <size package="4096"/>
+    <location href="Packages/docker-ce-28.1.1-1.el9.x86_64.rpm"/>
+  </package>
+</metadata>"#;
+        let primary_docker_bz2 = bz2_bytes(primary_docker.as_bytes());
+        let empty_updates_zst = zstd_bytes(b"<?xml version=\"1.0\"?><updates></updates>");
+        write_repomd_repo(
+            &docker,
+            &[
+                RepodataFixture {
+                    data_type: "primary",
+                    filename: "primary.xml.bz2",
+                    compressed: &primary_docker_bz2,
+                    open_bytes: primary_docker.as_bytes(),
+                },
+                RepodataFixture {
+                    data_type: "updateinfo",
+                    filename: "updateinfo.xml.zst",
+                    compressed: &empty_updates_zst,
+                    open_bytes: b"<?xml version=\"1.0\"?><updates></updates>",
+                },
+            ],
+        );
+
+        let primary_extra = r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common" packages="1">
+  <package type="rpm">
+    <name>temurin-21-jdk</name><arch>x86_64</arch><version epoch="0" ver="21.0.3" rel="1"/>
+    <checksum type="sha256">4444dddd</checksum>
+    <size package="8192"/>
+    <location href="Packages/temurin-21-jdk.rpm"/>
+  </package>
+</metadata>"#;
+        let updateinfo_bz2 = bz2_bytes(
+            br#"<?xml version="1.0"?><updates><update type="enhancement"><id>RHEA-2024:0009</id><title>JDK enhancement</title></update></updates>"#,
+        );
+        let modules_plain = "---\ndocument: modulemd\nversion: 2\ndata:\n  name: java\n  stream: \"21\"\n  version: 1\n  context: c1\n  arch: x86_64\n";
+        write_repomd_repo(
+            &extra_xz,
+            &[
+                RepodataFixture {
+                    data_type: "primary",
+                    filename: "primary.xml",
+                    compressed: primary_extra.as_bytes(),
+                    open_bytes: primary_extra.as_bytes(),
+                },
+                RepodataFixture {
+                    data_type: "modules",
+                    filename: "modules.yaml",
+                    compressed: modules_plain.as_bytes(),
+                    open_bytes: modules_plain.as_bytes(),
+                },
+                RepodataFixture {
+                    data_type: "updateinfo",
+                    filename: "updateinfo.xml.bz2",
+                    compressed: &updateinfo_bz2,
+                    open_bytes: b"enhancement",
+                },
+            ],
+        );
+
+        let store = RepoCacheStore::open(tmp.path().join("repocache")).unwrap();
+        let specs = vec![
+            RepoSourceSpec {
+                repo_id: "rhel-9.4-appstream-x86_64".into(),
+                source_url: appstream.to_string_lossy().into(),
+                priority: 20,
+                enabled: true,
+            },
+            RepoSourceSpec {
+                repo_id: "docker-ce-el9-x86_64".into(),
+                source_url: docker.to_string_lossy().into(),
+                priority: 50,
+                enabled: true,
+            },
+            RepoSourceSpec {
+                repo_id: "custom-xz-repo".into(),
+                source_url: extra_xz.to_string_lossy().into(),
+                priority: 60,
+                enabled: true,
+            },
+        ];
+
+        let sync1 = store.sync_sources(&specs, false).unwrap();
+        let synced_repos = sync1.get("synced_repos").unwrap().as_array().unwrap();
+        assert_eq!(synced_repos.len(), 3);
+        assert_eq!(synced_repos[0].get_f64("module_streams_count") as usize, 2);
+        assert_eq!(synced_repos[0].get_f64("advisories_count") as usize, 2);
+        assert_eq!(synced_repos[1].get_f64("module_streams_count") as usize, 0);
+        assert_eq!(synced_repos[1].get_f64("advisories_count") as usize, 0);
+        assert_eq!(synced_repos[2].get_f64("module_streams_count") as usize, 1);
+        assert_eq!(synced_repos[2].get_f64("advisories_count") as usize, 1);
+
+        // Cache hit second time preserves rich metadata counts.
+        let sync2 = store.sync_sources(&specs, false).unwrap();
+        let synced2 = sync2.get("synced_repos").unwrap().as_array().unwrap();
+        assert!(synced2.iter().all(|r| r.get_bool("cache_hit")));
+        assert_eq!(synced2[0].get_f64("module_streams_count") as usize, 2);
+        assert_eq!(synced2[0].get_f64("advisories_count") as usize, 2);
+
+        let stats = store.catalog_stats().unwrap();
+        assert_eq!(stats.total_packages, 4);
+        assert_eq!(stats.module_streams_count, 3);
+        assert_eq!(stats.advisories_count, 3);
+
+        let overview = store.repos_overview("/srv/repo", 100).unwrap();
+        assert_eq!(overview.get_f64("module_streams_count") as usize, 3);
+        assert_eq!(overview.get_f64("advisories_count") as usize, 3);
+        let sources_val = store.list_sources().unwrap();
+        let sources_arr = sources_val.as_array().unwrap();
+        let app_ov = sources_arr
+            .iter()
+            .find(|r| r.get_str("repo_id") == "rhel-9.4-appstream-x86_64")
+            .unwrap();
+        assert_eq!(app_ov.get_f64("module_streams_count") as usize, 2);
+        assert_eq!(app_ov.get_f64("advisories_count") as usize, 2);
+
+        // Module stream queries
+        let all_mods_val = store.list_module_streams(None).unwrap();
+        let all_mods = all_mods_val.as_array().unwrap();
+        assert_eq!(all_mods.len(), 3);
+        let app_mods_val = store
+            .list_module_streams(Some("rhel-9.4-appstream-x86_64"))
+            .unwrap();
+        let app_mods = app_mods_val.as_array().unwrap();
+        assert_eq!(app_mods.len(), 2);
+        let ruby_mod = app_mods
+            .iter()
+            .find(|m| m.get_str("module_name") == "ruby")
+            .unwrap();
+        assert_eq!(ruby_mod.get_str("stream"), "3.3");
+        assert_eq!(ruby_mod.get_str("version"), "9040020240503183840");
+        assert!(ruby_mod.get_bool("is_default"));
+        let ruby_arts = ruby_mod.get("artifacts").unwrap().as_array().unwrap();
+        assert_eq!(ruby_arts.len(), 2);
+        let node_mod = app_mods
+            .iter()
+            .find(|m| m.get_str("module_name") == "nodejs")
+            .unwrap();
+        assert_eq!(node_mod.get_str("stream"), "18");
+        assert_eq!(node_mod.get_str("context"), "200e0407");
+        assert!(!node_mod.get_bool("is_default"));
+
+        // Advisory queries (CVE filter + limit)
+        let by_cve_val = store
+            .list_advisories(Some("rhel-9.4-appstream-x86_64"), Some("cve-2024-1234"), 10)
+            .unwrap();
+        let by_cve = by_cve_val.as_array().unwrap();
+        assert_eq!(by_cve.len(), 1);
+        assert_eq!(by_cve[0].get_str("advisory_id"), "RHSA-2024:3100");
+        assert_eq!(by_cve[0].get_str("adv_type"), "security");
+        assert_eq!(by_cve[0].get_str("severity"), "Important");
+        let cves = by_cve[0].get("cves").unwrap().as_array().unwrap();
+        assert_eq!(cves.len(), 2);
+        let adv_pkgs = by_cve[0].get("packages").unwrap().as_array().unwrap();
+        assert_eq!(adv_pkgs.len(), 1);
+        assert_eq!(
+            adv_pkgs[0].get_str("filename"),
+            "ruby-3.3.1-2.el9_4.x86_64.rpm"
+        );
+
+        assert_eq!(
+            store
+                .list_advisories(None, None, 2)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // build_time + build_time_iso checks across search, detail, and plan
+        let search = store
+            .search_packages_for_os("ruby", None, Some("x86_64"), Some("9.4"), 10)
+            .unwrap();
+        let arr = search.as_array().unwrap();
+        let ruby_row = arr.iter().find(|r| r.get_str("name") == "ruby").unwrap();
+        assert_eq!(ruby_row.get_f64("build_time") as i64, 1710000000);
+        assert_eq!(ruby_row.get_str("build_time_iso"), "2024-03-09T16:00:00Z");
+        let ruby_libs_row = arr
+            .iter()
+            .find(|r| r.get_str("name") == "ruby-libs")
+            .unwrap();
+        assert_eq!(ruby_libs_row.get_f64("build_time") as i64, 0);
+        assert_eq!(ruby_libs_row.get_str("build_time_iso"), "");
+
+        let detail = store
+            .package_detail("ruby", "x86_64", Some("9.4"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.get_f64("build_time") as i64, 1710000000);
+        assert_eq!(detail.get_str("build_time_iso"), "2024-03-09T16:00:00Z");
+        assert_eq!(detail.get_f64("file_time") as i64, 1710000100);
+
+        let plan = store
+            .plan_for_os(&["ruby".to_string()], "x86_64", Some("9.4"))
+            .unwrap();
+        let manifest = plan.get("download_manifest").unwrap().as_array().unwrap();
+        let ruby_manifest = manifest
+            .iter()
+            .find(|m| m.get_str("name") == "ruby")
+            .unwrap();
+        assert_eq!(ruby_manifest.get_f64("build_time") as i64, 1710000000);
+        assert_eq!(
+            ruby_manifest.get_str("build_time_iso"),
+            "2024-03-09T16:00:00Z"
+        );
+    }
+
+    #[test]
+    fn sync_rolls_back_atomically_if_modules_or_updateinfo_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join("atomic-repo");
+        let primary_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common" packages="1">
+  <package type="rpm">
+    <name>good-pkg</name><arch>x86_64</arch><version epoch="0" ver="1.0" rel="1.el9"/>
+    <checksum type="sha256">aaaa</checksum>
+    <time file="1700000001" build="1700000000"/>
+    <size package="100"/>
+    <location href="Packages/good-pkg.rpm"/>
+  </package>
+</metadata>"#;
+        let good_mods = "---\ndocument: modulemd\nversion: 2\ndata:\n  name: goodmod\n  stream: \"1\"\n  version: 1\n  context: c\n  arch: x86_64\n";
+        let good_adv = br#"<?xml version="1.0"?><updates><update type="bugfix"><id>RHBA-2024:0001</id><title>ok</title></update></updates>"#;
+        let primary_gz = gzip_bytes(primary_xml.as_bytes());
+        let mods_gz = gzip_bytes(good_mods.as_bytes());
+        let adv_gz = gzip_bytes(good_adv);
+
+        write_repomd_repo(
+            &repo_dir,
+            &[
+                RepodataFixture {
+                    data_type: "primary",
+                    filename: "primary.xml.gz",
+                    compressed: &primary_gz,
+                    open_bytes: primary_xml.as_bytes(),
+                },
+                RepodataFixture {
+                    data_type: "modules",
+                    filename: "modules.yaml.gz",
+                    compressed: &mods_gz,
+                    open_bytes: good_mods.as_bytes(),
+                },
+                RepodataFixture {
+                    data_type: "updateinfo",
+                    filename: "updateinfo.xml.gz",
+                    compressed: &adv_gz,
+                    open_bytes: good_adv,
+                },
+            ],
+        );
+
+        let store = RepoCacheStore::open(tmp.path().join("repocache")).unwrap();
+        let spec = RepoSourceSpec {
+            repo_id: "atomic-repo".into(),
+            source_url: repo_dir.to_string_lossy().into(),
+            priority: 10,
+            enabled: true,
+        };
+        store
+            .sync_sources(std::slice::from_ref(&spec), false)
+            .unwrap();
+
+        // Replace updateinfo with corrupt XML (valid gzip) and new primary to force an error mid-transaction.
+        let primary2_xml = primary_xml.replace("1.0", "2.0");
+        let primary2_gz = gzip_bytes(primary2_xml.as_bytes());
+        let corrupt_adv_raw = b"<?xml version=\"1.0\"?><updates><unclosed";
+        let corrupt_adv_gz = gzip_bytes(corrupt_adv_raw);
+        write_repomd_repo(
+            &repo_dir,
+            &[
+                RepodataFixture {
+                    data_type: "primary",
+                    filename: "primary.xml.gz",
+                    compressed: &primary2_gz,
+                    open_bytes: primary2_xml.as_bytes(),
+                },
+                RepodataFixture {
+                    data_type: "modules",
+                    filename: "modules.yaml.gz",
+                    compressed: &mods_gz,
+                    open_bytes: good_mods.as_bytes(),
+                },
+                RepodataFixture {
+                    data_type: "updateinfo",
+                    filename: "updateinfo.xml.gz",
+                    compressed: &corrupt_adv_gz,
+                    open_bytes: corrupt_adv_raw,
+                },
+            ],
+        );
+
+        assert!(store.sync_sources(&[spec], true).is_err());
+
+        // Previous committed transaction rows must still be intact.
+        let detail = store
+            .package_detail("good-pkg", "x86_64", None)
+            .unwrap()
+            .expect("prior package must survive rollback");
+        assert_eq!(detail.get_str("version"), "1.0");
+        assert_eq!(
+            store
+                .list_module_streams(None)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_advisories(None, None, 10)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn discovers_local_mirror_repos_safely_with_priorities_and_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mirror = tmp.path().join("mirror");
+        let repos = mirror.join("repos");
+        let state = mirror.join("state");
+        fs::create_dir_all(&repos).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        let mk_repo = |id: &str| {
+            let rd = repos.join(id).join("repodata");
+            fs::create_dir_all(&rd).unwrap();
+            fs::write(rd.join("repomd.xml"), "<repomd/>").unwrap();
+        };
+        for id in [
+            "rhel-9.4-baseos-x86_64",
+            "rhel-9.4-eus-baseos-x86_64",
+            "rhel-9.4-appstream-x86_64",
+            "rhel-9.4-eus-appstream-x86_64",
+            "rhel-9-codeready-builder-x86_64",
+            "epel-9-x86_64",
+            "cuda-rhel9-x86_64-cuda13-latest",
+            "docker-ce-el9-x86_64",
+            "unpublished-repo",
+            ".hidden-repo",
+        ] {
+            mk_repo(id);
+        }
+        // Directory without repodata/repomd.xml must be skipped.
+        fs::create_dir_all(repos.join("no-repomd/repodata")).unwrap();
+        // Symlinked repo directory must be skipped.
+        let outside = tmp.path().join("outside-repo");
+        fs::create_dir_all(outside.join("repodata")).unwrap();
+        fs::write(outside.join("repodata/repomd.xml"), "<repomd/>").unwrap();
+        symlink(&outside, repos.join("symlinked-repo")).unwrap();
+        // Symlinked repomd.xml must be skipped.
+        let sym_repomd_dir = repos.join("symlinked-repomd/repodata");
+        fs::create_dir_all(&sym_repomd_dir).unwrap();
+        symlink(
+            outside.join("repodata/repomd.xml"),
+            sym_repomd_dir.join("repomd.xml"),
+        )
+        .unwrap();
+
+        fs::write(
+            state.join("rhel-9.4-baseos-x86_64.report.json"),
+            r#"{"published":true,"selected_packages":1252,"finished_at":"2026-12-15T02:21:00Z","upstream_revision":"1734220000"}"#,
+        )
+        .unwrap();
+        fs::write(
+            state.join("unpublished-repo.report.json"),
+            r#"{"published":false,"selected_packages":0}"#,
+        )
+        .unwrap();
+
+        let discovered = discover_local_mirror_repos(&mirror).unwrap();
+        let ids: Vec<&str> = discovered.iter().map(|r| r.repo_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "rhel-9.4-baseos-x86_64",
+                "rhel-9.4-eus-baseos-x86_64",
+                "rhel-9.4-appstream-x86_64",
+                "rhel-9.4-eus-appstream-x86_64",
+                "rhel-9-codeready-builder-x86_64",
+                "epel-9-x86_64",
+                "cuda-rhel9-x86_64-cuda13-latest",
+                "docker-ce-el9-x86_64",
+            ]
+        );
+        assert_eq!(discovered[0].priority, 10);
+        assert_eq!(discovered[0].published, Some(true));
+        assert_eq!(discovered[0].selected_packages, Some(1252));
+        assert_eq!(discovered[0].upstream_revision, "1734220000");
+        assert_eq!(mirror_repo_priority("pgdg-16-el9-x86_64"), 50);
+
+        // Symlinked mirror root must be refused.
+        let mirror_link = tmp.path().join("mirror-link");
+        symlink(&mirror, &mirror_link).unwrap();
+        assert!(discover_local_mirror_repos(&mirror_link).is_err());
+    }
+
+    #[test]
+    fn resolves_host_repo_profile_for_eus_non_eus_rolling_and_addons() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RepoCacheStore::open(tmp.path().join("repocache")).unwrap();
+
+        let seed_repo = |repo_id: &str, priority: i32, enabled: bool| {
+            let d = tmp.path().join(repo_id);
+            let p_xml = r#"<?xml version="1.0"?><metadata xmlns="http://linux.duke.edu/metadata/common" packages="0"></metadata>"#;
+            let p_gz = gzip_bytes(p_xml.as_bytes());
+            write_repomd_repo(
+                &d,
+                &[RepodataFixture {
+                    data_type: "primary",
+                    filename: "primary.xml.gz",
+                    compressed: &p_gz,
+                    open_bytes: p_xml.as_bytes(),
+                }],
+            );
+            let spec = RepoSourceSpec {
+                repo_id: repo_id.to_string(),
+                source_url: d.to_string_lossy().to_string(),
+                priority,
+                enabled: true,
+            };
+            store.sync_sources(&[spec], false).unwrap();
+            if !enabled {
+                store.set_source_enabled(repo_id, false).unwrap();
+            }
+        };
+
+        for (id, prio, en) in [
+            ("rhel-9.4-baseos-x86_64", 10, true),
+            ("rhel-9.4-eus-baseos-x86_64", 12, true),
+            ("rhel-9.4-appstream-x86_64", 20, true),
+            ("rhel-9.4-eus-appstream-x86_64", 22, true),
+            ("rhel-9-baseos-x86_64", 10, true),
+            ("rhel-9-appstream-x86_64", 20, true),
+            ("rhel-9-codeready-builder-x86_64", 30, true),
+            ("epel-9-x86_64", 40, true),
+            ("cuda-rhel9-x86_64-cuda13-latest", 50, true),
+            ("docker-ce-el9-x86_64", 50, true),
+            ("doca-rhel9.4-x86_64", 50, true),
+            ("doca-rhel9.6-x86_64", 50, true),
+            ("k8s-v1.30-el9-x86_64", 50, true),
+            ("pgdg-16-el9-x86_64", 50, true),
+            ("temurin-el9-x86_64", 50, true),
+            ("nodesource-node20-el9-x86_64", 50, true),
+            ("cuda-rhel8-x86_64", 50, true),
+            ("epel-9-aarch64", 40, true),
+        ] {
+            seed_repo(id, prio, en);
+        }
+
+        // 9.4 + EUS + all add-on tags -> EUS BaseOS/AppStream + CRB + RHEL9 x86_64 addons (excludes 9.6, el8, aarch64).
+        let tags: Vec<String> = [
+            "epel",
+            "cuda",
+            "docker",
+            "doca",
+            "k8s",
+            "pgdg",
+            "temurin",
+            "nodesource",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let eus_prof = store.resolve_host_repo_profile("9.4", true, &tags).unwrap();
+        assert!(!eus_prof.fallback_used);
+        assert_eq!(
+            eus_prof.core_repos,
+            vec![
+                "rhel-9.4-eus-baseos-x86_64",
+                "rhel-9.4-eus-appstream-x86_64",
+                "rhel-9-codeready-builder-x86_64",
+            ]
+        );
+        assert_eq!(
+            eus_prof.addon_repos,
+            vec![
+                "epel-9-x86_64",
+                "cuda-rhel9-x86_64-cuda13-latest",
+                "doca-rhel9.4-x86_64",
+                "docker-ce-el9-x86_64",
+                "k8s-v1.30-el9-x86_64",
+                "nodesource-node20-el9-x86_64",
+                "pgdg-16-el9-x86_64",
+                "temurin-el9-x86_64",
+            ]
+        );
+
+        // Non-EUS 9.4 never pulls -eus- or rolling.
+        let std_prof = store.resolve_host_repo_profile("9.4", false, &[]).unwrap();
+        assert!(!std_prof.fallback_used);
+        assert_eq!(
+            std_prof.core_repos,
+            vec![
+                "rhel-9.4-baseos-x86_64",
+                "rhel-9.4-appstream-x86_64",
+                "rhel-9-codeready-builder-x86_64",
+            ]
+        );
+
+        // Rolling RHEL 9 picks rhel-9-*.
+        let rolling = store.resolve_host_repo_profile("9", false, &[]).unwrap();
+        assert_eq!(
+            rolling.core_repos,
+            vec![
+                "rhel-9-baseos-x86_64",
+                "rhel-9-appstream-x86_64",
+                "rhel-9-codeready-builder-x86_64",
+            ]
+        );
+
+        // Disable EUS repos -> 9.4 + EUS falls back cleanly to non-EUS 9.4 with fallback_used=true.
+        store
+            .set_source_enabled("rhel-9.4-eus-baseos-x86_64", false)
+            .unwrap();
+        store
+            .set_source_enabled("rhel-9.4-eus-appstream-x86_64", false)
+            .unwrap();
+        let fallback_prof = store.resolve_host_repo_profile("9.4", true, &[]).unwrap();
+        assert!(fallback_prof.fallback_used);
+        assert_eq!(
+            fallback_prof.core_repos,
+            vec![
+                "rhel-9.4-baseos-x86_64",
+                "rhel-9.4-appstream-x86_64",
+                "rhel-9-codeready-builder-x86_64",
+            ]
+        );
+    }
+
+    #[test]
+    fn smoke_syncs_real_nas_rhel94_mirror_read_only() {
+        let mirror_root = Path::new("/mnt/smb_storage/rhel-mirror");
+        let baseos_dir = mirror_root.join("repos/rhel-9.4-baseos-x86_64");
+        let appstream_dir = mirror_root.join("repos/rhel-9.4-appstream-x86_64");
+        if !baseos_dir.join("repodata/repomd.xml").is_file()
+            || !appstream_dir.join("repodata/repomd.xml").is_file()
+        {
+            eprintln!(
+                "NAS mirror not mounted at {}; skipping smoke test",
+                mirror_root.display()
+            );
+            return;
+        }
+
+        let discovered = discover_local_mirror_repos(mirror_root).unwrap();
+        assert!(
+            !discovered.is_empty(),
+            "expected published NAS mirror repos"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RepoCacheStore::open(tmp.path().join("repocache")).unwrap();
+        let specs = vec![
+            RepoSourceSpec {
+                repo_id: "rhel-9.4-baseos-x86_64".into(),
+                source_url: baseos_dir.to_string_lossy().into(),
+                priority: 10,
+                enabled: true,
+            },
+            RepoSourceSpec {
+                repo_id: "rhel-9.4-appstream-x86_64".into(),
+                source_url: appstream_dir.to_string_lossy().into(),
+                priority: 20,
+                enabled: true,
+            },
+        ];
+
+        let sync = store.sync_sources(&specs, false).unwrap();
+        let stats = store.catalog_stats().unwrap();
+        let modules_val = store.list_module_streams(None).unwrap();
+        let modules = modules_val.as_array().unwrap();
+        let baseos_adv_val = store
+            .list_advisories(Some("rhel-9.4-baseos-x86_64"), None, 5000)
+            .unwrap();
+        let baseos_advisories = baseos_adv_val.as_array().unwrap();
+        let appstream_adv_val = store
+            .list_advisories(Some("rhel-9.4-appstream-x86_64"), None, 5000)
+            .unwrap();
+        let appstream_advisories = appstream_adv_val.as_array().unwrap();
+
+        eprintln!(
+            "NAS_SMOKE discovered={} packages={} module_streams={} advisories={} (baseos={}, appstream={})",
+            discovered.len(),
+            stats.total_packages,
+            stats.module_streams_count,
+            stats.advisories_count,
+            baseos_advisories.len(),
+            appstream_advisories.len()
+        );
+        let synced = sync.get("synced_repos").unwrap().as_array().unwrap();
+        assert_eq!(synced.len(), 2);
+        assert!(stats.total_packages > 5000);
+        assert!(stats.module_streams_count > 0);
+        assert_eq!(modules.len(), stats.module_streams_count);
+        assert!(stats.advisories_count > 3000);
+        assert_eq!(
+            baseos_advisories.len() + appstream_advisories.len(),
+            stats.advisories_count
+        );
+
+        let profile = store.resolve_host_repo_profile("9.4", true, &[]).unwrap();
+        assert!(profile.fallback_used);
+        assert_eq!(
+            profile.core_repos,
+            vec!["rhel-9.4-baseos-x86_64", "rhel-9.4-appstream-x86_64"]
+        );
+
+        let bash = store
+            .search_packages_for_os("bash", None, Some("x86_64"), Some("9.4"), 5)
+            .unwrap();
+        let bash_first = &bash.as_array().unwrap()[0];
+        assert!(bash_first.get_f64("build_time") > 0.0);
+        assert!(!bash_first.get_str("build_time_iso").is_empty());
     }
 }

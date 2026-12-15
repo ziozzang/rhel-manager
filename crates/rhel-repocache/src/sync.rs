@@ -1,15 +1,15 @@
-//! Incremental repodata (`repomd.xml` + `primary.xml.gz/.zst` + `.rpm` directory fallback) fetcher,
-//! live upstream server probe, local disk cache, streaming XML parser, normalized capability dictionary
-//! builder, and cross-repository dependency graph materializer.
+//! Incremental repodata (`repomd.xml` + `primary` + `modules` + `updateinfo` + `.rpm` directory fallback)
+//! fetcher, live upstream server probe, local disk cache, streaming XML/YAML parsers, normalized
+//! capability dictionary builder, and cross-repository dependency graph materializer.
 
 use rhel_core::storage_path::{safe_join, StorageName};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek};
+use std::io::{self, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use jiff::Timestamp;
@@ -26,6 +26,12 @@ use crate::config::RepoConnectionSettings;
 use crate::richdep::{eval_rich_expr, is_rich_dep, parse_rich_dep, usrmove_alias, CapReq};
 use crate::schema::optimize_repocache_db;
 
+const MAX_REPOMD_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_COMPRESSED_METADATA_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_PRIMARY_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_MODULES_UNCOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_UPDATEINFO_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct RepoSourceSpec {
     pub repo_id: String,
@@ -40,11 +46,137 @@ pub struct SyncOutcome {
     pub cache_hit: bool,
     pub primary_sha256: String,
     pub pkg_count: usize,
+    pub module_streams_count: usize,
+    pub advisories_count: usize,
+}
+
+struct ResolvedMetadataFile {
+    path: PathBuf,
+    sha256: String,
 }
 
 enum ResolvedRepoInput {
-    PrimaryXml { path: PathBuf, sha256: String },
-    PlainRpmDir { root: PathBuf, sha256: String },
+    Repodata {
+        primary: ResolvedMetadataFile,
+        modules: Option<ResolvedMetadataFile>,
+        updateinfo: Option<ResolvedMetadataFile>,
+    },
+    PlainRpmDir {
+        root: PathBuf,
+        sha256: String,
+    },
+}
+
+struct BoundedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut probe = [0u8; 1];
+            return match self.inner.read(&mut probe) {
+                Ok(0) => Ok(0),
+                Ok(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "metadata stream exceeds maximum allowed size",
+                )),
+                Err(e) => Err(e),
+            };
+        }
+        let max_read = (buf.len() as u64).min(self.remaining) as usize;
+        let n = self.inner.read(&mut buf[..max_read])?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+fn read_bounded_bytes<R: Read>(mut reader: R, limit: u64, label: &str) -> Result<Vec<u8>> {
+    let mut bounded = BoundedReader::new(&mut reader, limit);
+    let mut out = Vec::new();
+    bounded
+        .read_to_end(&mut out)
+        .with_context(|| format!("failed reading {label} within {limit} byte limit"))?;
+    Ok(out)
+}
+
+fn read_local_bounded_bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("failed to stat {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("refusing symlinked metadata file {}", path.display());
+    }
+    if !meta.is_file() {
+        bail!("metadata path is not a regular file: {}", path.display());
+    }
+    if meta.len() > limit {
+        bail!(
+            "metadata file {} ({} bytes) exceeds limit ({} bytes)",
+            path.display(),
+            meta.len(),
+            limit
+        );
+    }
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    read_bounded_bytes(file, limit, &path.display().to_string())
+}
+
+fn fetch_http_bounded_bytes(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    limit: u64,
+) -> Result<Vec<u8>> {
+    let resp = client
+        .get(url)
+        .send()
+        .with_context(|| format!("GET {url}"))?
+        .error_for_status()
+        .with_context(|| format!("HTTP error from {url}"))?;
+    if let Some(cl) = resp.content_length() {
+        if cl > limit {
+            bail!("HTTP response from {url} ({cl} bytes) exceeds limit ({limit} bytes)");
+        }
+    }
+    read_bounded_bytes(resp, limit, url)
+}
+
+fn safe_join_relative(root: &Path, rel_href: &str) -> Result<PathBuf> {
+    let trimmed = rel_href.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains('\\') {
+        bail!("invalid relative metadata href '{rel_href}'");
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
+        bail!("unsafe relative metadata href '{rel_href}'");
+    }
+    safe_join(root, parts).with_context(|| format!("unsafe metadata path '{rel_href}'"))
+}
+
+fn safe_href_file_name(href: &str, default_name: &str) -> Result<String> {
+    let name = Path::new(href)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(default_name);
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
+        bail!("invalid metadata filename in href '{href}'");
+    }
+    Ok(name.to_string())
 }
 
 pub fn build_http_client(settings: &RepoConnectionSettings) -> Result<reqwest::blocking::Client> {
@@ -126,6 +258,7 @@ pub fn detect_metadata_compression(head: &[u8]) -> Option<MetadataCompression> {
         Some(MetadataCompression::Bzip2)
     } else if head.starts_with(b"<?xml")
         || head.starts_with(b"<metadata")
+        || head.starts_with(b"<updates")
         || head.starts_with(b"\xef\xbb\xbf")
     {
         Some(MetadataCompression::None)
@@ -134,39 +267,54 @@ pub fn detect_metadata_compression(head: &[u8]) -> Option<MetadataCompression> {
     }
 }
 
-/// Opens a repodata metadata file and decompresses it on the fly. Unknown
-/// formats stop here with a message naming the file, instead of reaching the
-/// XML parser as compressed bytes.
-fn open_metadata_reader(path: &Path) -> Result<(Box<dyn Read>, MetadataCompression)> {
-    let mut file = File::open(path)
-        .with_context(|| format!("failed to open primary metadata {}", path.display()))?;
-    let mut head = [0u8; 8];
+fn looks_like_plain_yaml(head: &[u8]) -> bool {
+    let trimmed = head.trim_ascii_start();
+    trimmed.is_empty()
+        || trimmed.starts_with(b"---")
+        || trimmed.starts_with(b"document:")
+        || trimmed.starts_with(b"#")
+}
+
+/// Opens a repodata metadata file and decompresses it on the fly while bounding
+/// the decompressed stream to `max_uncompressed` bytes.
+fn open_metadata_reader_for(
+    path: &Path,
+    allow_plain_yaml: bool,
+    max_uncompressed: u64,
+) -> Result<(Box<dyn Read>, MetadataCompression)> {
+    let mut file =
+        File::open(path).with_context(|| format!("failed to open metadata {}", path.display()))?;
+    let mut head = [0u8; 64];
     let mut filled = 0usize;
     while filled < head.len() {
         match file.read(&mut head[filled..]) {
             Ok(0) => break,
             Ok(n) => filled += n,
             Err(e) => {
-                return Err(anyhow!(
-                    "failed to read primary metadata {}: {e}",
-                    path.display()
-                ))
+                return Err(anyhow!("failed to read metadata {}: {e}", path.display()));
             }
         }
     }
-    let kind = detect_metadata_compression(&head[..filled]).ok_or_else(|| {
-        anyhow!(
-            "unsupported metadata compression in {}: leading bytes {} are not plain XML, gzip, zstd, xz or bzip2",
-            path.display(),
-            head[..filled.min(6)]
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        )
-    })?;
+    let slice = &head[..filled];
+    let kind = detect_metadata_compression(slice)
+        .or_else(|| detect_metadata_compression(slice.trim_ascii_start()))
+        .or_else(|| {
+            (allow_plain_yaml && looks_like_plain_yaml(slice)).then_some(MetadataCompression::None)
+        })
+        .ok_or_else(|| {
+            anyhow!(
+                "unsupported metadata compression in {}: leading bytes {} are not plain {}, gzip, zstd, xz or bzip2",
+                path.display(),
+                head[..filled.min(6)]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                if allow_plain_yaml { "XML/YAML" } else { "XML" }
+            )
+        })?;
     file.rewind()
-        .with_context(|| format!("failed to rewind primary metadata {}", path.display()))?;
+        .with_context(|| format!("failed to rewind metadata {}", path.display()))?;
     let buffered = BufReader::with_capacity(128 * 1024, file);
     let reader: Box<dyn Read> = match kind {
         MetadataCompression::Gzip => Box::new(GzDecoder::new(buffered)),
@@ -175,7 +323,7 @@ fn open_metadata_reader(path: &Path) -> Result<(Box<dyn Read>, MetadataCompressi
         MetadataCompression::Bzip2 => Box::new(BzDecoder::new(buffered)),
         MetadataCompression::None => Box::new(buffered),
     };
-    Ok((reader, kind))
+    Ok((Box::new(BoundedReader::new(reader, max_uncompressed)), kind))
 }
 
 pub fn probe_repo_source(
@@ -199,7 +347,9 @@ pub fn probe_repo_source(
                     for e in entries.flatten() {
                         let fname = e.file_name().to_string_lossy().to_string();
                         if is_primary_metadata_name(&fname) {
-                            if let Ok(raw) = fs::read(e.path()) {
+                            if let Ok(raw) =
+                                read_local_bounded_bytes(&e.path(), MAX_COMPRESSED_METADATA_BYTES)
+                            {
                                 primary_size = raw.len() as u64;
                                 primary_sha = sha256_hex(&raw);
                                 primary_href = format!("repodata/{}", fname);
@@ -235,24 +385,19 @@ pub fn probe_repo_source(
     let (repomd_bytes, endpoint) = if is_http {
         let client = build_http_client(settings)?;
         let url = format!("{}/repodata/repomd.xml", resolved_url.trim_end_matches('/'));
-        let resp = client
-            .get(&url)
-            .send()
-            .with_context(|| format!("GET {url}"))?
-            .error_for_status()
-            .with_context(|| format!("HTTP error from {url}"))?;
-        let b = resp.bytes()?.to_vec();
+        let b = fetch_http_bounded_bytes(&client, &url, MAX_REPOMD_BYTES)?;
         (b, url)
     } else {
         let clean = resolved_url.strip_prefix("file://").unwrap_or(resolved_url);
         let p = Path::new(clean).join("repodata/repomd.xml");
-        let b = fs::read(&p).with_context(|| format!("read local {}", p.display()))?;
+        let b = read_local_bounded_bytes(&p, MAX_REPOMD_BYTES)
+            .with_context(|| format!("read local {}", p.display()))?;
         (b, p.to_string_lossy().to_string())
     };
     let latency_ms = started.elapsed().as_millis() as u64;
 
     let info = parse_repomd_detailed(&repomd_bytes)?;
-    let compression = compression_from_href(&info.primary_href);
+    let compression = compression_from_href(&info.primary.href);
     Ok(obj(vec![
         ("reachable", JsonValue::Bool(true)),
         (
@@ -264,33 +409,41 @@ pub fn probe_repo_source(
         ("latency_ms", JsonValue::Number(latency_ms as f64)),
         ("revision", JsonValue::String(info.revision)),
         ("metadata_types", str_array(&info.data_types)),
-        ("primary_href", JsonValue::String(info.primary_href)),
-        ("primary_sha256", JsonValue::String(info.primary_sha256)),
+        ("primary_href", JsonValue::String(info.primary.href)),
+        ("primary_sha256", JsonValue::String(info.primary.sha256)),
         (
             "primary_size_bytes",
-            JsonValue::Number(info.primary_size as f64),
+            JsonValue::Number(info.primary.size as f64),
         ),
         (
             "primary_open_size_bytes",
-            JsonValue::Number(info.primary_open_size as f64),
+            JsonValue::Number(info.primary.open_size as f64),
         ),
         (
             "primary_timestamp",
-            JsonValue::String(info.primary_timestamp),
+            JsonValue::String(info.primary.timestamp),
         ),
         ("primary_compression", JsonValue::String(compression)),
     ]))
+}
+
+#[derive(Default, Clone)]
+struct RepomdDataEntry {
+    href: String,
+    sha256: String,
+    checksum_type: String,
+    size: u64,
+    open_size: u64,
+    timestamp: String,
 }
 
 #[derive(Default)]
 struct RepomdDetailed {
     revision: String,
     data_types: Vec<String>,
-    primary_href: String,
-    primary_sha256: String,
-    primary_size: u64,
-    primary_open_size: u64,
-    primary_timestamp: String,
+    primary: RepomdDataEntry,
+    modules: Option<RepomdDataEntry>,
+    updateinfo: Option<RepomdDataEntry>,
 }
 
 fn parse_repomd_detailed(bytes: &[u8]) -> Result<RepomdDetailed> {
@@ -300,6 +453,7 @@ fn parse_repomd_detailed(bytes: &[u8]) -> Result<RepomdDetailed> {
     let mut out = RepomdDetailed::default();
 
     let mut cur_data_type = String::new();
+    let mut cur_entry = RepomdDataEntry::default();
 
     loop {
         match xml.read_event_into(&mut buf) {
@@ -312,37 +466,50 @@ fn parse_repomd_detailed(bytes: &[u8]) -> Result<RepomdDetailed> {
                             out.data_types.push(dt.clone());
                         }
                         cur_data_type = dt;
+                        cur_entry = RepomdDataEntry::default();
                     }
-                    "checksum"
-                        if cur_data_type == "primary"
-                            && attr(e, b"type").as_deref() == Some("sha256") =>
-                    {
-                        out.primary_sha256 = element(&mut xml, e.name())?
+                    "checksum" if !cur_data_type.is_empty() => {
+                        let ctype = attr(e, b"type").unwrap_or_default();
+                        let val = element(&mut xml, e.name())?;
+                        if ctype.eq_ignore_ascii_case("sha256") {
+                            cur_entry.checksum_type = ctype;
+                            cur_entry.sha256 = val;
+                        } else if cur_entry.checksum_type.is_empty() {
+                            cur_entry.checksum_type = ctype;
+                        }
                     }
                     "revision" if cur_data_type.is_empty() => {
                         out.revision = element(&mut xml, e.name())?
                     }
-                    "size" if cur_data_type == "primary" => {
-                        out.primary_size = element(&mut xml, e.name())?.parse().unwrap_or(0)
+                    "size" if !cur_data_type.is_empty() => {
+                        cur_entry.size = element(&mut xml, e.name())?.parse().unwrap_or(0)
                     }
-                    "open-size" if cur_data_type == "primary" => {
-                        out.primary_open_size = element(&mut xml, e.name())?.parse().unwrap_or(0)
+                    "open-size" if !cur_data_type.is_empty() => {
+                        cur_entry.open_size = element(&mut xml, e.name())?.parse().unwrap_or(0)
                     }
-                    "timestamp" if cur_data_type == "primary" => {
-                        out.primary_timestamp = element(&mut xml, e.name())?
+                    "timestamp" if !cur_data_type.is_empty() => {
+                        cur_entry.timestamp = element(&mut xml, e.name())?
                     }
-                    "location" if cur_data_type == "primary" => {
-                        out.primary_href = attr(e, b"href").unwrap_or_default();
+                    "location" if !cur_data_type.is_empty() => {
+                        cur_entry.href = attr(e, b"href").unwrap_or_default();
                     }
                     _ => {}
                 }
             }
             Ok(Event::Empty(ref e)) => {
-                if cur_data_type == "primary" && e.local_name().as_ref() == b"location" {
-                    out.primary_href = attr(e, b"href").unwrap_or_default();
+                if !cur_data_type.is_empty() && e.local_name().as_ref() == b"location" {
+                    cur_entry.href = attr(e, b"href").unwrap_or_default();
                 }
             }
-            Ok(Event::End(ref e)) if e.local_name().as_ref() == b"data" => cur_data_type.clear(),
+            Ok(Event::End(ref e)) if e.local_name().as_ref() == b"data" => {
+                match cur_data_type.as_str() {
+                    "primary" => out.primary = std::mem::take(&mut cur_entry),
+                    "modules" => out.modules = Some(std::mem::take(&mut cur_entry)),
+                    "updateinfo" => out.updateinfo = Some(std::mem::take(&mut cur_entry)),
+                    _ => cur_entry = RepomdDataEntry::default(),
+                }
+                cur_data_type.clear();
+            }
             Ok(Event::Eof) => break,
             Err(e) => return Err(anyhow!("repomd.xml parse error: {e}")),
             _ => {}
@@ -350,7 +517,7 @@ fn parse_repomd_detailed(bytes: &[u8]) -> Result<RepomdDetailed> {
         buf.clear();
     }
 
-    if out.primary_href.is_empty() {
+    if out.primary.href.is_empty() {
         return Err(anyhow!(
             "repomd.xml missing <data type=\"primary\"> location"
         ));
@@ -374,7 +541,8 @@ pub fn sync_repo_source(
 }
 
 /// Syncs a single repository source into the raw cache directory and normalized `repocache.sqlite`.
-/// Skips re-downloading & re-parsing if `repomd.xml`'s `primary` SHA-256 matches the cached DB state.
+/// Skips re-downloading & re-parsing if `repomd.xml`'s `primary`, `modules`, and `updateinfo`
+/// SHA-256 digests all match the cached DB state.
 pub fn sync_repo_source_with_settings(
     conn: &mut Connection,
     raw_cache_root: &Path,
@@ -385,11 +553,12 @@ pub fn sync_repo_source_with_settings(
     let is_http = spec.source_url.starts_with("http://") || spec.source_url.starts_with("https://");
     let kind = if is_http { "http" } else { "local" };
 
-    let existing: Option<(String, i64)> = conn
+    let existing: Option<(String, String, String, i64)> = conn
         .query_row(
-            "SELECT primary_sha256, pkg_count FROM repo_sources WHERE repo_id = ?1",
+            "SELECT primary_sha256, modules_sha256, updateinfo_sha256, pkg_count
+             FROM repo_sources WHERE repo_id = ?1",
             params![spec.repo_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .ok();
 
@@ -399,38 +568,64 @@ pub fn sync_repo_source_with_settings(
     fs::create_dir_all(&raw_repo_dir)?;
 
     let resolved_input = if is_http {
-        let (p, sha) = fetch_http_repodata(
-            &spec.source_url,
-            &raw_repo_dir,
-            existing.as_ref().map(|x| x.0.as_str()),
-            settings,
-            force,
-        )?;
-        ResolvedRepoInput::PrimaryXml {
-            path: p,
-            sha256: sha,
-        }
+        fetch_http_repodata(&spec.source_url, &raw_repo_dir, settings, force)?
     } else {
         resolve_local_repodata(&spec.source_url, &raw_repo_dir)?
     };
 
-    let primary_sha = match &resolved_input {
-        ResolvedRepoInput::PrimaryXml { sha256, .. } => sha256.clone(),
-        ResolvedRepoInput::PlainRpmDir { sha256, .. } => sha256.clone(),
+    let (primary_sha, modules_sha, updateinfo_sha) = match &resolved_input {
+        ResolvedRepoInput::Repodata {
+            primary,
+            modules,
+            updateinfo,
+        } => (
+            primary.sha256.clone(),
+            modules
+                .as_ref()
+                .map(|m| m.sha256.clone())
+                .unwrap_or_default(),
+            updateinfo
+                .as_ref()
+                .map(|u| u.sha256.clone())
+                .unwrap_or_default(),
+        ),
+        ResolvedRepoInput::PlainRpmDir { sha256, .. } => {
+            (sha256.clone(), String::new(), String::new())
+        }
     };
 
     if !force {
-        if let Some((prev_sha, prev_cnt)) = &existing {
-            if !prev_sha.is_empty() && prev_sha.eq_ignore_ascii_case(&primary_sha) {
+        if let Some((prev_p, prev_m, prev_u, prev_cnt)) = &existing {
+            if !prev_p.is_empty()
+                && prev_p.eq_ignore_ascii_case(&primary_sha)
+                && prev_m.eq_ignore_ascii_case(&modules_sha)
+                && prev_u.eq_ignore_ascii_case(&updateinfo_sha)
+            {
                 conn.execute(
                     "UPDATE repo_sources SET source_url = ?1, priority = ?2, enabled = ?3 WHERE repo_id = ?4",
                     params![spec.source_url, spec.priority, i32::from(spec.enabled), spec.repo_id],
                 )?;
+                let mod_cnt: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM repo_module_streams WHERE repo_id = ?1",
+                        params![spec.repo_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let adv_cnt: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM repo_advisories WHERE repo_id = ?1",
+                        params![spec.repo_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
                 return Ok(SyncOutcome {
                     repo_id: spec.repo_id.clone(),
                     cache_hit: true,
                     primary_sha256: primary_sha,
                     pkg_count: (*prev_cnt).max(0) as usize,
+                    module_streams_count: mod_cnt.max(0) as usize,
+                    advisories_count: adv_cnt.max(0) as usize,
                 });
             }
         }
@@ -447,21 +642,43 @@ pub fn sync_repo_source_with_settings(
         ))
     };
 
-    let pkg_count = match resolved_input {
-        ResolvedRepoInput::PrimaryXml { path, .. } => {
-            let (reader, _compression) = open_metadata_reader(&path)?;
-            ingest_repo_primary_into_sqlite(
+    let (pkg_count, module_streams_count, advisories_count) = match resolved_input {
+        ResolvedRepoInput::Repodata {
+            primary,
+            modules,
+            updateinfo,
+        } => {
+            let (primary_reader, _) =
+                open_metadata_reader_for(&primary.path, false, MAX_PRIMARY_UNCOMPRESSED_BYTES)?;
+            let modules_reader = match modules {
+                Some(ref m) => {
+                    Some(open_metadata_reader_for(&m.path, true, MAX_MODULES_UNCOMPRESSED_BYTES)?.0)
+                }
+                None => None,
+            };
+            let updateinfo_reader = match updateinfo {
+                Some(ref u) => Some(
+                    open_metadata_reader_for(&u.path, false, MAX_UPDATEINFO_UNCOMPRESSED_BYTES)?.0,
+                ),
+                None => None,
+            };
+            ingest_repo_repodata_into_sqlite(
                 conn,
                 spec,
                 kind,
                 &primary_sha,
+                &modules_sha,
+                &updateinfo_sha,
                 &now_str,
                 local_root_opt,
-                reader,
+                primary_reader,
+                modules_reader,
+                updateinfo_reader,
             )?
         }
         ResolvedRepoInput::PlainRpmDir { root, .. } => {
-            ingest_plain_rpm_dir_into_sqlite(conn, spec, &primary_sha, &now_str, &root)?
+            let cnt = ingest_plain_rpm_dir_into_sqlite(conn, spec, &primary_sha, &now_str, &root)?;
+            (cnt, 0, 0)
         }
     };
 
@@ -470,76 +687,206 @@ pub fn sync_repo_source_with_settings(
         cache_hit: false,
         primary_sha256: primary_sha,
         pkg_count,
+        module_streams_count,
+        advisories_count,
+    })
+}
+
+fn validate_repomd_entry(entry: &RepomdDataEntry, max_uncompressed: u64) -> Result<()> {
+    if entry.href.is_empty() {
+        bail!("repomd entry is missing location href");
+    }
+    if entry.size > MAX_COMPRESSED_METADATA_BYTES {
+        bail!(
+            "repomd entry {} size ({}) exceeds {} byte limit",
+            entry.href,
+            entry.size,
+            MAX_COMPRESSED_METADATA_BYTES
+        );
+    }
+    if entry.open_size > max_uncompressed {
+        bail!(
+            "repomd entry {} open-size ({}) exceeds {} byte limit",
+            entry.href,
+            entry.open_size,
+            max_uncompressed
+        );
+    }
+    if !entry.checksum_type.is_empty() && !entry.checksum_type.eq_ignore_ascii_case("sha256") {
+        bail!(
+            "unsupported repomd checksum type '{}' for {}",
+            entry.checksum_type,
+            entry.href
+        );
+    }
+    Ok(())
+}
+
+fn fetch_http_entry(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    raw_repo_dir: &Path,
+    entry: &RepomdDataEntry,
+    default_name: &str,
+    max_uncompressed: u64,
+    force: bool,
+) -> Result<ResolvedMetadataFile> {
+    validate_repomd_entry(entry, max_uncompressed)?;
+    let file_name = safe_href_file_name(&entry.href, default_name)?;
+    let cached_path = safe_join(raw_repo_dir, [file_name.as_str()])?;
+
+    if !force && cached_path.is_file() && !entry.sha256.is_empty() {
+        if let Ok(existing_bytes) =
+            read_local_bounded_bytes(&cached_path, MAX_COMPRESSED_METADATA_BYTES)
+        {
+            let existing_sha = sha256_hex(&existing_bytes);
+            if existing_sha.eq_ignore_ascii_case(&entry.sha256) {
+                return Ok(ResolvedMetadataFile {
+                    path: cached_path,
+                    sha256: existing_sha,
+                });
+            }
+        }
+    }
+
+    let url = format!("{base}/{}", entry.href.trim_start_matches('/'));
+    let bytes = fetch_http_bounded_bytes(client, &url, MAX_COMPRESSED_METADATA_BYTES)?;
+    let actual_sha = sha256_hex(&bytes);
+    if !entry.sha256.is_empty() && !actual_sha.eq_ignore_ascii_case(&entry.sha256) {
+        return Err(anyhow!(
+            "repomd sha256 mismatch for {}: expected {}, got {}",
+            url,
+            entry.sha256,
+            actual_sha
+        ));
+    }
+    let tmp_name = format!("{file_name}.tmp");
+    let tmp_path = safe_join(raw_repo_dir, [tmp_name.as_str()])?;
+    fs::write(&tmp_path, &bytes)?;
+    fs::rename(&tmp_path, &cached_path)?;
+    Ok(ResolvedMetadataFile {
+        path: cached_path,
+        sha256: actual_sha,
     })
 }
 
 fn fetch_http_repodata(
     base_url: &str,
     raw_repo_dir: &Path,
-    cached_sha: Option<&str>,
     settings: &RepoConnectionSettings,
     force: bool,
-) -> Result<(PathBuf, String)> {
+) -> Result<ResolvedRepoInput> {
     let client = build_http_client(settings)?;
     let base = base_url.trim_end_matches('/');
     let repomd_url = format!("{base}/repodata/repomd.xml");
-    let repomd_bytes = client
-        .get(&repomd_url)
-        .send()
-        .with_context(|| format!("GET {repomd_url}"))?
-        .error_for_status()?
-        .bytes()?;
+    let repomd_bytes = fetch_http_bounded_bytes(&client, &repomd_url, MAX_REPOMD_BYTES)?;
 
     fs::write(safe_join(raw_repo_dir, ["repomd.xml"])?, &repomd_bytes)?;
-    let (href, declared_sha) = parse_repomd_primary(&repomd_bytes)?;
-    let file_name = Path::new(&href)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("primary.xml.gz");
-    let cached_primary_path = safe_join(raw_repo_dir, [file_name])?;
+    let info = parse_repomd_detailed(&repomd_bytes)?;
 
-    if !force && cached_primary_path.is_file() {
-        if let (Some(decl), Some(prev)) = (declared_sha.as_deref(), cached_sha) {
-            if !decl.is_empty() && decl.eq_ignore_ascii_case(prev) {
-                return Ok((cached_primary_path, decl.to_string()));
-            }
-        }
+    let primary = fetch_http_entry(
+        &client,
+        base,
+        raw_repo_dir,
+        &info.primary,
+        "primary.xml.gz",
+        MAX_PRIMARY_UNCOMPRESSED_BYTES,
+        force,
+    )?;
+    let modules = info
+        .modules
+        .as_ref()
+        .map(|e| {
+            fetch_http_entry(
+                &client,
+                base,
+                raw_repo_dir,
+                e,
+                "modules.yaml.gz",
+                MAX_MODULES_UNCOMPRESSED_BYTES,
+                force,
+            )
+        })
+        .transpose()?;
+    let updateinfo = info
+        .updateinfo
+        .as_ref()
+        .map(|e| {
+            fetch_http_entry(
+                &client,
+                base,
+                raw_repo_dir,
+                e,
+                "updateinfo.xml.gz",
+                MAX_UPDATEINFO_UNCOMPRESSED_BYTES,
+                force,
+            )
+        })
+        .transpose()?;
+
+    Ok(ResolvedRepoInput::Repodata {
+        primary,
+        modules,
+        updateinfo,
+    })
+}
+
+fn resolve_local_entry(
+    root: &Path,
+    raw_repo_dir: &Path,
+    entry: &RepomdDataEntry,
+    default_name: &str,
+    max_uncompressed: u64,
+) -> Result<ResolvedMetadataFile> {
+    validate_repomd_entry(entry, max_uncompressed)?;
+    let p = safe_join_relative(root, &entry.href)?;
+    let raw = read_local_bounded_bytes(&p, MAX_COMPRESSED_METADATA_BYTES)?;
+    let actual_sha = sha256_hex(&raw);
+    if !entry.sha256.is_empty() && !actual_sha.eq_ignore_ascii_case(&entry.sha256) {
+        return Err(anyhow!(
+            "local repomd sha256 mismatch for {}: expected {}, got {}",
+            p.display(),
+            entry.sha256,
+            actual_sha
+        ));
     }
-
-    let primary_url = format!("{base}/{}", href.trim_start_matches('/'));
-    let primary_bytes = client
-        .get(&primary_url)
-        .send()
-        .with_context(|| format!("GET {primary_url}"))?
-        .error_for_status()?
-        .bytes()?;
-
-    let actual_sha = sha256_hex(&primary_bytes);
-    if let Some(exp) = declared_sha.filter(|s| !s.is_empty()) {
-        if !actual_sha.eq_ignore_ascii_case(&exp) {
-            return Err(anyhow!(
-                "repomd sha256 mismatch for {}: expected {}, got {}",
-                primary_url,
-                exp,
-                actual_sha
-            ));
-        }
+    let file_name = safe_href_file_name(&entry.href, default_name)?;
+    let cached_copy = safe_join(raw_repo_dir, [file_name.as_str()])?;
+    if cached_copy != p {
+        let _ = fs::write(&cached_copy, &raw);
     }
-    fs::write(&cached_primary_path, &primary_bytes)?;
-    Ok((cached_primary_path, actual_sha))
+    Ok(ResolvedMetadataFile {
+        path: p,
+        sha256: actual_sha,
+    })
 }
 
 fn resolve_local_repodata(source_url: &str, raw_repo_dir: &Path) -> Result<ResolvedRepoInput> {
     let clean = source_url.strip_prefix("file://").unwrap_or(source_url);
     let root = Path::new(clean);
-    if !root.exists() {
-        return Err(anyhow!(
-            "local repo directory does not exist: {}",
+    let root_meta = fs::symlink_metadata(root)
+        .with_context(|| format!("local repo directory does not exist: {}", root.display()))?;
+    if root_meta.file_type().is_symlink() {
+        bail!(
+            "refusing symlinked local repository root: {}",
             root.display()
-        ));
+        );
+    }
+    if !root_meta.is_dir() {
+        bail!("local repo path is not a directory: {}", root.display());
     }
     let repodata = root.join("repodata");
-    if !repodata.is_dir() {
+    let repodata_meta = fs::symlink_metadata(&repodata).ok();
+    if repodata_meta
+        .as_ref()
+        .is_some_and(|m| m.file_type().is_symlink())
+    {
+        bail!(
+            "refusing symlinked repodata directory: {}",
+            repodata.display()
+        );
+    }
+    if !repodata_meta.as_ref().is_some_and(|m| m.is_dir()) {
         // Fallback: hash `.rpm` listing and ingest directly into SQLite
         let mut rpm_manifest = String::new();
         let mut stack = vec![root.to_path_buf()];
@@ -567,34 +914,48 @@ fn resolve_local_repodata(source_url: &str, raw_repo_dir: &Path) -> Result<Resol
 
     let repomd_path = repodata.join("repomd.xml");
     if repomd_path.is_file() {
-        let repomd_bytes = fs::read(&repomd_path)?;
+        let repomd_bytes = read_local_bounded_bytes(&repomd_path, MAX_REPOMD_BYTES)?;
         fs::write(safe_join(raw_repo_dir, ["repomd.xml"])?, &repomd_bytes)?;
-        let (href, declared_sha) = parse_repomd_primary(&repomd_bytes)?;
-        let p = root.join(&href);
-        let raw = fs::read(&p).with_context(|| format!("read {}", p.display()))?;
-        let actual_sha = sha256_hex(&raw);
-        if let Some(exp) = declared_sha.filter(|s| !s.is_empty()) {
-            if !actual_sha.eq_ignore_ascii_case(&exp) {
-                return Err(anyhow!(
-                    "local repomd sha256 mismatch for {}: expected {}, got {}",
-                    p.display(),
-                    exp,
-                    actual_sha
-                ));
-            }
-        }
-        let cached_copy = safe_join(
+        let info = parse_repomd_detailed(&repomd_bytes)?;
+
+        let primary = resolve_local_entry(
+            root,
             raw_repo_dir,
-            [p.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("primary.xml")],
+            &info.primary,
+            "primary.xml",
+            MAX_PRIMARY_UNCOMPRESSED_BYTES,
         )?;
-        if cached_copy != p {
-            let _ = fs::write(&cached_copy, &raw);
-        }
-        return Ok(ResolvedRepoInput::PrimaryXml {
-            path: p,
-            sha256: actual_sha,
+        let modules = info
+            .modules
+            .as_ref()
+            .map(|e| {
+                resolve_local_entry(
+                    root,
+                    raw_repo_dir,
+                    e,
+                    "modules.yaml",
+                    MAX_MODULES_UNCOMPRESSED_BYTES,
+                )
+            })
+            .transpose()?;
+        let updateinfo = info
+            .updateinfo
+            .as_ref()
+            .map(|e| {
+                resolve_local_entry(
+                    root,
+                    raw_repo_dir,
+                    e,
+                    "updateinfo.xml",
+                    MAX_UPDATEINFO_UNCOMPRESSED_BYTES,
+                )
+            })
+            .transpose()?;
+
+        return Ok(ResolvedRepoInput::Repodata {
+            primary,
+            modules,
+            updateinfo,
         });
     }
 
@@ -610,7 +971,7 @@ fn resolve_local_repodata(source_url: &str, raw_repo_dir: &Path) -> Result<Resol
     let primary_src =
         found.ok_or_else(|| anyhow!("no primary.xml(.gz|.zst) found in {}", repodata.display()))?;
 
-    let raw = fs::read(&primary_src)?;
+    let raw = read_local_bounded_bytes(&primary_src, MAX_COMPRESSED_METADATA_BYTES)?;
     let actual_sha = sha256_hex(&raw);
     let cached_copy = safe_join(
         raw_repo_dir,
@@ -622,20 +983,14 @@ fn resolve_local_repodata(source_url: &str, raw_repo_dir: &Path) -> Result<Resol
     if cached_copy != primary_src {
         let _ = fs::write(&cached_copy, &raw);
     }
-    Ok(ResolvedRepoInput::PrimaryXml {
-        path: primary_src,
-        sha256: actual_sha,
+    Ok(ResolvedRepoInput::Repodata {
+        primary: ResolvedMetadataFile {
+            path: primary_src,
+            sha256: actual_sha,
+        },
+        modules: None,
+        updateinfo: None,
     })
-}
-
-fn parse_repomd_primary(bytes: &[u8]) -> Result<(String, Option<String>)> {
-    let info = parse_repomd_detailed(bytes)?;
-    let sha = if info.primary_sha256.is_empty() {
-        None
-    } else {
-        Some(info.primary_sha256)
-    };
-    Ok((info.primary_href, sha))
 }
 
 #[derive(Default)]
@@ -656,6 +1011,8 @@ struct PkgBuilder {
     location_href: String,
     pkg_sha256: String,
     size_bytes: i64,
+    build_time: i64,
+    file_time: i64,
     summary: String,
     description: String,
     url: String,
@@ -699,31 +1056,35 @@ fn intern_capability(
     Ok(id)
 }
 
-fn ingest_repo_primary_into_sqlite<R: Read>(
+#[allow(clippy::too_many_arguments)]
+fn ingest_repo_repodata_into_sqlite(
     conn: &mut Connection,
     spec: &RepoSourceSpec,
     kind: &str,
     primary_sha: &str,
+    modules_sha: &str,
+    updateinfo_sha: &str,
     synced_at: &str,
     local_root: Option<&Path>,
-    reader: R,
-) -> Result<usize> {
+    primary_reader: Box<dyn Read>,
+    modules_reader: Option<Box<dyn Read>>,
+    updateinfo_reader: Option<Box<dyn Read>>,
+) -> Result<(usize, usize, usize)> {
     let mut cap_dict = preload_capability_dict(conn)?;
-    let mut xml = Reader::from_reader(BufReader::with_capacity(128 * 1024, reader));
-    xml.config_mut().trim_text(true);
-    let mut buf = Vec::with_capacity(8192);
-
     let tx = conn.transaction()?;
 
     tx.execute(
-        "INSERT INTO repo_sources (repo_id, source_url, kind, priority, enabled, primary_sha256, pkg_count, synced_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)
+        "INSERT INTO repo_sources
+           (repo_id, source_url, kind, priority, enabled, primary_sha256, modules_sha256, updateinfo_sha256, pkg_count, synced_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)
          ON CONFLICT(repo_id) DO UPDATE SET
            source_url = excluded.source_url,
            kind = excluded.kind,
            priority = excluded.priority,
            enabled = excluded.enabled,
            primary_sha256 = excluded.primary_sha256,
+           modules_sha256 = excluded.modules_sha256,
+           updateinfo_sha256 = excluded.updateinfo_sha256,
            synced_at = excluded.synced_at",
         params![
             spec.repo_id,
@@ -732,6 +1093,8 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
             spec.priority,
             i32::from(spec.enabled),
             primary_sha,
+            modules_sha,
+            updateinfo_sha,
             synced_at
         ],
     )?;
@@ -739,242 +1102,697 @@ fn ingest_repo_primary_into_sqlite<R: Read>(
         "DELETE FROM repo_packages WHERE repo_id = ?1",
         params![spec.repo_id],
     )?;
+    tx.execute(
+        "DELETE FROM repo_module_streams WHERE repo_id = ?1",
+        params![spec.repo_id],
+    )?;
+    tx.execute(
+        "DELETE FROM repo_module_artifacts WHERE repo_id = ?1",
+        params![spec.repo_id],
+    )?;
+    tx.execute(
+        "DELETE FROM repo_advisories WHERE repo_id = ?1",
+        params![spec.repo_id],
+    )?;
+
+    let pkg_count = ingest_primary_stream(
+        &tx,
+        &spec.repo_id,
+        local_root,
+        primary_reader,
+        &mut cap_dict,
+    )?;
+
+    let module_streams_count = match modules_reader {
+        Some(mr) => ingest_modules_stream(&tx, &spec.repo_id, mr)?,
+        None => 0,
+    };
+
+    let advisories_count = match updateinfo_reader {
+        Some(ur) => ingest_updateinfo_stream(&tx, &spec.repo_id, ur)?,
+        None => 0,
+    };
+
+    tx.execute(
+        "UPDATE repo_sources SET pkg_count = ?1 WHERE repo_id = ?2",
+        params![pkg_count as i64, spec.repo_id],
+    )?;
+    tx.commit()?;
+    Ok((pkg_count, module_streams_count, advisories_count))
+}
+
+fn ingest_primary_stream(
+    tx: &rusqlite::Transaction<'_>,
+    repo_id: &str,
+    local_root: Option<&Path>,
+    reader: Box<dyn Read>,
+    cap_dict: &mut HashMap<(String, String, String), i64>,
+) -> Result<usize> {
+    let mut xml = Reader::from_reader(BufReader::with_capacity(128 * 1024, reader));
+    xml.config_mut().trim_text(true);
+    let mut buf = Vec::with_capacity(8192);
 
     let mut count = 0usize;
-    {
-        let mut pkg_stmt = tx.prepare_cached(
-            "INSERT OR REPLACE INTO repo_packages
-               (repo_id, nevra, name, epoch, version, release, arch, srpm_name, location_href, pkg_sha256, size_bytes, summary, description, url, license)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-             RETURNING pkg_id",
-        )?;
-        let mut cap_stmt = tx.prepare_cached(
-            "INSERT INTO repo_capabilities (name, flag, evr)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(name, flag, evr) DO UPDATE SET name = excluded.name
-             RETURNING cap_id",
-        )?;
-        let mut prov_stmt = tx.prepare_cached(
-            "INSERT OR IGNORE INTO repo_pkg_provides (pkg_id, cap_id) VALUES (?1, ?2)",
-        )?;
-        let mut req_stmt = tx.prepare_cached(
-            "INSERT OR IGNORE INTO repo_pkg_requires (pkg_id, cap_id) VALUES (?1, ?2)",
-        )?;
+    let mut pkg_stmt = tx.prepare_cached(
+        "INSERT OR REPLACE INTO repo_packages
+           (repo_id, nevra, name, epoch, version, release, arch, srpm_name, location_href, pkg_sha256, size_bytes, build_time, file_time, summary, description, url, license)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         RETURNING pkg_id",
+    )?;
+    let mut cap_stmt = tx.prepare_cached(
+        "INSERT INTO repo_capabilities (name, flag, evr)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(name, flag, evr) DO UPDATE SET name = excluded.name
+         RETURNING cap_id",
+    )?;
+    let mut prov_stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO repo_pkg_provides (pkg_id, cap_id) VALUES (?1, ?2)",
+    )?;
+    let mut req_stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO repo_pkg_requires (pkg_id, cap_id) VALUES (?1, ?2)",
+    )?;
 
-        let mut in_pkg = false;
-        let mut in_prov = false;
-        let mut in_req = false;
-        let mut cur = PkgBuilder::default();
+    let mut in_pkg = false;
+    let mut in_prov = false;
+    let mut in_req = false;
+    let mut cur = PkgBuilder::default();
 
-        loop {
-            match xml.read_event_into(&mut buf) {
-                Ok(Event::Start(ref e)) => {
-                    let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-                    match local.as_str() {
-                        "package" => {
-                            in_pkg = true;
-                            cur = PkgBuilder {
-                                epoch: "0".to_string(),
-                                ..Default::default()
-                            };
-                        }
-                        "provides" if in_pkg => in_prov = true,
-                        "requires" if in_pkg => in_req = true,
-                        "checksum" if in_pkg => {
-                            if attr(e, b"type").as_deref() == Some("sha256") {
-                                cur.pkg_sha256 = element(&mut xml, e.name())?;
-                            }
-                        }
-                        "version" if in_pkg => {
-                            cur.epoch =
-                                rhel_secdb_core::rpmver::parse_epoch(attr(e, b"epoch").as_deref())?
-                                    .to_string();
-                            cur.version = attr(e, b"ver").unwrap_or_default();
-                            cur.release = attr(e, b"rel").unwrap_or_default();
-                        }
-                        "location" if in_pkg => {
-                            cur.location_href = attr(e, b"href").unwrap_or_default();
-                        }
-                        "size" if in_pkg => {
-                            cur.size_bytes = attr(e, b"package")
-                                .and_then(|s| s.parse::<i64>().ok())
-                                .unwrap_or(0);
-                        }
-                        "entry" if in_pkg && (in_prov || in_req) => {
-                            if let Some(ce) = parse_cap_entry(e) {
-                                if in_prov {
-                                    cur.provides.push(ce);
-                                } else {
-                                    cur.requires.push(ce);
-                                }
-                            }
-                        }
-                        "name" if in_pkg => cur.name = element(&mut xml, e.name())?,
-                        "arch" if in_pkg => cur.arch = element(&mut xml, e.name())?,
-                        "summary" if in_pkg => cur.summary = element(&mut xml, e.name())?,
-                        "description" if in_pkg => cur.description = element(&mut xml, e.name())?,
-                        "url" if in_pkg => cur.url = element(&mut xml, e.name())?,
-                        "license" if in_pkg => cur.license = element(&mut xml, e.name())?,
-                        "file" if in_pkg => {
-                            let file_path = element(&mut xml, e.name())?;
-                            let trimmed = file_path.trim();
-                            if trimmed.starts_with('/') {
-                                cur.provides.push(CapEntry {
-                                    name: trimmed.to_string(),
-                                    flag: None,
-                                    evr: String::new(),
-                                });
-                            }
-                        }
-                        "sourcerpm" if in_pkg => {
-                            let srpm = element(&mut xml, e.name())?;
-                            cur.srpm_name = parse_nevra(&srpm).map(|n| n.name).unwrap_or(srpm);
-                        }
-                        _ => {}
+    loop {
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                match local.as_str() {
+                    "package" => {
+                        in_pkg = true;
+                        cur = PkgBuilder {
+                            epoch: "0".to_string(),
+                            ..Default::default()
+                        };
                     }
-                }
-                Ok(Event::Empty(ref e)) => {
-                    if !in_pkg {
-                        buf.clear();
-                        continue;
+                    "provides" if in_pkg => in_prov = true,
+                    "requires" if in_pkg => in_req = true,
+                    "checksum" if in_pkg => {
+                        if attr(e, b"type").as_deref() == Some("sha256") {
+                            cur.pkg_sha256 = element(&mut xml, e.name())?;
+                        }
                     }
-                    match e.local_name().as_ref() {
-                        b"version" => {
-                            cur.epoch =
-                                rhel_secdb_core::rpmver::parse_epoch(attr(e, b"epoch").as_deref())?
-                                    .to_string();
-                            cur.version = attr(e, b"ver").unwrap_or_default();
-                            cur.release = attr(e, b"rel").unwrap_or_default();
-                        }
-                        b"location" => cur.location_href = attr(e, b"href").unwrap_or_default(),
-                        b"size" => {
-                            cur.size_bytes = attr(e, b"package")
-                                .and_then(|s| s.parse::<i64>().ok())
-                                .unwrap_or(0);
-                        }
-                        b"entry" if in_prov || in_req => {
-                            if let Some(ce) = parse_cap_entry(e) {
-                                if in_prov {
-                                    cur.provides.push(ce);
-                                } else {
-                                    cur.requires.push(ce);
-                                }
-                            }
-                        }
-                        _ => {}
+                    "version" if in_pkg => {
+                        cur.epoch =
+                            rhel_secdb_core::rpmver::parse_epoch(attr(e, b"epoch").as_deref())?
+                                .to_string();
+                        cur.version = attr(e, b"ver").unwrap_or_default();
+                        cur.release = attr(e, b"rel").unwrap_or_default();
                     }
-                }
-                Ok(Event::End(ref e)) => match e.local_name().as_ref() {
-                    b"provides" => in_prov = false,
-                    b"requires" => in_req = false,
-                    b"package" if in_pkg => {
-                        in_pkg = false;
-                        if !cur.name.is_empty()
-                            && !cur.version.is_empty()
-                            && cur.arch != "src"
-                            && !cur.name.ends_with("-debuginfo")
-                            && !cur.name.ends_with("-debugsource")
-                        {
-                            let ep = if cur.epoch.is_empty() {
-                                "0"
+                    "location" if in_pkg => {
+                        cur.location_href = attr(e, b"href").unwrap_or_default();
+                    }
+                    "size" if in_pkg => {
+                        cur.size_bytes = attr(e, b"package")
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(0);
+                    }
+                    "time" if in_pkg && !in_prov && !in_req => {
+                        if let Some(b) = attr(e, b"build").and_then(|s| s.parse::<i64>().ok()) {
+                            cur.build_time = b.max(0);
+                        }
+                        if let Some(f) = attr(e, b"file").and_then(|s| s.parse::<i64>().ok()) {
+                            cur.file_time = f.max(0);
+                        }
+                    }
+                    "entry" if in_pkg && (in_prov || in_req) => {
+                        if let Some(ce) = parse_cap_entry(e) {
+                            if in_prov {
+                                cur.provides.push(ce);
                             } else {
-                                &cur.epoch
-                            };
-                            if cur.location_href.is_empty() {
-                                cur.location_href = format!(
-                                    "Packages/{}-{}-{}.{}.rpm",
-                                    cur.name, cur.version, cur.release, cur.arch
-                                );
+                                cur.requires.push(ce);
                             }
-                            if let Some(lroot) = local_root {
-                                let rpm_file = lroot.join(&cur.location_href);
-                                if rpm_file.is_file() {
-                                    if cur.size_bytes <= 0 {
-                                        cur.size_bytes = fs::metadata(&rpm_file)
-                                            .map(|m| m.len() as i64)
-                                            .unwrap_or(0);
-                                    }
-                                    if cur.pkg_sha256.is_empty() {
-                                        if let Ok(b) = fs::read(&rpm_file) {
-                                            cur.pkg_sha256 = sha256_hex(&b);
-                                        }
-                                    }
-                                }
-                            }
-
-                            let nevra = format!(
-                                "{}-{}:{}-{}.{}",
-                                cur.name, ep, cur.version, cur.release, cur.arch
-                            );
-                            let pkg_id: i64 = pkg_stmt.query_row(
-                                params![
-                                    spec.repo_id,
-                                    nevra,
-                                    cur.name,
-                                    ep,
-                                    cur.version,
-                                    cur.release,
-                                    cur.arch,
-                                    cur.srpm_name,
-                                    cur.location_href,
-                                    cur.pkg_sha256,
-                                    cur.size_bytes,
-                                    cur.summary,
-                                    cur.description,
-                                    cur.url,
-                                    cur.license,
-                                ],
-                                |r| r.get(0),
-                            )?;
-                            count += 1;
-
-                            let self_evr = normalize_evr(ep, &cur.version, &cur.release);
-                            let self_cap_id = intern_capability(
-                                &mut cap_stmt,
-                                &mut cap_dict,
-                                &cur.name,
-                                Some("EQ"),
-                                &self_evr,
-                            )?;
-                            prov_stmt.execute(params![pkg_id, self_cap_id])?;
-
-                            for cap in &cur.provides {
-                                let cid = intern_capability(
-                                    &mut cap_stmt,
-                                    &mut cap_dict,
-                                    &cap.name,
-                                    cap.flag.as_deref(),
-                                    &cap.evr,
-                                )?;
-                                prov_stmt.execute(params![pkg_id, cid])?;
-                            }
-                            for req in &cur.requires {
-                                let cid = intern_capability(
-                                    &mut cap_stmt,
-                                    &mut cap_dict,
-                                    &req.name,
-                                    req.flag.as_deref(),
-                                    &req.evr,
-                                )?;
-                                req_stmt.execute(params![pkg_id, cid])?;
+                        }
+                    }
+                    "name" if in_pkg => cur.name = element(&mut xml, e.name())?,
+                    "arch" if in_pkg => cur.arch = element(&mut xml, e.name())?,
+                    "summary" if in_pkg => cur.summary = element(&mut xml, e.name())?,
+                    "description" if in_pkg => cur.description = element(&mut xml, e.name())?,
+                    "url" if in_pkg => cur.url = element(&mut xml, e.name())?,
+                    "license" if in_pkg => cur.license = element(&mut xml, e.name())?,
+                    "file" if in_pkg => {
+                        let file_path = element(&mut xml, e.name())?;
+                        let trimmed = file_path.trim();
+                        if trimmed.starts_with('/') {
+                            cur.provides.push(CapEntry {
+                                name: trimmed.to_string(),
+                                flag: None,
+                                evr: String::new(),
+                            });
+                        }
+                    }
+                    "sourcerpm" if in_pkg => {
+                        let srpm = element(&mut xml, e.name())?;
+                        cur.srpm_name = parse_nevra(&srpm).map(|n| n.name).unwrap_or(srpm);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                if !in_pkg {
+                    buf.clear();
+                    continue;
+                }
+                match e.local_name().as_ref() {
+                    b"version" => {
+                        cur.epoch =
+                            rhel_secdb_core::rpmver::parse_epoch(attr(e, b"epoch").as_deref())?
+                                .to_string();
+                        cur.version = attr(e, b"ver").unwrap_or_default();
+                        cur.release = attr(e, b"rel").unwrap_or_default();
+                    }
+                    b"location" => cur.location_href = attr(e, b"href").unwrap_or_default(),
+                    b"size" => {
+                        cur.size_bytes = attr(e, b"package")
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(0);
+                    }
+                    b"time" if !in_prov && !in_req => {
+                        if let Some(b) = attr(e, b"build").and_then(|s| s.parse::<i64>().ok()) {
+                            cur.build_time = b.max(0);
+                        }
+                        if let Some(f) = attr(e, b"file").and_then(|s| s.parse::<i64>().ok()) {
+                            cur.file_time = f.max(0);
+                        }
+                    }
+                    b"entry" if in_prov || in_req => {
+                        if let Some(ce) = parse_cap_entry(e) {
+                            if in_prov {
+                                cur.provides.push(ce);
+                            } else {
+                                cur.requires.push(ce);
                             }
                         }
                     }
                     _ => {}
-                },
-                Ok(Event::Eof) => break,
-                Err(e) => return Err(anyhow!("primary.xml stream error: {e}")),
-                _ => {}
+                }
             }
-            buf.clear();
+            Ok(Event::End(ref e)) => match e.local_name().as_ref() {
+                b"provides" => in_prov = false,
+                b"requires" => in_req = false,
+                b"package" if in_pkg => {
+                    in_pkg = false;
+                    if !cur.name.is_empty()
+                        && !cur.version.is_empty()
+                        && cur.arch != "src"
+                        && !cur.name.ends_with("-debuginfo")
+                        && !cur.name.ends_with("-debugsource")
+                    {
+                        let ep = if cur.epoch.is_empty() {
+                            "0"
+                        } else {
+                            &cur.epoch
+                        };
+                        if cur.location_href.is_empty() {
+                            cur.location_href = format!(
+                                "Packages/{}-{}-{}.{}.rpm",
+                                cur.name, cur.version, cur.release, cur.arch
+                            );
+                        }
+                        if let Some(lroot) = local_root {
+                            let rpm_file = lroot.join(&cur.location_href);
+                            if rpm_file.is_file() {
+                                if cur.size_bytes <= 0 {
+                                    cur.size_bytes = fs::metadata(&rpm_file)
+                                        .map(|m| m.len() as i64)
+                                        .unwrap_or(0);
+                                }
+                                if cur.pkg_sha256.is_empty() {
+                                    if let Ok(b) = fs::read(&rpm_file) {
+                                        cur.pkg_sha256 = sha256_hex(&b);
+                                    }
+                                }
+                            }
+                        }
+
+                        let nevra = format!(
+                            "{}-{}:{}-{}.{}",
+                            cur.name, ep, cur.version, cur.release, cur.arch
+                        );
+                        let pkg_id: i64 = pkg_stmt.query_row(
+                            params![
+                                repo_id,
+                                nevra,
+                                cur.name,
+                                ep,
+                                cur.version,
+                                cur.release,
+                                cur.arch,
+                                cur.srpm_name,
+                                cur.location_href,
+                                cur.pkg_sha256,
+                                cur.size_bytes,
+                                cur.build_time,
+                                cur.file_time,
+                                cur.summary,
+                                cur.description,
+                                cur.url,
+                                cur.license,
+                            ],
+                            |r| r.get(0),
+                        )?;
+                        count += 1;
+
+                        let self_evr = normalize_evr(ep, &cur.version, &cur.release);
+                        let self_cap_id = intern_capability(
+                            &mut cap_stmt,
+                            cap_dict,
+                            &cur.name,
+                            Some("EQ"),
+                            &self_evr,
+                        )?;
+                        prov_stmt.execute(params![pkg_id, self_cap_id])?;
+
+                        for cap in &cur.provides {
+                            let cid = intern_capability(
+                                &mut cap_stmt,
+                                cap_dict,
+                                &cap.name,
+                                cap.flag.as_deref(),
+                                &cap.evr,
+                            )?;
+                            prov_stmt.execute(params![pkg_id, cid])?;
+                        }
+                        for req in &cur.requires {
+                            let cid = intern_capability(
+                                &mut cap_stmt,
+                                cap_dict,
+                                &req.name,
+                                req.flag.as_deref(),
+                                &req.evr,
+                            )?;
+                            req_stmt.execute(params![pkg_id, cid])?;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(anyhow!("primary.xml stream error: {e}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    Ok(count)
+}
+
+#[derive(serde::Deserialize, Default)]
+struct ModuleYamlArtifacts {
+    #[serde(default)]
+    rpms: Vec<String>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct ModuleYamlData {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    module: Option<String>,
+    #[serde(default)]
+    stream: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    context: Option<String>,
+    #[serde(default)]
+    arch: Option<String>,
+    #[serde(default)]
+    artifacts: Option<ModuleYamlArtifacts>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct ModuleYamlDoc {
+    #[serde(default)]
+    document: Option<String>,
+    #[serde(default)]
+    data: Option<ModuleYamlData>,
+}
+
+struct ParsedModuleDoc {
+    module_name: String,
+    stream: String,
+    version: String,
+    context: String,
+    arch: String,
+    artifacts: Vec<String>,
+}
+
+fn ingest_modules_stream(
+    tx: &rusqlite::Transaction<'_>,
+    repo_id: &str,
+    mut reader: Box<dyn Read>,
+) -> Result<usize> {
+    let options = serde_saphyr::options! {
+        non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::AsString
+    };
+    let mut streams = Vec::new();
+    let mut default_streams: HashSet<(String, String)> = HashSet::new();
+
+    for (idx, parsed) in
+        serde_saphyr::read_with_options::<_, Option<ModuleYamlDoc>>(&mut reader, options)
+            .enumerate()
+    {
+        let Some(doc) =
+            parsed.with_context(|| format!("modules.yaml document {} parse error", idx + 1))?
+        else {
+            continue;
+        };
+        match doc.document.as_deref().map(str::trim) {
+            Some("modulemd") => {
+                let d = doc
+                    .data
+                    .ok_or_else(|| anyhow!("modulemd document {} missing data", idx + 1))?;
+                let module_name = d.name.unwrap_or_default().trim().to_string();
+                let stream = d.stream.unwrap_or_default().trim().to_string();
+                if module_name.is_empty() || stream.is_empty() {
+                    bail!("modulemd document {} missing name or stream", idx + 1);
+                }
+                let version = d
+                    .version
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "0".to_string());
+                let context = d.context.unwrap_or_default().trim().to_string();
+                let arch = d.arch.unwrap_or_default().trim().to_string();
+                let artifacts = d
+                    .artifacts
+                    .map(|a| {
+                        a.rpms
+                            .into_iter()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                streams.push(ParsedModuleDoc {
+                    module_name,
+                    stream,
+                    version,
+                    context,
+                    arch,
+                    artifacts,
+                });
+            }
+            Some("modulemd-defaults") => {
+                let Some(d) = doc.data else {
+                    continue;
+                };
+                let module_name = d.module.unwrap_or_default().trim().to_string();
+                let stream = d.stream.unwrap_or_default().trim().to_string();
+                if !module_name.is_empty() && !stream.is_empty() {
+                    default_streams.insert((module_name, stream));
+                }
+            }
+            _ => {}
         }
     }
 
-    tx.execute(
-        "UPDATE repo_sources SET pkg_count = ?1 WHERE repo_id = ?2",
-        params![count as i64, spec.repo_id],
+    let mut stream_stmt = tx.prepare_cached(
+        "INSERT OR REPLACE INTO repo_module_streams
+           (repo_id, module_name, stream, version, context, arch, is_default)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
-    tx.commit()?;
+    let mut art_stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO repo_module_artifacts
+           (repo_id, module_name, stream, version, context, arch, nevra)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+
+    let mut inserted = 0usize;
+    for m in &streams {
+        let is_default =
+            i32::from(default_streams.contains(&(m.module_name.clone(), m.stream.clone())));
+        stream_stmt.execute(params![
+            repo_id,
+            m.module_name,
+            m.stream,
+            m.version,
+            m.context,
+            m.arch,
+            is_default
+        ])?;
+        inserted += 1;
+        for nevra in &m.artifacts {
+            art_stmt.execute(params![
+                repo_id,
+                m.module_name,
+                m.stream,
+                m.version,
+                m.context,
+                m.arch,
+                nevra
+            ])?;
+        }
+    }
+    Ok(inserted)
+}
+
+#[derive(Default)]
+struct UpdateAdvisoryPkg {
+    pkg_name: String,
+    epoch: String,
+    version: String,
+    release: String,
+    arch: String,
+    filename: String,
+}
+
+#[derive(Default)]
+struct UpdateAdvisoryBuilder {
+    advisory_id: String,
+    adv_type: String,
+    severity: String,
+    title: String,
+    issued_at: String,
+    updated_at: String,
+    cves: BTreeSet<String>,
+    packages: Vec<UpdateAdvisoryPkg>,
+}
+
+fn ingest_updateinfo_stream(
+    tx: &rusqlite::Transaction<'_>,
+    repo_id: &str,
+    reader: Box<dyn Read>,
+) -> Result<usize> {
+    let mut xml = Reader::from_reader(BufReader::with_capacity(128 * 1024, reader));
+    xml.config_mut().trim_text(true);
+    let mut buf = Vec::with_capacity(8192);
+
+    let mut adv_stmt = tx.prepare_cached(
+        "INSERT INTO repo_advisories
+           (repo_id, advisory_id, adv_type, severity, title, issued_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(repo_id, advisory_id) DO UPDATE SET
+           adv_type = excluded.adv_type,
+           severity = excluded.severity,
+           title = excluded.title,
+           issued_at = excluded.issued_at,
+           updated_at = excluded.updated_at",
+    )?;
+    let mut cve_stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO repo_advisory_cves (repo_id, advisory_id, cve_id)
+         VALUES (?1, ?2, ?3)",
+    )?;
+    let mut pkg_stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO repo_advisory_packages
+           (repo_id, advisory_id, pkg_name, epoch, version, release, arch, filename)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?;
+
+    let mut in_update = false;
+    let mut in_references = false;
+    let mut in_pkglist = false;
+    let mut collection_depth = 0usize;
+    let mut cur_pkg: Option<UpdateAdvisoryPkg> = None;
+    let mut cur = UpdateAdvisoryBuilder::default();
+    let mut count = 0usize;
+
+    let build_pkg_from_attrs = |e: &BytesStart<'_>| -> Result<UpdateAdvisoryPkg> {
+        let ep = rhel_secdb_core::rpmver::parse_epoch(attr(e, b"epoch").as_deref())?.to_string();
+        Ok(UpdateAdvisoryPkg {
+            pkg_name: attr(e, b"name").unwrap_or_default(),
+            epoch: ep,
+            version: attr(e, b"version").unwrap_or_default(),
+            release: attr(e, b"release").unwrap_or_default(),
+            arch: attr(e, b"arch").unwrap_or_default(),
+            filename: String::new(),
+        })
+    };
+
+    loop {
+        match xml.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                match local.as_str() {
+                    "update" if !in_update => {
+                        in_update = true;
+                        in_references = false;
+                        in_pkglist = false;
+                        collection_depth = 0;
+                        cur_pkg = None;
+                        cur = UpdateAdvisoryBuilder {
+                            adv_type: attr(e, b"type").unwrap_or_default(),
+                            ..Default::default()
+                        };
+                    }
+                    "id" if in_update && !in_references && !in_pkglist => {
+                        cur.advisory_id = element(&mut xml, e.name())?;
+                    }
+                    "title" if in_update && !in_references && !in_pkglist => {
+                        cur.title = element(&mut xml, e.name())?;
+                    }
+                    "severity" if in_update && !in_references && !in_pkglist => {
+                        cur.severity = element(&mut xml, e.name())?;
+                    }
+                    "issued" if in_update && !in_references && !in_pkglist => {
+                        let d = attr(e, b"date").unwrap_or_default();
+                        let txt = element(&mut xml, e.name())?;
+                        cur.issued_at = if !d.is_empty() { d } else { txt };
+                    }
+                    "updated" if in_update && !in_references && !in_pkglist => {
+                        let d = attr(e, b"date").unwrap_or_default();
+                        let txt = element(&mut xml, e.name())?;
+                        cur.updated_at = if !d.is_empty() { d } else { txt };
+                    }
+                    "references" if in_update && !in_pkglist => {
+                        in_references = true;
+                    }
+                    "reference" if in_update && in_references => {
+                        if attr(e, b"type").is_some_and(|t| t.eq_ignore_ascii_case("cve")) {
+                            if let Some(id) = attr(e, b"id").filter(|s| !s.is_empty()) {
+                                cur.cves.insert(id);
+                            }
+                        }
+                    }
+                    "pkglist" if in_update => {
+                        in_pkglist = true;
+                    }
+                    "collection" if in_update && in_pkglist => {
+                        collection_depth += 1;
+                    }
+                    "package" if in_update && collection_depth > 0 && cur_pkg.is_none() => {
+                        cur_pkg = Some(build_pkg_from_attrs(e)?);
+                    }
+                    "filename" if in_update && cur_pkg.is_some() => {
+                        let fname = element(&mut xml, e.name())?;
+                        if let Some(p) = cur_pkg.as_mut() {
+                            p.filename = fname;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(ref e)) if in_update => match e.local_name().as_ref() {
+                b"issued" if !in_references && !in_pkglist => {
+                    if let Some(d) = attr(e, b"date").filter(|s| !s.is_empty()) {
+                        cur.issued_at = d;
+                    }
+                }
+                b"updated" if !in_references && !in_pkglist => {
+                    if let Some(d) = attr(e, b"date").filter(|s| !s.is_empty()) {
+                        cur.updated_at = d;
+                    }
+                }
+                b"reference" if in_references => {
+                    if attr(e, b"type").is_some_and(|t| t.eq_ignore_ascii_case("cve")) {
+                        if let Some(id) = attr(e, b"id").filter(|s| !s.is_empty()) {
+                            cur.cves.insert(id);
+                        }
+                    }
+                }
+                b"package" if collection_depth > 0 && cur_pkg.is_none() => {
+                    let mut pkg = build_pkg_from_attrs(e)?;
+                    if !pkg.pkg_name.is_empty() {
+                        if !pkg.version.is_empty()
+                            && !pkg.release.is_empty()
+                            && !pkg.arch.is_empty()
+                        {
+                            pkg.filename = format!(
+                                "{}-{}-{}.{}.rpm",
+                                pkg.pkg_name, pkg.version, pkg.release, pkg.arch
+                            );
+                        }
+                        cur.packages.push(pkg);
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::End(ref e)) if in_update => match e.local_name().as_ref() {
+                b"references" => in_references = false,
+                b"pkglist" => {
+                    in_pkglist = false;
+                    collection_depth = 0;
+                    cur_pkg = None;
+                }
+                b"collection" => {
+                    collection_depth = collection_depth.saturating_sub(1);
+                    cur_pkg = None;
+                }
+                b"package" => {
+                    if let Some(mut pkg) = cur_pkg.take() {
+                        if !pkg.pkg_name.is_empty() {
+                            if pkg.filename.is_empty()
+                                && !pkg.version.is_empty()
+                                && !pkg.release.is_empty()
+                                && !pkg.arch.is_empty()
+                            {
+                                pkg.filename = format!(
+                                    "{}-{}-{}.{}.rpm",
+                                    pkg.pkg_name, pkg.version, pkg.release, pkg.arch
+                                );
+                            }
+                            cur.packages.push(pkg);
+                        }
+                    }
+                }
+                b"update" => {
+                    in_update = false;
+                    in_references = false;
+                    in_pkglist = false;
+                    collection_depth = 0;
+                    cur_pkg = None;
+                    if !cur.advisory_id.is_empty() {
+                        adv_stmt.execute(params![
+                            repo_id,
+                            cur.advisory_id,
+                            cur.adv_type,
+                            cur.severity,
+                            cur.title,
+                            cur.issued_at,
+                            cur.updated_at,
+                        ])?;
+                        for cve in &cur.cves {
+                            cve_stmt.execute(params![repo_id, cur.advisory_id, cve])?;
+                        }
+                        for pkg in &cur.packages {
+                            pkg_stmt.execute(params![
+                                repo_id,
+                                cur.advisory_id,
+                                pkg.pkg_name,
+                                pkg.epoch,
+                                pkg.version,
+                                pkg.release,
+                                pkg.arch,
+                                pkg.filename,
+                            ])?;
+                        }
+                        count += 1;
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(anyhow!("updateinfo.xml stream error: {e}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+
     Ok(count)
 }
 
@@ -988,14 +1806,16 @@ fn ingest_plain_rpm_dir_into_sqlite(
     let mut cap_dict = preload_capability_dict(conn)?;
     let tx = conn.transaction()?;
     tx.execute(
-        "INSERT INTO repo_sources (repo_id, source_url, kind, priority, enabled, primary_sha256, pkg_count, synced_at)
-         VALUES (?1, ?2, 'local', ?3, ?4, ?5, 0, ?6)
+        "INSERT INTO repo_sources (repo_id, source_url, kind, priority, enabled, primary_sha256, modules_sha256, updateinfo_sha256, pkg_count, synced_at)
+         VALUES (?1, ?2, 'local', ?3, ?4, ?5, '', '', 0, ?6)
          ON CONFLICT(repo_id) DO UPDATE SET
            source_url = excluded.source_url,
            kind = 'local',
            priority = excluded.priority,
            enabled = excluded.enabled,
            primary_sha256 = excluded.primary_sha256,
+           modules_sha256 = '',
+           updateinfo_sha256 = '',
            synced_at = excluded.synced_at",
         params![
             spec.repo_id,
@@ -1008,6 +1828,18 @@ fn ingest_plain_rpm_dir_into_sqlite(
     )?;
     tx.execute(
         "DELETE FROM repo_packages WHERE repo_id = ?1",
+        params![spec.repo_id],
+    )?;
+    tx.execute(
+        "DELETE FROM repo_module_streams WHERE repo_id = ?1",
+        params![spec.repo_id],
+    )?;
+    tx.execute(
+        "DELETE FROM repo_module_artifacts WHERE repo_id = ?1",
+        params![spec.repo_id],
+    )?;
+    tx.execute(
+        "DELETE FROM repo_advisories WHERE repo_id = ?1",
         params![spec.repo_id],
     )?;
 
