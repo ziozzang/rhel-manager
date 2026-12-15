@@ -55,7 +55,161 @@ let importRequest = 0;
 let pollTimer;
 
 const listFilters = new Map();
+const tableSorts = new Map();
+const sortingBodies = new WeakSet();
 const nameOrder = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' });
+
+const NON_SORTABLE_HEADERS = new Set([
+  '선택', '제어', '작업', '상세', '관리', '실행 / 상세',
+  '예외 / 스트림 패치', '의존성 분석', '시스템 제어 & 생명주기'
+]);
+
+function parseTableSortValue(rawText) {
+  const text = String(rawText || '').replace(/\s+/g, ' ').trim();
+  if (!text || text === '-' || text === '—') return { type: 'empty', num: -Infinity, str: '' };
+
+  const kevBoost = /\bKEV\b/i.test(text) ? 10000 : 0;
+  const epssMatch = text.match(/EPSS\s+([0-9]+(?:\.[0-9]+)?)\s*%/i);
+  if (epssMatch || kevBoost > 0) {
+    const pct = epssMatch ? parseFloat(epssMatch[1]) : 0;
+    return { type: 'num', num: kevBoost + pct, str: text };
+  }
+
+  const sevMap = { critical: 4, important: 3, moderate: 2, low: 1 };
+  const sevMatch = text.match(/\b(Critical|Important|Moderate|Low)\b/i);
+  if (sevMatch) {
+    const rank = sevMap[sevMatch[1].toLowerCase()] || 0;
+    const cvssMatch = text.match(/\b([0-9]+(?:\.[0-9]+)?)\b/);
+    const cvss = cvssMatch ? parseFloat(cvssMatch[1]) : 0;
+    return { type: 'num', num: rank * 1000 + cvss, str: text };
+  }
+
+  const sizeMatch = text.match(/([0-9]+(?:\.[0-9]+)?)\s*(GiB|MiB|KiB|GB|MB|KB|B)\b/i);
+  if (sizeMatch) {
+    const val = parseFloat(sizeMatch[1]);
+    const unit = sizeMatch[2].toLowerCase();
+    const mult = unit === 'gib' || unit === 'gb' ? 1024 ** 3
+      : unit === 'mib' || unit === 'mb' ? 1024 ** 2
+      : unit === 'kib' || unit === 'kb' ? 1024 : 1;
+    return { type: 'num', num: val * mult, str: text };
+  }
+
+  const pureNum = text.match(/^([+-]?[0-9]+(?:\.[0-9]+)?)(?:\s*(?:%|건|개|대))?$/);
+  if (pureNum) {
+    return { type: 'num', num: parseFloat(pureNum[1]), str: text };
+  }
+
+  return { type: 'str', num: 0, str: text };
+}
+
+function compareTableCells(aText, bText, dir) {
+  const a = parseTableSortValue(aText);
+  const b = parseTableSortValue(bText);
+  if (a.type === 'empty' && b.type === 'empty') return 0;
+  if (a.type === 'empty') return 1;
+  if (b.type === 'empty') return -1;
+  let cmp = 0;
+  if (a.type === 'num' && b.type === 'num') {
+    cmp = a.num - b.num;
+    if (cmp === 0) cmp = nameOrder.compare(a.str, b.str);
+  } else {
+    cmp = nameOrder.compare(a.str, b.str);
+  }
+  return dir === 'asc' ? cmp : -cmp;
+}
+
+function sortTableBody(tbody, colIdx, dir) {
+  if (!tbody || sortingBodies.has(tbody)) return;
+  const rows = Array.from(tbody.children || []).filter(tr => tr && tr.tagName === 'TR');
+  if (rows.length <= 1) return;
+  const dataRows = rows.filter(tr => {
+    const cells = Array.from(tr.children || []);
+    return cells.length > 1 && !cells.some(td => Number(td.colSpan || 1) > 1);
+  });
+  if (dataRows.length <= 1) return;
+
+  const keyed = dataRows.map((tr, origIdx) => {
+    const cell = (tr.children || [])[colIdx];
+    return { tr, origIdx, text: cell ? cell.textContent : '' };
+  });
+  keyed.sort((x, y) => {
+    const c = compareTableCells(x.text, y.text, dir);
+    return c !== 0 ? c : x.origIdx - y.origIdx;
+  });
+
+  sortingBodies.add(tbody);
+  try {
+    keyed.forEach(({ tr }) => tbody.appendChild(tr));
+  } finally {
+    sortingBodies.delete(tbody);
+  }
+}
+
+function setupTableHeaderSorting() {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+  const tables = Array.from(document.querySelectorAll('table') || []);
+  tables.forEach(table => {
+    const thead = table.tHead || (table.querySelector && table.querySelector('thead'));
+    const tbody = (table.tBodies && table.tBodies[0]) || (table.querySelector && table.querySelector('tbody'));
+    if (!thead || !tbody) return;
+    const headerRow = thead.rows ? thead.rows[0] : (thead.querySelector && thead.querySelector('tr'));
+    if (!headerRow) return;
+    const ths = Array.from(headerRow.children || []).filter(el => el && el.tagName === 'TH');
+    if (ths.length === 0) return;
+
+    ths.forEach((th, colIdx) => {
+      const label = String(th.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!label || NON_SORTABLE_HEADERS.has(label) || (th.hasAttribute && th.hasAttribute('data-nosort'))) {
+        return;
+      }
+      if (th.querySelector && th.querySelector('.th-sort-btn')) return;
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'th-sort-btn';
+      btn.title = label + ' 기준 정렬';
+      const lblSpan = document.createElement('span');
+      lblSpan.textContent = label;
+      const iconSpan = document.createElement('span');
+      iconSpan.className = 'th-sort-icon';
+      iconSpan.setAttribute && iconSpan.setAttribute('aria-hidden', 'true');
+      iconSpan.textContent = '↕';
+      btn.appendChild(lblSpan);
+      btn.appendChild(iconSpan);
+
+      th.textContent = '';
+      th.setAttribute && th.setAttribute('aria-sort', 'none');
+      th.appendChild(btn);
+
+      btn.addEventListener('click', () => {
+        const cur = tableSorts.get(tbody);
+        const nextDir = cur && cur.colIdx === colIdx && cur.dir === 'asc' ? 'desc' : 'asc';
+        tableSorts.set(tbody, { colIdx, dir: nextDir });
+        ths.forEach((otherTh, idx) => {
+          const otherIcon = otherTh.querySelector && otherTh.querySelector('.th-sort-icon');
+          if (idx === colIdx) {
+            otherTh.setAttribute && otherTh.setAttribute('aria-sort', nextDir === 'asc' ? 'ascending' : 'descending');
+            if (otherIcon) otherIcon.textContent = nextDir === 'asc' ? '▲' : '▼';
+          } else {
+            otherTh.setAttribute && otherTh.setAttribute('aria-sort', 'none');
+            if (otherIcon) otherIcon.textContent = '↕';
+          }
+        });
+        sortTableBody(tbody, colIdx, nextDir);
+      });
+    });
+
+    if (typeof MutationObserver === 'function') {
+      const obs = new MutationObserver(() => {
+        const active = tableSorts.get(tbody);
+        if (active && !sortingBodies.has(tbody)) {
+          sortTableBody(tbody, active.colIdx, active.dir);
+        }
+      });
+      obs.observe(tbody, { childList: true });
+    }
+  });
+}
 
 function listItems(id, items, sortKey, searchFields) {
   const { query, order } = listFilters.get(id) || {};
@@ -4860,6 +5014,7 @@ for (const event of ['click', 'change', 'input', 'keydown']) {
 
 syncTokenInputs();
 setupListTools();
+setupTableHeaderSorting();
 updateSecDbCollectForm();
 checkSession().then(() => {
   refreshAll().catch(reportRequestError);

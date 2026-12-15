@@ -105,6 +105,10 @@
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { padding: 10px 12px; text-align: left; vertical-align: middle; border-top: 1px solid var(--border); }
   th { background: var(--panel-alt); color: var(--muted); font-size: 12px; font-weight: 550; white-space: nowrap; }
+  th .th-sort-btn { display: inline-flex; align-items: center; gap: 4px; border: 0; background: transparent; color: inherit; font: inherit; padding: 0; cursor: pointer; min-height: 22px; }
+  th .th-sort-btn:hover, th[aria-sort="ascending"] .th-sort-btn, th[aria-sort="descending"] .th-sort-btn { color: var(--text); }
+  th .th-sort-icon { font-size: 11px; opacity: 0.55; }
+  th[aria-sort="ascending"] .th-sort-icon, th[aria-sort="descending"] .th-sort-icon { opacity: 1; color: var(--accent); }
   td[colspan] { text-align: center; color: var(--muted); padding: 24px; }
   .pill, .chip { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 12px; background: var(--panel-alt); color: var(--muted); }
   .pill-muted { background: var(--panel-alt); color: var(--muted); }

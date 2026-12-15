@@ -912,3 +912,131 @@ test('Patch planner approval queue renders safely without innerHTML and triggers
   await vm.runInContext('rejectPatchProposal("prop-000001")', context);
   assert.ok(calls.some(c => c.url === '/api/v1/planner/proposals/prop-000001/reject' && c.method === 'POST'));
 });
+
+test('All data tables gain clickable header sort buttons supporting severity, KEV/EPSS, sizes, and numbers', async () => {
+  function makeEl(tag, text = '') {
+    const attrs = new Map();
+    const listeners = new Map();
+    const children = [];
+    const el = {
+      tagName: tag.toUpperCase(),
+      className: '',
+      colSpan: 1,
+      style: {},
+      dataset: {},
+      children,
+      _text: text,
+      get textContent() {
+        return this._text + children.map(c => c.textContent || '').join('');
+      },
+      set textContent(v) {
+        this._text = String(v);
+        children.length = 0;
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) || null; },
+      hasAttribute(k) { return attrs.has(k); },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      click() {
+        for (const fn of (listeners.get('click') || [])) fn({ target: el });
+      },
+      appendChild(child) {
+        const idx = children.indexOf(child);
+        if (idx >= 0) children.splice(idx, 1);
+        children.push(child);
+        return child;
+      },
+      querySelector(sel) {
+        if (sel.startsWith('.')) {
+          const cls = sel.slice(1);
+          for (const c of children) {
+            if ((c.className || '').split(/\s+/).includes(cls)) return c;
+            const nested = c.querySelector && c.querySelector(sel);
+            if (nested) return nested;
+          }
+          return null;
+        }
+        const want = sel.toUpperCase();
+        for (const c of children) {
+          if (c.tagName === want) return c;
+          const nested = c.querySelector && c.querySelector(sel);
+          if (nested) return nested;
+        }
+        return null;
+      }
+    };
+    return el;
+  }
+
+  const table = makeEl('table');
+  const thead = makeEl('thead');
+  const headTr = makeEl('tr');
+  const thPkg = makeEl('th', '패키지');
+  const thSev = makeEl('th', '심각도 / CVSS');
+  const thKev = makeEl('th', 'KEV / EPSS');
+  const thSize = makeEl('th', '전송량');
+  const thAct = makeEl('th', '작업');
+  [thPkg, thSev, thKev, thSize, thAct].forEach(th => headTr.appendChild(th));
+  thead.appendChild(headTr);
+
+  const tbody = makeEl('tbody');
+  function row(pkg, sev, kev, size, act) {
+    const tr = makeEl('tr');
+    [pkg, sev, kev, size, act].forEach(v => tr.appendChild(makeEl('td', v)));
+    return tr;
+  }
+  tbody.appendChild(row('zlib', 'Moderate 5.3', 'EPSS 1.2%', '500 KiB', 'btn'));
+  tbody.appendChild(row('glibc', 'Important 7.8', 'CISA KEV EPSS 58.4%', '49.1 MiB', 'btn'));
+  tbody.appendChild(row('openssl', 'Critical 9.8', 'EPSS 59.5%', '2.1 MiB', 'btn'));
+  table.appendChild(thead);
+  table.appendChild(tbody);
+
+  const stubFields = new Map();
+  const document = {
+    getElementById(id) {
+      if (!stubFields.has(id)) stubFields.set(id, makeEl('div'));
+      return stubFields.get(id);
+    },
+    createElement(tag) { return makeEl(tag); },
+    querySelectorAll(sel) { return sel === 'table' ? [table] : []; },
+    addEventListener() {}
+  };
+  const context = vm.createContext({
+    document,
+    fetch: async () => ({ ok: true, status: 200, async json() { return {}; } }),
+    clearTimeout() {},
+    setTimeout() {},
+    window: {}
+  });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+
+  // Action column '작업' must NOT get a sort button; data columns MUST get sort buttons.
+  assert.equal(thAct.querySelector('.th-sort-btn'), null);
+  assert.ok(thPkg.querySelector('.th-sort-btn'));
+  assert.ok(thSev.querySelector('.th-sort-btn'));
+  assert.ok(thKev.querySelector('.th-sort-btn'));
+  assert.ok(thSize.querySelector('.th-sort-btn'));
+
+  // Sort by severity: asc (Moderate -> Important -> Critical), then toggle desc (Critical -> Important -> Moderate)
+  thSev.querySelector('.th-sort-btn').click();
+  assert.equal(thSev.getAttribute('aria-sort'), 'ascending');
+  assert.deepEqual(tbody.children.map(r => r.children[0].textContent), ['zlib', 'glibc', 'openssl']);
+
+  thSev.querySelector('.th-sort-btn').click();
+  assert.equal(thSev.getAttribute('aria-sort'), 'descending');
+  assert.deepEqual(tbody.children.map(r => r.children[0].textContent), ['openssl', 'glibc', 'zlib']);
+
+  // Sort by KEV/EPSS desc: KEV (glibc) must come first despite openssl having 59.5% EPSS
+  thKev.querySelector('.th-sort-btn').click();
+  thKev.querySelector('.th-sort-btn').click();
+  assert.deepEqual(tbody.children.map(r => r.children[0].textContent), ['glibc', 'openssl', 'zlib']);
+
+  // Sort by byte size desc: 49.1 MiB -> 2.1 MiB -> 500 KiB
+  thSize.querySelector('.th-sort-btn').click();
+  thSize.querySelector('.th-sort-btn').click();
+  assert.deepEqual(tbody.children.map(r => r.children[0].textContent), ['glibc', 'openssl', 'zlib']);
+});
