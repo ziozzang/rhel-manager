@@ -177,12 +177,22 @@ impl PatchPlan {
         for c in &a.changes {
             let n = &c.package.name;
             let kernel = n == "kernel" || n.starts_with("kernel-");
+            let is_protected = protected.contains(n)
+                || matches!(n.as_str(), "rpm" | "dnf" | "libdnf" | "systemd" | "glibc")
+                || n.starts_with("rhel-agent")
+                || n.starts_with("rhel-manager");
+            let protected_change_ok = match c.kind {
+                Kind::Upgrade | Kind::Install => true,
+                // Lean 4 invariant (`TrustDelivery.protected_package_preservation`):
+                // `Upgraded` (removing the old version of a protected package) is ONLY valid
+                // when paired with an `Upgrade` or `Install` replacement for the same package.
+                Kind::Upgraded => a.changes.iter().any(|other| {
+                    other.package.name == *n && matches!(other.kind, Kind::Upgrade | Kind::Install)
+                }),
+                _ => false,
+            };
             if (kernel && (!c.kind.present() || matches!(a.operation, Operation::Undo { .. })))
-                || ((protected.contains(n)
-                    || matches!(n.as_str(), "rpm" | "dnf" | "libdnf" | "systemd" | "glibc")
-                    || n.starts_with("rhel-agent")
-                    || n.starts_with("rhel-manager"))
-                    && !matches!(c.kind, Kind::Upgrade | Kind::Upgraded | Kind::Install))
+                || (is_protected && !protected_change_ok)
             {
                 return Err(format!("protected_package: {n}"));
             }
@@ -237,5 +247,86 @@ impl PlanVerifier for LocalPlanVerifier {
             )
             .map_err(|e| e.to_string())?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nevra(name: &str, version: &str, release: &str) -> Nevra {
+        Nevra {
+            name: name.into(),
+            epoch: 0,
+            version: version.into(),
+            release: release.into(),
+            arch: "x86_64".into(),
+        }
+    }
+
+    #[test]
+    fn standalone_upgraded_on_protected_package_is_rejected() {
+        let old_glibc = nevra("glibc", "2.34", "60.el9_2.7");
+        let jq_pkg = nevra("jq", "1.6", "16.el9_4.2");
+        let changes = vec![
+            Change {
+                kind: Kind::Install,
+                package: jq_pkg.clone(),
+            },
+            Change {
+                kind: Kind::Upgraded,
+                package: old_glibc,
+            },
+        ];
+        let plan = PatchPlan {
+            plan_id: "plan-1".into(),
+            expires_at: 2_000_000_000,
+            snapshot_id: "snap-1".into(),
+            action: HostPatchAction {
+                host_id: "node-1".into(),
+                operation: Operation::Install(vec![jq_pkg]),
+                dnf_preflight_hash: preflight_hash(&changes),
+                changes,
+                restart: RestartPolicy::ReportOnly,
+                services: vec![],
+                dry_run: false,
+            },
+        };
+        let err = plan
+            .validate(&BTreeSet::new())
+            .expect_err("standalone Upgraded on glibc must be rejected");
+        assert!(err.contains("protected_package: glibc"), "got {err}");
+    }
+
+    #[test]
+    fn paired_upgrade_and_upgraded_on_protected_package_is_allowed() {
+        let old_glibc = nevra("glibc", "2.34", "60.el9_2.7");
+        let new_glibc = nevra("glibc", "2.34", "100.el9_4.12");
+        let changes = vec![
+            Change {
+                kind: Kind::Upgrade,
+                package: new_glibc.clone(),
+            },
+            Change {
+                kind: Kind::Upgraded,
+                package: old_glibc,
+            },
+        ];
+        let plan = PatchPlan {
+            plan_id: "plan-2".into(),
+            expires_at: 2_000_000_000,
+            snapshot_id: "snap-1".into(),
+            action: HostPatchAction {
+                host_id: "node-1".into(),
+                operation: Operation::Upgrade(vec![new_glibc]),
+                dnf_preflight_hash: preflight_hash(&changes),
+                changes,
+                restart: RestartPolicy::ApprovalRequired,
+                services: vec![],
+                dry_run: false,
+            },
+        };
+        plan.validate(&BTreeSet::new())
+            .expect("paired Upgrade+Upgraded on glibc must be allowed");
     }
 }
