@@ -44,6 +44,8 @@ const state = {
   selectedNodeOpsJobId: null,
   selectedHostAgentId: null,
   selectedHostProfile: null,
+  pkgOpsInstalled: [],
+  pkgOpsMirrorResults: [],
   plannerPolicy: null,
   plannerProposals: [],
   plannerMirrorSig: ''
@@ -490,6 +492,10 @@ async function switchTab(name) {
     await Promise.all([loadPatchPlanner(), loadNodeOpsJobs(), loadJobsAndCampaigns()]);
     if (currentView === 'rollout') await planBundle();
   }
+  if (name === 'pkg-ops') {
+    syncPkgOpsAgentSelect();
+    await loadPkgOpsInstalled();
+  }
   if (name === 'audit') await loadAudit();
   if (name === 'fleet-cve') await loadFleetCves();
   if (name === 'system' && hasAccess('superadmin')) await loadSystemStatus();
@@ -626,16 +632,29 @@ async function refreshAll(preferredScanId) {
   const sel = document.getElementById('hostSelect');
   const keepId = preferredScanId || state.currentScanId;
   sel.innerHTML = '';
+  // Deduplicate scans by hostname so the dropdown never lists the same server multiple times.
+  const latestByHost = new Map();
   state.scans.forEach(s => {
+    const key = String(s.hostname || s.scan_id || '');
+    const prev = latestByHost.get(key);
+    if (!prev || String(s.scanned_at || '').localeCompare(String(prev.scanned_at || '')) >= 0) {
+      latestByHost.set(key, s);
+    }
+  });
+  const uniqueScans = [...latestByHost.values()].sort((a, b) =>
+    nameOrder.compare(String(a.hostname || ''), String(b.hostname || ''))
+  );
+  uniqueScans.forEach(s => {
     const opt = document.createElement('option');
     opt.value = s.scan_id;
+    const osTag = s.os_version ? ` · RHEL ${s.os_version}` : '';
     const owner = (s.meta && s.meta.assigned_admin) ? ` · 담당:${s.meta.assigned_admin}` : '';
-    opt.textContent = `${s.hostname} (취약 ${s.vulnerable_packages}건${owner})`;
+    opt.textContent = `${s.hostname}${osTag} (취약 ${s.vulnerable_packages}건${owner})`;
     sel.appendChild(opt);
   });
 
-  if (state.scans.length > 0) {
-    const targetId = state.scans.some(s => s.scan_id === keepId) ? keepId : state.scans[0].scan_id;
+  if (uniqueScans.length > 0) {
+    const targetId = uniqueScans.some(s => s.scan_id === keepId) ? keepId : uniqueScans[0].scan_id;
     sel.value = targetId;
     await loadScan(targetId, true);
   } else {
@@ -657,6 +676,7 @@ async function refreshAll(preferredScanId) {
   renderAdminsTable();
   renderAgentsTable();
   syncNodeOpsAgentSelect();
+  syncPkgOpsAgentSelect();
   renderCampaigns();
   renderJobsTable();
 }
@@ -4450,6 +4470,259 @@ async function remediateFleetCve(agentId, cveId, advisoryId, packages) {
   await Promise.all([loadFleetCves(), loadNodeOpsJobs()]);
 }
 
+// --- 전용 패키지 설치 · 제거 메뉴 (Pkg Ops) ---
+const PROTECTED_PKG_EXACT = new Set([
+  'glibc', 'glibc-common', 'glibc-minimal-langpack', 'rpm', 'rpm-libs',
+  'dnf', 'libdnf', 'systemd', 'systemd-libs', 'bash', 'coreutils',
+  'coreutils-single', 'openssl-libs'
+]);
+
+function isProtectedPackageName(name) {
+  const n = String(name || '');
+  return PROTECTED_PKG_EXACT.has(n)
+    || n === 'kernel' || n.startsWith('kernel-')
+    || n.startsWith('rhel-agent') || n.startsWith('rhel-manager');
+}
+
+function syncPkgOpsAgentSelect() {
+  const sel = byId('pkgOpsAgentSelect');
+  if (!sel) return;
+  const prev = sel.value;
+  sel.textContent = '';
+  const active = (state.agents || []).filter(a => !a.revoked);
+  if (active.length === 0) {
+    sel.add(new Option('등록된 에이전트가 없습니다', ''));
+    return;
+  }
+  active.forEach(a => {
+    sel.add(new Option(`${a.hostname || a.agent_id} (RHEL ${a.os_version || '?'}, ${a.agent_id})`, a.agent_id));
+  });
+  if (prev && active.some(a => a.agent_id === prev)) {
+    sel.value = prev;
+  } else {
+    sel.value = active[0].agent_id;
+  }
+  const reposInput = byId('pkgOpsReposInput');
+  if (reposInput && !reposInput.value.trim()) {
+    const agt = active.find(a => a.agent_id === sel.value);
+    reposInput.value = defaultReposForOsVersion(agt?.os_version);
+  }
+}
+
+function setPkgOpsRepoPreset(preset) {
+  const input = byId('pkgOpsReposInput');
+  if (!input) return;
+  if (preset === 'epel') {
+    const cur = input.value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+    if (!cur.includes('epel-9-x86_64')) cur.push('epel-9-x86_64');
+    input.value = cur.join(', ');
+    return;
+  }
+  if (preset === 'auto') {
+    const aid = byId('pkgOpsAgentSelect')?.value || '';
+    const agt = (state.agents || []).find(a => a.agent_id === aid);
+    input.value = defaultReposForOsVersion(agt?.os_version);
+    return;
+  }
+  input.value = `rhel-${preset}-eus-baseos-x86_64, rhel-${preset}-eus-appstream-x86_64`;
+}
+
+async function loadPkgOpsInstalled() {
+  const aid = (byId('pkgOpsAgentSelect')?.value || '').trim();
+  const statusEl = byId('pkgOpsStatus');
+  if (!aid) {
+    state.pkgOpsInstalled = [];
+    renderPkgOpsInstalled();
+    return;
+  }
+  const agt = (state.agents || []).find(a => a.agent_id === aid);
+  const reposInput = byId('pkgOpsReposInput');
+  if (reposInput && agt) {
+    reposInput.value = defaultReposForOsVersion(agt.os_version);
+  }
+  if (statusEl) statusEl.textContent = `${agt?.hostname || aid}의 설치 패키지 목록을 불러오는 중...`;
+  const res = await apiFetch(`/api/v1/agents/${encodeURIComponent(aid)}/snapshot`);
+  if (!res || !res.ok) {
+    state.pkgOpsInstalled = [];
+    if (statusEl) statusEl.textContent = '설치 패키지 목록을 불러오지 못했습니다. 로그인 상태를 확인하세요.';
+    renderPkgOpsInstalled();
+    return;
+  }
+  const snap = await res.json().catch(() => ({}));
+  const pkgs = Array.isArray(snap.packages) ? snap.packages : [];
+  state.pkgOpsInstalled = pkgs
+    .filter(p => p && p.name && p.name !== 'gpg-pubkey')
+    .sort((a, b) => nameOrder.compare(String(a.name), String(b.name)));
+  if (statusEl) {
+    statusEl.textContent = `${agt?.hostname || aid} (RHEL ${snap.os_version || agt?.os_version || '?'}) · 설치 패키지 ${state.pkgOpsInstalled.length}개 로드됨`;
+  }
+  renderPkgOpsInstalled();
+}
+
+function renderPkgOpsInstalled() {
+  const tbody = byId('pkgOpsInstalledBody');
+  const countEl = byId('pkgOpsInstalledCount');
+  if (!tbody) return;
+  const q = (byId('pkgOpsInstalledFilter')?.value || '').trim().toLowerCase();
+  const list = (state.pkgOpsInstalled || []).filter(p => {
+    if (!q) return true;
+    const evr = `${p.epoch || 0}:${p.version || ''}-${p.release || ''}`;
+    return String(p.name).toLowerCase().includes(q) || evr.toLowerCase().includes(q);
+  });
+  if (countEl) countEl.textContent = `${list.length} / ${(state.pkgOpsInstalled || []).length}개`;
+  if (list.length === 0) {
+    const tr = domEl('tr');
+    const td = domEl('td', { text: '표시할 설치 패키지가 없습니다.' });
+    td.colSpan = 4;
+    tr.appendChild(td);
+    tbody.replaceChildren(tr);
+    return;
+  }
+  const rows = list.slice(0, 500).map(p => {
+    const tr = domEl('tr');
+    const evr = `${p.epoch || 0}:${p.version || ''}-${p.release || ''}`;
+    const tdName = domEl('td', {}, domEl('strong', { className: 'mono', text: p.name }));
+    const tdEvr = domEl('td', { className: 'mono', text: evr });
+    const tdArch = domEl('td', { className: 'mono', text: p.arch || 'x86_64' });
+    const act = domEl('div', { className: 'toolbar-group' });
+    act.appendChild(domEl('button', {
+      type: 'button',
+      className: 'sm',
+      text: '업그레이드',
+      dataset: { click: 'runPkgOpsRowAction', args: JSON.stringify(['pkg_upgrade', p.name]) }
+    }));
+    if (isProtectedPackageName(p.name)) {
+      act.appendChild(domEl('span', { className: 'pill pill-muted', text: '보호 패키지' }));
+    } else {
+      act.appendChild(domEl('button', {
+        type: 'button',
+        className: 'sm danger',
+        text: '제거',
+        dataset: { click: 'runPkgOpsRowAction', args: JSON.stringify(['pkg_remove', p.name]) }
+      }));
+    }
+    tr.append(tdName, tdEvr, tdArch, domEl('td', {}, act));
+    return tr;
+  });
+  tbody.replaceChildren(...rows);
+}
+
+async function searchPkgOpsMirror() {
+  const q = (byId('pkgOpsMirrorQuery')?.value || '').trim();
+  const tbody = byId('pkgOpsMirrorBody');
+  if (!tbody) return;
+  if (!q) {
+    notify('검색할 패키지 이름을 입력하세요.');
+    return;
+  }
+  const res = await apiFetch('/api/v1/repocache/packages?limit=50&q=' + encodeURIComponent(q));
+  if (!res || !res.ok) {
+    notify('저장소 패키지 검색에 실패했습니다.');
+    return;
+  }
+  const data = await res.json().catch(() => ({}));
+  const items = Array.isArray(data.packages) ? data.packages : (Array.isArray(data.items) ? data.items : []);
+  state.pkgOpsMirrorResults = items;
+  if (items.length === 0) {
+    const tr = domEl('tr');
+    const td = domEl('td', { text: `'${q}' 검색 결과가 캐시에 없습니다. 위 입력창에 패키지 이름을 직접 넣고 [신규 설치]를 누르면 NAS 미러에서 바로 설치합니다.` });
+    td.colSpan = 4;
+    tr.appendChild(td);
+    tbody.replaceChildren(tr);
+    return;
+  }
+  const rows = items.map(p => {
+    const tr = domEl('tr');
+    const name = p.name || '';
+    const evr = p.evr || `${p.epoch || 0}:${p.version || ''}-${p.release || ''}`;
+    const act = domEl('div', { className: 'toolbar-group' });
+    act.appendChild(domEl('button', {
+      type: 'button',
+      className: 'sm primary',
+      text: '설치',
+      dataset: { click: 'runPkgOpsRowAction', args: JSON.stringify(['pkg_install', name]) }
+    }));
+    act.appendChild(domEl('button', {
+      type: 'button',
+      className: 'sm',
+      text: '업그레이드',
+      dataset: { click: 'runPkgOpsRowAction', args: JSON.stringify(['pkg_upgrade', name]) }
+    }));
+    tr.append(
+      domEl('td', {}, domEl('strong', { className: 'mono', text: name })),
+      domEl('td', { className: 'mono', text: evr }),
+      domEl('td', { className: 'mono', text: p.repo_name || p.repo || '-' }),
+      domEl('td', {}, act)
+    );
+    return tr;
+  });
+  tbody.replaceChildren(...rows);
+}
+
+async function dispatchPkgOps(actionKind, packages) {
+  const aid = (byId('pkgOpsAgentSelect')?.value || '').trim();
+  const statusEl = byId('pkgOpsStatus');
+  if (!aid) {
+    notify('대상 서버를 먼저 선택하세요.');
+    return;
+  }
+  if (!packages || packages.length === 0) {
+    notify('패키지 이름을 하나 이상 입력하세요.');
+    return;
+  }
+  const reposRaw = (byId('pkgOpsReposInput')?.value || '').trim();
+  const agt = (state.agents || []).find(a => a.agent_id === aid);
+  const repos = reposRaw
+    ? reposRaw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean)
+    : defaultReposForOsVersion(agt?.os_version).split(/[\s,]+/).filter(Boolean);
+
+  const payload = {
+    action_kind: actionKind,
+    packages,
+    reason: `pkg-ops:${actionKind}:${packages.join(',')}`
+  };
+  if (actionKind !== 'pkg_remove') {
+    payload.repos = repos;
+  }
+
+  if (statusEl) statusEl.textContent = `${actionKind} (${packages.join(', ')}) 서명 작업 등록 중...`;
+  const res = await maintenanceFetch('superadmin', `/api/v1/node-ops/agents/${encodeURIComponent(aid)}/jobs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = out.error || `요청 실패 (HTTP ${res.status})`;
+    if (statusEl) statusEl.textContent = '오류: ' + msg;
+    notify(msg);
+    return;
+  }
+  const jobId = out.job_id || '';
+  state.selectedNodeOpsJobId = jobId || state.selectedNodeOpsJobId;
+  if (statusEl) statusEl.textContent = `서명 작업 등록됨: ${jobId} (${actionKind}: ${packages.join(', ')}) — 5초 내 에이전트가 실행하고 설치 목록을 자동 갱신합니다.`;
+  notify(`서명 작업 등록됨: ${jobId} (${actionKind})`);
+  await switchTab('rollout');
+  if (jobId) await inspectNodeOpsJob(jobId);
+}
+
+async function submitPkgOpsInstall() {
+  const raw = (byId('pkgOpsInstallInput')?.value || '').trim();
+  const pkgs = raw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+  await dispatchPkgOps('pkg_install', pkgs);
+}
+
+async function submitPkgOpsUpgrade() {
+  const raw = (byId('pkgOpsInstallInput')?.value || '').trim();
+  const pkgs = raw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
+  await dispatchPkgOps('pkg_upgrade', pkgs);
+}
+
+async function runPkgOpsRowAction(actionKind, pkgName) {
+  await dispatchPkgOps(actionKind, [pkgName]);
+}
+
 // --- 서명 스트림 배포 (Node Ops) UI ---
 let nodeOpsPollTimer = null;
 
@@ -5140,6 +5413,13 @@ const consoleActions = new Map(Object.entries({
   upgradeHostMinorFromFleet,
   selectFleetCveImpact,
   renderFleetCves,
+  submitPkgOpsInstall,
+  submitPkgOpsUpgrade,
+  runPkgOpsRowAction,
+  setPkgOpsRepoPreset,
+  loadPkgOpsInstalled,
+  renderPkgOpsInstalled,
+  searchPkgOpsMirror,
   updateNodeOpsForm,
   onNodeOpsAgentChange,
   onNodeOpsReleaseverChange,

@@ -770,6 +770,19 @@ pub(super) fn handle_agent_snapshot_upload(
             return;
         }
     };
+    // Keep only the latest scan per enrolled hostname in `state.scans` so host selectors
+    // never show duplicate entries for the same server (full history stays in `web_agent_snapshots`).
+    if let Ok(mut guard) = state.scans.write() {
+        let stale_ids: Vec<String> = guard
+            .values()
+            .filter(|s| s.hostname == hostname && s.scan_id != snapshot_id)
+            .map(|s| s.scan_id.clone())
+            .collect();
+        for sid in stale_ids {
+            let _ = state.records.remove(&sid);
+            guard.remove(&sid);
+        }
+    }
 
     let pending_services: Vec<String> = req
         .get("pending_services")

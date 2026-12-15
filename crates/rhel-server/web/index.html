@@ -242,6 +242,7 @@
       <button type="button" class="nav-item" data-tab="fleet-cve" aria-controls="tab-fleet-cve"><span>전체 보안버그(Fleet CVE)</span></button>
       <button type="button" class="nav-item" data-tab="graph" aria-controls="tab-graph"><span>의존성 분석</span></button>
       <button type="button" class="nav-item" data-tab="rollout" aria-controls="tab-rollout"><span class="nav-num">04</span><span>패치 배포</span></button>
+      <button type="button" class="nav-item" data-tab="pkg-ops" aria-controls="tab-pkg-ops"><span>패키지 설치 · 제거</span></button>
     </div>
     <div class="nav-label">관리</div>
     <div class="nav-group">
@@ -1081,6 +1082,85 @@
       <div class="card card-pad" id="jobVerifyPanel" style="margin-bottom:0;">
         <div class="card-title">패치 후 검증 결과</div>
         <div style="font-size:12.5px;color:var(--muted);">작업 목록에서 <strong>검증 상세</strong>를 열면 루트 권한, 번들 무결성, 트랜잭션 테스트, 서비스 재기동, `rpmdb` 버전 검증 결과와 로그 전문이 표시됩니다.</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-pkg-ops" class="tab-panel" data-description="선택한 서버에 특정 패키지를 서명 스트림으로 신규 설치·강제 업그레이드하거나 안전하게 제거합니다." data-stage="4" hidden>
+    <div class="card card-pad">
+      <div class="card-title">
+        <span>대상 서버 및 NAS 미러 리포 선택</span>
+        <div class="toolbar-group">
+          <button class="sm" data-click="setPkgOpsRepoPreset" data-args='["auto"]'>현 판 EUS 자동</button>
+          <button class="sm" data-click="setPkgOpsRepoPreset" data-args='["9.2"]'>9.2 EUS</button>
+          <button class="sm" data-click="setPkgOpsRepoPreset" data-args='["9.4"]'>9.4 EUS</button>
+          <button class="sm" data-click="setPkgOpsRepoPreset" data-args='["9.6"]'>9.6 EUS</button>
+          <button class="sm" data-click="setPkgOpsRepoPreset" data-args='["9.8"]'>9.8 EUS</button>
+          <button class="sm" data-click="setPkgOpsRepoPreset" data-args='["epel"]'>EPEL 9 추가</button>
+        </div>
+      </div>
+      <div class="form-row" style="flex-wrap:wrap;gap:8px;">
+        <label style="display:flex;flex-direction:column;gap:3px;min-width:260px;">
+          <span style="font-size:12px;color:var(--muted);">대상 서버 (등록된 에이전트)</span>
+          <select id="pkgOpsAgentSelect" aria-label="패키지 관리 대상 서버" data-change="loadPkgOpsInstalled"></select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:3px;flex:1;min-width:300px;">
+          <span style="font-size:12px;color:var(--muted);">NAS 미러 리포지토리 (쉼표 구분)</span>
+          <input type="text" id="pkgOpsReposInput" aria-label="패키지 설치용 NAS 리포" placeholder="예: rhel-9.2-eus-baseos-x86_64, rhel-9.2-eus-appstream-x86_64" />
+        </label>
+        <button data-click="loadPkgOpsInstalled" style="align-self:flex-end;">설치 목록 새로고침</button>
+      </div>
+      <div id="pkgOpsStatus" style="font-size:12.5px;color:var(--muted);margin-top:8px;" role="status">대상 서버를 선택하면 설치된 패키지 목록을 불러옵니다.</div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card card-pad" style="margin-bottom:0;">
+        <div class="card-title">특정 패키지 신규 설치 / 강제 업그레이드</div>
+        <div class="form-row" style="gap:8px;margin-bottom:10px;">
+          <input type="text" id="pkgOpsInstallInput" aria-label="설치 또는 업그레이드할 패키지 이름" placeholder="패키지명 입력 (쉼표/공백 구분, 예: jq, tree)" style="flex:1;" data-enter="submitPkgOpsInstall" />
+          <button class="primary" data-click="submitPkgOpsInstall">신규 설치</button>
+          <button data-click="submitPkgOpsUpgrade">강제 업그레이드</button>
+        </div>
+        <div class="form-row" style="gap:8px;margin-bottom:8px;">
+          <input type="search" id="pkgOpsMirrorQuery" aria-label="리포 캐시 패키지 검색" placeholder="저장소에서 패키지 검색 (예: jq, tree, curl, nginx)" style="flex:1;" data-enter="searchPkgOpsMirror" />
+          <button data-click="searchPkgOpsMirror">저장소 검색</button>
+        </div>
+        <div class="table-scroll" style="max-height:460px;" tabindex="0"><table>
+          <thead>
+            <tr>
+              <th>패키지명</th>
+              <th>버전 (EVR)</th>
+              <th>리포지토리</th>
+              <th>작업</th>
+            </tr>
+          </thead>
+          <tbody id="pkgOpsMirrorBody">
+            <tr><td colspan="4" style="text-align:center;color:var(--muted);padding:18px;">위 검색창에서 설치할 패키지를 찾거나, 이름을 직접 입력해 <strong>신규 설치</strong>를 누르세요.</td></tr>
+          </tbody>
+        </table></div>
+      </div>
+
+      <div class="card card-pad" style="margin-bottom:0;">
+        <div class="card-title">
+          <span>선택 서버 설치 패키지 (업그레이드 · 제거)</span>
+          <span class="pill" id="pkgOpsInstalledCount">0개</span>
+        </div>
+        <div class="form-row" style="gap:8px;margin-bottom:8px;">
+          <input type="search" id="pkgOpsInstalledFilter" aria-label="설치된 패키지 검색" placeholder="설치된 패키지 이름/버전 필터 (예: jq, vim, curl)" style="flex:1;" data-input="renderPkgOpsInstalled" />
+        </div>
+        <div class="table-scroll" style="max-height:500px;" tabindex="0"><table>
+          <thead>
+            <tr>
+              <th>패키지명</th>
+              <th>현재 버전 (EVR)</th>
+              <th>아키텍처</th>
+              <th>작업</th>
+            </tr>
+          </thead>
+          <tbody id="pkgOpsInstalledBody">
+            <tr><td colspan="4" style="text-align:center;color:var(--muted);padding:18px;">대상 서버를 선택하면 설치된 패키지가 표시됩니다.</td></tr>
+          </tbody>
+        </table></div>
       </div>
     </div>
   </section>

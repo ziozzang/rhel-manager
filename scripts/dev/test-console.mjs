@@ -1040,3 +1040,126 @@ test('All data tables gain clickable header sort buttons supporting severity, KE
   thSize.querySelector('.th-sort-btn').click();
   assert.deepEqual(tbody.children.map(r => r.children[0].textContent), ['glibc', 'openssl', 'zlib']);
 });
+
+test('hostSelect deduplicates repeated scans per hostname and pkg-ops safely manages install/remove', async () => {
+  let pkgOpsInnerHtmlSets = 0;
+  function makeEl(tag = 'div', trackInner = false) {
+    const children = [];
+    const el = {
+      tagName: tag.toUpperCase(),
+      value: '',
+      className: '',
+      colSpan: 1,
+      hidden: false,
+      style: {},
+      dataset: {},
+      children,
+      _text: '',
+      get textContent() { return this._text + children.map(c => c.textContent || '').join(''); },
+      set textContent(v) { this._text = String(v); children.length = 0; },
+      set innerHTML(v) {
+        if (trackInner) pkgOpsInnerHtmlSets += 1;
+        this._text = String(v);
+        children.length = 0;
+      },
+      appendChild(c) { children.push(c); return c; },
+      append(...cs) { children.push(...cs); },
+      replaceChildren(...cs) { children.length = 0; children.push(...cs); },
+      add(opt) { children.push(opt); },
+      addEventListener() {},
+      setAttribute() {},
+      removeAttribute() {},
+      focus() {}
+    };
+    return el;
+  }
+
+  const fields = new Map();
+  const trackIds = new Set(['pkgOpsInstalledBody', 'pkgOpsMirrorBody', 'pkgOpsStatus', 'pkgOpsInstalledCount']);
+  const document = {
+    getElementById(id) {
+      if (!fields.has(id)) fields.set(id, makeEl('div', trackIds.has(id)));
+      return fields.get(id);
+    },
+    createElement(tag) { return makeEl(tag, false); },
+    createTextNode(txt) { return { textContent: String(txt), children: [] }; },
+    querySelectorAll() { return []; },
+    addEventListener() {}
+  };
+
+  const calls = [];
+  const fetch = async (url, options = {}) => {
+    calls.push({ url, method: options.method || 'GET', body: options.body || '' });
+    if (url === '/api/v1/health') return { ok: true, status: 200, async json() { return { status: 'ok', audit_chain_valid: true }; } };
+    if (url === '/api/v1/scans') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return [
+            { scan_id: 's1', hostname: 'ubi92-test-node', os_version: '9.2', scanned_at: '100', vulnerable_packages: 90 },
+            { scan_id: 's2', hostname: 'ubi92-test-node', os_version: '9.2', scanned_at: '200', vulnerable_packages: 85 },
+            { scan_id: 's3', hostname: 'ubi94-test-node', os_version: '9.4', scanned_at: '150', vulnerable_packages: 83 }
+          ];
+        }
+      };
+    }
+    if (url === '/api/v1/agents') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return [{ agent_id: 'agt-1', hostname: 'ubi92-test-node', os_version: '9.2', revoked: false }];
+        }
+      };
+    }
+    if (url === '/api/v1/agents/agt-1/snapshot') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            os_version: '9.2',
+            packages: [
+              { name: 'glibc', epoch: 0, version: '2.34', release: '60.el9_2.7', arch: 'x86_64' },
+              { name: 'jq', epoch: 0, version: '1.6', release: '14.el9', arch: 'x86_64' }
+            ]
+          };
+        }
+      };
+    }
+    if (url === '/api/v1/node-ops/agents/agt-1/jobs' && options.method === 'POST') {
+      return { ok: true, status: 201, async json() { return { job_id: 'njob-000099' }; } };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  const context = vm.createContext({
+    document,
+    fetch,
+    Option: function(text, value) { return { text, value, textContent: text }; },
+    clearTimeout() {},
+    setTimeout() {},
+    window: { scrollTo() {} }
+  });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+  vm.runInContext('setToken("superadmin", "tok-test")', context);
+
+  await vm.runInContext('refreshAll()', context);
+  const hostOpts = fields.get('hostSelect').children;
+  assert.equal(hostOpts.length, 2, 'duplicate scans for same hostname must be collapsed to latest');
+  assert.equal(hostOpts[0].value, 's2');
+  assert.equal(hostOpts[1].value, 's3');
+
+  pkgOpsInnerHtmlSets = 0;
+  fields.get('pkgOpsAgentSelect').value = 'agt-1';
+  await vm.runInContext('loadPkgOpsInstalled()', context);
+  assert.equal(pkgOpsInnerHtmlSets, 0);
+  const instText = fields.get('pkgOpsInstalledBody').textContent;
+  assert.ok(instText.includes('glibc') && instText.includes('보호 패키지'));
+  assert.ok(instText.includes('jq') && instText.includes('제거'));
+
+  await vm.runInContext('runPkgOpsRowAction("pkg_remove", "jq")', context);
+  const remCall = calls.find(c => c.url === '/api/v1/node-ops/agents/agt-1/jobs' && c.method === 'POST');
+  assert.ok(remCall);
+  assert.equal(JSON.parse(remCall.body).action_kind, 'pkg_remove');
+  assert.deepEqual(JSON.parse(remCall.body).packages, ['jq']);
+});
