@@ -40,7 +40,9 @@ const state = {
   fleetCves: null,
   fleetExceptions: [],
   nodeOpsJobs: [],
-  selectedNodeOpsJobId: null
+  selectedNodeOpsJobId: null,
+  selectedHostAgentId: null,
+  selectedHostProfile: null
 };
 
 const byId = id => document.getElementById(id);
@@ -2596,6 +2598,22 @@ function renderAdminsTable() {
   }).join('');
 }
 
+function formatHardwareSummaryLine(hw) {
+  if (!hw || typeof hw !== 'object') return '';
+  const parts = [];
+  if (hw.cpu_cores > 0) parts.push(`CPU ${hw.cpu_cores}c`);
+  if (hw.mem_total_mib > 0) {
+    const gib = Math.round((hw.mem_total_mib / 1024) * 10) / 10;
+    parts.push(`RAM ${gib}GiB`);
+  }
+  if (hw.gpu_count > 0) {
+    const models = Array.isArray(hw.gpu_models) && hw.gpu_models.length ? ` (${hw.gpu_models.join(', ')})` : '';
+    parts.push(`GPU ${hw.gpu_count}${models}`);
+  }
+  if (hw.ib_count > 0) parts.push(`IB ${hw.ib_count}`);
+  return parts.join(' · ');
+}
+
 function renderAgentsTable() {
   const tbody = document.getElementById('agentsBody');
   if (state.agents.length === 0) {
@@ -2603,7 +2621,17 @@ function renderAgentsTable() {
     return;
   }
   const activeAdmins = state.admins.filter(a => a.active);
-  const rows = listItems('agentsBody', state.agents, a => a.hostname, a => [a.hostname, a.agent_id, a.arch, a.assigned_admin, a.owner || '', (a.tags || []).join(' ')]);
+  const rows = listItems('agentsBody', state.agents, a => a.hostname, a => {
+    const op = a.operator_meta || {};
+    const opTags = op.tags && typeof op.tags === 'object'
+      ? Object.entries(op.tags).map(([k, v]) => (v ? `${k}=${v}` : k)).join(' ')
+      : '';
+    return [
+      a.hostname, a.agent_id, a.arch, a.assigned_admin, a.owner || '',
+      (a.tags || []).join(' '), op.host_group || '', op.criticality || '',
+      (op.owners || []).join(' '), opTags
+    ];
+  });
   if (!rows.length) { tbody.innerHTML = emptyRow(6); return; }
   tbody.innerHTML = rows.map(agt => {
     const statusBadge = agt.revoked
@@ -2624,10 +2652,27 @@ function renderAgentsTable() {
     const kernelLine = agt.kernel
       ? `<div class="mono" style="font-size:11px;color:var(--muted);">kernel ${escapeHtml(agt.kernel)}</div>`
       : '';
-    const tagsList = Array.isArray(agt.tags) ? agt.tags : (agt.meta && Array.isArray(agt.meta.tags) ? agt.meta.tags : []);
-    const ownerTagsLine = (agt.owner || tagsList.length > 0)
-      ? `<div style="font-size:11px;color:var(--muted);margin-top:2px;">${agt.owner ? 'owner: ' + escapeHtml(agt.owner) : ''}${agt.owner && tagsList.length ? ' · ' : ''}${tagsList.length ? 'tags: ' + escapeHtml(tagsList.join(',')) : ''}</div>`
+    const hwSummary = formatHardwareSummaryLine(agt.hardware_summary);
+    const hwLine = hwSummary
+      ? `<div style="font-size:11px;color:var(--muted);margin-top:2px;">${escapeHtml(hwSummary)}</div>`
       : '';
+    const tagsList = Array.isArray(agt.tags) ? agt.tags : (agt.meta && Array.isArray(agt.meta.tags) ? agt.meta.tags : []);
+    const op = agt.operator_meta || {};
+    const opOwners = Array.isArray(op.owners) && op.owners.length ? op.owners.join(', ') : (agt.owner || '');
+    const opTagsEntries = op.tags && typeof op.tags === 'object' ? Object.entries(op.tags) : [];
+    const opTagsStr = opTagsEntries.length
+      ? opTagsEntries.map(([k, v]) => (v ? `${k}=${v}` : k)).join(', ')
+      : tagsList.join(', ');
+    const critPill = op.criticality
+      ? ` <span class="pill ${escapeHtml(op.criticality === 'prod' ? 'pill-kev' : (op.criticality === 'stage' ? 'pill-important' : 'pill-muted'))}">${escapeHtml(op.criticality)}</span>`
+      : '';
+    const groupPill = op.host_group
+      ? ` <span class="pill pill-dep">${escapeHtml(op.host_group)}</span>`
+      : '';
+    const ownerTagsLine = (opOwners || opTagsStr)
+      ? `<div style="font-size:11px;color:var(--muted);margin-top:2px;">${opOwners ? '담당: ' + escapeHtml(opOwners) : ''}${opOwners && opTagsStr ? ' · ' : ''}${opTagsStr ? '태그: ' + escapeHtml(opTagsStr) : ''}</div>`
+      : '';
+    const agtArgs = escapeHtml(JSON.stringify([agt.agent_id]));
 
     const opts = [`<option value="">(미할당)</option>`].concat(
       activeAdmins.map(adm =>
@@ -2636,21 +2681,341 @@ function renderAgentsTable() {
     ).join('');
 
     return `<tr>
-      <td><strong>${escapeHtml(agt.hostname)}</strong><div class="mono" style="color:var(--muted);">${escapeHtml(agt.agent_id)}</div>${ownerTagsLine}</td>
-      <td>${escapeHtml(agt.os_name || '')} ${escapeHtml(agt.os_version || '')}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.arch || '')}</div>${kernelLine}</td>
+      <td data-click="selectHostProfile" data-args="${agtArgs}" style="cursor:pointer;"><strong>${escapeHtml(agt.hostname)}</strong>${critPill}${groupPill}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.agent_id)}</div>${ownerTagsLine}</td>
+      <td>${escapeHtml(agt.os_name || '')} ${escapeHtml(agt.os_version || '')}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.arch || '')}</div>${kernelLine}${hwLine}</td>
       <td>${statusBadge} ${rootBadge}${modeLabel}</td>
       <td>${rebootBadge}${pendingSvcs}</td>
       <td>
-        <select data-change="assignHostAdmin" data-args="${escapeHtml(JSON.stringify([agt.agent_id]))}">${opts}</select>
+        <select data-change="assignHostAdmin" data-args="${agtArgs}">${opts}</select>
       </td>
       <td>
         <div class="toolbar-group">
-          ${!agt.revoked ? `<button class="sm" data-click="revokeAgent" data-args="${escapeHtml(JSON.stringify([agt.agent_id]))}">토큰 회수</button>` : ''}
-          <button class="sm danger" data-click="removeAgent" data-args="${escapeHtml(JSON.stringify([agt.agent_id]))}">영구 제거</button>
+          <button type="button" class="sm" data-click="selectHostProfile" data-args="${agtArgs}">상세·메타</button>
+          ${!agt.revoked ? `<button class="sm" data-click="revokeAgent" data-args="${agtArgs}">토큰 회수</button>` : ''}
+          <button class="sm danger" data-click="removeAgent" data-args="${agtArgs}">영구 제거</button>
         </div>
       </td>
     </tr>`;
   }).join('');
+}
+
+function parseOwnersInput(raw) {
+  const seen = new Set();
+  const out = [];
+  for (const part of String(raw || '').split(/[;,]/)) {
+    const t = part.trim();
+    if (t && !seen.has(t)) {
+      seen.add(t);
+      out.push(t);
+    }
+  }
+  return out;
+}
+
+function parseKeyValueTagsInput(raw) {
+  const tags = {};
+  for (const part of String(raw || '').split(/[;,]/)) {
+    const t = part.trim();
+    if (!t) continue;
+    const eq = t.indexOf('=');
+    if (eq > 0) {
+      const k = t.slice(0, eq).trim();
+      const v = t.slice(eq + 1).trim();
+      if (k) tags[k] = v;
+    } else if (eq === -1) {
+      tags[t] = '';
+    }
+  }
+  return tags;
+}
+
+function formatTagsInput(tagsObj) {
+  if (!tagsObj || typeof tagsObj !== 'object') return '';
+  return Object.entries(tagsObj)
+    .map(([k, v]) => (v ? `${k}=${v}` : k))
+    .join(', ');
+}
+
+function appendFactSection(container, heading, lines) {
+  const sec = document.createElement('div');
+  sec.style.marginBottom = '10px';
+  const title = document.createElement('div');
+  title.style.fontWeight = '600';
+  title.style.marginBottom = '3px';
+  title.textContent = heading;
+  sec.appendChild(title);
+  if (!lines.length) {
+    const empty = document.createElement('div');
+    empty.style.color = 'var(--muted)';
+    empty.textContent = '정보 없음';
+    sec.appendChild(empty);
+  } else {
+    for (const line of lines) {
+      const row = document.createElement('div');
+      row.className = 'mono';
+      row.style.fontSize = '12px';
+      row.style.color = 'var(--text)';
+      row.textContent = line;
+      sec.appendChild(row);
+    }
+  }
+  container.appendChild(sec);
+}
+
+function renderHostFactsReadonly(profile) {
+  const box = byId('hostFactsReadonly');
+  if (!box) return;
+  box.replaceChildren();
+  if (!profile) {
+    box.textContent = '선택된 호스트가 없습니다.';
+    return;
+  }
+
+  const hw = profile.hardware_facts || {};
+  const dnf = profile.dnf_context || {};
+
+  const cpu = hw.cpu || {};
+  const cpuLines = [];
+  if (cpu.model_name) cpuLines.push(`모델: ${cpu.model_name}`);
+  if (cpu.logical_cores !== undefined || cpu.physical_sockets !== undefined) {
+    cpuLines.push(`논리 코어: ${cpu.logical_cores ?? 0} · 물리 소켓: ${cpu.physical_sockets ?? 0}`);
+  }
+  appendFactSection(box, 'CPU', cpuLines);
+
+  const mem = hw.memory || {};
+  const memLines = [];
+  if (mem.total_mib !== undefined) {
+    const totalGib = Math.round((Number(mem.total_mib || 0) / 1024) * 10) / 10;
+    const availGib = Math.round((Number(mem.available_mib || 0) / 1024) * 10) / 10;
+    memLines.push(`전체: ${mem.total_mib} MiB (${totalGib} GiB) · 가용: ${mem.available_mib ?? 0} MiB (${availGib} GiB)`);
+  }
+  appendFactSection(box, '메모리', memLines);
+
+  const diskLines = (Array.isArray(hw.disks) ? hw.disks : []).map(d => {
+    const totalGib = Math.round((Number(d.total_bytes || 0) / 1073741824) * 10) / 10;
+    const availGib = Math.round((Number(d.avail_bytes ?? d.free_bytes ?? 0) / 1073741824) * 10) / 10;
+    return `${d.mountpoint || '/'}: 여유 ${availGib} / 전체 ${totalGib} GiB (사용 ${d.used_pct ?? 0}%)`;
+  });
+  appendFactSection(box, '디스크 마운트', diskLines);
+
+  const macMode = hw.mac_mode || 'off';
+  const netLines = (Array.isArray(hw.network) ? hw.network : []).map(n => {
+    const ips = [...(n.ipv4 || []), ...(n.ipv6 || [])].join(', ') || 'IP 없음';
+    const macPart = n.mac ? ` · MAC ${n.mac}` : (macMode === 'off' ? ' · MAC 비공개(off)' : '');
+    return `${n.name || '-'} [${n.operstate || '?'}]: ${ips}${macPart}`;
+  });
+  appendFactSection(box, `네트워크 (MAC 모드: ${macMode})`, netLines);
+
+  const gpu = hw.gpu || {};
+  const gpuLines = [];
+  if (gpu.driver_version) gpuLines.push(`NVIDIA 드라이버: ${gpu.driver_version}`);
+  if (Array.isArray(gpu.devices) && gpu.devices.length) {
+    for (const g of gpu.devices) {
+      gpuLines.push(`${g.name || 'GPU'} · ${g.memory_total_mib || 0} MiB · ${g.uuid || '-'}`);
+    }
+  } else if (Array.isArray(gpu.pci_devices) && gpu.pci_devices.length) {
+    for (const p of gpu.pci_devices) {
+      gpuLines.push(`PCI ${p.pci_slot || '-'} (vendor=${p.vendor || ''}, device=${p.device || ''}, class=${p.class || ''})`);
+    }
+  } else if (gpu.gpu_count > 0) {
+    gpuLines.push(`감지된 GPU 수: ${gpu.gpu_count}`);
+  } else {
+    gpuLines.push('감지된 NVIDIA GPU 없음');
+  }
+  appendFactSection(box, 'GPU', gpuLines);
+
+  const ibList = Array.isArray(hw.infiniband) ? hw.infiniband : [];
+  const ibLines = [];
+  for (const hca of ibList) {
+    const ports = Array.isArray(hca.ports) ? hca.ports : [];
+    if (!ports.length) {
+      ibLines.push(`${hca.name || 'hca'}: 포트 정보 없음`);
+    } else {
+      for (const p of ports) {
+        ibLines.push(`${hca.name || 'hca'} port ${p.port || '?'}: ${p.state || '-'} (${p.link_rate || '-'})`);
+      }
+    }
+  }
+  if (!ibLines.length) ibLines.push('감지된 InfiniBand/RDMA HCA 없음');
+  appendFactSection(box, 'InfiniBand / RDMA', ibLines);
+
+  const dnfLines = [];
+  if (dnf.running_kernel) dnfLines.push(`실행 커널(uname -r): ${dnf.running_kernel}`);
+  if (dnf.releasever) dnfLines.push(`releasever: ${dnf.releasever}`);
+  if (dnf.installonly_limit) dnfLines.push(`installonly_limit: ${dnf.installonly_limit}`);
+  if (Array.isArray(dnf.active_modules) && dnf.active_modules.length) {
+    dnfLines.push(`활성 모듈: ${dnf.active_modules.join(', ')}`);
+  }
+  if (Array.isArray(dnf.versionlock) && dnf.versionlock.length) {
+    dnfLines.push(`versionlock (${dnf.versionlock.length}건): ${dnf.versionlock.join(', ')}`);
+  }
+  appendFactSection(box, 'DNF / OS 정책 컨텍스트', dnfLines);
+}
+
+function populateHostMetadataForm(profile) {
+  const agt = profile?.agent || {};
+  const meta = profile?.operator_meta || {};
+  const title = byId('hostDetailTitle');
+  const sub = byId('hostDetailSubtitle');
+  if (title) {
+    title.textContent = agt.hostname
+      ? `호스트 상세 · ${agt.hostname} (${agt.agent_id || ''})`
+      : '호스트 상세 · 하드웨어(CPU/RAM/GPU/IB) & 운영 메타데이터 편집';
+  }
+  if (sub) {
+    const ts = profile?.facts_collected_at ? new Date(profile.facts_collected_at * 1000).toISOString() : '수집 이력 없음';
+    sub.textContent = `OS: ${agt.os_name || '-'} ${agt.os_version || ''} (${agt.arch || '-'}) · 자동 수집 시각: ${ts}`;
+  }
+  if (byId('hostMetaOwners')) byId('hostMetaOwners').value = Array.isArray(meta.owners) ? meta.owners.join(', ') : '';
+  if (byId('hostMetaCriticality')) byId('hostMetaCriticality').value = meta.criticality || '';
+  if (byId('hostMetaGroup')) byId('hostMetaGroup').value = meta.host_group || '';
+  if (byId('hostMetaMaintWindow')) byId('hostMetaMaintWindow').value = meta.maintenance_window || '';
+  if (byId('hostMetaDescription')) byId('hostMetaDescription').value = meta.description || '';
+  if (byId('hostMetaLocation')) byId('hostMetaLocation').value = meta.location || '';
+  if (byId('hostMetaTags')) byId('hostMetaTags').value = formatTagsInput(meta.tags);
+  if (byId('hostMetaNotes')) byId('hostMetaNotes').value = meta.notes || '';
+  if (byId('hostMetaUpdatedInfo')) {
+    byId('hostMetaUpdatedInfo').textContent = meta.updated_at
+      ? `마지막 수정: ${meta.updated_by || '-'} (${new Date(meta.updated_at * 1000).toISOString()})`
+      : '운영자 수정 이력 없음';
+  }
+}
+
+async function selectHostProfile(agentId) {
+  if (!agentId) return;
+  state.selectedHostAgentId = agentId;
+  const statusEl = byId('hostMetaSaveStatus');
+  if (statusEl) statusEl.textContent = '';
+  const res = await maintenanceFetch('superadmin', `/api/v1/agents/${encodeURIComponent(agentId)}/profile`);
+  if (!res) return;
+  const data = await res.json();
+  if (!res.ok) {
+    notify('호스트 프로필 조회 실패: ' + (data.error || res.status));
+    return;
+  }
+  state.selectedHostProfile = data;
+  renderHostFactsReadonly(data);
+  populateHostMetadataForm(data);
+}
+
+async function reloadSelectedHostProfile() {
+  if (!state.selectedHostAgentId) {
+    notify('먼저 목록에서 호스트를 선택하세요.');
+    return;
+  }
+  await selectHostProfile(state.selectedHostAgentId);
+}
+
+async function refreshAgentsList() {
+  const res = await maintenanceFetch('superadmin', '/api/v1/agents');
+  if (!res || !res.ok) return;
+  const list = await res.json();
+  if (Array.isArray(list)) {
+    state.agentsAvailable = true;
+    state.agents = list;
+    renderAgentsTable();
+  }
+}
+
+async function saveHostMetadata() {
+  const agentId = state.selectedHostAgentId;
+  const statusEl = byId('hostMetaSaveStatus');
+  if (!agentId) {
+    notify('먼저 목록에서 호스트를 선택하세요.');
+    if (statusEl) statusEl.textContent = '선택된 호스트가 없습니다.';
+    return;
+  }
+  const payload = {
+    owners: parseOwnersInput(byId('hostMetaOwners')?.value || ''),
+    description: (byId('hostMetaDescription')?.value || '').trim(),
+    tags: parseKeyValueTagsInput(byId('hostMetaTags')?.value || ''),
+    host_group: (byId('hostMetaGroup')?.value || '').trim(),
+    criticality: (byId('hostMetaCriticality')?.value || '').trim(),
+    maintenance_window: (byId('hostMetaMaintWindow')?.value || '').trim(),
+    location: (byId('hostMetaLocation')?.value || '').trim(),
+    notes: (byId('hostMetaNotes')?.value || '').trim()
+  };
+  const res = await maintenanceFetch('superadmin', `/api/v1/agents/${encodeURIComponent(agentId)}/metadata`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  if (!res) return;
+  const data = await res.json();
+  if (!res.ok) {
+    const msg = '메타데이터 저장 실패: ' + (data.error || res.status);
+    if (statusEl) statusEl.textContent = msg;
+    notify(msg);
+    return;
+  }
+  if (statusEl) statusEl.textContent = '운영 메타데이터가 저장되고 감사 로그에 기록되었습니다.';
+  notify(`호스트 ${agentId} 운영 메타데이터 저장 완료`);
+  if (state.selectedHostProfile) {
+    state.selectedHostProfile.operator_meta = data.operator_meta || data;
+    populateHostMetadataForm(state.selectedHostProfile);
+  }
+  await refreshAgentsList();
+}
+
+async function exportHostMetadataCsv() {
+  const statusEl = byId('hostMetaCsvStatus');
+  const res = await maintenanceFetch('superadmin', '/api/v1/hosts/metadata/export.csv');
+  if (!res) return;
+  if (!res.ok) {
+    const errText = await res.text();
+    if (statusEl) statusEl.textContent = 'CSV 내보내기 실패: ' + errText;
+    notify('CSV 내보내기 실패');
+    return;
+  }
+  const csvText = await res.text();
+  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && typeof Blob !== 'undefined') {
+    const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'hosts-metadata.csv';
+    document.body?.appendChild?.(a);
+    a.click();
+    a.remove?.();
+    URL.revokeObjectURL(url);
+  }
+  if (statusEl) statusEl.textContent = `CSV 내보내기 완료 (${csvText.length} bytes)`;
+  notify('호스트 메타데이터 CSV 내보내기 완료');
+}
+
+async function importHostMetadataCsv() {
+  const statusEl = byId('hostMetaCsvStatus');
+  const fileInput = byId('importHostMetaCsvFile');
+  const file = fileInput?.files?.[0];
+  if (!file) {
+    notify('가져올 CSV 파일을 먼저 선택하세요.');
+    if (statusEl) statusEl.textContent = '선택된 CSV 파일이 없습니다.';
+    return;
+  }
+  const csvText = await file.text();
+  const res = await maintenanceFetch('superadmin', '/api/v1/hosts/metadata/import.csv', {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/csv; charset=utf-8' },
+    body: csvText
+  });
+  if (!res) return;
+  const data = await res.json();
+  if (!res.ok) {
+    const msg = 'CSV 가져오기 실패: ' + (data.error || res.status);
+    if (statusEl) statusEl.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const errNote = Array.isArray(data.errors) && data.errors.length
+    ? ` · 오류 ${data.errors.length}건 (${data.errors.slice(0, 3).join('; ')})`
+    : '';
+  const summary = `CSV 반영 완료: 갱신 ${data.updated ?? 0}건, 건너뜀 ${data.skipped ?? 0}건${errNote}`;
+  if (statusEl) statusEl.textContent = summary;
+  notify(summary);
+  await refreshAgentsList();
+  if (state.selectedHostAgentId) {
+    await selectHostProfile(state.selectedHostAgentId);
+  }
 }
 
 async function assignHostAdmin(agentId, adminUsername) {
@@ -4095,6 +4460,11 @@ const consoleActions = new Map(Object.entries({
   startSecDbJob, refreshSecDbJobs, showSecDbLog, downloadSecDbArtifact, publishSecDbJob, cancelSecDbJob, deleteSecDbJob,
   importSecDb, importSecDbPackage, refreshSecDbPackage, switchSecDbEdition, exportSecDbEdition, updateSecDbCollectForm,
   assignHostAdmin,
+  selectHostProfile,
+  reloadSelectedHostProfile,
+  saveHostMetadata,
+  exportHostMetadataCsv,
+  importHostMetadataCsv,
   clearSelection,
   copyBootstrapCommand,
   createAdminUser,

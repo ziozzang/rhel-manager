@@ -11,6 +11,7 @@ use rusqlite::Connection;
 
 use crate::admins::AdminStore;
 use crate::auth::AuthStore;
+use crate::host_meta::HostMetaStore;
 use crate::node_ops::NodeOpsStore;
 use crate::snapshots::AgentSnapshotStore;
 use crate::vuln_review::VulnReviewStore;
@@ -237,6 +238,29 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             intel_sig TEXT NOT NULL DEFAULT '',
             summary_json TEXT NOT NULL,
             analyzed_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS web_host_operator_meta (
+            agent_id TEXT PRIMARY KEY,
+            owners_json TEXT NOT NULL DEFAULT '[]',
+            description TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '{}',
+            host_group TEXT NOT NULL DEFAULT '',
+            criticality TEXT NOT NULL DEFAULT '',
+            maintenance_window TEXT NOT NULL DEFAULT '',
+            location TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS web_agent_hardware_facts (
+            agent_id TEXT PRIMARY KEY,
+            hardware_facts_json TEXT NOT NULL DEFAULT '{}',
+            dnf_context_json TEXT NOT NULL DEFAULT '{}',
+            hardware_summary_json TEXT NOT NULL DEFAULT '{}',
+            collected_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
         );",
     )
     .map_err(|e| format!("init control-web schema: {e}"))?;
@@ -288,6 +312,7 @@ pub struct ControlWebBundle {
     pub snapshots: AgentSnapshotStore,
     pub node_ops: NodeOpsStore,
     pub vuln_review: VulnReviewStore,
+    pub host_meta: HostMetaStore,
 }
 
 impl ControlWebBundle {
@@ -297,13 +322,15 @@ impl ControlWebBundle {
         let auth = AuthStore::open_with_connection(Arc::clone(&db))?;
         let snapshots = AgentSnapshotStore::open_with_connection(Arc::clone(&db))?;
         let node_ops = NodeOpsStore::open_with_connection(Arc::clone(&db))?;
-        let vuln_review = VulnReviewStore::open_with_connection(db)?;
+        let vuln_review = VulnReviewStore::open_with_connection(Arc::clone(&db))?;
+        let host_meta = HostMetaStore::open_with_connection(db)?;
         Ok(Self {
             admins,
             auth,
             snapshots,
             node_ops,
             vuln_review,
+            host_meta,
         })
     }
 }

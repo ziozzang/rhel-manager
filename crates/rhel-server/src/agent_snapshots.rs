@@ -720,7 +720,16 @@ pub(super) fn handle_agent_snapshot_upload(
         });
 
     let proc_val = req.get("proc").cloned().unwrap_or_else(|| json!({}));
-    let dnf_val = req.get("dnf").cloned().unwrap_or_else(|| json!({}));
+    let dnf_val = req
+        .get("dnf_context")
+        .or_else(|| req.get("dnf"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let hw_val = req
+        .get("hardware_facts")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    crate::host_meta_api::persist_facts_from_value(state, agent_id, &req, scanned_at);
     let os_release_val = req.get("os_release").cloned().unwrap_or_else(|| {
         json!({
             "name": os_name,
@@ -805,6 +814,8 @@ pub(super) fn handle_agent_snapshot_upload(
         "services": services.iter().map(|s| json!({"unit": s.unit, "state": s.state, "packages": s.packages})).collect::<Vec<_>>(),
         "proc": proc_val,
         "dnf": dnf_val,
+        "dnf_context": dnf_val,
+        "hardware_facts": hw_val,
     });
 
     let rec = AgentSnapshotRecord {
@@ -1061,6 +1072,8 @@ pub(super) fn handle_get_agent_snapshot(stream: &mut TcpStream, agent_id: &str, 
         "services": snap.payload.get("services").cloned().unwrap_or_else(|| json!([])),
         "proc": snap.payload.get("proc").cloned().unwrap_or_else(|| json!({})),
         "dnf": snap.payload.get("dnf").cloned().unwrap_or_else(|| json!({})),
+        "dnf_context": snap.payload.get("dnf_context").or_else(|| snap.payload.get("dnf")).cloned().unwrap_or_else(|| json!({})),
+        "hardware_facts": snap.payload.get("hardware_facts").cloned().unwrap_or_else(|| json!({})),
         "vulnerability_summary": vuln_summary,
     });
     let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());

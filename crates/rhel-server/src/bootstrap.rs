@@ -180,6 +180,7 @@ DEFAULT_SERVER='{default_server}'
 SERVER_URL="${{RHEL_SERVER:-$DEFAULT_SERVER}}"
 TAGS=""
 OWNER=""
+MAC_MODE=""
 INTERVAL=""
 JITTER=""
 JOB_POLL_SECS=""
@@ -197,6 +198,7 @@ Options:
   --server <url>       RHEL Manager server URL (required unless RHEL_SERVER is set)
   --tags <a,b>         Comma-separated host tags
   --owner <name>       Host owner label
+  --mac-mode <mode>    Network MAC reporting mode: off|full (default: off)
   --interval <secs>    Scan interval in seconds (default: 21600)
   --jitter <secs>      Max random jitter in seconds (default: 900)
   --job-poll-secs <n>  Signed node-ops job poll interval in seconds (default: 10)
@@ -222,6 +224,11 @@ while [ "$#" -gt 0 ]; do
         --owner)
             [ "$#" -ge 2 ] || {{ echo "error: --owner requires a value" >&2; exit 2; }}
             OWNER="$2"
+            shift 2
+            ;;
+        --mac-mode)
+            [ "$#" -ge 2 ] || {{ echo "error: --mac-mode requires a value" >&2; exit 2; }}
+            MAC_MODE="$2"
             shift 2
             ;;
         --interval)
@@ -400,6 +407,9 @@ if [ -n "$TAGS" ]; then
 fi
 if [ -n "$OWNER" ]; then
     set -- "$@" --owner "$OWNER"
+fi
+if [ -n "$MAC_MODE" ]; then
+    set -- "$@" --mac-mode "$MAC_MODE"
 fi
 if [ -n "$INTERVAL" ]; then
     set -- "$@" --interval "$INTERVAL"

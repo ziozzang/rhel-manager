@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
+use crate::host_facts::{self, MacMode};
 use crate::spool::{ensure_private_dir, SpoolManager};
 
 const DEFAULT_INTERVAL_SECS: u64 = 21_600;
@@ -183,6 +184,8 @@ pub struct AgentConfig {
     pub tags: Vec<String>,
     #[serde(default)]
     pub owner: String,
+    #[serde(default)]
+    pub mac_mode: MacMode,
     pub interval_secs: u64,
     pub jitter_secs: u64,
     pub service_mode: String,
@@ -221,6 +224,8 @@ enum AgentCmd {
         tags: String,
         #[arg(long, default_value = "")]
         owner: String,
+        #[arg(long, value_enum, default_value_t = MacMode::Off)]
+        mac_mode: MacMode,
         #[arg(long, default_value_t = DEFAULT_INTERVAL_SECS)]
         interval: u64,
         #[arg(long, default_value_t = DEFAULT_JITTER_SECS)]
@@ -267,6 +272,7 @@ pub fn run_subcommand(sub: &str) -> Result<()> {
             token_env,
             tags,
             owner,
+            mac_mode,
             interval,
             jitter,
             job_poll_secs,
@@ -281,6 +287,7 @@ pub fn run_subcommand(sub: &str) -> Result<()> {
             token_env,
             tags,
             owner,
+            mac_mode,
             interval: interval.max(5),
             jitter,
             job_poll_secs: job_poll_secs.max(1),
@@ -304,6 +311,7 @@ struct BootstrapOpts {
     token_env: String,
     tags: String,
     owner: String,
+    mac_mode: MacMode,
     interval: u64,
     jitter: u64,
     job_poll_secs: u64,
@@ -556,30 +564,6 @@ fn read_machine_id() -> String {
         .unwrap_or_default()
 }
 
-fn collect_ip_addrs() -> Vec<String> {
-    let mut out = BTreeSet::new();
-    if let Ok(output) = Command::new("ip").args(["-o", "addr", "show"]).output() {
-        if output.status.success() {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                let cols: Vec<&str> = line.split_whitespace().collect();
-                for pair in cols.windows(2) {
-                    if matches!(pair[0], "inet" | "inet6") {
-                        let ip = pair[1].split('/').next().unwrap_or("");
-                        if !ip.is_empty()
-                            && ip != "127.0.0.1"
-                            && ip != "::1"
-                            && !ip.starts_with("fe80:")
-                        {
-                            out.insert(ip.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out.into_iter().collect()
-}
-
 fn find_rpmdb_path(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         if p.exists() {
@@ -805,136 +789,6 @@ fn collect_proc_context() -> (Value, Vec<Value>, bool) {
     (proc_json, services_json, reboot_hint)
 }
 
-fn collect_dnf_context() -> Value {
-    let mut dnf_conf = BTreeMap::new();
-    if let Ok(raw) = fs::read_to_string("/etc/dnf/dnf.conf") {
-        for line in raw.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
-                continue;
-            }
-            if let Some((k, v)) = line.split_once('=') {
-                let key = k.trim().to_ascii_lowercase();
-                if key.contains("password") || key.contains("secret") || key.contains("token") {
-                    continue;
-                }
-                dnf_conf.insert(key, v.trim().to_string());
-            }
-        }
-    }
-
-    let mut modules = Vec::new();
-    if let Ok(entries) = fs::read_dir("/etc/dnf/modules.d") {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("module") {
-                if let Ok(raw) = fs::read_to_string(&p) {
-                    let mut cur_name = String::new();
-                    let mut stream = String::new();
-                    let mut state = String::new();
-                    for line in raw.lines() {
-                        let t = line.trim();
-                        if t.starts_with('[') && t.ends_with(']') {
-                            if !cur_name.is_empty() {
-                                modules.push(
-                                    json!({"name": cur_name, "stream": stream, "state": state}),
-                                );
-                            }
-                            cur_name = t[1..t.len() - 1].to_string();
-                            stream.clear();
-                            state.clear();
-                        } else if let Some((k, v)) = t.split_once('=') {
-                            match k.trim() {
-                                "name" => cur_name = v.trim().to_string(),
-                                "stream" => stream = v.trim().to_string(),
-                                "state" => state = v.trim().to_string(),
-                                _ => {}
-                            }
-                        }
-                    }
-                    if !cur_name.is_empty() {
-                        modules.push(json!({"name": cur_name, "stream": stream, "state": state}));
-                    }
-                }
-            }
-        }
-    }
-
-    let mut versionlock = Vec::new();
-    if let Ok(raw) = fs::read_to_string("/etc/dnf/plugins/versionlock.list") {
-        for line in raw.lines() {
-            let t = line.trim();
-            if !t.is_empty() && !t.starts_with('#') {
-                versionlock.push(t.to_string());
-            }
-        }
-    }
-
-    let mut vars = BTreeMap::new();
-    if let Ok(entries) = fs::read_dir("/etc/dnf/vars") {
-        for entry in entries.flatten() {
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_file() && meta.len() <= 4096 {
-                    if let Ok(val) = fs::read_to_string(entry.path()) {
-                        vars.insert(
-                            entry.file_name().to_string_lossy().into_owned(),
-                            val.trim().to_string(),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    let mut repos = Vec::new();
-    if let Ok(entries) = fs::read_dir("/etc/yum.repos.d") {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("repo") {
-                continue;
-            }
-            if let Ok(raw) = fs::read_to_string(&p) {
-                let mut cur_id = String::new();
-                let mut cur_name = String::new();
-                let mut enabled = true;
-                for line in raw.lines() {
-                    let t = line.trim();
-                    if t.is_empty() || t.starts_with('#') {
-                        continue;
-                    }
-                    if t.starts_with('[') && t.ends_with(']') {
-                        if !cur_id.is_empty() {
-                            repos.push(json!({"id": cur_id, "name": cur_name, "enabled": enabled}));
-                        }
-                        cur_id = t[1..t.len() - 1].to_string();
-                        cur_name.clear();
-                        enabled = true;
-                    } else if let Some((k, v)) = t.split_once('=') {
-                        match k.trim() {
-                            "name" => cur_name = v.trim().to_string(),
-                            "enabled" => {
-                                enabled = v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false")
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if !cur_id.is_empty() {
-                    repos.push(json!({"id": cur_id, "name": cur_name, "enabled": enabled}));
-                }
-            }
-        }
-    }
-
-    json!({
-        "dnf_conf": dnf_conf,
-        "modules": modules,
-        "versionlock": versionlock,
-        "vars": vars,
-        "repos": repos,
-    })
-}
-
 fn build_snapshot_payload(cfg: &AgentConfig) -> Result<(String, String, Vec<u8>)> {
     let ts = unix_now();
     let seq = SCAN_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -943,7 +797,8 @@ fn build_snapshot_payload(cfg: &AgentConfig) -> Result<(String, String, Vec<u8>)
     let kernel = read_kernel();
     let arch = read_arch();
     let machine_id = read_machine_id();
-    let ip_addrs = collect_ip_addrs();
+    let hardware_facts = host_facts::collect_hardware_facts(cfg.mac_mode);
+    let ip_addrs = host_facts::flatten_ip_addrs(&hardware_facts.network);
     let root_capable = is_effective_root();
     let is_container =
         Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
@@ -951,7 +806,9 @@ fn build_snapshot_payload(cfg: &AgentConfig) -> Result<(String, String, Vec<u8>)
     let (packages, bad_blobs, raw_rpmdb, rpmdb_sha) =
         collect_rpm_and_raw(cfg.rpmdb_path.as_deref());
     let (proc_val, services_val, reboot_required) = collect_proc_context();
-    let dnf_val = collect_dnf_context();
+    let dnf_ctx = host_facts::collect_dnf_context(&kernel);
+    let dnf_val = serde_json::to_value(&dnf_ctx).unwrap_or_else(|_| json!({}));
+    let hw_val = serde_json::to_value(&hardware_facts).unwrap_or_else(|_| json!({}));
 
     let state_hash = sha256_hex(format!("{rpmdb_sha}|{kernel}|{os_version}").as_bytes());
     let pkgs_json: Vec<Value> = packages
@@ -999,6 +856,8 @@ fn build_snapshot_payload(cfg: &AgentConfig) -> Result<(String, String, Vec<u8>)
         "services": services_val,
         "proc": proc_val,
         "dnf": dnf_val,
+        "dnf_context": dnf_val,
+        "hardware_facts": hw_val,
     });
     if let Some(raw) = raw_rpmdb {
         body["raw_rpmdb"] = raw;
@@ -1119,7 +978,9 @@ fn run_bootstrap(opts: BootstrapOpts) -> Result<()> {
     let arch = read_arch();
     let kernel = read_kernel();
     let machine_id = read_machine_id();
-    let ip_addrs = collect_ip_addrs();
+    let hardware_facts = host_facts::collect_hardware_facts(opts.mac_mode);
+    let dnf_ctx = host_facts::collect_dnf_context(&kernel);
+    let ip_addrs = host_facts::flatten_ip_addrs(&hardware_facts.network);
     let tags: Vec<String> = opts
         .tags
         .split(',')
@@ -1140,6 +1001,8 @@ fn run_bootstrap(opts: BootstrapOpts) -> Result<()> {
         "service_mode": reported_mode,
         "owner": opts.owner.trim(),
         "tags": tags,
+        "hardware_facts": hardware_facts,
+        "dnf_context": dnf_ctx,
         "meta": {
             "target_type": if is_container { "container" } else { "host" },
             "machine_id": machine_id,
@@ -1211,6 +1074,7 @@ fn run_bootstrap(opts: BootstrapOpts) -> Result<()> {
         job_poll_secs: opts.job_poll_secs.max(1),
         tags: final_tags,
         owner: final_owner,
+        mac_mode: opts.mac_mode,
         interval_secs: opts.interval,
         jitter_secs: opts.jitter,
         service_mode: reported_mode.clone(),
@@ -1717,6 +1581,7 @@ mod tests {
             job_poll_secs: 5,
             tags: vec!["prod".into()],
             owner: "qa".into(),
+            mac_mode: MacMode::Off,
             interval_secs: 60,
             jitter_secs: 5,
             service_mode: "daemon".into(),
@@ -1759,5 +1624,46 @@ mod tests {
         assert_eq!(b1, 10);
         let b_max = backoff_secs_with_seed(20, 900, 29);
         assert!((MAX_BACKOFF_SECS..=MAX_BACKOFF_SECS + 30).contains(&b_max));
+    }
+
+    #[test]
+    fn snapshot_payload_includes_hardware_facts_and_dnf_context() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = AgentConfig {
+            server_url: "http://127.0.0.1:8080".into(),
+            agent_id: "agt-test-hw".into(),
+            hostname: "gpu-node01".into(),
+            agent_token: "rhel_agt_secret".into(),
+            signing_pubkey_hex: "00".repeat(32),
+            job_poll_secs: 5,
+            tags: vec!["gpu".into()],
+            owner: "ml-team".into(),
+            mac_mode: MacMode::Off,
+            interval_secs: 60,
+            jitter_secs: 0,
+            service_mode: "daemon".into(),
+            state_dir: tmp.path().join("state"),
+            pid_file: tmp.path().join("state/rhel-agent.pid"),
+            log_file: tmp.path().join("state/rhel-agent.log"),
+            rpmdb_path: None,
+            installed_bin: None,
+        };
+        let (_snap_id, _hash, bytes) = build_snapshot_payload(&cfg).unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(val["hardware_facts"].is_object());
+        assert_eq!(val["hardware_facts"]["mac_mode"], "off");
+        assert!(val["hardware_facts"]["cpu"]["logical_cores"].is_u64());
+        assert!(val["hardware_facts"]["memory"]["total_mib"].is_u64());
+        assert!(val["hardware_facts"]["disks"].is_array());
+        assert!(val["hardware_facts"]["network"].is_array());
+        assert!(val["hardware_facts"]["gpu"].is_object());
+        assert!(val["hardware_facts"]["infiniband"].is_array());
+        assert!(val["dnf_context"].is_object());
+        assert!(val["dnf_context"]["running_kernel"].is_string());
+        if let Some(ifaces) = val["hardware_facts"]["network"].as_array() {
+            for iface in ifaces {
+                assert!(iface.get("mac").is_none());
+            }
+        }
     }
 }

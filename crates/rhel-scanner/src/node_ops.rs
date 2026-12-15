@@ -1663,6 +1663,7 @@ mod tests {
             job_poll_secs: 2,
             tags: vec![],
             owner: "".into(),
+            mac_mode: Default::default(),
             interval_secs: 600,
             jitter_secs: 0,
             service_mode: "daemon".into(),

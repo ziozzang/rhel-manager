@@ -1,6 +1,7 @@
 mod agent;
 mod artifact;
 mod deep;
+mod host_facts;
 mod inventory;
 mod node;
 mod node_ops;

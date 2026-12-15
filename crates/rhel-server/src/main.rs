@@ -1,5 +1,6 @@
 mod agent_snapshots;
 mod bootstrap;
+mod host_meta_api;
 mod http_limits;
 mod lifecycle;
 mod maintenance;
@@ -37,6 +38,7 @@ use rhel_bundler::build_tar_gz_from_plan;
 use rhel_control::admins::AdminStore;
 use rhel_control::audit::AuditLog;
 use rhel_control::auth::AuthStore;
+use rhel_control::host_meta::HostMetaStore;
 use rhel_control::jobs::JobQueue;
 use rhel_control::node_ops::NodeOpsStore;
 use rhel_control::rollout::{RolloutCampaign, RolloutManager};
@@ -95,6 +97,7 @@ struct AppState {
     snapshots: AgentSnapshotStore,
     node_ops: NodeOpsStore,
     vuln_review: VulnReviewStore,
+    host_meta: HostMetaStore,
     fleet_summary_cache: RwLock<HashMap<String, vuln_review_api::CachedFleetSummary>>,
     node_ops_signer: stream_delivery::NodeOpsSigner,
     stream_gateway: stream_delivery::StreamGateway,
@@ -1439,6 +1442,7 @@ fn main() {
     let snapshots = control_bundle.snapshots;
     let node_ops = control_bundle.node_ops;
     let vuln_review = control_bundle.vuln_review;
+    let host_meta = control_bundle.host_meta;
     let state_dir = Path::new(&state_db_path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1548,6 +1552,7 @@ fn main() {
         snapshots,
         node_ops,
         vuln_review,
+        host_meta,
         fleet_summary_cache: RwLock::new(HashMap::new()),
         node_ops_signer,
         stream_gateway,
@@ -3598,6 +3603,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 &service_mode,
             ) {
                 Ok((agent, agent_token)) => {
+                    host_meta_api::persist_enroll_facts(
+                        &state,
+                        &agent.agent_id,
+                        &body,
+                        agent.enrolled_at,
+                    );
                     if !agent.assigned_admin.is_empty() {
                         let _ = state.assign_admin_everywhere(
                             Some(&agent.agent_id),
@@ -3646,13 +3657,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             }
         }
         ("GET", "/api/v1/agents") => {
-            let list: Vec<JsonValue> = state
-                .auth
-                .list_agents()
-                .into_iter()
-                .map(|a| a.to_json())
-                .collect();
-            send_json(&mut stream, 200, &JsonValue::Array(list));
+            host_meta_api::handle_list_agents(&mut stream, &state);
+        }
+        ("GET", "/api/v1/hosts/metadata/export.csv") => {
+            host_meta_api::handle_export_csv(&mut stream, &state);
+        }
+        ("POST", "/api/v1/hosts/metadata/import.csv") => {
+            host_meta_api::handle_import_csv(&mut stream, &body, &admin_actor, &state);
         }
         // --- Jobs & Canary/Bulk Wave Rollout Campaigns ---
         ("GET", "/api/v1/jobs") => match state.jobs.list() {
@@ -4593,6 +4604,7 @@ fn handle_agent_action(
             .unwrap_or(false);
         match state.auth.remove_agent(agent_id) {
             Ok(removed) => {
+                let _ = state.host_meta.remove_agent(agent_id);
                 if remove_scans {
                     if let Ok(retired) = state.snapshots.remove_for_agent(agent_id) {
                         agent_snapshots::remove_agent_artifacts(
@@ -4659,6 +4671,15 @@ fn handle_agent_action(
         }
         ("GET", "snapshots") => {
             agent_snapshots::handle_get_agent_snapshots_history(stream, agent_id, state);
+        }
+        ("GET", "profile") => {
+            host_meta_api::handle_get_profile(stream, agent_id, state);
+        }
+        ("GET", "metadata") => {
+            host_meta_api::handle_get_metadata(stream, agent_id, state);
+        }
+        ("PUT" | "POST", "metadata") => {
+            host_meta_api::handle_put_metadata(stream, agent_id, body_bytes, admin_actor, state);
         }
         ("POST", "revoke") => match state.auth.revoke_agent(agent_id) {
             Ok(agt) => {
@@ -5343,6 +5364,7 @@ fn send_response_with_cookie(
 
 #[cfg(test)]
 mod tests {
+    mod host_meta;
     mod maintenance_http;
     mod secdb_operations;
     mod stream_node_ops;
@@ -5467,6 +5489,7 @@ mod tests {
             snapshots: control_bundle.snapshots,
             node_ops: control_bundle.node_ops,
             vuln_review: control_bundle.vuln_review,
+            host_meta: control_bundle.host_meta,
             fleet_summary_cache: RwLock::new(HashMap::new()),
             node_ops_signer,
             stream_gateway,

@@ -483,3 +483,195 @@ test('Node Ops deployment panel submits signed streaming jobs and renders logs w
   assert.ok(fields.get('nodeOpsLogDetail').textContent.includes('<script>xss</script>'));
   assert.ok(fields.get('nodeOpsLogDetail').textContent.includes('<img src=x onerror=alert(1)>'));
 });
+
+test('Host detail hardware/DNF viewer, operator metadata editor, and CSV controls render safely without XSS', async () => {
+  let innerHtmlSets = 0;
+  function makeNode(tag = 'div', trackInnerHtml = true) {
+    const children = [];
+    const node = {
+      tagName: tag.toUpperCase(),
+      value: '',
+      className: '',
+      colSpan: 1,
+      style: {},
+      dataset: {},
+      files: [],
+      children,
+      appendChild(child) { children.push(child); return child; },
+      append(...nodes) { children.push(...nodes); },
+      replaceChildren(...nodes) { children.length = 0; children.push(...nodes); },
+      addEventListener() {},
+      get textContent() {
+        return (this._text || '') + children.map(c => c.textContent || '').join(' ');
+      },
+      set textContent(v) {
+        this._text = String(v);
+        children.length = 0;
+      },
+      set innerHTML(v) {
+        this._innerHTML = String(v);
+        if (trackInnerHtml) innerHtmlSets += 1;
+      },
+      get innerHTML() {
+        return this._innerHTML || '';
+      }
+    };
+    return node;
+  }
+
+  const fields = new Map();
+  const hostDetailIds = [
+    'hostDetailTitle', 'hostDetailSubtitle', 'hostFactsReadonly',
+    'hostMetaOwners', 'hostMetaCriticality', 'hostMetaGroup',
+    'hostMetaMaintWindow', 'hostMetaDescription', 'hostMetaLocation',
+    'hostMetaTags', 'hostMetaNotes', 'hostMetaUpdatedInfo',
+    'hostMetaSaveStatus', 'hostMetaCsvStatus', 'importHostMetaCsvFile'
+  ];
+  for (const id of hostDetailIds) fields.set(id, makeNode('div', true));
+  fields.set('agentsBody', makeNode('tbody', false));
+  fields.set('toast', makeNode('div', false));
+  fields.set('tokenBadge', makeNode('span', false));
+
+  const document = {
+    getElementById(id) {
+      if (!fields.has(id)) fields.set(id, makeNode('div', id.startsWith('host')));
+      return fields.get(id);
+    },
+    createElement(tag) { return makeNode(tag, true); },
+    querySelectorAll() { return []; },
+    addEventListener() {}
+  };
+
+  const calls = [];
+  const profilePayload = {
+    agent: {
+      agent_id: 'agt-gpu-01',
+      hostname: 'gpu-node01',
+      os_name: 'Red Hat Enterprise Linux',
+      os_version: '9.4',
+      arch: 'x86_64'
+    },
+    facts_collected_at: 1730000000,
+    hardware_facts: {
+      cpu: { model_name: 'AMD EPYC 9654', logical_cores: 128, physical_sockets: 2 },
+      memory: { total_mib: 524288, available_mib: 400000 },
+      disks: [{ mountpoint: '/', total_bytes: 107374182400, avail_bytes: 85899345920, used_pct: 20 }],
+      network: [{ name: 'eth0', operstate: 'up', ipv4: ['10.20.1.5'], ipv6: [] }],
+      mac_mode: 'off',
+      gpu: {
+        gpu_count: 2,
+        driver_version: '550.90.07',
+        devices: [{ name: '<script>H100</script>', memory_total_mib: 81559, uuid: 'GPU-123' }]
+      },
+      infiniband: [{ name: 'mlx5_0', ports: [{ port: '1', state: '4: ACTIVE', link_rate: '400 Gb/sec' }] }]
+    },
+    dnf_context: {
+      releasever: '9.4',
+      installonly_limit: '3',
+      running_kernel: '5.14.0-427.el9_4.x86_64',
+      active_modules: ['ruby:3.3'],
+      versionlock: ['openssl-1:3.0.7-27.el9_4.*']
+    },
+    operator_meta: {
+      agent_id: 'agt-gpu-01',
+      owners: ['alice', 'bob'],
+      description: 'Training node <img src=x onerror=alert(1)>',
+      tags: { env: 'prod', cluster: 'ai' },
+      host_group: 'gpu-cluster',
+      criticality: 'prod',
+      maintenance_window: 'Sun 02:00-05:00',
+      location: 'DC1-R04',
+      notes: 'Drain jobs first',
+      updated_by: 'web:admin',
+      updated_at: 1730000100
+    }
+  };
+
+  const fetch = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', body: opts.body || '' });
+    if (url === '/api/v1/agents/agt-gpu-01/profile') {
+      return { ok: true, status: 200, json: async () => profilePayload };
+    }
+    if (url === '/api/v1/agents/agt-gpu-01/metadata' && opts.method === 'PUT') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, operator_meta: { ...profilePayload.operator_meta, criticality: 'stage' } })
+      };
+    }
+    if (url === '/api/v1/agents') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [{
+          agent_id: 'agt-gpu-01',
+          hostname: 'gpu-node01',
+          os_name: 'RHEL',
+          os_version: '9.4',
+          arch: 'x86_64',
+          revoked: false,
+          hardware_summary: { cpu_cores: 128, mem_total_mib: 524288, gpu_count: 2, gpu_models: ['<script>H100</script>'], ib_count: 1 },
+          operator_meta: profilePayload.operator_meta
+        }]
+      };
+    }
+    if (url === '/api/v1/hosts/metadata/export.csv') {
+      return { ok: true, status: 200, text: async () => 'agent_id,hostname\r\nagt-gpu-01,gpu-node01\r\n' };
+    }
+    if (url === '/api/v1/hosts/metadata/import.csv' && opts.method === 'POST') {
+      return { ok: true, status: 200, json: async () => ({ updated: 1, skipped: 0, errors: [] }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+
+  const context = vm.createContext({
+    document,
+    fetch,
+    clearTimeout() {},
+    setTimeout() {},
+    window: {}
+  });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+  vm.runInContext('setToken("superadmin", "tok-test")', context);
+  innerHtmlSets = 0;
+
+  await vm.runInContext('selectHostProfile("agt-gpu-01")', context);
+  assert.equal(innerHtmlSets, 0, 'Host detail/metadata DOM renderers must never assign innerHTML');
+  const factsText = fields.get('hostFactsReadonly').textContent;
+  assert.ok(factsText.includes('AMD EPYC 9654'));
+  assert.ok(factsText.includes('<script>H100</script>'));
+  assert.ok(factsText.includes('mlx5_0'));
+  assert.ok(factsText.includes('MAC 비공개(off)'));
+  assert.ok(factsText.includes('ruby:3.3'));
+  assert.ok(factsText.includes('installonly_limit: 3'));
+  assert.equal(fields.get('hostMetaOwners').value, 'alice, bob');
+  assert.equal(fields.get('hostMetaTags').value, 'env=prod, cluster=ai');
+  assert.equal(fields.get('hostMetaCriticality').value, 'prod');
+
+  fields.get('hostMetaOwners').value = 'alice, carol';
+  fields.get('hostMetaTags').value = 'env=stage, rack=r09';
+  fields.get('hostMetaCriticality').value = 'stage';
+  await vm.runInContext('saveHostMetadata()', context);
+  assert.equal(innerHtmlSets, 0);
+  const putCall = calls.find(c => c.url === '/api/v1/agents/agt-gpu-01/metadata' && c.method === 'PUT');
+  assert.ok(putCall);
+  const sent = JSON.parse(putCall.body);
+  assert.deepEqual(sent.owners, ['alice', 'carol']);
+  assert.deepEqual(sent.tags, { env: 'stage', rack: 'r09' });
+  assert.equal(sent.criticality, 'stage');
+
+  const agentsHtml = fields.get('agentsBody').innerHTML;
+  assert.ok(agentsHtml.includes('CPU 128c'));
+  assert.ok(agentsHtml.includes('&lt;script&gt;H100&lt;/script&gt;'));
+  assert.ok(!agentsHtml.includes('<script>H100</script>'));
+  assert.ok(agentsHtml.includes('data-click="selectHostProfile"'));
+
+  await vm.runInContext('exportHostMetadataCsv()', context);
+  assert.ok(calls.some(c => c.url === '/api/v1/hosts/metadata/export.csv'));
+
+  fields.get('importHostMetaCsvFile').files = [{ text: async () => 'agent_id,owners\nagt-gpu-01,dave\n' }];
+  await vm.runInContext('importHostMetadataCsv()', context);
+  assert.ok(calls.some(c => c.url === '/api/v1/hosts/metadata/import.csv' && c.method === 'POST'));
+  assert.match(fields.get('hostMetaCsvStatus').textContent, /갱신 1건/);
+});
