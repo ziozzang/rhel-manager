@@ -62,15 +62,17 @@ fn rpm_entry(
         .map(serde_json::to_string)
         .transpose()?;
     match format {
-        Format::SpdxJson => {
+        Format::SpdxJson | Format::SyftSpdxJson => {
             let mut package = spdx_package(id, &p.name);
             package.insert("versionInfo".into(), json!(coord.version));
+            let rpmdb_abs = if inv.rpmdb_path.starts_with('/') || inv.rpmdb_path.is_empty() {
+                inv.rpmdb_path.clone()
+            } else {
+                format!("/{}", inv.rpmdb_path)
+            };
             package.insert(
                 "sourceInfo".into(),
-                json!(format!(
-                    "acquired package info from RPM DB: {}",
-                    inv.rpmdb_path
-                )),
+                json!(format!("acquired package info from RPM DB: {rpmdb_abs}")),
             );
             let supplier = rpm
                 .vendor
@@ -191,7 +193,7 @@ impl Contents {
             self.register(&id, parent)?;
             let children = self.artifacts(&id, &artifact.children, depth + 1)?;
             match self.format {
-                Format::SpdxJson => {
+                Format::SpdxJson | Format::SyftSpdxJson => {
                     let mut p = spdx_package(&id, url.name());
                     if let Some(version) = url.version() {
                         p.insert("versionInfo".into(), json!(version));
@@ -284,7 +286,7 @@ pub(crate) fn encode(
     if let Some(id) = &os_id {
         contents.register(id, &root)?;
         let os = match format {
-            Format::SpdxJson => {
+            Format::SpdxJson | Format::SyftSpdxJson => {
                 let mut os = spdx_package(id, family);
                 os.insert("versionInfo".into(), json!(inv.distro_version));
                 Value::Object(os)
@@ -318,7 +320,7 @@ pub(crate) fn encode(
         .then(|| serde_json::to_string(&inv.coverage_gaps))
         .transpose()?;
     let output = match format {
-        Format::SpdxJson => {
+        Format::SpdxJson | Format::SyftSpdxJson => {
             let mut creation = object([
                 ("created", json!(timestamp(generated_at))),
                 ("creators", json!([TOOL])),

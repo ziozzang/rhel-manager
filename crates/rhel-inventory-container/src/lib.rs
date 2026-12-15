@@ -13,7 +13,7 @@ pub use cri::{collect_containerd_tasks, collect_cri};
 pub use engine::{collect_engine, collect_podman_sockets, EngineKind};
 pub use kube::{collect_kube_api, collect_kubeconfigs, collect_kubelet, collect_static_pods};
 pub use model::*;
-pub use rootfs::{RootLocator, Rootfs};
+pub use rootfs::{EntryKind, RootLocator, Rootfs};
 
 use serde_json::Value;
 use std::{fs, io, path::Path};

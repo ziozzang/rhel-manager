@@ -1,4 +1,5 @@
 mod artifact;
+mod deep;
 mod inventory;
 mod node;
 

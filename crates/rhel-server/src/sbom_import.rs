@@ -119,20 +119,33 @@ fn parse_spdx(
 
     let mut spdx_id_to_name: BTreeMap<String, String> = BTreeMap::new();
     let mut deps_by_spdx_id: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut described_ids: BTreeSet<String> = BTreeSet::new();
     if let Some(rels) = v.get("relationships").and_then(|a| a.as_array()) {
         for rel in rels {
-            if rel.get_str("relationshipType") == "DEPENDS_ON" {
-                let from = rel.get_str("spdxElementId");
-                let to = rel.get_str("relatedSpdxElement");
-                if !from.is_empty() && !to.is_empty() {
+            let from = rel.get_str("spdxElementId");
+            let to = rel.get_str("relatedSpdxElement");
+            if from.is_empty() || to.is_empty() {
+                continue;
+            }
+            match rel.get_str("relationshipType").as_str() {
+                "DEPENDS_ON" => {
                     deps_by_spdx_id.entry(from).or_default().insert(to);
                 }
+                "DEPENDENCY_OF" => {
+                    deps_by_spdx_id.entry(to).or_default().insert(from);
+                }
+                "DESCRIBES" => {
+                    described_ids.insert(to);
+                }
+                _ => {}
             }
         }
     }
 
     let mut detected_os_ver = String::new();
     let mut detected_arch = String::new();
+    let mut container_image_ref = String::new();
+    let mut looks_container = false;
     let mut raw_entries: Vec<(String, InstalledPackage)> = Vec::new();
     let mut seen_pkg_keys: BTreeSet<(String, String, String, String, String)> = BTreeSet::new();
 
@@ -144,6 +157,7 @@ fn parse_spdx(
         let spdx_id = p.get_str("SPDXID");
         let version_info = p.get_str("versionInfo");
         let source_info = p.get_str("sourceInfo");
+        let purpose = p.get_str("primaryPackagePurpose");
 
         let mut purl_meta = PurlMeta {
             is_rpm: false,
@@ -153,12 +167,16 @@ fn parse_spdx(
             upstream: None,
         };
         let mut has_any_purl = false;
+        let mut has_oci_purl = false;
         if let Some(refs) = p.get("externalRefs").and_then(|a| a.as_array()) {
             for r in refs {
                 if r.get_str("referenceType") == "purl" {
                     let loc = r.get_str("referenceLocator");
                     if !loc.is_empty() {
                         has_any_purl = true;
+                        if loc.starts_with("pkg:oci/") {
+                            has_oci_purl = true;
+                        }
                         let parsed = parse_rpm_purl(&loc);
                         if parsed.is_rpm {
                             purl_meta = parsed;
@@ -166,6 +184,18 @@ fn parse_spdx(
                         }
                     }
                 }
+            }
+        }
+        if (described_ids.contains(&spdx_id) || described_ids.is_empty())
+            && (purpose == "CONTAINER"
+                || has_oci_purl
+                || spdx_id.starts_with("SPDXRef-DocumentRoot-Image-")
+                || spdx_id.starts_with("SPDXRef-Image-")
+                || spdx_id.starts_with("SPDXRef-Container-"))
+        {
+            looks_container = true;
+            if container_image_ref.is_empty() {
+                container_image_ref = name.clone();
             }
         }
         let looks_rpm = purl_meta.is_rpm
@@ -267,9 +297,13 @@ fn parse_spdx(
         .unwrap_or_default();
 
     let mut meta = TargetMeta::default();
-    if doc_name.contains("image") || doc_name.contains(".tar") {
+    if looks_container || doc_name.contains("image") || doc_name.contains(".tar") {
         meta.target_type = "container".to_string();
-        meta.image_ref = doc_name;
+        meta.image_ref = if container_image_ref.is_empty() {
+            doc_name
+        } else {
+            container_image_ref
+        };
     } else {
         meta.target_type = "host".to_string();
     }
@@ -464,4 +498,67 @@ fn infer_os_version_from_releases(packages: &[InstalledPackage]) -> String {
         }
     }
     "9.0".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_spdx_supports_syft_and_bongsu_dependency_of_and_container_root() {
+        let raw = r#"{
+            "spdxVersion": "SPDX-2.3",
+            "SPDXID": "SPDXRef-DOCUMENT",
+            "name": "rhm-eval-polyglot:latest",
+            "creationInfo": {
+                "created": "2026-12-15T01:00:00Z",
+                "creators": ["Tool: bongsu-0.1.0"]
+            },
+            "packages": [
+                {
+                    "SPDXID": "SPDXRef-DocumentRoot-Image-rhm-eval-polyglot-latest",
+                    "name": "rhm-eval-polyglot:latest",
+                    "primaryPackagePurpose": "CONTAINER"
+                },
+                {
+                    "SPDXID": "SPDXRef-Package-rpm-app-1",
+                    "name": "app",
+                    "versionInfo": "1.0-1.el9",
+                    "sourceInfo": "acquired package info from RPM DB: /var/lib/rpm/rpmdb.sqlite",
+                    "externalRefs": [
+                        {"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": "pkg:rpm/redhat/app@1.0-1.el9?arch=x86_64&distro=rhel-9.9&upstream=app-1.0-1.el9.src.rpm"}
+                    ]
+                },
+                {
+                    "SPDXID": "SPDXRef-Package-rpm-openssl-libs-2",
+                    "name": "openssl-libs",
+                    "versionInfo": "1:3.0.7-24.el9",
+                    "sourceInfo": "acquired package info from RPM DB: /var/lib/rpm/rpmdb.sqlite",
+                    "externalRefs": [
+                        {"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": "pkg:rpm/redhat/openssl-libs@3.0.7-24.el9?arch=x86_64&epoch=1&distro=rhel-9.9&upstream=openssl-3.0.7-24.el9.src.rpm"}
+                    ]
+                },
+                {
+                    "SPDXID": "SPDXRef-Package-rust-crate-time-3",
+                    "name": "time",
+                    "versionInfo": "0.2.22",
+                    "externalRefs": [
+                        {"referenceCategory": "PACKAGE-MANAGER", "referenceType": "purl", "referenceLocator": "pkg:cargo/time@0.2.22"}
+                    ]
+                }
+            ],
+            "relationships": [
+                {"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES", "relatedSpdxElement": "SPDXRef-DocumentRoot-Image-rhm-eval-polyglot-latest"},
+                {"spdxElementId": "SPDXRef-Package-rpm-openssl-libs-2", "relationshipType": "DEPENDENCY_OF", "relatedSpdxElement": "SPDXRef-Package-rpm-app-1"}
+            ]
+        }"#;
+        let val = rhel_core::json::parse(raw).unwrap();
+        let scan = parse_scan_json(&val, None, None).unwrap();
+        assert_eq!(scan.meta.target_type, "container");
+        assert_eq!(scan.meta.image_ref, "rhm-eval-polyglot:latest");
+        assert_eq!(scan.os_version, "9.9");
+        assert_eq!(scan.packages.len(), 2);
+        let app = scan.packages.iter().find(|p| p.name == "app").unwrap();
+        assert_eq!(app.requires, vec!["openssl-libs".to_string()]);
+    }
 }
