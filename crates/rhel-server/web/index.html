@@ -233,6 +233,14 @@
     color: var(--muted); font-size: 13px; line-height: 1; cursor: pointer;
   }
   .chip-remove-btn:hover { color: var(--crit); background: transparent; }
+  .host-info-icon {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 16px; height: 16px; margin-left: 5px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--panel-alt); color: var(--accent);
+    font-size: 11px; font-weight: 700; font-style: normal; line-height: 1;
+    cursor: help; vertical-align: middle; flex-shrink: 0;
+  }
+  .host-info-icon:hover { background: var(--accent); color: #fff; border-color: var(--accent); }
   .os-upgrade-strip { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .has-tip { text-decoration: underline dotted var(--edge); text-underline-offset: 3px; cursor: help; }
   .graph-matches { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px; border-top: 1px solid var(--border); align-items: center; font-size: 12px; color: var(--muted); }
@@ -705,9 +713,9 @@
           <option value="low">Low</option>
         </select>
         <select id="fleetTrackFilter" aria-label="Track 필터" data-change="loadFleetCves">
-          <option value="">전체 Track</option>
-          <option value="A">Track A (수정 버전 있음)</option>
-          <option value="B">Track B (미발행)</option>
+          <option value="A" selected>Track A (패치 가능 · 수정 버전 있음)</option>
+          <option value="">전체 Track (미발행 포함)</option>
+          <option value="B">Track B (벤더 수정판 미발행)</option>
         </select>
         <label><input type="checkbox" id="fleetIncludeExcepted" data-change="loadFleetCves" /> 예외 포함</label>
         <input type="text" id="fleetSearchInput" aria-label="CVE / Advisory / 패키지 / 호스트 검색" placeholder="CVE / Advisory / 패키지 / 호스트 검색" data-input="renderFleetCves" data-enter="loadFleetCves" style="width:260px;" />
@@ -1000,9 +1008,11 @@
       <div style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">
         중앙 서버가 NAS 미러에서 필요한 패키지만 추려 <strong>Ed25519 서명</strong> 후 스트림으로 주입합니다. 에이전트가 실시간 SHA-256 및 <code>gpgcheck=1</code> 검증 후 설치하고 결과를 감사 로그에 기록합니다.
       </div>
-      <div id="nodeOpsQuickUpgradeBar" class="form-row" style="padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--panel-alt);margin-bottom:10px;gap:8px;align-items:center;">
-        <span style="font-size:12px;font-weight:600;">빠른 배포판 판올림:</span>
+      <div id="nodeOpsQuickUpgradeBar" class="form-row" style="padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--panel-alt);margin-bottom:10px;gap:8px;align-items:center;flex-wrap:wrap;">
+        <span style="font-size:12px;font-weight:600;">배포판 업데이트 · 판올림:</span>
         <span class="pill pill-dep" id="nodeOpsCurrentOsBadge">서버 선택 대기</span>
+        <span id="nodeOpsHostInfoSlot"></span>
+        <button type="button" class="sm primary" id="nodeOpsSameOsUpdateBtn" data-click="dispatchSameOsFullUpdate" data-args='["nodeOps"]' disabled>현 판 전체 업데이트</button>
         <div id="nodeOpsOsUpgradeButtons" class="os-upgrade-strip"></div>
       </div>
       <div class="form-row" style="flex-wrap:wrap;gap:8px;margin-bottom:8px;">
@@ -1244,13 +1254,19 @@
 
     <div class="card card-pad" id="pkgOpsOsUpgradeCard">
       <div class="card-title">
-        <span>배포판 판올림 (RHEL OS 마이너 업그레이드)</span>
-        <span class="pill pill-dep" id="pkgOpsCurrentOsBadge">서버 선택 대기</span>
+        <span>배포판 업데이트 · 판올림 (현 판 전체 버그픽스 · 마이너 업그레이드)</span>
+        <span style="display:inline-flex;align-items:center;gap:4px;">
+          <span class="pill pill-dep" id="pkgOpsCurrentOsBadge">서버 선택 대기</span>
+          <span id="pkgOpsHostInfoSlot"></span>
+        </span>
       </div>
       <div style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">
-        선택한 서버의 RHEL 마이너 버전을 NAS 미러의 Ed25519 서명 스트림(<code>dnf distro-sync</code>)으로 업그레이드합니다. 완료되면 <code>/etc/redhat-release</code>와 <code>rpmdb</code>가 자동 갱신되며, 현재 버전 이하로의 버튼은 비활성화됩니다.
+        <strong>동일 배포판 전체 업데이트</strong>(예: <code>9.6 → 9.6</code> 보안·버그픽스 일괄 적용, 다운그레이드 없음) 또는 <strong>상위 마이너 버전 판올림</strong>(<code>dnf distro-sync</code>)을 Ed25519 서명 스트림으로 실행합니다. 완료 즉시 <code>rpmdb</code>와 보안 취약점 목록이 자동 갱신됩니다.
       </div>
-      <div id="pkgOpsOsUpgradeButtons" class="os-upgrade-strip"></div>
+      <div class="form-row" style="gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:4px;">
+        <button type="button" class="primary" id="pkgOpsSameOsUpdateBtn" data-click="dispatchSameOsFullUpdate" data-args='["pkgOps"]' disabled>현 판 전체 업데이트 (보안 · 버그픽스)</button>
+        <div id="pkgOpsOsUpgradeButtons" class="os-upgrade-strip"></div>
+      </div>
       <div id="pkgOpsOsUpgradeStatus" style="font-size:12px;color:var(--muted);margin-top:8px;" role="status"></div>
     </div>
 

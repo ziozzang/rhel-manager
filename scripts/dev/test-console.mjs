@@ -2158,4 +2158,14 @@ test('Package Ops multi-server basket dispatches parallel batch-jobs and canary-
   const batchCalls = calls.filter(c => c.url === '/api/v1/node-ops/batch-jobs');
   assert.equal(batchCalls.length, 2);
   assert.equal(JSON.parse(batchCalls[1].body).targets.length, 2);
+
+  // Same-OS full update (9.x -> 9.x bugfix/security all) dispatches pkg_upgrade with packages=['*'] and renders host (i) info icon!
+  assert.ok(fields.get('pkgOpsHostInfoSlot').textContent.includes('i'));
+  vm.runInContext("selectPkgOpsTargetAgents('all')", context);
+  await vm.runInContext('dispatchSameOsFullUpdate("pkgOps")', context);
+  const sameOsBatch = calls.filter(c => c.url === '/api/v1/node-ops/batch-jobs').at(-1);
+  const sameOsBody = JSON.parse(sameOsBatch.body);
+  assert.equal(sameOsBody.targets.length, 2);
+  assert.equal(sameOsBody.targets[0].action_kind, 'pkg_upgrade');
+  assert.deepEqual(sameOsBody.targets[0].packages, ['*']);
 });

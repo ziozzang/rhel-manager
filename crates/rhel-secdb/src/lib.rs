@@ -1023,6 +1023,67 @@ fn build_pkg_findings_template(
         .collect()
 }
 
+fn srpm_name_from_source_rpm(source_rpm: Option<&str>) -> Option<String> {
+    let raw = source_rpm?.trim();
+    if raw.is_empty() || raw == "(none)" {
+        return None;
+    }
+    let stripped = raw
+        .strip_suffix(".src.rpm")
+        .or_else(|| raw.strip_suffix(".nosrc.rpm"))
+        .unwrap_or(raw);
+    let (name_ver, _rel) = stripped.rsplit_once('-')?;
+    let (name, _ver) = name_ver.rsplit_once('-')?;
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn check_package_with_srpm_reconciliation(
+    conn: &Connection,
+    entry: &PkgEntry<'_>,
+    marker_opt: Option<&str>,
+) -> Vec<CveCheckResult> {
+    let mut checks =
+        check_package_cve_for_scan(conn, &entry.nevra, marker_opt, None).unwrap_or_default();
+    let has_unfixed_vuln = checks
+        .iter()
+        .any(|c| c.verdict == Verdict::Vulnerable && c.fixed_nevra.trim().is_empty());
+    if !has_unfixed_vuln {
+        return checks;
+    }
+    let Some(srpm_name) = srpm_name_from_source_rpm(entry.pkg.source_rpm.as_deref()) else {
+        return checks;
+    };
+    if srpm_name == entry.pkg.name {
+        return checks;
+    }
+    let epoch = if entry.pkg.epoch.is_empty() || entry.pkg.epoch == "(none)" {
+        "0"
+    } else {
+        entry.pkg.epoch.as_str()
+    };
+    let arch = if entry.pkg.arch.is_empty() {
+        "x86_64"
+    } else {
+        entry.pkg.arch.as_str()
+    };
+    let srpm_nevra = format!(
+        "{srpm_name}-{epoch}:{}-{}.{arch}",
+        entry.pkg.version, entry.pkg.release
+    );
+    if let Ok(srpm_checks) = check_package_cve_for_scan(conn, &srpm_nevra, marker_opt, None) {
+        for sc in srpm_checks {
+            if matches!(sc.verdict, Verdict::Fixed | Verdict::NotAffected) {
+                checks.push(sc);
+            }
+        }
+    }
+    checks
+}
+
 fn analyze_sqlite(
     conn_mutex: &Mutex<Connection>,
     scan: &HostScan,
@@ -1068,8 +1129,7 @@ fn analyze_sqlite(
                 let conn = conn_mutex.lock().unwrap();
                 for idx in missing {
                     let entry = &entries[idx];
-                    let checks = check_package_cve_for_scan(&conn, &entry.nevra, marker_opt, None)
-                        .unwrap_or_default();
+                    let checks = check_package_with_srpm_reconciliation(&conn, entry, marker_opt);
                     let tmpl = build_pkg_findings_template(
                         entry,
                         &checks,
@@ -1144,12 +1204,9 @@ fn analyze_sqlite(
         {
             let conn = conn_mutex.lock().unwrap();
             for (idx, entry) in entries.iter().enumerate() {
-                if let Ok(checks) =
-                    check_package_cve_for_scan(&conn, &entry.nevra, marker_opt, None)
-                {
-                    if !checks.is_empty() {
-                        per_pkg_checks.push((idx, checks));
-                    }
+                let checks = check_package_with_srpm_reconciliation(&conn, entry, marker_opt);
+                if !checks.is_empty() {
+                    per_pkg_checks.push((idx, checks));
                 }
             }
         }

@@ -2449,6 +2449,68 @@ pub fn resolve_package_action_with_sources(
     let mut merged = MergedRepos::new(refs, target_arch, installed);
     let mut queue = VecDeque::new();
     let downgrade_only = action_kind == "pkg_downgrade";
+    let upgrade_all_same_os =
+        action_kind == "pkg_upgrade" && packages.iter().any(|p| p.trim() == "*");
+
+    if upgrade_all_same_os {
+        if installed.is_empty() {
+            return Err("agent snapshot is required before full same-OS update".to_string());
+        }
+        for inst in installed {
+            if inst.name == "gpg-pubkey" {
+                continue;
+            }
+            let mut best: Option<&MirrorPkg> = None;
+            for idx in &merged.indexes {
+                if let Some(ids) = idx.by_name.get(&inst.name) {
+                    for &i in ids {
+                        let cand = &idx.packages[i];
+                        let arch_ok = if inst.arch.is_empty() {
+                            merged.arch_compatible(&cand.arch)
+                        } else {
+                            cand.arch == inst.arch
+                        };
+                        if !arch_ok {
+                            continue;
+                        }
+                        if best.is_none_or(|b| {
+                            compare_evr(
+                                &cand.epoch,
+                                &cand.version,
+                                &cand.release,
+                                &b.epoch,
+                                &b.version,
+                                &b.release,
+                            ) == std::cmp::Ordering::Greater
+                        }) {
+                            best = Some(cand);
+                        }
+                    }
+                }
+            }
+            if let Some(cand) = best {
+                if compare_evr(
+                    &cand.epoch,
+                    &cand.version,
+                    &cand.release,
+                    &inst.epoch,
+                    &inst.version,
+                    &inst.release,
+                ) == std::cmp::Ordering::Greater
+                {
+                    merged.enqueue_pkg(cand.clone(), &mut queue);
+                }
+            }
+        }
+        merged.close_dependencies(queue);
+        if merged.selected.is_empty() {
+            return Err(
+                "no package upgrades available in selected repositories (already up to date)"
+                    .to_string(),
+            );
+        }
+        return build_resolved_package_plan(&merged.selected);
+    }
 
     for spec in packages {
         let pkg = merged.find_package_spec(spec, downgrade_only)?;

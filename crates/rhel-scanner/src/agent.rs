@@ -791,6 +791,93 @@ fn collect_proc_context() -> (Value, Vec<Value>, bool) {
     (proc_json, services_json, reboot_hint)
 }
 
+/// Fast post-patch rpmdb snapshot: reads rpmdb directly in-process via `rhel-rpmdb`
+/// plus `/etc/os-release` and `/proc` runtime context, skipping slow hardware/DNF CLI probes
+/// so the server's rpmdb & CVE verdicts are updated within ~50-100ms right after `dnf` finishes.
+pub(crate) fn upload_fast_rpmdb_snapshot(
+    http: &ureq::Agent,
+    cfg: &AgentConfig,
+) -> Result<(String, usize, u128)> {
+    let started = std::time::Instant::now();
+    let ts = unix_now();
+    let seq = SCAN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let snapshot_id = format!("{}-snap-{ts}-{seq}", super::sanitize_id(&cfg.hostname));
+    let (os_name, os_version, os_release) = read_os_release_map();
+    let kernel = read_kernel();
+    let arch = read_arch();
+    let machine_id = read_machine_id();
+    let root_capable = is_effective_root();
+    let is_container =
+        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
+
+    let (packages, bad_blobs, raw_rpmdb, rpmdb_sha) =
+        collect_rpm_and_raw(cfg.rpmdb_path.as_deref());
+    let pkg_count = packages.len();
+    let (proc_val, services_val, reboot_required) = collect_proc_context();
+    let state_hash = sha256_hex(format!("{rpmdb_sha}|{kernel}|{os_version}").as_bytes());
+    let pkgs_json: Vec<Value> = packages
+        .iter()
+        .map(|p| {
+            json!({
+                "name": p.name,
+                "epoch": p.epoch,
+                "version": p.version,
+                "release": p.release,
+                "arch": p.arch,
+                "install_time": p.install_time,
+                "source_rpm": p.source_rpm,
+                "provides": p.provides,
+                "requires": p.requires,
+            })
+        })
+        .collect();
+
+    let mut body = json!({
+        "snapshot_id": snapshot_id,
+        "scan_id": snapshot_id,
+        "hostname": cfg.hostname,
+        "os_name": os_name,
+        "os_version": os_version,
+        "arch": arch,
+        "kernel": kernel,
+        "scanned_at": ts,
+        "scanner_version": super::SCANNER_VERSION,
+        "state_hash": state_hash,
+        "owner": cfg.owner,
+        "tags": cfg.tags,
+        "service_mode": cfg.service_mode,
+        "root_capable": root_capable,
+        "reboot_required": reboot_required,
+        "meta": {
+            "target_type": if is_container { "container" } else { "host" },
+            "machine_id": machine_id,
+            "tags": cfg.tags,
+            "rpmdb_bad_blobs": bad_blobs,
+        },
+        "os_release": os_release,
+        "packages": pkgs_json,
+        "services": services_val,
+        "proc": proc_val,
+    });
+    if let Some(raw) = raw_rpmdb {
+        body["raw_rpmdb"] = raw;
+    }
+    let bytes = serde_json::to_vec(&body)?;
+    let resp = upload_payload_bytes(http, cfg, &bytes)?;
+    let st = LastScanState {
+        last_success_unix: Some(unix_now()),
+        last_state_hash: state_hash,
+        last_scan_id: snapshot_id.clone(),
+    };
+    let _ = save_last_scan_state(&cfg.state_dir, &st);
+    let resp_id = resp
+        .get("snapshot_id")
+        .and_then(Value::as_str)
+        .unwrap_or(&snapshot_id)
+        .to_string();
+    Ok((resp_id, pkg_count, started.elapsed().as_millis()))
+}
+
 fn build_snapshot_payload(cfg: &AgentConfig) -> Result<(String, String, Vec<u8>)> {
     let ts = unix_now();
     let seq = SCAN_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1339,20 +1426,11 @@ fn run_daemon(config_opt: Option<PathBuf>, once: bool) -> Result<()> {
         let _ = flush_spool(&http, &cfg, &spool);
 
         // Poll for signed central node-ops jobs and execute immediately if queued.
+        // Note: `poll_and_execute_once` already syncs a fast in-process rpmdb snapshot
+        // BEFORE reporting `completed`; only fall back to full upload if no fast snapshot ran.
         match crate::node_ops::poll_and_execute_once(&http, &cfg) {
             Ok(true) => {
-                if let Ok(resp) = collect_and_upload_or_spool(&http, &cfg, &spool) {
-                    consecutive_failures = 0;
-                    eprintln!(
-                        "[agent-daemon] post-job snapshot {} (pkgs={})",
-                        resp.get("snapshot_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("-"),
-                        resp.get("package_count")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0)
-                    );
-                }
+                consecutive_failures = 0;
                 let next_d = cfg
                     .interval_secs
                     .saturating_add(compute_jitter_secs(cfg.jitter_secs));

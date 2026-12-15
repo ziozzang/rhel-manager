@@ -45,6 +45,7 @@ const state = {
     previews: {}
   },
   nodeOpsJobs: [],
+  activeNodeOpsJobIds: new Set(),
   selectedNodeOpsJobId: null,
   selectedHostAgentId: null,
   selectedHostProfile: null,
@@ -2881,8 +2882,10 @@ function renderAgentsTable() {
       )
     ).join('');
 
+    const hostInfoIcon = `<span class="host-info-icon has-tip" title="${escapeHtml(formatHostInfoTooltip(agt))}" aria-label="호스트 상세 및 보안·rpmdb 정보">i</span>`;
+
     return `<tr>
-      <td data-click="selectHostProfile" data-args="${agtArgs}" style="cursor:pointer;"><strong>${escapeHtml(agt.hostname)}</strong>${critPill}${groupPill}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.agent_id)}</div>${ownerTagsLine}</td>
+      <td data-click="selectHostProfile" data-args="${agtArgs}" style="cursor:pointer;"><strong>${escapeHtml(agt.hostname)}</strong>${hostInfoIcon}${critPill}${groupPill}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.agent_id)}</div>${ownerTagsLine}</td>
       <td>${escapeHtml(agt.os_name || '')} ${escapeHtml(agt.os_version || '')}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.arch || '')}</div>${kernelLine}${hwLine}</td>
       <td>${statusBadge} ${rootBadge}${modeLabel}</td>
       <td>${rebootBadge}${pendingSvcs}</td>
@@ -4322,6 +4325,7 @@ function renderFleetImpactDetail() {
     const groupMeta = [h.host_group, h.criticality].filter(Boolean).join(' · ') || '미분류';
     const tdHost = domEl('td', {},
       domEl('strong', { text: h.hostname || h.agent_id || '-' }),
+      buildHostInfoIcon(h.agent_id || h.hostname),
       domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `${h.agent_id || '단건스캔'} (${groupMeta})` })
     );
     const tdDistro = domEl('td', {},
@@ -4743,6 +4747,7 @@ function renderFleetBasket() {
     const tr = domEl('tr');
     const tdHost = domEl('td', {},
       domEl('strong', { text: g.hostname }),
+      buildHostInfoIcon(g.agent_id || g.hostname),
       domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `${g.os_distro || g.os_version || 'RHEL'} · ${g.agent_id}` })
     );
     if (g.reboot_required) {
@@ -5363,21 +5368,82 @@ function renderMirrorRepoPicker(scope, rebuildChecklist = true) {
   listEl.replaceChildren(...nodes);
 }
 
+function formatHostInfoTooltip(agentOrId) {
+  const agt = (agentOrId && typeof agentOrId === 'object')
+    ? agentOrId
+    : (state.agents || []).find(a => a.agent_id === agentOrId || a.hostname === agentOrId) || null;
+  const aid = (agt && agt.agent_id) || (typeof agentOrId === 'string' ? agentOrId : '');
+  const host = (agt && agt.hostname) || aid || '호스트';
+  const lines = [`호스트: ${host}${aid && aid !== host ? ` (${aid})` : ''}`];
+  if (agt) {
+    lines.push(`OS: ${agt.os_name || 'RHEL'} ${agt.os_version || '?'} (${agt.arch || 'x86_64'})`);
+    if (agt.kernel) lines.push(`커널: ${agt.kernel}`);
+    const netMeta = [];
+    if (agt.ip) netMeta.push(`IP: ${agt.ip}`);
+    if (agt.owner) netMeta.push(`담당자: ${agt.owner}`);
+    if (Array.isArray(agt.tags) && agt.tags.length > 0) netMeta.push(`태그: ${agt.tags.join(', ')}`);
+    if (netMeta.length > 0) lines.push(netMeta.join(' · '));
+    const lastSnap = Number(agt.last_snapshot_at || agt.last_seen || 0);
+    if (lastSnap > 0) {
+      const iso = new Date(lastSnap * 1000).toISOString().slice(0, 19).replace('T', ' ') + ' UTC';
+      lines.push(`최근 rpmdb 갱신: ${iso}`);
+    }
+    const pendingSvcs = Array.isArray(agt.pending_services) ? agt.pending_services : [];
+    lines.push(`재부팅 필요: ${agt.reboot_required ? '예' : '아니오'} · 재시작 대기 서비스: ${pendingSvcs.length > 0 ? pendingSvcs.join(', ') : '없음'}`);
+  }
+  const fleetItems = (state.fleetCves && Array.isArray(state.fleetCves.items)) ? state.fleetCves.items : [];
+  if (fleetItems.length > 0 && (aid || host)) {
+    let imm = 0;
+    let minorUpg = 0;
+    let trackB = 0;
+    for (const item of fleetItems) {
+      for (const h of (item.affected_hosts || [])) {
+        if ((aid && h.agent_id === aid) || (!aid && h.hostname === host)) {
+          if (h.track === 'A') {
+            if (h.upgrade_minor) minorUpg += 1;
+            else imm += 1;
+          } else {
+            trackB += 1;
+          }
+        }
+      }
+    }
+    lines.push(`보안 상태: 즉시 패치 가능 ${imm}건 · 판올림 필요 ${minorUpg}건 · 벤더 미발행(Track B) ${trackB}건`);
+  }
+  return lines.join('\n');
+}
+
+function buildHostInfoIcon(agentOrId) {
+  const tip = formatHostInfoTooltip(agentOrId);
+  return domEl('span', {
+    className: 'host-info-icon has-tip',
+    title: tip,
+    text: 'i',
+    'aria-label': '호스트 상세 및 보안·rpmdb 정보'
+  });
+}
+
 function renderOsUpgradeControls(scope) {
   const isNodeOps = scope === 'nodeOps';
   const selectId = isNodeOps ? 'nodeOpsAgentSelect' : 'pkgOpsAgentSelect';
   const badgeId = isNodeOps ? 'nodeOpsCurrentOsBadge' : 'pkgOpsCurrentOsBadge';
+  const infoSlotId = isNodeOps ? 'nodeOpsHostInfoSlot' : 'pkgOpsHostInfoSlot';
+  const sameBtnId = isNodeOps ? 'nodeOpsSameOsUpdateBtn' : 'pkgOpsSameOsUpdateBtn';
   const btnsId = isNodeOps ? 'nodeOpsOsUpgradeButtons' : 'pkgOpsOsUpgradeButtons';
   const statusId = isNodeOps ? null : 'pkgOpsOsUpgradeStatus';
 
   const aid = (byId(selectId)?.value || '').trim();
   const agt = (state.agents || []).find(a => a.agent_id === aid) || null;
   const badgeEl = byId(badgeId);
+  const infoSlot = byId(infoSlotId);
+  const sameBtn = byId(sameBtnId);
   const btnsEl = byId(btnsId);
   const statusEl = statusId ? byId(statusId) : null;
 
   if (!agt) {
     if (badgeEl) badgeEl.textContent = '등록된 서버 없음';
+    if (infoSlot) infoSlot.replaceChildren();
+    if (sameBtn) sameBtn.disabled = true;
     if (btnsEl) btnsEl.replaceChildren(domEl('span', { style: 'font-size:12px;color:var(--muted);', text: '먼저 대상 서버를 선택하세요.' }));
     if (statusEl) statusEl.textContent = '';
     return;
@@ -5387,6 +5453,19 @@ function renderOsUpgradeControls(scope) {
   const curMinor = parseRhel9MinorNum(osVer);
   if (badgeEl) {
     badgeEl.textContent = `${agt.hostname || agt.agent_id} · 현재 RHEL ${osVer} · ${agt.arch || 'x86_64'}`;
+  }
+  if (infoSlot) {
+    infoSlot.replaceChildren(buildHostInfoIcon(agt));
+  }
+  if (sameBtn) {
+    const multiCount = !isNodeOps ? getSelectedPkgOpsTargetAgents().length : 1;
+    sameBtn.disabled = false;
+    sameBtn.textContent = multiCount > 1
+      ? `선택 ${multiCount}대 현 판 전체 업데이트 (보안 · 버그픽스)`
+      : (isNodeOps ? `현 판(${osVer}) 전체 업데이트` : `RHEL ${osVer} → ${osVer} 전체 업데이트 (보안 · 버그픽스)`);
+    sameBtn.title = multiCount > 1
+      ? `선택된 ${multiCount}대 서버 각각 현재 OS 버전에 맞는 EUS 리포로 보안·버그픽스 전체 업그레이드(다운그레이드 없음)`
+      : `현재 OS 버전(RHEL ${osVer})의 EUS 리포(${defaultReposForOsVersion(osVer)})에서 보안·버그픽스 전체 업그레이드(다운그레이드 없음)`;
   }
 
   if (btnsEl) {
@@ -5416,9 +5495,101 @@ function renderOsUpgradeControls(scope) {
   if (statusEl) {
     const eligible = OS_UPGRADE_TARGETS.filter(t => curMinor === null || t.minorNum > curMinor);
     statusEl.textContent = eligible.length > 0
-      ? `판올림 가능 대상: ${eligible.map(t => t.shortLabel).join(', ')} (선택 시 NAS 미러 BaseOS+AppStream으로 자동 서명·스트림 실행)`
-      : `현재 서버(RHEL ${osVer})는 이미 최신 RHEL 9 계열입니다.`;
+      ? `현 판(${osVer}) 버그픽스 전체 업데이트 또는 상위 판올림(${eligible.map(t => t.shortLabel).join(', ')})을 선택해 서명 스트림으로 실행할 수 있습니다.`
+      : `현재 서버(RHEL ${osVer})는 최신 RHEL 9 계열입니다. 'RHEL ${osVer} → ${osVer} 전체 업데이트'로 보안·버그픽스를 모두 적용할 수 있습니다.`;
   }
+}
+
+async function dispatchSameOsFullUpdate(scope) {
+  const isNodeOps = scope === 'nodeOps';
+  const selectId = isNodeOps ? 'nodeOpsAgentSelect' : 'pkgOpsAgentSelect';
+  const statusEl = byId(isNodeOps ? 'nodeOpsSubmitStatus' : 'pkgOpsOsUpgradeStatus');
+  const targetIds = !isNodeOps ? getSelectedPkgOpsTargetAgents() : [(byId(selectId)?.value || '').trim()].filter(Boolean);
+  if (targetIds.length === 0) {
+    notify('대상 서버를 먼저 선택하세요.');
+    return;
+  }
+
+  if (targetIds.length > 1) {
+    if (statusEl) statusEl.textContent = `선택한 서버 ${targetIds.length}대에 현 판 전체 업데이트(보안 · 버그픽스) 작업을 등록 중...`;
+    const payload = {
+      batch_reason: 'same-os-full-update (security & bugfix)',
+      auto_match_os_repos: true,
+      targets: targetIds.map(aid => {
+        const agt = (state.agents || []).find(a => a.agent_id === aid);
+        const repos = defaultReposForOsVersion(agt?.os_version).split(/[\s,]+/).filter(Boolean);
+        return {
+          agent_id: aid,
+          action_kind: 'pkg_upgrade',
+          repos,
+          packages: ['*'],
+          reason: `same-os-update:RHEL ${agt?.os_version || '?'} all bugfix/security`
+        };
+      })
+    };
+    const res = await maintenanceFetch('superadmin', '/api/v1/node-ops/batch-jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!res) return;
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = out.error || `현 판 전체 업데이트 요청 실패 (HTTP ${res.status})`;
+      if (statusEl) statusEl.textContent = '오류: ' + msg;
+      notify(msg);
+      return;
+    }
+    const okRes = (out.results || []).filter(r => r.ok);
+    const failRes = (out.results || []).filter(r => !r.ok);
+    const lastJob = okRes.length > 0 ? okRes[okRes.length - 1].job_id : '';
+    if (lastJob) state.selectedNodeOpsJobId = lastJob;
+    if (statusEl) {
+      statusEl.textContent = `현 판 전체 업데이트 등록 [${out.batch_id || ''}]: 성공 ${out.succeeded || 0}대 · 제외/최신 ${out.failed || 0}대`
+        + (failRes.length > 0 ? ` (${failRes.map(f => `${f.hostname}: ${f.error}`).join(' / ')})` : '');
+    }
+    notify(`서버 ${out.succeeded || 0}/${out.total || targetIds.length}대에 현 판 전체 업데이트 작업을 등록했습니다.`);
+    await loadNodeOpsJobs();
+    if (lastJob && !isNodeOps) {
+      await switchTab('rollout');
+      await inspectNodeOpsJob(lastJob);
+    }
+    return;
+  }
+
+  const aid = targetIds[0];
+  const agt = (state.agents || []).find(a => a.agent_id === aid);
+  const osVer = agt?.os_version || '?';
+  const repos = defaultReposForOsVersion(osVer).split(/[\s,]+/).filter(Boolean);
+  if (statusEl) statusEl.textContent = `${agt?.hostname || aid} (RHEL ${osVer}) 현 판 전체 업데이트(보안 · 버그픽스) 서명 작업 등록 중...`;
+  const res = await maintenanceFetch('superadmin', `/api/v1/node-ops/agents/${encodeURIComponent(aid)}/jobs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action_kind: 'pkg_upgrade',
+      repos,
+      packages: ['*'],
+      reason: `same-os-update:RHEL ${osVer} all bugfix/security`
+    })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = out.error || `현 판 전체 업데이트 요청 실패 (HTTP ${res.status})`;
+    if (statusEl) statusEl.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const jobId = out.job_id || '';
+  state.selectedNodeOpsJobId = jobId || state.selectedNodeOpsJobId;
+  if (statusEl) statusEl.textContent = `현 판 전체 업데이트 등록됨: ${jobId} (RHEL ${osVer} → ${osVer}, ${repos.join(', ')}) — 완료 시 rpmdb가 자동 갱신됩니다.`;
+  notify(`RHEL ${osVer} 현 판 전체 업데이트 작업 등록됨: ${jobId}`);
+  if (!isNodeOps) {
+    await switchTab('rollout');
+  } else {
+    await loadNodeOpsJobs();
+  }
+  if (jobId) await inspectNodeOpsJob(jobId);
 }
 
 async function dispatchOsMinorUpgrade(scope, targetReleasever) {
@@ -5562,6 +5733,7 @@ function togglePkgOpsTargetAgent(agentId) {
   state.pkgOpsBasket.multiPreviews = [];
   renderPkgOpsMultiAgentList();
   renderPkgOpsBasket();
+  renderOsUpgradeControls('pkgOps');
 }
 
 function selectPkgOpsTargetAgents(mode) {
@@ -5584,6 +5756,7 @@ function selectPkgOpsTargetAgents(mode) {
   state.pkgOpsBasket.multiPreviews = [];
   renderPkgOpsMultiAgentList();
   renderPkgOpsBasket();
+  renderOsUpgradeControls('pkgOps');
 }
 
 function setPkgOpsRepoPreset(preset) {
@@ -6705,14 +6878,43 @@ async function loadNodeOpsJobs() {
   state.nodeOpsJobs = Array.isArray(data.jobs) ? data.jobs : (Array.isArray(data) ? data : []);
   renderNodeOpsJobs();
 
-  const active = state.nodeOpsJobs.some(j =>
-    ['queued', 'dispatched', 'streaming', 'applying', 'configuring', 'verifying'].includes(String(j.status || '').toLowerCase())
+  const activeStatuses = new Set(['queued', 'dispatched', 'streaming', 'applying', 'configuring', 'verifying']);
+  const nowActiveIds = new Set(
+    state.nodeOpsJobs
+      .filter(j => activeStatuses.has(String(j.status || '').toLowerCase()))
+      .map(j => j.job_id)
   );
-  if (active && currentView === 'rollout') {
+  const prevActiveIds = state.activeNodeOpsJobIds || new Set();
+  const justCompleted = [];
+  for (const prevId of prevActiveIds) {
+    if (!nowActiveIds.has(prevId)) {
+      const finishedJob = state.nodeOpsJobs.find(j => j.job_id === prevId);
+      if (finishedJob) justCompleted.push(finishedJob);
+    }
+  }
+  state.activeNodeOpsJobIds = nowActiveIds;
+
+  if (justCompleted.length > 0) {
+    const doneOk = justCompleted.filter(j => String(j.status || '').toLowerCase() === 'completed');
+    const refreshes = [loadAgents()];
+    if (state.fleetCves || currentView === 'fleet-cve') refreshes.push(loadFleetCves());
+    if (currentView === 'pkg-ops' || (state.pkgOpsInstalled && state.pkgOpsInstalled.length > 0)) {
+      refreshes.push(loadPkgOpsInstalled());
+    }
+    if (typeof loadScans === 'function') refreshes.push(loadScans());
+    Promise.all(refreshes).catch(() => {});
+    if (doneOk.length > 0) {
+      notify(`패치 완료 (${doneOk.map(j => j.job_id).join(', ')}) · 최신 rpmdb와 보안 취약점을 자동 갱신했습니다.`);
+    }
+  }
+
+  if (nowActiveIds.size > 0) {
     nodeOpsPollTimer = setTimeout(async () => {
       await loadNodeOpsJobs();
-      if (state.selectedNodeOpsJobId) await inspectNodeOpsJob(state.selectedNodeOpsJobId);
-    }, 2500);
+      if (currentView === 'rollout' && state.selectedNodeOpsJobId) {
+        await inspectNodeOpsJob(state.selectedNodeOpsJobId);
+      }
+    }, 2000);
   }
 }
 
@@ -6851,7 +7053,7 @@ function renderNodeOpsJobs() {
     srvLine.style.fontSize = '12px';
     srvLine.style.fontWeight = '600';
     srvLine.title = hostTip;
-    srvLine.textContent = srv.displayName;
+    srvLine.append(domEl('span', { text: srv.displayName }), buildHostInfoIcon(j.agent_id));
     const sub = document.createElement('div');
     sub.className = 'mono';
     sub.style.fontSize = '11px';
@@ -7690,6 +7892,7 @@ const consoleActions = new Map(Object.entries({
   applyRepoPickerPreset,
   addCustomMirrorRepo,
   dispatchOsMinorUpgrade,
+  dispatchSameOsFullUpdate,
   onPkgOpsAgentChange,
   loadPkgOpsInstalled,
   renderPkgOpsInstalled,

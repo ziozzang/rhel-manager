@@ -1629,7 +1629,12 @@ fn execute_verified_plan(
                 if plan.allow_erasing {
                     args.push("--allowerasing".to_string());
                 }
-                args.extend(plan.packages.clone());
+                let is_upgrade_all = plan.action_kind == "pkg_upgrade"
+                    && !plan.packages.is_empty()
+                    && plan.packages.iter().all(|p| p.trim() == "*");
+                if !is_upgrade_all {
+                    args.extend(plan.packages.clone());
+                }
                 run_dnf_command(
                     &args,
                     &mut tx_id,
@@ -1796,6 +1801,32 @@ fn execute_verified_plan(
     let _ = fs::remove_dir_all(&stage_root);
     let _ = record_replay_journal(replay_path, &plan.plan_id);
     let after = capture_host_state(cfg);
+    if matches!(
+        plan.action_kind.as_str(),
+        "pkg_install"
+            | "pkg_upgrade"
+            | "pkg_downgrade"
+            | "pkg_reinstall"
+            | "pkg_remove"
+            | "os_minor_upgrade"
+    ) {
+        match crate::agent::upload_fast_rpmdb_snapshot(http, cfg) {
+            Ok((snap_id, pkg_count, ms)) => {
+                logs.push(
+                    "verify",
+                    "event",
+                    format!("fast rpmdb snapshot synced before completion: {snap_id} (pkgs={pkg_count}, {ms}ms)"),
+                );
+            }
+            Err(e) => {
+                logs.push(
+                    "verify",
+                    "stderr",
+                    format!("fast post-job rpmdb sync warning: {e}"),
+                );
+            }
+        }
+    }
     post_job_status(
         http,
         cfg,
