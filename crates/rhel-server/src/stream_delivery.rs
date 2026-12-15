@@ -1,7 +1,7 @@
 //! Ed25519 signing key management, NVMe read-through LRU blob cache, global bandwidth shaper,
 //! zero-buffer fixed-chunk HTTP streaming (Range 206 + TAR batch), and mirror repo resolver.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -1749,12 +1749,15 @@ pub struct ResolvedPackagePlan {
 }
 
 type InstalledProvidesMap = HashMap<String, Vec<((String, String), String)>>;
+type InstalledRevReqsMap = HashMap<String, Vec<((String, String), Option<String>, String)>>;
 
 struct MergedRepos<'a> {
     indexes: Vec<&'a MirrorRepoIndex>,
     target_arch: String,
     installed_by_key: HashMap<(String, String), InstalledPackage>,
     installed_provides: InstalledProvidesMap,
+    installed_rev_reqs: InstalledRevReqsMap,
+    installed_by_srpm: HashMap<String, Vec<(String, String)>>,
     installed_files: HashMap<String, Vec<(String, String)>>,
     selected: BTreeMap<(String, String), MirrorPkg>,
 }
@@ -1767,6 +1770,8 @@ impl<'a> MergedRepos<'a> {
     ) -> Self {
         let mut installed_by_key: HashMap<(String, String), InstalledPackage> = HashMap::new();
         let mut installed_provides: InstalledProvidesMap = HashMap::new();
+        let mut installed_rev_reqs: InstalledRevReqsMap = HashMap::new();
+        let mut installed_by_srpm: HashMap<String, Vec<(String, String)>> = HashMap::new();
         let mut installed_files: HashMap<String, Vec<(String, String)>> = HashMap::new();
 
         for pkg in installed {
@@ -1791,6 +1796,31 @@ impl<'a> MergedRepos<'a> {
                         .entry(cap_name)
                         .or_default()
                         .push((key.clone(), effective_evr));
+                }
+            }
+            for raw_req in &pkg.requires {
+                let (req_name, req_flag, req_evr) = parse_installed_require(raw_req);
+                if req_name.is_empty()
+                    || req_name.starts_with("rpmlib(")
+                    || req_name.starts_with("solvable:")
+                    || req_name.starts_with("config(")
+                    || is_rich_dep(&req_name)
+                {
+                    continue;
+                }
+                installed_rev_reqs.entry(req_name).or_default().push((
+                    key.clone(),
+                    req_flag,
+                    req_evr,
+                ));
+            }
+            if let Some(ref srpm) = pkg.source_rpm {
+                let s = srpm.trim();
+                if !s.is_empty() && s != "(none)" {
+                    installed_by_srpm
+                        .entry(s.to_string())
+                        .or_default()
+                        .push(key.clone());
                 }
             }
             installed_by_key.insert(key, pkg.clone());
@@ -1821,6 +1851,8 @@ impl<'a> MergedRepos<'a> {
             },
             installed_by_key,
             installed_provides,
+            installed_rev_reqs,
+            installed_by_srpm,
             installed_files,
             selected: BTreeMap::new(),
         }
@@ -2205,6 +2237,110 @@ impl<'a> MergedRepos<'a> {
         }
     }
 
+    fn best_upgrade_for_installed(&self, name: &str, arch: &str) -> Option<MirrorPkg> {
+        let mut cands: Vec<&MirrorPkg> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for idx in &self.indexes {
+            if let Some(ids) = idx.by_name.get(name) {
+                for &i in ids {
+                    let p = &idx.packages[i];
+                    if (p.arch == arch || p.arch == "noarch" || self.arch_compatible(&p.arch))
+                        && seen.insert(p.sha256.clone())
+                    {
+                        cands.push(p);
+                    }
+                }
+            }
+        }
+        cands.sort_by(|a, b| {
+            (b.arch == arch).cmp(&(a.arch == arch)).then_with(|| {
+                compare_evr(
+                    &b.epoch, &b.version, &b.release, &a.epoch, &a.version, &a.release,
+                )
+            })
+        });
+        cands.first().map(|p| (*p).clone())
+    }
+
+    fn close_installed_reverse_dependents(
+        &mut self,
+        pkg: &MirrorPkg,
+        queue: &mut VecDeque<MirrorPkg>,
+    ) {
+        let key = (pkg.name.clone(), pkg.arch.clone());
+        let Some(old_inst) = self.installed_by_key.get(&key).cloned() else {
+            return;
+        };
+        let old_evr = normalize_evr(&old_inst.epoch, &old_inst.version, &old_inst.release);
+        let new_evr = pkg.evr();
+        if old_evr == new_evr {
+            return;
+        }
+
+        let mut to_enqueue: Vec<(String, String)> = Vec::new();
+        let mut seen_deps: HashSet<(String, String)> = HashSet::new();
+
+        // 1. Co-upgrade installed packages built from the same SRPM (e.g. openssl <-> openssl-libs,
+        //    glibc <-> glibc-common, python3 <-> python3-libs) whose strict subpackage pins move together.
+        if let Some(ref srpm) = old_inst.source_rpm {
+            let s = srpm.trim();
+            if let Some(siblings) = self.installed_by_srpm.get(s) {
+                for sib_key in siblings {
+                    if sib_key != &key
+                        && !self.selected.contains_key(sib_key)
+                        && seen_deps.insert(sib_key.clone())
+                    {
+                        to_enqueue.push(sib_key.clone());
+                    }
+                }
+            }
+        }
+
+        // 2. Co-upgrade any installed reverse dependent whose Requires on a capability provided by
+        //    the replaced package is no longer satisfied after upgrading to `pkg`.
+        let mut caps: HashSet<String> = HashSet::new();
+        caps.insert(old_inst.name.clone());
+        for raw_prov in &old_inst.provides {
+            let (cap_name, _) = parse_installed_provide(raw_prov);
+            if !cap_name.is_empty() {
+                caps.insert(cap_name);
+            }
+        }
+        for pr in &pkg.provides {
+            if !pr.name.is_empty() {
+                caps.insert(pr.name.clone());
+            }
+        }
+
+        for cap in &caps {
+            if let Some(dependents) = self.installed_rev_reqs.get(cap) {
+                for (dep_key, flag, req_evr) in dependents {
+                    if dep_key == &key || self.selected.contains_key(dep_key) {
+                        continue;
+                    }
+                    if !self.is_satisfied(cap, flag.as_deref(), req_evr)
+                        && seen_deps.insert(dep_key.clone())
+                    {
+                        to_enqueue.push(dep_key.clone());
+                    }
+                }
+            }
+        }
+
+        for (dep_name, dep_arch) in to_enqueue {
+            if let Some(cand) = self.best_upgrade_for_installed(&dep_name, &dep_arch) {
+                let dep_inst_evr = self
+                    .installed_by_key
+                    .get(&(dep_name.clone(), dep_arch.clone()))
+                    .map(|p| normalize_evr(&p.epoch, &p.version, &p.release))
+                    .unwrap_or_default();
+                if cand.evr() != dep_inst_evr {
+                    self.enqueue_pkg(cand, queue);
+                }
+            }
+        }
+    }
+
     fn close_dependencies(&mut self, mut queue: VecDeque<MirrorPkg>) {
         let mut visited_shas = BTreeSet::new();
         while let Some(pkg) = queue.pop_front() {
@@ -2225,8 +2361,29 @@ impl<'a> MergedRepos<'a> {
                     self.enqueue_pkg(prov, &mut queue);
                 }
             }
+            self.close_installed_reverse_dependents(&pkg, &mut queue);
         }
     }
+}
+
+fn parse_installed_require(raw: &str) -> (String, Option<String>, String) {
+    let trimmed = raw.trim();
+    for (op, flag) in [
+        (" >= ", "GE"),
+        (" <= ", "LE"),
+        (" = ", "EQ"),
+        (" > ", "GT"),
+        (" < ", "LT"),
+    ] {
+        if let Some((cap, evr)) = trimmed.split_once(op) {
+            return (
+                cap.trim().to_string(),
+                Some(flag.to_string()),
+                evr.trim().to_string(),
+            );
+        }
+    }
+    (trimmed.to_string(), None, String::new())
 }
 
 fn split_name_arch(spec: &str) -> (&str, Option<&str>) {

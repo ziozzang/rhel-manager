@@ -1069,3 +1069,163 @@ fn plan_preview_resolves_batch_dependencies_cve_and_protected_guard() {
     assert!(repos1.iter().any(|r| r == "rhel-9.2-eus-baseos-x86_64"));
     assert!(repos1.iter().any(|r| r == "docker-batch-test"));
 }
+
+#[test]
+fn reverse_dep_and_srpm_sibling_co_upgrade_prevents_openssl_libs_conflict() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mirror = tmp.path().join("mirror");
+    let py3 = b"fake-python3-98";
+    let py3_libs = b"fake-python3-libs-98";
+    let ossl_libs = b"fake-openssl-libs-98";
+    let ossl = b"fake-openssl-98";
+    let sha_py3 = put_pool_blob(&mirror, py3);
+    let sha_py3_libs = put_pool_blob(&mirror, py3_libs);
+    let sha_ossl_libs = put_pool_blob(&mirror, ossl_libs);
+    let sha_ossl = put_pool_blob(&mirror, ossl);
+
+    let xml = format!(
+        r#"
+  <package type="rpm">
+    <name>python3</name><arch>x86_64</arch><version epoch="0" ver="3.9.25" rel="7.el9_8.6"/>
+    <checksum type="sha256" pkgid="YES">{sha_py3}</checksum>
+    <size package="{l1}"/>
+    <location href="Packages/python3-3.9.25-7.el9_8.6.x86_64.rpm"/>
+    <format>
+      <rpm:provides><rpm:entry name="python3" flags="EQ" epoch="0" ver="3.9.25" rel="7.el9_8.6"/></rpm:provides>
+      <rpm:requires><rpm:entry name="python3-libs(x86-64)" flags="EQ" epoch="0" ver="3.9.25" rel="7.el9_8.6"/></rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>python3-libs</name><arch>x86_64</arch><version epoch="0" ver="3.9.25" rel="7.el9_8.6"/>
+    <checksum type="sha256" pkgid="YES">{sha_py3_libs}</checksum>
+    <size package="{l2}"/>
+    <location href="Packages/python3-libs-3.9.25-7.el9_8.6.x86_64.rpm"/>
+    <format>
+      <rpm:provides>
+        <rpm:entry name="python3-libs" flags="EQ" epoch="0" ver="3.9.25" rel="7.el9_8.6"/>
+        <rpm:entry name="python3-libs(x86-64)" flags="EQ" epoch="0" ver="3.9.25" rel="7.el9_8.6"/>
+      </rpm:provides>
+      <rpm:requires><rpm:entry name="libcrypto.so.3(OPENSSL_3.3.0)(64bit)"/></rpm:requires>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>openssl-libs</name><arch>x86_64</arch><version epoch="1" ver="3.5.9" rel="1.el9_8.1"/>
+    <checksum type="sha256" pkgid="YES">{sha_ossl_libs}</checksum>
+    <size package="{l3}"/>
+    <location href="Packages/openssl-libs-3.5.9-1.el9_8.1.x86_64.rpm"/>
+    <format>
+      <rpm:provides>
+        <rpm:entry name="openssl-libs" flags="EQ" epoch="1" ver="3.5.9" rel="1.el9_8.1"/>
+        <rpm:entry name="openssl-libs(x86-64)" flags="EQ" epoch="1" ver="3.5.9" rel="1.el9_8.1"/>
+        <rpm:entry name="libcrypto.so.3(OPENSSL_3.3.0)(64bit)"/>
+      </rpm:provides>
+      <rpm:requires/>
+    </format>
+  </package>
+  <package type="rpm">
+    <name>openssl</name><arch>x86_64</arch><version epoch="1" ver="3.5.9" rel="1.el9_8.1"/>
+    <checksum type="sha256" pkgid="YES">{sha_ossl}</checksum>
+    <size package="{l4}"/>
+    <location href="Packages/openssl-3.5.9-1.el9_8.1.x86_64.rpm"/>
+    <format>
+      <rpm:provides><rpm:entry name="openssl" flags="EQ" epoch="1" ver="3.5.9" rel="1.el9_8.1"/></rpm:provides>
+      <rpm:requires><rpm:entry name="openssl-libs(x86-64)" flags="EQ" epoch="1" ver="3.5.9" rel="1.el9_8.1"/></rpm:requires>
+    </format>
+  </package>"#,
+        l1 = py3.len(),
+        l2 = py3_libs.len(),
+        l3 = ossl_libs.len(),
+        l4 = ossl.len(),
+    );
+    write_synthetic_mirror_repo(&mirror, "rhel-9.8-test", &xml);
+
+    let gw = stream_delivery::StreamGateway::new(mirror, tmp.path().join("cache"), 1_000_000, 0)
+        .unwrap();
+    let installed = vec![
+        rhel_core::model::InstalledPackage {
+            source_rpm: Some("python3.9-3.9.21-2.el9_6.2.src.rpm".into()),
+            name: "python3".into(),
+            epoch: "0".into(),
+            version: "3.9.21".into(),
+            release: "2.el9_6.2".into(),
+            arch: "x86_64".into(),
+            install_time: String::new(),
+            provides: vec!["python3 = 3.9.21-2.el9_6.2".into()],
+            requires: vec!["python3-libs(x86-64) = 3.9.21-2.el9_6.2".into()],
+        },
+        rhel_core::model::InstalledPackage {
+            source_rpm: Some("python3.9-3.9.21-2.el9_6.2.src.rpm".into()),
+            name: "python3-libs".into(),
+            epoch: "0".into(),
+            version: "3.9.21".into(),
+            release: "2.el9_6.2".into(),
+            arch: "x86_64".into(),
+            install_time: String::new(),
+            provides: vec!["python3-libs(x86-64) = 3.9.21-2.el9_6.2".into()],
+            requires: vec![],
+        },
+        rhel_core::model::InstalledPackage {
+            source_rpm: Some("openssl-3.2.2-6.el9_5.1.src.rpm".into()),
+            name: "openssl-libs".into(),
+            epoch: "1".into(),
+            version: "3.2.2".into(),
+            release: "6.el9_5.1".into(),
+            arch: "x86_64".into(),
+            install_time: String::new(),
+            provides: vec!["openssl-libs(x86-64) = 1:3.2.2-6.el9_5.1".into()],
+            requires: vec![],
+        },
+        rhel_core::model::InstalledPackage {
+            source_rpm: Some("openssl-3.2.2-6.el9_5.1.src.rpm".into()),
+            name: "openssl".into(),
+            epoch: "1".into(),
+            version: "3.2.2".into(),
+            release: "6.el9_5.1".into(),
+            arch: "x86_64".into(),
+            install_time: String::new(),
+            provides: vec!["openssl = 1:3.2.2-6.el9_5.1".into()],
+            requires: vec!["openssl-libs(x86-64) = 1:3.2.2-6.el9_5.1".into()],
+        },
+    ];
+
+    let plan = stream_delivery::resolve_package_action(
+        &gw,
+        &["rhel-9.8-test".to_string()],
+        &["python3-libs".to_string()],
+        "pkg_upgrade",
+        "x86_64",
+        &installed,
+    )
+    .unwrap();
+
+    // Upgrading python3-libs MUST pull python3 (reverse dep + SRPM sibling),
+    // openssl-libs (forward dep OPENSSL_3.3.0), AND openssl (reverse dep + SRPM sibling)!
+    assert!(
+        plan.selected_nevras
+            .iter()
+            .any(|n| n.starts_with("python3-libs-0:3.9.25")),
+        "{:?}",
+        plan.selected_nevras
+    );
+    assert!(
+        plan.selected_nevras
+            .iter()
+            .any(|n| n.starts_with("python3-0:3.9.25")),
+        "{:?}",
+        plan.selected_nevras
+    );
+    assert!(
+        plan.selected_nevras
+            .iter()
+            .any(|n| n.starts_with("openssl-libs-1:3.5.9")),
+        "{:?}",
+        plan.selected_nevras
+    );
+    assert!(
+        plan.selected_nevras
+            .iter()
+            .any(|n| n.starts_with("openssl-1:3.5.9")),
+        "openssl must be co-upgraded with openssl-libs! got: {:?}",
+        plan.selected_nevras
+    );
+}
