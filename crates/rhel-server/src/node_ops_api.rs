@@ -10,7 +10,7 @@ use base64::Engine;
 use rhel_control::node_ops::{
     is_valid_action_kind, NewNodeJobLog, NodeJobRecord, NodeJobStatusUpdate,
 };
-use rhel_core::model::{AgentRecord, InstalledPackage};
+use rhel_core::model::{AgentRecord, Finding, HostScan, InstalledPackage, TargetMeta};
 use rhel_core::rpmver::parse_nevra;
 use rhel_core::sha256::sha256_hex;
 use rhel_core::storage_path::StorageName;
@@ -546,6 +546,95 @@ fn list_all_deploy_repos(state: &AppState) -> Vec<MirrorRepoEntry> {
     items
 }
 
+fn severity_rank(sev: &str) -> u8 {
+    match sev.to_ascii_lowercase().as_str() {
+        "critical" => 4,
+        "important" | "high" => 3,
+        "moderate" | "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    }
+}
+
+#[derive(Default, Clone)]
+struct PkgCveSummary {
+    cve_ids: Vec<String>,
+    cve_set: HashSet<String>,
+    cves: Vec<Value>,
+    max_severity: String,
+    has_kev: bool,
+    fixed_evr: String,
+}
+
+impl PkgCveSummary {
+    fn absorb(&mut self, f: &Finding) {
+        if severity_rank(&f.severity) > severity_rank(&self.max_severity) {
+            self.max_severity = f.severity.clone();
+        }
+        if f.has_kev {
+            self.has_kev = true;
+        }
+        if self.fixed_evr.is_empty() && !f.fixed_evr.is_empty() {
+            self.fixed_evr = f.fixed_evr.clone();
+        }
+        if f.cves.is_empty() {
+            let cid = f.advisory_id.clone();
+            if !cid.is_empty() && self.cve_set.insert(cid.clone()) {
+                self.cve_ids.push(cid.clone());
+                self.cves.push(json!({
+                    "cve_id": cid,
+                    "advisory_id": f.advisory_id,
+                    "severity": f.severity,
+                    "has_kev": f.has_kev,
+                    "fixed_evr": f.fixed_evr,
+                    "track": f.track,
+                }));
+            }
+        } else {
+            for c in &f.cves {
+                if self.cve_set.insert(c.id.clone()) {
+                    self.cve_ids.push(c.id.clone());
+                    self.cves.push(json!({
+                        "cve_id": c.id,
+                        "advisory_id": f.advisory_id,
+                        "severity": f.severity,
+                        "has_kev": c.kev || f.has_kev,
+                        "cvss": c.cvss_score,
+                        "fixed_evr": f.fixed_evr,
+                        "track": f.track,
+                    }));
+                }
+            }
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "cve_count": self.cve_ids.len(),
+            "max_severity": self.max_severity,
+            "has_kev": self.has_kev,
+            "fixed_evr": self.fixed_evr,
+            "cves": self.cves,
+        })
+    }
+}
+
+fn summarize_agent_installed_vulns(
+    state: &AppState,
+    agent_id: &str,
+) -> Option<(String, String, usize, BTreeMap<String, PkgCveSummary>)> {
+    let snap = state.snapshots.latest_for_agent(agent_id)?;
+    let scan = crate::agent_snapshots::host_scan_from_snapshot(&snap);
+    let os_ver = scan.os_version.clone();
+    let arch = scan.arch.clone();
+    let summary = state.matcher.read().unwrap().analyze(&scan);
+    let mut by_pkg: BTreeMap<String, PkgCveSummary> = BTreeMap::new();
+    for f in &summary.findings {
+        by_pkg.entry(f.package_name.clone()).or_default().absorb(f);
+    }
+    Some((os_ver, arch, summary.findings.len(), by_pkg))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_node_ops_route(
     stream: &mut TcpStream,
@@ -601,6 +690,41 @@ pub(super) fn handle_node_ops_route(
                 .map(|s| s.trim().to_ascii_lowercase())
                 .unwrap_or_default();
             let repos_raw = query.get("repos").map(String::as_str).unwrap_or("");
+            let agent_id_opt = query
+                .get("agent_id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && StorageName::new(s).is_ok());
+            let mut os_version = query
+                .get("os_version")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "9.4".to_string());
+            let mut target_arch = "x86_64".to_string();
+            let installed_vulns_by_pkg: BTreeMap<String, PkgCveSummary> =
+                if let Some(ref aid) = agent_id_opt {
+                    if let Some((ov, ar, _, map)) = summarize_agent_installed_vulns(state, aid) {
+                        if !ov.is_empty() {
+                            os_version = ov;
+                        }
+                        if !ar.is_empty() {
+                            target_arch = ar;
+                        }
+                        map
+                    } else {
+                        if let Some(agt) = state.auth.get_agent(aid) {
+                            if !agt.os_version.is_empty() {
+                                os_version = agt.os_version;
+                            }
+                            if !agt.arch.is_empty() {
+                                target_arch = agt.arch;
+                            }
+                        }
+                        BTreeMap::new()
+                    }
+                } else {
+                    BTreeMap::new()
+                };
+
             let limit: usize = query
                 .get("limit")
                 .and_then(|s| s.trim().parse::<usize>().ok())
@@ -617,7 +741,18 @@ pub(super) fn handle_node_ops_route(
                 return;
             }
             let external_sources = configured_external_sources(state);
-            let mut matches: Vec<(u8, Value)> = Vec::new();
+            struct CandRow {
+                rank: u8,
+                name: String,
+                epoch: String,
+                version: String,
+                release: String,
+                arch: String,
+                evr: String,
+                repo_id: String,
+                size: u64,
+            }
+            let mut matches: Vec<CandRow> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
             let mut seen = HashSet::new();
             for repo_id in &repos {
@@ -647,39 +782,108 @@ pub(super) fn handle_node_ops_route(
                             if !seen.insert(dedup_key) {
                                 continue;
                             }
-                            matches.push((
+                            matches.push(CandRow {
                                 rank,
-                                json!({
-                                    "name": pkg.name,
-                                    "epoch": pkg.epoch,
-                                    "version": pkg.version,
-                                    "release": pkg.release,
-                                    "arch": pkg.arch,
-                                    "evr": evr,
-                                    "repo_name": repo_id,
-                                    "size": pkg.size,
-                                }),
-                            ));
+                                name: pkg.name.clone(),
+                                epoch: pkg.epoch.clone(),
+                                version: pkg.version.clone(),
+                                release: pkg.release.clone(),
+                                arch: pkg.arch.clone(),
+                                evr,
+                                repo_id: repo_id.clone(),
+                                size: pkg.size,
+                            });
                         }
                     }
                     Err(e) => errors.push(format!("{repo_id}: {e}")),
                 }
             }
-            matches.sort_by(|a, b| {
-                a.0.cmp(&b.0).then_with(|| {
-                    a.1["name"]
-                        .as_str()
-                        .unwrap_or("")
-                        .cmp(b.1["name"].as_str().unwrap_or(""))
-                })
-            });
+            matches.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.name.cmp(&b.name)));
             let total = matches.len();
-            let packages: Vec<Value> = matches.into_iter().take(limit).map(|(_, v)| v).collect();
+            let top: Vec<CandRow> = matches.into_iter().take(limit).collect();
+
+            // Match the candidate packages against Sec-DB + KEV + EPSS for target OS version!
+            let candidate_scan = HostScan {
+                scan_id: "repo-pkg-preview".to_string(),
+                hostname: "repo-pkg-preview".to_string(),
+                os_name: "Red Hat Enterprise Linux".to_string(),
+                os_version: os_version.clone(),
+                arch: target_arch.clone(),
+                kernel: String::new(),
+                scanned_at: String::new(),
+                scanner_version: String::new(),
+                meta: TargetMeta::default(),
+                packages: top
+                    .iter()
+                    .map(|c| InstalledPackage {
+                        source_rpm: None,
+                        name: c.name.clone(),
+                        epoch: c.epoch.clone(),
+                        version: c.version.clone(),
+                        release: c.release.clone(),
+                        arch: c.arch.clone(),
+                        install_time: String::new(),
+                        provides: Vec::new(),
+                        requires: Vec::new(),
+                    })
+                    .collect(),
+                services: Vec::new(),
+            };
+            let cand_summary = state.matcher.read().unwrap().analyze(&candidate_scan);
+            let mut cand_vulns: BTreeMap<(String, String, String), PkgCveSummary> = BTreeMap::new();
+            for f in &cand_summary.findings {
+                cand_vulns
+                    .entry((
+                        f.package_name.clone(),
+                        f.installed_evr.clone(),
+                        f.arch.clone(),
+                    ))
+                    .or_default()
+                    .absorb(f);
+            }
+
+            let packages: Vec<Value> = top
+                .into_iter()
+                .map(|c| {
+                    let cv = cand_vulns
+                        .get(&(c.name.clone(), c.evr.clone(), c.arch.clone()))
+                        .cloned()
+                        .unwrap_or_default();
+                    let resolves_cves: Vec<String> = installed_vulns_by_pkg
+                        .get(&c.name)
+                        .map(|inst| {
+                            inst.cve_ids
+                                .iter()
+                                .filter(|cid| !cv.cve_set.contains(*cid))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    json!({
+                        "name": c.name,
+                        "epoch": c.epoch,
+                        "version": c.version,
+                        "release": c.release,
+                        "arch": c.arch,
+                        "evr": c.evr,
+                        "repo_name": c.repo_id,
+                        "size": c.size,
+                        "cve_count": cv.cve_ids.len(),
+                        "max_severity": cv.max_severity,
+                        "has_kev": cv.has_kev,
+                        "fixed_evr": cv.fixed_evr,
+                        "cves": cv.cves,
+                        "resolves_cve_count": resolves_cves.len(),
+                        "resolves_cves": resolves_cves,
+                    })
+                })
+                .collect();
             send_serde_json(
                 stream,
                 200,
                 &json!({
                     "query": q,
+                    "os_version": os_version,
                     "repos": repos,
                     "total": total,
                     "count": packages.len(),
@@ -687,6 +891,42 @@ pub(super) fn handle_node_ops_route(
                     "errors": errors,
                 }),
             );
+        }
+        ("GET", ["agents", agent_id, "installed-vulns"]) => {
+            if StorageName::new(agent_id).is_err() {
+                send_error(stream, 400, "invalid agent_id");
+                return;
+            }
+            match summarize_agent_installed_vulns(state, agent_id) {
+                Some((os_version, arch, total_findings, by_pkg)) => {
+                    let map_json: serde_json::Map<String, Value> = by_pkg
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.to_json()))
+                        .collect();
+                    send_serde_json(
+                        stream,
+                        200,
+                        &json!({
+                            "agent_id": agent_id,
+                            "os_version": os_version,
+                            "arch": arch,
+                            "vulnerable_packages": by_pkg.len(),
+                            "total_findings": total_findings,
+                            "by_package": map_json,
+                        }),
+                    );
+                }
+                None => send_serde_json(
+                    stream,
+                    200,
+                    &json!({
+                        "agent_id": agent_id,
+                        "vulnerable_packages": 0,
+                        "total_findings": 0,
+                        "by_package": {},
+                    }),
+                ),
+            }
         }
         ("POST", ["custom-repos"]) => {
             let req: CustomRepoPayload = match serde_json::from_slice(body) {

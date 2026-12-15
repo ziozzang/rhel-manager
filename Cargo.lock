@@ -2482,9 +2482,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "bzip2",
  "flate2",
  "hex",
  "jiff",
+ "liblzma",
  "quick-xml",
  "reqwest",
  "rhel-agent-exec",

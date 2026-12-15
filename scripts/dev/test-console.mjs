@@ -1496,3 +1496,166 @@ test('Trust PKI tab renders Root chain, GPG keyring pinning, and internal RPM si
   await vm.runInContext('syncMirrorGpgKeys()', context);
   assert.ok(calls.some(c => c.url === '/api/v1/trust/gpg-keys/sync-mirror' && c.method === 'POST'));
 });
+
+test('Package Ops displays real-time CVE matches, upgrade resolution, and vuln-only filter without innerHTML', async () => {
+  let pkgInnerHtmlSets = 0;
+  function makeNode(tag, trackInner = false) {
+    const children = [];
+    let text = '';
+    return {
+      tagName: tag.toUpperCase(),
+      value: '',
+      className: '',
+      hidden: false,
+      disabled: false,
+      checked: false,
+      title: '',
+      style: {},
+      dataset: {},
+      children,
+      get textContent() { return text + children.map(c => c.textContent || '').join(''); },
+      set textContent(v) { text = String(v); children.length = 0; },
+      get innerHTML() { return ''; },
+      set innerHTML(_v) { if (trackInner) pkgInnerHtmlSets += 1; },
+      add(opt) { children.push(opt); },
+      appendChild(c) { children.push(c); return c; },
+      append(...xs) { xs.forEach(x => { if (x) children.push(x); }); },
+      replaceChildren(...xs) { text = ''; children.length = 0; xs.forEach(x => { if (x) children.push(x); }); },
+      addEventListener() {},
+      setAttribute() {},
+      removeAttribute() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; }
+    };
+  }
+
+  const fields = new Map();
+  const trackIds = new Set(['pkgOpsMirrorBody', 'pkgOpsInstalledBody', 'pkgOpsInstalledCount']);
+  const document = {
+    getElementById(id) {
+      if (!fields.has(id)) fields.set(id, makeNode('div', trackIds.has(id)));
+      return fields.get(id);
+    },
+    createElement(tag) { return makeNode(tag, true); },
+    createTextNode(t) { return { textContent: String(t) }; },
+    querySelectorAll() { return []; },
+    addEventListener() {}
+  };
+
+  const calls = [];
+  const fetch = async (url, options = {}) => {
+    calls.push({ url, method: options.method || 'GET' });
+    if (url === '/api/v1/agents/agt-94/snapshot') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            packages: [
+              { name: 'curl', epoch: '0', version: '7.76.1', release: '20.el9', arch: 'x86_64' },
+              { name: 'jq', epoch: '0', version: '1.6', release: '14.el9', arch: 'x86_64' }
+            ]
+          };
+        }
+      };
+    }
+    if (url === '/api/v1/node-ops/agents/agt-94/installed-vulns') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            agent_id: 'agt-94',
+            os_version: '9.4',
+            vulnerable_packages: 1,
+            total_findings: 1,
+            by_package: {
+              curl: {
+                cve_count: 1,
+                max_severity: 'Critical',
+                has_kev: true,
+                fixed_evr: '0:7.76.1-29.el9_4',
+                cves: [{ cve_id: 'CVE-2023-38545', severity: 'Critical', has_kev: true, fixed_evr: '0:7.76.1-29.el9_4' }]
+              }
+            }
+          };
+        }
+      };
+    }
+    if (url.startsWith('/api/v1/node-ops/repo-packages?')) {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            total: 2,
+            count: 2,
+            packages: [
+              {
+                name: 'curl', evr: '0:7.76.1-25.el9', repo_name: 'rhel-9.4-eus-baseos-x86_64',
+                cve_count: 1, max_severity: 'Critical', has_kev: true, fixed_evr: '0:7.76.1-29.el9_4',
+                cves: [{ cve_id: 'CVE-2023-38545', severity: 'Critical', has_kev: true }],
+                resolves_cve_count: 0, resolves_cves: []
+              },
+              {
+                name: 'curl', evr: '0:7.76.1-29.el9_4', repo_name: 'rhel-9.4-eus-baseos-x86_64',
+                cve_count: 0, max_severity: '', has_kev: false, fixed_evr: '',
+                cves: [],
+                resolves_cve_count: 1, resolves_cves: ['CVE-2023-38545']
+              }
+            ],
+            errors: []
+          };
+        }
+      };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  const context = vm.createContext({
+    document,
+    fetch,
+    URLSearchParams,
+    Option: function(text, value) { return { text, value, textContent: text }; },
+    clearTimeout() {},
+    setTimeout() {},
+    window: { scrollTo() {} }
+  });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+  vm.runInContext('setToken("superadmin", "tok-test")', context);
+  vm.runInContext(`state.agents = [{ agent_id: 'agt-94', hostname: 'ubi94-test-node', os_version: '9.4', arch: 'x86_64', revoked: false }];`, context);
+  document.getElementById('pkgOpsAgentSelect').value = 'agt-94';
+  document.getElementById('pkgOpsReposInput').value = 'rhel-9.4-eus-baseos-x86_64';
+
+  pkgInnerHtmlSets = 0;
+  await vm.runInContext('loadPkgOpsInstalled()', context);
+  assert.equal(pkgInnerHtmlSets, 0, 'Package Ops installed CVE table must never assign innerHTML');
+  assert.ok(calls.some(c => c.url === '/api/v1/node-ops/agents/agt-94/installed-vulns'));
+  const instText = fields.get('pkgOpsInstalledBody').textContent;
+  assert.ok(instText.includes('CVE 1건'));
+  assert.ok(instText.includes('KEV'));
+  assert.ok(instText.includes('안전'));
+  assert.ok(fields.get('pkgOpsInstalledCount').textContent.includes('CVE 영향 1개'));
+
+  // Toggle vuln-only checkbox: jq disappears, curl stays.
+  document.getElementById('pkgOpsVulnOnly').checked = true;
+  vm.runInContext('renderPkgOpsInstalled()', context);
+  const filteredText = fields.get('pkgOpsInstalledBody').textContent;
+  assert.ok(filteredText.includes('curl'));
+  assert.ok(!filteredText.includes('jq'));
+
+  // Search by CVE ID finds curl even when vuln-only is unchecked.
+  document.getElementById('pkgOpsVulnOnly').checked = false;
+  document.getElementById('pkgOpsInstalledFilter').value = 'CVE-2023-38545';
+  vm.runInContext('renderPkgOpsInstalled()', context);
+  assert.ok(fields.get('pkgOpsInstalledBody').textContent.includes('curl'));
+  assert.ok(!fields.get('pkgOpsInstalledBody').textContent.includes('jq'));
+
+  // Search mirror candidates passes agent_id and displays both candidate CVEs and upgrade resolution badges.
+  document.getElementById('pkgOpsMirrorQuery').value = 'curl';
+  await vm.runInContext('searchPkgOpsMirror()', context);
+  assert.equal(pkgInnerHtmlSets, 0, 'Package Ops mirror CVE table must never assign innerHTML');
+  const searchCall = calls.find(c => c.url.startsWith('/api/v1/node-ops/repo-packages?'));
+  assert.ok(searchCall.url.includes('agent_id=agt-94'));
+  const mirrorText = fields.get('pkgOpsMirrorBody').textContent;
+  assert.ok(mirrorText.includes('CVE 1건'));
+  assert.ok(mirrorText.includes('업그레이드 시 CVE 1건 해소'));
+});

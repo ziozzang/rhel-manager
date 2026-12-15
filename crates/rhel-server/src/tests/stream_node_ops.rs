@@ -791,3 +791,106 @@ fn mirror_repos_endpoint_lists_and_categorizes_published_repos() {
     let rot: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(rot["policy"]["generation"], 2);
 }
+
+#[test]
+fn repo_packages_and_installed_vulns_match_cve_and_resolution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mirror = tmp.path().join("mirror");
+    let old_curl = b"fake-curl-vuln";
+    let new_curl = b"fake-curl-fixed";
+    let old_sha = put_pool_blob(&mirror, old_curl);
+    let new_sha = put_pool_blob(&mirror, new_curl);
+
+    let xml = format!(
+        r#"
+  <package type="rpm">
+    <name>curl</name><arch>x86_64</arch><version epoch="0" ver="7.76.1" rel="25.el9"/>
+    <checksum type="sha256" pkgid="YES">{old_sha}</checksum>
+    <size package="{old_len}"/>
+    <location href="Packages/c/curl-7.76.1-25.el9.x86_64.rpm"/>
+    <format><rpm:provides><rpm:entry name="curl"/></rpm:provides><rpm:requires/></format>
+  </package>
+  <package type="rpm">
+    <name>curl</name><arch>x86_64</arch><version epoch="0" ver="7.76.1" rel="29.el9_4"/>
+    <checksum type="sha256" pkgid="YES">{new_sha}</checksum>
+    <size package="{new_len}"/>
+    <location href="Packages/c/curl-7.76.1-29.el9_4.x86_64.rpm"/>
+    <format><rpm:provides><rpm:entry name="curl"/></rpm:provides><rpm:requires/></format>
+  </package>"#,
+        old_len = old_curl.len(),
+        new_len = new_curl.len(),
+    );
+    write_synthetic_mirror_repo(&mirror, "cve-test-repo", &xml);
+
+    let state = Arc::new(configured_with_mirror(tmp.path()));
+    let (agent_id, agent_tok, _) = enroll_test_agent(&state, "cve-check-host");
+    let agt_hdr = format!("Authorization: Bearer {agent_tok}\r\n");
+
+    let snap = serde_json::json!({
+        "hostname": "cve-check-host",
+        "os_name": "Red Hat Enterprise Linux",
+        "os_version": "9.4",
+        "arch": "x86_64",
+        "packages": [
+            { "name": "curl", "epoch": "0", "version": "7.76.1", "release": "20.el9", "arch": "x86_64" },
+            { "name": "jq", "epoch": "0", "version": "1.6", "release": "14.el9", "arch": "x86_64" }
+        ]
+    });
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/agents/{agent_id}/snapshot"),
+        &agt_hdr,
+        snap.to_string().as_bytes(),
+    );
+    assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+
+    // 1. Installed package CVE summary endpoint flags curl with CVE-2023-38545 (KEV) and leaves jq clean.
+    let (code, _, body) = http_req(
+        &state,
+        "GET",
+        &format!("/api/v1/node-ops/agents/{agent_id}/installed-vulns"),
+        ADMIN,
+        b"",
+    );
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    let inst_v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(inst_v["vulnerable_packages"], 1);
+    assert_eq!(inst_v["by_package"]["curl"]["cve_count"], 1);
+    assert_eq!(inst_v["by_package"]["curl"]["has_kev"], true);
+    assert_eq!(
+        inst_v["by_package"]["curl"]["cves"][0]["cve_id"],
+        "CVE-2023-38545"
+    );
+    assert!(inst_v["by_package"]["jq"].is_null());
+
+    // 2. Repo package search matches each candidate version against Sec-DB AND computes CVE resolution vs installed.
+    let (code, _, body) = http_req(
+        &state,
+        "GET",
+        &format!("/api/v1/node-ops/repo-packages?q=curl&repos=cve-test-repo&agent_id={agent_id}"),
+        ADMIN,
+        b"",
+    );
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    let search_v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let pkgs = search_v["packages"].as_array().unwrap();
+    assert_eq!(pkgs.len(), 2);
+
+    let vuln_cand = pkgs
+        .iter()
+        .find(|p| p["release"] == "25.el9")
+        .expect("vulnerable candidate");
+    assert_eq!(vuln_cand["cve_count"], 1);
+    assert_eq!(vuln_cand["has_kev"], true);
+    assert_eq!(vuln_cand["cves"][0]["cve_id"], "CVE-2023-38545");
+    assert_eq!(vuln_cand["resolves_cve_count"], 0);
+
+    let fixed_cand = pkgs
+        .iter()
+        .find(|p| p["release"] == "29.el9_4")
+        .expect("patched candidate");
+    assert_eq!(fixed_cand["cve_count"], 0);
+    assert_eq!(fixed_cand["resolves_cve_count"], 1);
+    assert_eq!(fixed_cand["resolves_cves"][0], "CVE-2023-38545");
+}

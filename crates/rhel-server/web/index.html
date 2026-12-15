@@ -1233,11 +1233,12 @@
               <th>패키지명</th>
               <th>버전 (EVR)</th>
               <th>리포지토리</th>
+              <th>보안 (CVE)</th>
               <th>작업</th>
             </tr>
           </thead>
           <tbody id="pkgOpsMirrorBody">
-            <tr><td colspan="4" style="text-align:center;color:var(--muted);padding:18px;">위 검색창에서 설치할 패키지를 찾거나, 이름을 직접 입력해 <strong>신규 설치</strong>를 누르세요.</td></tr>
+            <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:18px;">위 검색창에서 설치할 패키지를 찾거나, 이름을 직접 입력해 <strong>신규 설치</strong>를 누르세요. 검색 시 Sec-DB·KEV 기준으로 CVE 매칭을 자동 검사합니다.</td></tr>
           </tbody>
         </table></div>
       </div>
@@ -1248,7 +1249,11 @@
           <span class="pill" id="pkgOpsInstalledCount">0개</span>
         </div>
         <div class="form-row" style="gap:8px;margin-bottom:8px;">
-          <input type="search" id="pkgOpsInstalledFilter" aria-label="설치된 패키지 검색" placeholder="설치된 패키지 이름/버전 필터 (예: jq, vim, curl)" style="flex:1;" data-input="renderPkgOpsInstalled" />
+          <input type="search" id="pkgOpsInstalledFilter" aria-label="설치된 패키지 검색" placeholder="설치된 패키지 이름/버전/CVE 필터 (예: jq, curl, CVE-2024)" style="flex:1;" data-input="renderPkgOpsInstalled" />
+          <label style="display:inline-flex;align-items:center;gap:5px;white-space:nowrap;cursor:pointer;">
+            <input type="checkbox" id="pkgOpsVulnOnly" data-change="renderPkgOpsInstalled" />
+            <span>CVE 있는 패키지만</span>
+          </label>
         </div>
         <div class="table-scroll" style="max-height:500px;" tabindex="0"><table>
           <thead>
@@ -1256,11 +1261,12 @@
               <th>패키지명</th>
               <th>현재 버전 (EVR)</th>
               <th>아키텍처</th>
+              <th>보안 (CVE)</th>
               <th>작업</th>
             </tr>
           </thead>
           <tbody id="pkgOpsInstalledBody">
-            <tr><td colspan="4" style="text-align:center;color:var(--muted);padding:18px;">대상 서버를 선택하면 설치된 패키지가 표시됩니다.</td></tr>
+            <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:18px;">대상 서버를 선택하면 설치된 패키지와 매칭 CVE가 표시됩니다.</td></tr>
           </tbody>
         </table></div>
       </div>
