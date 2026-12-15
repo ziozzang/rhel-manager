@@ -33,7 +33,7 @@ pub(super) struct CachedFleetSummary {
 fn current_cache_keys(state: &AppState) -> (String, String) {
     let secdb_sha = state.secdb_sha256.read().unwrap().clone();
     let (kev_cnt, epss_cnt) = state.matcher.read().unwrap().threat_intel_counts();
-    let intel_sig = format!("{kev_cnt}:{epss_cnt}");
+    let intel_sig = format!("bp2:{kev_cnt}:{epss_cnt}");
     (secdb_sha, intel_sig)
 }
 
@@ -216,8 +216,13 @@ pub(super) fn handle_vulns_route(
 struct FleetHostExposure {
     agent_id: String,
     hostname: String,
+    os_name: String,
     os_version: String,
+    os_distro: String,
     arch: String,
+    host_group: String,
+    criticality: String,
+    owners: Vec<String>,
     package_name: String,
     installed_evr: String,
     fixed_evr: String,
@@ -226,8 +231,177 @@ struct FleetHostExposure {
     status: String,
     pending_reboot: bool,
     in_memory_loaded: bool,
+    reboot_required: bool,
+    core_package: bool,
+    affected_services: Vec<String>,
+    risk_tier: String,
+    impact_summary: String,
+    fix_strategy: String,
+    fix_strategy_label: String,
+    upgrade_minor: String,
     excepted: bool,
     exception: Option<VulnExceptionRecord>,
+}
+
+fn split_evr_ver_rel(evr: &str) -> (&str, &str) {
+    let no_epoch = evr.split_once(':').map(|(_, rest)| rest).unwrap_or(evr);
+    no_epoch.split_once('-').unwrap_or((no_epoch, ""))
+}
+
+fn parse_el9_minor_from_release(rel: &str) -> Option<u32> {
+    let idx = rel.find("el9_")?;
+    let digits: String = rel[idx + 4..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u32>().ok()
+}
+
+fn parse_host_el9_minor(os_version: &str) -> Option<u32> {
+    let mut parts = os_version.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    if major != 9 {
+        return None;
+    }
+    parts.next()?.parse::<u32>().ok()
+}
+
+fn snap_to_even_rhel9_minor(minor: u32) -> String {
+    let target = match minor {
+        0..=2 => 2,
+        3..=4 => 4,
+        5..=6 => 6,
+        _ => 8,
+    };
+    format!("9.{target}")
+}
+
+fn classify_fix_strategy(
+    host_os_version: &str,
+    installed_evr: &str,
+    fixed_evr: &str,
+) -> (&'static str, String, String) {
+    if fixed_evr.trim().is_empty() {
+        return ("unfixed", "미발행 (Track B)".to_string(), String::new());
+    }
+    let (inst_ver, _inst_rel) = split_evr_ver_rel(installed_evr);
+    let (fix_ver, fix_rel) = split_evr_ver_rel(fixed_evr);
+    let is_backport = !inst_ver.is_empty() && inst_ver == fix_ver;
+    let host_minor = parse_host_el9_minor(host_os_version);
+    let fix_minor = parse_el9_minor_from_release(fix_rel);
+
+    match (host_minor, fix_minor) {
+        (Some(hm), Some(fm)) if fm > hm => {
+            let target = snap_to_even_rhel9_minor(fm);
+            if is_backport {
+                (
+                    "backport_minor_upgrade",
+                    format!("백포트 · 판올림 (→ {target})"),
+                    target,
+                )
+            } else {
+                (
+                    "rebase_minor_upgrade",
+                    format!("리베이스 · 판올림 (→ {target})"),
+                    target,
+                )
+            }
+        }
+        _ => {
+            if is_backport {
+                (
+                    "backport_same_minor",
+                    "백포트 (현 판 유지)".to_string(),
+                    String::new(),
+                )
+            } else {
+                (
+                    "rebase_same_minor",
+                    "리베이스 패치".to_string(),
+                    String::new(),
+                )
+            }
+        }
+    }
+}
+
+fn format_os_distro(os_name: &str, os_version: &str) -> String {
+    let name = os_name.trim();
+    let ver = os_version.trim();
+    let short = if name.eq_ignore_ascii_case("Red Hat Enterprise Linux")
+        || name
+            .to_ascii_lowercase()
+            .contains("red hat enterprise linux")
+    {
+        "RHEL"
+    } else if name.is_empty() {
+        "Linux"
+    } else {
+        name
+    };
+    if ver.is_empty() {
+        short.to_string()
+    } else {
+        format!("{short} {ver}")
+    }
+}
+
+fn evaluate_package_deploy_impact(
+    pkg_name: &str,
+    in_memory_loaded: bool,
+    pending_reboot: bool,
+) -> (bool, bool, Vec<String>, &'static str, String) {
+    let reboot_reason = rhel_graph::restart::reboot_trigger_reason(pkg_name);
+    let core_reason = rhel_graph::restart::core_library_reload_reason(pkg_name);
+    let reboot_required = reboot_reason.is_some() || pending_reboot;
+    let core_package = core_reason.is_some()
+        || matches!(
+            pkg_name,
+            "glibc"
+                | "glibc-common"
+                | "systemd"
+                | "systemd-libs"
+                | "openssl"
+                | "openssl-libs"
+                | "dbus"
+                | "rpm"
+                | "dnf"
+                | "libdnf"
+        )
+        || pkg_name.starts_with("kernel");
+    let mut services: Vec<String> = rhel_graph::restart::known_systemd_units(pkg_name)
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    services.sort();
+    services.dedup();
+
+    let high_risk = reboot_required || core_package || !services.is_empty() || in_memory_loaded;
+    let risk_tier = if high_risk {
+        "high_approval_required"
+    } else {
+        "low_auto"
+    };
+
+    let mut labels = Vec::new();
+    if reboot_required {
+        labels.push("재부팅 필요".to_string());
+    }
+    if core_package {
+        labels.push("핵심 패키지".to_string());
+    }
+    if !services.is_empty() {
+        labels.push(format!("서비스 재시작 {}건", services.len()));
+    }
+    if in_memory_loaded {
+        labels.push("메모리 로드 중".to_string());
+    }
+    let summary = if labels.is_empty() {
+        "저위험 (자동 패치 가능)".to_string()
+    } else {
+        labels.join(" · ")
+    };
+    (reboot_required, core_package, services, risk_tier, summary)
 }
 
 struct FleetCveAccum {
@@ -311,6 +485,7 @@ fn handle_get_fleet_cves(
     };
 
     let summaries = collect_fleet_summaries(state);
+    let op_meta_map = state.host_meta.list_operator_meta();
     let mut by_cve: HashMap<String, FleetCveAccum> = HashMap::new();
 
     for (agent_id, summary) in &summaries {
@@ -423,15 +598,38 @@ fn handle_get_fleet_cves(
                     f.arch.clone(),
                 );
                 if acc.seen_host_pkg.insert(dedup_key) {
+                    let op_meta = if !agent_id.is_empty() {
+                        op_meta_map.get(agent_id)
+                    } else {
+                        None
+                    };
+                    let (
+                        reboot_required,
+                        core_package,
+                        affected_services,
+                        risk_tier,
+                        impact_summary,
+                    ) = evaluate_package_deploy_impact(
+                        &f.package_name,
+                        f.in_memory_loaded,
+                        f.pending_reboot,
+                    );
+                    let (fix_strategy, fix_strategy_label, upgrade_minor) =
+                        classify_fix_strategy(&summary.os_version, &f.installed_evr, &f.fixed_evr);
                     acc.hosts.push(FleetHostExposure {
                         agent_id: agent_id.clone(),
                         hostname: summary.hostname.clone(),
+                        os_name: summary.os_name.clone(),
                         os_version: summary.os_version.clone(),
+                        os_distro: format_os_distro(&summary.os_name, &summary.os_version),
                         arch: if f.arch.is_empty() {
                             summary.arch.clone()
                         } else {
                             f.arch.clone()
                         },
+                        host_group: op_meta.map(|m| m.host_group.clone()).unwrap_or_default(),
+                        criticality: op_meta.map(|m| m.criticality.clone()).unwrap_or_default(),
+                        owners: op_meta.map(|m| m.owners.clone()).unwrap_or_default(),
                         package_name: f.package_name.clone(),
                         installed_evr: f.installed_evr.clone(),
                         fixed_evr: f.fixed_evr.clone(),
@@ -448,6 +646,14 @@ fn handle_get_fleet_cves(
                         },
                         pending_reboot: f.pending_reboot,
                         in_memory_loaded: f.in_memory_loaded,
+                        reboot_required,
+                        core_package,
+                        affected_services,
+                        risk_tier: risk_tier.to_string(),
+                        impact_summary,
+                        fix_strategy: fix_strategy.to_string(),
+                        fix_strategy_label,
+                        upgrade_minor,
                         excepted,
                         exception: matched_exc,
                     });
@@ -555,14 +761,79 @@ fn handle_get_fleet_cves(
             .len();
 
         let pkgs_vec: Vec<String> = acc.packages.iter().cloned().collect();
+        let mut distros_set: BTreeSet<String> = BTreeSet::new();
+        let mut all_services: BTreeSet<String> = BTreeSet::new();
+        let mut reboot_hosts: HashSet<&str> = HashSet::new();
+        let mut svc_hosts: HashSet<&str> = HashSet::new();
+        let mut mem_hosts: HashSet<&str> = HashSet::new();
+        let mut any_core = false;
+        let mut any_high_risk = false;
+
+        for h in &visible_hosts {
+            let hk = if h.agent_id.is_empty() {
+                h.hostname.as_str()
+            } else {
+                h.agent_id.as_str()
+            };
+            distros_set.insert(h.os_distro.clone());
+            if h.reboot_required {
+                reboot_hosts.insert(hk);
+            }
+            if !h.affected_services.is_empty() {
+                svc_hosts.insert(hk);
+                for s in &h.affected_services {
+                    all_services.insert(s.clone());
+                }
+            }
+            if h.in_memory_loaded {
+                mem_hosts.insert(hk);
+            }
+            if h.core_package {
+                any_core = true;
+            }
+            if h.risk_tier == "high_approval_required" {
+                any_high_risk = true;
+            }
+        }
+        let distros_vec: Vec<String> = distros_set.into_iter().collect();
+        let services_vec: Vec<String> = all_services.into_iter().collect();
+        let mut impact_parts = Vec::new();
+        if !reboot_hosts.is_empty() {
+            impact_parts.push(format!("재부팅 {}대", reboot_hosts.len()));
+        }
+        if !svc_hosts.is_empty() {
+            impact_parts.push(format!("서비스 재시작 {}대", svc_hosts.len()));
+        }
+        if !mem_hosts.is_empty() {
+            impact_parts.push(format!("메모리 로드 {}대", mem_hosts.len()));
+        }
+        if any_core {
+            impact_parts.push("핵심 패키지".to_string());
+        }
+        let impact_summary = if impact_parts.is_empty() {
+            "저위험 · 자동 패치 가능".to_string()
+        } else {
+            impact_parts.join(" · ")
+        };
+        let impact_risk_tier = if any_high_risk {
+            "high_approval_required"
+        } else {
+            "low_auto"
+        };
+
         let hosts_json: Vec<Value> = visible_hosts
             .iter()
             .map(|h| {
                 json!({
                     "agent_id": h.agent_id,
                     "hostname": h.hostname,
+                    "os_name": h.os_name,
                     "os_version": h.os_version,
+                    "os_distro": h.os_distro,
                     "arch": h.arch,
+                    "host_group": h.host_group,
+                    "criticality": h.criticality,
+                    "owners": h.owners,
                     "package_name": h.package_name,
                     "installed_evr": h.installed_evr,
                     "fixed_evr": h.fixed_evr,
@@ -571,6 +842,14 @@ fn handle_get_fleet_cves(
                     "status": h.status,
                     "pending_reboot": h.pending_reboot,
                     "in_memory_loaded": h.in_memory_loaded,
+                    "reboot_required": h.reboot_required,
+                    "core_package": h.core_package,
+                    "affected_services": h.affected_services,
+                    "risk_tier": h.risk_tier,
+                    "impact_summary": h.impact_summary,
+                    "fix_strategy": h.fix_strategy,
+                    "fix_strategy_label": h.fix_strategy_label,
+                    "upgrade_minor": h.upgrade_minor,
                     "excepted": h.excepted,
                     "exception_id": h.exception.as_ref().map(|e| e.exception_id.as_str()),
                 })
@@ -584,12 +863,30 @@ fn handle_get_fleet_cves(
         for p in &pkgs_vec {
             hay_parts.push(p.to_ascii_lowercase());
         }
+        for d in &distros_vec {
+            hay_parts.push(d.to_ascii_lowercase());
+        }
         for h in &visible_hosts {
             hay_parts.push(h.hostname.to_ascii_lowercase());
             if !h.agent_id.is_empty() {
                 hay_parts.push(h.agent_id.to_ascii_lowercase());
             }
+            if !h.host_group.is_empty() {
+                hay_parts.push(h.host_group.to_ascii_lowercase());
+            }
         }
+
+        let primary_fix_strategy = visible_hosts
+            .iter()
+            .find(|h| !h.fix_strategy_label.is_empty())
+            .map(|h| {
+                (
+                    h.fix_strategy.as_str(),
+                    h.fix_strategy_label.as_str(),
+                    h.upgrade_minor.as_str(),
+                )
+            })
+            .unwrap_or(("unfixed", "미발행 (Track B)", ""));
 
         let item_json = json!({
             "cve_id": acc.cve_id,
@@ -601,10 +898,23 @@ fn handle_get_fleet_cves(
             "kev_date_added": acc.kev_date_added,
             "risk_score": risk_score,
             "track": acc.track,
+            "fix_strategy": primary_fix_strategy.0,
+            "fix_strategy_label": primary_fix_strategy.1,
+            "upgrade_minor": primary_fix_strategy.2,
             "pending_reboot": acc.pending_reboot,
             "in_memory_loaded": acc.in_memory_loaded,
             "excepted": all_excepted,
             "affected_hosts_count": distinct_host_count,
+            "distros": distros_vec,
+            "impact": {
+                "risk_tier": impact_risk_tier,
+                "reboot_hosts_count": reboot_hosts.len(),
+                "service_restart_hosts_count": svc_hosts.len(),
+                "in_memory_hosts_count": mem_hosts.len(),
+                "core_package": any_core,
+                "affected_services": services_vec,
+                "summary": impact_summary,
+            },
             "affected_hosts": hosts_json,
             "packages": pkgs_vec,
             "exception": top_exc,

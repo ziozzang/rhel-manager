@@ -848,6 +848,65 @@ fn build_finding_from_checks(
     }
 }
 
+/// Reconciles Red Hat CSAF VEX `known_affected` rows against RHSA backport `fixed` rows
+/// for the same `(package, cve_id)` within the host's OS major stream:
+/// 1. If any matching row is `Verdict::Fixed` (backport already installed) or `Verdict::NotAffected`,
+///    suppress generic `known_affected` rows for that CVE (eliminates backport false positives).
+/// 2. If any vulnerable row has a concrete `fixed_nevra` (Track A backport/rebase),
+///    suppress duplicate generic `known_affected` rows with empty `fixed_nevra`.
+/// 3. Only emit Track B (`fixed_nevra == ""`) when no concrete fix row exists for the CVE.
+fn reconcile_backport_checks<'a>(
+    checks: &'a [CveCheckResult],
+    cpe_major_marker: &str,
+) -> Vec<&'a CveCheckResult> {
+    let mut by_cve: HashMap<String, Vec<&'a CveCheckResult>> = HashMap::new();
+    for chk in checks {
+        if !cpe_major_marker.is_empty()
+            && !chk.cpe.is_empty()
+            && !chk.cpe.contains(cpe_major_marker)
+        {
+            continue;
+        }
+        let key = if chk.cve_id.is_empty() {
+            chk.rhsa_id.to_ascii_uppercase()
+        } else {
+            chk.cve_id.to_ascii_uppercase()
+        };
+        if key.is_empty() {
+            continue;
+        }
+        by_cve.entry(key).or_default().push(chk);
+    }
+
+    let mut out = Vec::new();
+    for (_cve, rows) in by_cve {
+        let already_fixed_or_not_affected = rows
+            .iter()
+            .any(|r| matches!(r.verdict, Verdict::Fixed | Verdict::NotAffected));
+        if already_fixed_or_not_affected {
+            continue;
+        }
+        let vuln_rows: Vec<&CveCheckResult> = rows
+            .into_iter()
+            .filter(|r| r.verdict == Verdict::Vulnerable)
+            .collect();
+        if vuln_rows.is_empty() {
+            continue;
+        }
+        let has_concrete_fix = vuln_rows.iter().any(|r| !r.fixed_nevra.trim().is_empty());
+        if has_concrete_fix {
+            out.extend(
+                vuln_rows
+                    .into_iter()
+                    .filter(|r| !r.fixed_nevra.trim().is_empty()),
+            );
+        } else {
+            out.extend(vuln_rows);
+        }
+    }
+    out
+}
+
 fn build_pkg_findings_template(
     entry: &PkgEntry<'_>,
     checks: &[CveCheckResult],
@@ -855,16 +914,7 @@ fn build_pkg_findings_template(
     intel: &ThreatIntelOverlay,
 ) -> Vec<Finding> {
     let mut grouped: HashMap<&str, Vec<&CveCheckResult>> = HashMap::new();
-    for chk in checks {
-        if chk.verdict != Verdict::Vulnerable {
-            continue;
-        }
-        if !cpe_major_marker.is_empty()
-            && !chk.cpe.is_empty()
-            && !chk.cpe.contains(cpe_major_marker)
-        {
-            continue;
-        }
+    for chk in reconcile_backport_checks(checks, cpe_major_marker) {
         let adv_key = if !chk.rhsa_id.is_empty() {
             chk.rhsa_id.as_str()
         } else {
@@ -1006,16 +1056,7 @@ fn analyze_sqlite(
         }
         let mut grouped: HashMap<(usize, &str), Vec<&CveCheckResult>> = HashMap::new();
         for (idx, checks) in &per_pkg_checks {
-            for chk in checks {
-                if chk.verdict != Verdict::Vulnerable {
-                    continue;
-                }
-                if !cpe_major_marker.is_empty()
-                    && !chk.cpe.is_empty()
-                    && !chk.cpe.contains(&cpe_major_marker)
-                {
-                    continue;
-                }
+            for chk in reconcile_backport_checks(checks, &cpe_major_marker) {
                 let adv_key = if !chk.rhsa_id.is_empty() {
                     chk.rhsa_id.as_str()
                 } else {
@@ -1741,5 +1782,77 @@ mod tests {
             elapsed.as_secs_f64() * 1000.0
         );
         Ok(())
+    }
+
+    #[test]
+    fn backport_fixed_dominates_generic_known_affected_rows() {
+        let mk = |cve: &str, cpe: &str, verdict: Verdict, fixed: &str, rhsa: &str| CveCheckResult {
+            cve_id: cve.to_string(),
+            pkg_name: "glibc".to_string(),
+            installed_nevra: "glibc-0:2.34-60.el9_2.7.x86_64".to_string(),
+            module_stream: String::new(),
+            severity: "Important".to_string(),
+            cvss_v3_score: Some(7.8),
+            cpe: cpe.to_string(),
+            fixed_nevra: fixed.to_string(),
+            rhsa_id: rhsa.to_string(),
+            verdict,
+        };
+        let checks = vec![
+            // Rule 1: CVE-2023-4911 already fixed by backport RHSA-2023:5453 -> suppress generic known_affected
+            mk(
+                "CVE-2023-4911",
+                "cpe:/o:redhat:enterprise_linux:9",
+                Verdict::Vulnerable,
+                "",
+                "",
+            ),
+            mk(
+                "CVE-2023-4911",
+                "cpe:/o:redhat:enterprise_linux:9::baseos",
+                Verdict::Fixed,
+                "glibc-0:2.34-60.el9_2.7",
+                "RHSA-2023:5453",
+            ),
+            // Rule 2: CVE-2024-2961 has concrete Track A backport fix -> suppress duplicate Track B row
+            mk(
+                "CVE-2024-2961",
+                "cpe:/o:redhat:enterprise_linux:9",
+                Verdict::Vulnerable,
+                "",
+                "",
+            ),
+            mk(
+                "CVE-2024-2961",
+                "cpe:/o:redhat:enterprise_linux:9::baseos",
+                Verdict::Vulnerable,
+                "glibc-0:2.34-100.el9_4.2",
+                "RHSA-2024:3339",
+            ),
+            // Rule 3: Genuine unfixed Track B CVE with no fixed row stays vulnerable
+            mk(
+                "CVE-2026-99999",
+                "cpe:/o:redhat:enterprise_linux:9",
+                Verdict::Vulnerable,
+                "",
+                "",
+            ),
+        ];
+
+        let kept = reconcile_backport_checks(&checks, ":enterprise_linux:9");
+        assert!(
+            !kept.iter().any(|c| c.cve_id == "CVE-2023-4911"),
+            "already backport-fixed CVE must not produce false positive"
+        );
+        let cve2961: Vec<_> = kept
+            .iter()
+            .filter(|c| c.cve_id == "CVE-2024-2961")
+            .collect();
+        assert_eq!(cve2961.len(), 1);
+        assert_eq!(cve2961[0].rhsa_id, "RHSA-2024:3339");
+        assert_eq!(cve2961[0].fixed_nevra, "glibc-0:2.34-100.el9_4.2");
+        assert!(kept
+            .iter()
+            .any(|c| c.cve_id == "CVE-2026-99999" && c.fixed_nevra.is_empty()));
     }
 }

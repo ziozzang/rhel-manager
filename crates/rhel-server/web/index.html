@@ -684,12 +684,42 @@
             <th>KEV / EPSS</th>
             <th>Track / 상태</th>
             <th>영향 패키지</th>
-            <th>영향 호스트</th>
+            <th>배포판 / 영향 서버</th>
+            <th>배포 임팩트</th>
             <th>예외 / 스트림 패치</th>
           </tr>
         </thead>
         <tbody id="fleetCveBody">
-          <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:24px;">상단에서 전체 보안버그를 조회하세요.</td></tr>
+          <tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">상단에서 전체 보안버그를 조회하세요.</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+
+    <div class="card card-pad" id="fleetImpactCard">
+      <div class="card-title">
+        <span>선택 CVE 배포 임팩트 상세 (서버별 영향 분석)</span>
+        <div class="toolbar-group">
+          <span class="pill" id="fleetImpactBadge">CVE를 선택하세요</span>
+          <button id="fleetImpactBatchBtn" class="sm primary" data-click="remediateFleetCveAll" disabled>영향 서버 전체 패치 실행</button>
+        </div>
+      </div>
+      <div id="fleetImpactSummary" style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">
+        위 표에서 CVE의 <strong>임팩트 상세</strong>를 누르면 어떤 서버(배포판·그룹·중요도)의 어떤 패키지가 어떤 버전으로 바뀌고, 재부팅·서비스 재시작·메모리 로드 임팩트가 어느 정도인지 한눈에 확인할 수 있습니다.
+      </div>
+      <div class="table-scroll" tabindex="0"><table>
+        <thead>
+          <tr>
+            <th>서버 / 그룹·중요도</th>
+            <th>배포판 (OS / Arch)</th>
+            <th>담당자</th>
+            <th>패키지 (현재 → 패치 버전)</th>
+            <th>배포 임팩트</th>
+            <th>영향 서비스</th>
+            <th>작업</th>
+          </tr>
+        </thead>
+        <tbody id="fleetImpactHostsBody">
+          <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">상단 CVE 표에서 항목을 선택하면 서버별 배포 임팩트가 표시됩니다.</td></tr>
         </tbody>
       </table></div>
     </div>
