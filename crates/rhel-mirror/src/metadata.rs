@@ -447,6 +447,7 @@ pub fn filter_metadata<R: BufRead>(input: R, keep: &HashSet<String>) -> Result<(
     let mut root: Option<BytesStart<'static>> = None;
     let mut body: Vec<u8> = Vec::new();
     let mut kept = 0usize;
+    let mut written: HashSet<String> = HashSet::new();
 
     // Per-package capture state.
     let mut pkg: Option<Writer<Vec<u8>>> = None;
@@ -503,7 +504,9 @@ pub fn filter_metadata<R: BufRead>(input: R, keep: &HashSet<String>) -> Result<(
             w.write_event(ev.clone())?;
             if depth == 1 {
                 if let Some(w) = pkg.take() {
-                    if keep.contains(&pkg_id) {
+                    // Upstream metadata occasionally lists the same package
+                    // twice; write each pkgid once.
+                    if keep.contains(&pkg_id) && written.insert(pkg_id.clone()) {
                         body.extend_from_slice(b"\n");
                         body.extend_from_slice(&w.into_inner());
                         kept += 1;
@@ -592,6 +595,25 @@ mod tests {
         let again = parse_primary(s.as_bytes()).expect("reparse");
         assert_eq!(again.len(), 1);
         assert_eq!(again[0].name, "bar");
+    }
+
+    #[test]
+    fn duplicate_upstream_entries_are_written_once() {
+        let doubled = PRIMARY.replacen(
+            "</metadata>",
+            "<package type=\"rpm\"><name>bar</name><arch>noarch</arch><version epoch=\"1\" ver=\"2.0\" rel=\"3\"/><checksum type=\"sha256\" pkgid=\"YES\">bbbb</checksum><size package=\"5\"/><location href=\"Packages/bar-2.0-3.noarch.rpm\"/><format/></package>\n</metadata>",
+            1,
+        );
+        let keep: HashSet<String> = ["bbbb".to_string()].into_iter().collect();
+        let (xml, n) = filter_metadata(doubled.as_bytes(), &keep).expect("filter");
+        assert_eq!(n, 1);
+        assert_eq!(
+            String::from_utf8(xml)
+                .expect("utf8")
+                .matches("<name>bar</name>")
+                .count(),
+            1
+        );
     }
 
     #[test]
