@@ -2,7 +2,7 @@
 //! Capture the root while the process directory is pinned and hand off that fd.
 use crate::{bounded, invalid, valid_id, Result};
 use pathrs::{flags::OpenFlags, Root};
-use rustix::fs::{openat, openat2, Mode, OFlags, ResolveFlags};
+use rustix::fs::{openat, openat2, Dir, Mode, OFlags, ResolveFlags};
 use serde::Serialize;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::{fs::File, io, os::unix::fs::MetadataExt, path::Path};
@@ -12,6 +12,14 @@ pub struct RootLocator {
     pub path: String,
     #[serde(skip)]
     root: Rootfs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
 }
 
 #[derive(Debug)]
@@ -72,10 +80,12 @@ impl RootLocator {
 }
 
 impl Rootfs {
-    /// Resolve inside the held root (including absolute symlinks). pathrs uses
-    /// openat2 when available and an in-root component resolver on old kernels.
-    /// Verify inode type before reopening so device and FIFO opens have no effects.
-    pub fn open_regular(&self, path: &Path, max_bytes: u64) -> Result<File> {
+    /// Wrap an already-opened directory descriptor as a confined root.
+    pub fn from_dir(dir: File) -> Self {
+        Self(Root::from_fd(dir))
+    }
+
+    fn resolve_confined(&self, path: &Path) -> Result<File> {
         let fd = match openat2(
             &self.0,
             path,
@@ -95,14 +105,77 @@ impl Rootfs {
             }
             Err(e) => return Err(e.into()),
         };
-        let pinned = File::from(fd);
+        Ok(File::from(fd))
+    }
+
+    /// Resolve inside the held root (including absolute symlinks). pathrs uses
+    /// openat2 when available and an in-root component resolver on old kernels.
+    /// Verify inode type before reopening so device and FIFO opens have no effects.
+    pub fn open_regular(&self, path: &Path, max_bytes: u64) -> Result<File> {
+        self.open_regular_stat(path, max_bytes).map(|(f, _, _)| f)
+    }
+
+    /// Open a regular file inside the confined root and return `(file, st_dev, st_ino)`.
+    pub fn open_regular_stat(&self, path: &Path, max_bytes: u64) -> Result<(File, u64, u64)> {
+        let pinned = self.resolve_confined(path)?;
         let meta = pinned.metadata()?;
         if !meta.is_file() || meta.len() > max_bytes {
             return Err(invalid("unexpected file type or size"));
         }
-        pathrs::Handle::from_fd(pinned)
+        let (dev, ino) = (meta.dev(), meta.ino());
+        let file = pathrs::Handle::from_fd(pinned)
             .reopen(OpenFlags::O_RDONLY | OpenFlags::O_NONBLOCK)
-            .map_err(path_error)
+            .map_err(path_error)?;
+        Ok((file, dev, ino))
+    }
+
+    /// Enumerate immediate children of a directory inside the confined root without crossing mounts.
+    pub fn read_dir(&self, path: &Path) -> Result<Vec<(String, EntryKind)>> {
+        let target =
+            if path.as_os_str().is_empty() || path == Path::new(".") || path == Path::new("/") {
+                Path::new(".")
+            } else {
+                path
+            };
+        let pinned = self.resolve_confined(target)?;
+        let meta = pinned.metadata()?;
+        if !meta.is_dir() {
+            return Err(invalid("expected directory"));
+        }
+        let dir_fd = pathrs::Handle::from_fd(pinned)
+            .reopen(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY)
+            .map_err(path_error)?;
+        let dir = Dir::read_from(dir_fd)?;
+        let mut out = Vec::new();
+        for entry in dir {
+            let entry = entry?;
+            let name_bytes = entry.file_name().to_bytes();
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            let Ok(name) = std::str::from_utf8(name_bytes) else {
+                continue;
+            };
+            let kind = match entry.file_type() {
+                rustix::fs::FileType::RegularFile => EntryKind::File,
+                rustix::fs::FileType::Directory => EntryKind::Dir,
+                rustix::fs::FileType::Symlink => EntryKind::Symlink,
+                _ => EntryKind::Other,
+            };
+            out.push((name.to_owned(), kind));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// Stat a regular file inside the confined root without opening data.
+    pub fn stat_regular(&self, path: &Path) -> Result<(u64, u64, u64)> {
+        let pinned = self.resolve_confined(path)?;
+        let meta = pinned.metadata()?;
+        if !meta.is_file() {
+            return Err(invalid("expected regular file"));
+        }
+        Ok((meta.len(), meta.dev(), meta.ino()))
     }
 }
 fn mount_id(fd: impl AsFd) -> Result<u64> {
