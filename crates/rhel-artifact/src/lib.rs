@@ -9,7 +9,10 @@
     clippy::panic
 )]
 
-//! Read cargo-auditable metadata without opening files or scanning executable code.
+//! Read cargo-auditable metadata, Go buildinfo, and Java archives safely.
+pub mod golang;
+pub mod java;
+
 use std::io::{Read, Seek};
 
 pub use auditable_serde::DependencyKind;
