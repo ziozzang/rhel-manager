@@ -11,25 +11,28 @@
 //!   following redirect to the dated file) with format sanity checks and retention.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::blocking::Client;
-use reqwest::header::{ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
+use reqwest::header::{
+    CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, RANGE,
+};
 use reqwest::{StatusCode, Url};
 use rhel_core::storage_path::{safe_join, StorageName};
 use serde::{Deserialize, Serialize};
 
 use crate::fetch::{
-    digest_hex, download_verified, get_bytes, get_optional, hash_file, write_atomic,
-    MAX_METADATA_BYTES,
+    download_verified, get_bytes, get_optional, hash_file, part_path, write_atomic,
 };
 use crate::{RepoReport, RunOptions};
 
 const MIB: f64 = (1u64 << 20) as f64;
+/// Upper bound on any single streamed security feed file (4 GiB).
+const MAX_FEED_FILE_BYTES: u64 = 4u64 << 30;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct FeedConfig {
@@ -180,20 +183,47 @@ fn verify_format(data: &[u8], format: FileFormat, label: &str) -> Result<()> {
     }
 }
 
-struct ConditionalFetch {
+fn verify_file_format(path: &Path, format: FileFormat, label: &str) -> Result<()> {
+    let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    match format {
+        FileFormat::Any => Ok(()),
+        FileFormat::Json => {
+            let _: serde_json::Value =
+                serde_json::from_reader(BufReader::with_capacity(128 * 1024, f))
+                    .with_context(|| format!("{label} is not valid JSON"))?;
+            Ok(())
+        }
+        FileFormat::Gzip | FileFormat::Bzip2 | FileFormat::Zip => {
+            let mut head = [0u8; 8];
+            let n = f.read(&mut head)?;
+            verify_format(&head[..n], format, label)
+        }
+    }
+}
+
+struct StreamedFetch {
     not_modified: bool,
-    bytes: Vec<u8>,
+    size: u64,
+    sha256: String,
     final_url: String,
     etag: Option<String>,
     last_modified: Option<String>,
 }
 
-fn fetch_conditional(
+/// Streams `url` into `<dest>.part` with HTTP Range resume across retries and
+/// interrupted runs, verifies the file format and SHA-256 by reading back from
+/// storage, and leaves the verified result in `<dest>.part` (unless `304 Not
+/// Modified`).
+fn fetch_conditional_to_part(
     client: &Client,
     url: &str,
+    dest: &Path,
+    format: FileFormat,
+    label: &str,
     prev: Option<&CachedFileMeta>,
     force: bool,
-) -> Result<ConditionalFetch> {
+) -> Result<StreamedFetch> {
+    let part = part_path(dest);
     let mut last_err = anyhow!("no attempt");
     for attempt in 0..=4u32 {
         if attempt > 0 {
@@ -201,8 +231,11 @@ fn fetch_conditional(
                 2u64.saturating_pow(attempt.min(5)),
             ));
         }
+        let have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         let mut req = client.get(url);
-        if !force {
+        if have > 0 {
+            req = req.header(RANGE, format!("bytes={have}-"));
+        } else if !force {
             if let Some(m) = prev {
                 if let Some(etag) = m.etag.as_deref().filter(|s| !s.is_empty()) {
                     req = req.header(IF_NONE_MATCH, etag);
@@ -212,44 +245,108 @@ fn fetch_conditional(
                 }
             }
         }
-        match req.send() {
-            Ok(resp) if resp.status() == StatusCode::NOT_MODIFIED => {
-                return Ok(ConditionalFetch {
-                    not_modified: true,
-                    bytes: Vec::new(),
-                    final_url: resp.url().as_str().to_string(),
-                    etag: prev.and_then(|p| p.etag.clone()),
-                    last_modified: prev.and_then(|p| p.last_modified.clone()),
-                });
+        let mut resp = match req.send() {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = e.into();
+                continue;
             }
-            Ok(resp) if resp.status().is_success() => {
-                let final_url = resp.url().as_str().to_string();
-                let etag = resp
-                    .headers()
-                    .get(ETAG)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string);
-                let last_modified = resp
-                    .headers()
-                    .get(LAST_MODIFIED)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string);
-                let mut bytes = Vec::new();
-                resp.take(MAX_METADATA_BYTES + 1).read_to_end(&mut bytes)?;
-                if bytes.len() as u64 > MAX_METADATA_BYTES {
-                    bail!("feed document exceeds {MAX_METADATA_BYTES} bytes");
-                }
-                return Ok(ConditionalFetch {
-                    not_modified: false,
-                    bytes,
-                    final_url,
-                    etag,
-                    last_modified,
-                });
-            }
-            Ok(resp) => last_err = anyhow!("HTTP {}", resp.status()),
-            Err(e) => last_err = e.into(),
+        };
+        let status = resp.status();
+        if status == StatusCode::NOT_MODIFIED {
+            return Ok(StreamedFetch {
+                not_modified: true,
+                size: prev.map(|p| p.size).unwrap_or(0),
+                sha256: prev.map(|p| p.sha256.clone()).unwrap_or_default(),
+                final_url: resp.url().as_str().to_string(),
+                etag: prev.and_then(|p| p.etag.clone()),
+                last_modified: prev.and_then(|p| p.last_modified.clone()),
+            });
         }
+        if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            let _ = fs::remove_file(&part);
+            last_err = anyhow!("HTTP 416 range reset; retrying from byte 0");
+            continue;
+        }
+        let final_url = resp.url().as_str().to_string();
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let last_modified = resp
+            .headers()
+            .get(LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let content_len = resp
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+
+        let (mut file, base_offset) = if have > 0 && status == StatusCode::PARTIAL_CONTENT {
+            let ok_range = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.starts_with(&format!("bytes {have}-")))
+                .unwrap_or(false);
+            if !ok_range {
+                let _ = fs::remove_file(&part);
+                last_err = anyhow!("unexpected Content-Range header");
+                continue;
+            }
+            let mut f = OpenOptions::new().append(true).open(&part)?;
+            f.seek(SeekFrom::End(0))?;
+            (f, have)
+        } else if status.is_success() {
+            (File::create(&part)?, 0)
+        } else {
+            last_err = anyhow!("HTTP {status}");
+            continue;
+        };
+
+        let remaining_cap = MAX_FEED_FILE_BYTES.saturating_sub(base_offset) + 1;
+        let copy_res = io::copy(&mut (&mut resp).take(remaining_cap), &mut file);
+        let copied = match copy_res {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = file.flush();
+                let _ = file.sync_all();
+                last_err = e.into();
+                continue;
+            }
+        };
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+
+        let now = fs::metadata(&part)?.len();
+        if now > MAX_FEED_FILE_BYTES {
+            let _ = fs::remove_file(&part);
+            bail!("feed document exceeds {MAX_FEED_FILE_BYTES} bytes");
+        }
+        if let Some(cl) = content_len {
+            if copied != cl {
+                last_err = anyhow!("short read: got {copied} of {cl} bytes");
+                continue;
+            }
+        }
+        if let Err(e) = verify_file_format(&part, format, label) {
+            let _ = fs::remove_file(&part);
+            last_err = e;
+            continue;
+        }
+        let sha256 = hash_file(&part, "sha256")?;
+        return Ok(StreamedFetch {
+            not_modified: false,
+            size: now,
+            sha256,
+            final_url,
+            etag,
+            last_modified,
+        });
     }
     Err(last_err.context(format!("GET {url}")))
 }
@@ -447,22 +544,35 @@ fn sync_redhat_csaf(
     for csv in ["changes.csv", "deletions.csv"] {
         let dest = safe_join(feed_dir, [csv])?;
         let prev = state.files.get(csv).filter(|_| dest.exists());
-        let fetched =
-            fetch_conditional(client, join_dir_url(url, csv)?.as_str(), prev, opts.force)?;
+        let fetched = fetch_conditional_to_part(
+            client,
+            join_dir_url(url, csv)?.as_str(),
+            &dest,
+            FileFormat::Any,
+            csv,
+            prev,
+            opts.force,
+        )?;
         if fetched.not_modified {
             rep.reused_files += 1;
         } else {
-            let h = digest_hex("sha256", &fetched.bytes)?;
-            let sz = fetched.bytes.len() as u64;
-            write_atomic(&dest, &fetched.bytes)?;
-            rep.downloaded_files += 1;
-            rep.downloaded_bytes += sz;
-            rep.selected_bytes += sz;
+            let part = part_path(&dest);
+            let same = prev.is_some_and(|m| m.sha256 == fetched.sha256);
+            if same {
+                let _ = fs::remove_file(&part);
+                rep.reused_files += 1;
+            } else {
+                fs::rename(&part, &dest)
+                    .with_context(|| format!("rename {} -> {}", part.display(), dest.display()))?;
+                rep.downloaded_files += 1;
+                rep.downloaded_bytes += fetched.size;
+            }
+            rep.selected_bytes += fetched.size;
             state.files.insert(
                 csv.to_string(),
                 CachedFileMeta {
-                    sha256: h,
-                    size: sz,
+                    sha256: fetched.sha256,
+                    size: fetched.size,
                     etag: fetched.etag,
                     last_modified: fetched.last_modified,
                 },
@@ -504,42 +614,55 @@ fn sync_http_files(
         }
         let dest = safe_join(feed_dir, [name])?;
         let prev = state.files.get(name).filter(|_| dest.exists());
-        let fetched = fetch_conditional(client, file_url.as_str(), prev, opts.force)?;
-        if fetched.not_modified {
-            rep.reused_files += 1;
-            if let Some(m) = state.files.get(name) {
-                rep.selected_bytes += m.size;
-            }
-            continue;
-        }
         let format = if name.ends_with(".bz2") {
             FileFormat::Bzip2
         } else if name.ends_with(".gz") {
             FileFormat::Gzip
+        } else if name.ends_with(".zip") {
+            FileFormat::Zip
         } else if name.ends_with(".json") {
             FileFormat::Json
         } else {
             FileFormat::Any
         };
-        verify_format(&fetched.bytes, format, name)?;
-        let sha = digest_hex("sha256", &fetched.bytes)?;
-        let sz = fetched.bytes.len() as u64;
-        write_atomic(&dest, &fetched.bytes)?;
-        rep.downloaded_files += 1;
-        rep.downloaded_bytes += sz;
-        rep.selected_bytes += sz;
+        let fetched = fetch_conditional_to_part(
+            client,
+            file_url.as_str(),
+            &dest,
+            format,
+            name,
+            prev,
+            opts.force,
+        )?;
+        if fetched.not_modified {
+            rep.reused_files += 1;
+            rep.selected_bytes += fetched.size;
+            continue;
+        }
+        let part = part_path(&dest);
+        let same = prev.is_some_and(|m| m.sha256 == fetched.sha256);
+        if same {
+            let _ = fs::remove_file(&part);
+            rep.reused_files += 1;
+        } else {
+            fs::rename(&part, &dest)
+                .with_context(|| format!("rename {} -> {}", part.display(), dest.display()))?;
+            rep.downloaded_files += 1;
+            rep.downloaded_bytes += fetched.size;
+            log(
+                opts,
+                format!("   saved {name} ({:.2} MiB)", fetched.size as f64 / MIB),
+            );
+        }
+        rep.selected_bytes += fetched.size;
         state.files.insert(
             name.to_string(),
             CachedFileMeta {
-                sha256: sha,
-                size: sz,
+                sha256: fetched.sha256,
+                size: fetched.size,
                 etag: fetched.etag,
                 last_modified: fetched.last_modified,
             },
-        );
-        log(
-            opts,
-            format!("   saved {name} ({:.2} MiB)", sz as f64 / MIB),
         );
     }
     if !opts.dry_run {
@@ -571,24 +694,23 @@ fn sync_single_file(
     }
     let dest = safe_join(feed_dir, [name])?;
     let prev = state.files.get(name).filter(|_| dest.exists());
-    let fetched = fetch_conditional(client, url, prev, opts.force)?;
+    let fetched = fetch_conditional_to_part(client, url, &dest, format, name, prev, opts.force)?;
     if fetched.not_modified {
         rep.reused_files = 1;
         rep.unchanged = true;
         rep.published = true;
-        if let Some(m) = state.files.get(name) {
-            rep.selected_bytes = m.size;
-            rep.published_repomd_sha256 = m.sha256.clone();
-        }
+        rep.selected_bytes = fetched.size;
+        rep.published_repomd_sha256 = fetched.sha256;
         log(opts, format!("   {name} unchanged (304)"));
         return Ok(());
     }
-    verify_format(&fetched.bytes, format, name)?;
-    let sha = digest_hex("sha256", &fetched.bytes)?;
-    let sz = fetched.bytes.len() as u64;
-    let same_content = prev.is_some_and(|m| m.sha256 == sha);
-    if !same_content {
-        write_atomic(&dest, &fetched.bytes)?;
+    let part = part_path(&dest);
+    let same_content = prev.is_some_and(|m| m.sha256 == fetched.sha256);
+    if same_content {
+        let _ = fs::remove_file(&part);
+    } else {
+        fs::rename(&part, &dest)
+            .with_context(|| format!("rename {} -> {}", part.display(), dest.display()))?;
     }
     let mut kept_dated: Option<String> = None;
     if save_redirected_name {
@@ -599,7 +721,12 @@ fn sync_single_file(
         {
             let redir_dest = safe_join(feed_dir, [redir.as_str()])?;
             if !redir_dest.exists() || !same_content {
-                write_atomic(&redir_dest, &fetched.bytes)?;
+                let tmp = part_path(&redir_dest);
+                let _ = fs::remove_file(&tmp);
+                if fs::hard_link(&dest, &tmp).is_err() {
+                    fs::copy(&dest, &tmp)?;
+                }
+                fs::rename(&tmp, &redir_dest)?;
             }
             rep.upstream_revision = redir.clone();
             kept_dated = Some(redir);
@@ -610,16 +737,16 @@ fn sync_single_file(
         rep.unchanged = true;
     } else {
         rep.downloaded_files = 1;
-        rep.downloaded_bytes = sz;
+        rep.downloaded_bytes = fetched.size;
     }
-    rep.selected_bytes = sz;
+    rep.selected_bytes = fetched.size;
     rep.published = true;
-    rep.published_repomd_sha256 = sha.clone();
+    rep.published_repomd_sha256 = fetched.sha256.clone();
     state.files.insert(
         name.to_string(),
         CachedFileMeta {
-            sha256: sha,
-            size: sz,
+            sha256: fetched.sha256,
+            size: fetched.size,
             etag: fetched.etag,
             last_modified: fetched.last_modified,
         },
@@ -635,7 +762,7 @@ fn sync_single_file(
     }
     log(
         opts,
-        format!("   saved {name} ({:.2} MiB)", sz as f64 / MIB),
+        format!("   saved {name} ({:.2} MiB)", fetched.size as f64 / MIB),
     );
     Ok(())
 }

@@ -114,6 +114,91 @@
       "url": "https://github.com/github/advisory-database/archive/refs/heads/main.zip",
       "filename": "advisory-database-main.zip",
       "format": "zip"
+    },
+    {
+      "id": "redhat-repository-to-cpe",
+      "name": "Red Hat repository-to-cpe mapping",
+      "kind": "single-file",
+      "url": "https://security.access.redhat.com/data/meta/v1/repository-to-cpe.json",
+      "filename": "repository-to-cpe.json",
+      "format": "json"
+    },
+    {
+      "id": "debian-security-tracker",
+      "name": "Debian Official Security Tracker JSON",
+      "kind": "single-file",
+      "url": "https://security-tracker.debian.org/tracker/data/json",
+      "filename": "debian-security-tracker.json",
+      "format": "json"
+    },
+    {
+      "id": "alpine-secdb-v3.19",
+      "name": "Alpine Linux SecDB v3.19",
+      "kind": "http-files",
+      "url": "https://secdb.alpinelinux.org/v3.19",
+      "files": ["main.json", "community.json"]
+    },
+    {
+      "id": "alpine-secdb-v3.20",
+      "name": "Alpine Linux SecDB v3.20",
+      "kind": "http-files",
+      "url": "https://secdb.alpinelinux.org/v3.20",
+      "files": ["main.json", "community.json"]
+    },
+    {
+      "id": "alpine-secdb-v3.21",
+      "name": "Alpine Linux SecDB v3.21",
+      "kind": "http-files",
+      "url": "https://secdb.alpinelinux.org/v3.21",
+      "files": ["main.json", "community.json"]
+    },
+    {
+      "id": "google-osv-debian",
+      "name": "Google OSV (Debian)",
+      "kind": "single-file",
+      "url": "https://osv-vulnerabilities.storage.googleapis.com/Debian/all.zip",
+      "filename": "all.zip",
+      "format": "zip"
+    },
+    {
+      "id": "google-osv-ubuntu",
+      "name": "Google OSV (Ubuntu)",
+      "kind": "single-file",
+      "url": "https://osv-vulnerabilities.storage.googleapis.com/Ubuntu/all.zip",
+      "filename": "all.zip",
+      "format": "zip"
+    },
+    {
+      "id": "google-osv-alpine",
+      "name": "Google OSV (Alpine)",
+      "kind": "single-file",
+      "url": "https://osv-vulnerabilities.storage.googleapis.com/Alpine/all.zip",
+      "filename": "all.zip",
+      "format": "zip"
+    },
+    {
+      "id": "google-osv-almalinux",
+      "name": "Google OSV (AlmaLinux)",
+      "kind": "single-file",
+      "url": "https://osv-vulnerabilities.storage.googleapis.com/AlmaLinux/all.zip",
+      "filename": "all.zip",
+      "format": "zip"
+    },
+    {
+      "id": "google-osv-rocky",
+      "name": "Google OSV (Rocky Linux)",
+      "kind": "single-file",
+      "url": "https://osv-vulnerabilities.storage.googleapis.com/Rocky%20Linux/all.zip",
+      "filename": "all.zip",
+      "format": "zip"
+    },
+    {
+      "id": "google-osv-suse",
+      "name": "Google OSV (SUSE)",
+      "kind": "single-file",
+      "url": "https://osv-vulnerabilities.storage.googleapis.com/SUSE/all.zip",
+      "filename": "all.zip",
+      "format": "zip"
     }
   ]
 }
