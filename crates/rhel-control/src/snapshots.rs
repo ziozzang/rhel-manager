@@ -58,8 +58,17 @@ pub struct AgentSnapshotRecord {
     pub created_at: u64,
 }
 
+#[derive(Debug, Clone)]
+struct CachedSummaryEntry {
+    snapshot_id: String,
+    secdb_sha256: String,
+    intel_sig: String,
+    summary_json: String,
+}
+
 pub struct AgentSnapshotStore {
     in_memory: Mutex<BTreeMap<String, Vec<AgentSnapshotRecord>>>,
+    in_memory_vuln_cache: Mutex<BTreeMap<String, CachedSummaryEntry>>,
     db: Option<Arc<Mutex<Connection>>>,
 }
 
@@ -73,6 +82,7 @@ impl AgentSnapshotStore {
     pub fn new_in_memory() -> Self {
         Self {
             in_memory: Mutex::new(BTreeMap::new()),
+            in_memory_vuln_cache: Mutex::new(BTreeMap::new()),
             db: None,
         }
     }
@@ -85,6 +95,7 @@ impl AgentSnapshotStore {
     pub fn open_with_connection(db: Arc<Mutex<Connection>>) -> Result<Self, String> {
         Ok(Self {
             in_memory: Mutex::new(BTreeMap::new()),
+            in_memory_vuln_cache: Mutex::new(BTreeMap::new()),
             db: Some(db),
         })
     }
@@ -176,6 +187,99 @@ impl AgentSnapshotStore {
         Ok(retired)
     }
 
+    pub fn latest_snapshot_id(&self, agent_id: &str) -> Option<String> {
+        if let Some(db) = &self.db {
+            let conn = db.lock().ok()?;
+            return conn
+                .query_row(
+                    "SELECT snapshot_id
+                     FROM web_agent_snapshots
+                     WHERE agent_id = ?1
+                     ORDER BY scanned_at DESC, created_at DESC, rowid DESC
+                     LIMIT 1",
+                    [agent_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()?;
+        }
+        let map = self.in_memory.lock().ok()?;
+        map.get(agent_id)
+            .and_then(|v| v.first().map(|s| s.snapshot_id.clone()))
+    }
+
+    pub fn get_cached_vuln_summary(
+        &self,
+        agent_id: &str,
+        snapshot_id: &str,
+        secdb_sha256: &str,
+        intel_sig: &str,
+    ) -> Option<String> {
+        if let Some(db) = &self.db {
+            let conn = db.lock().ok()?;
+            return conn
+                .query_row(
+                    "SELECT summary_json
+                     FROM web_agent_vuln_cache
+                     WHERE agent_id = ?1 AND snapshot_id = ?2 AND secdb_sha256 = ?3 AND intel_sig = ?4",
+                    params![agent_id, snapshot_id, secdb_sha256, intel_sig],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()?;
+        }
+        let map = self.in_memory_vuln_cache.lock().ok()?;
+        map.get(agent_id)
+            .filter(|e| {
+                e.snapshot_id == snapshot_id
+                    && e.secdb_sha256 == secdb_sha256
+                    && e.intel_sig == intel_sig
+            })
+            .map(|e| e.summary_json.clone())
+    }
+
+    pub fn put_cached_vuln_summary(
+        &self,
+        agent_id: &str,
+        snapshot_id: &str,
+        secdb_sha256: &str,
+        intel_sig: &str,
+        summary_json: &str,
+    ) -> Result<(), String> {
+        let now = Self::unix_now();
+        if let Some(db) = &self.db {
+            let conn = db
+                .lock()
+                .map_err(|_| "snapshot vuln cache db poisoned".to_string())?;
+            conn.execute(
+                "INSERT OR REPLACE INTO web_agent_vuln_cache (
+                    agent_id, snapshot_id, secdb_sha256, intel_sig, summary_json, analyzed_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    agent_id,
+                    snapshot_id,
+                    secdb_sha256,
+                    intel_sig,
+                    summary_json,
+                    now as i64,
+                ],
+            )
+            .map_err(|e| format!("insert web_agent_vuln_cache: {e}"))?;
+            return Ok(());
+        }
+        let mut map = self.in_memory_vuln_cache.lock().unwrap();
+        map.insert(
+            agent_id.to_string(),
+            CachedSummaryEntry {
+                snapshot_id: snapshot_id.to_string(),
+                secdb_sha256: secdb_sha256.to_string(),
+                intel_sig: intel_sig.to_string(),
+                summary_json: summary_json.to_string(),
+            },
+        );
+        Ok(())
+    }
+
     pub fn latest_for_agent(&self, agent_id: &str) -> Option<AgentSnapshotRecord> {
         if let Some(db) = &self.db {
             let conn = db.lock().ok()?;
@@ -258,10 +362,16 @@ impl AgentSnapshotStore {
                 [agent_id],
             )
             .map_err(|e| format!("delete snapshots for {agent_id}: {e}"))?;
+            tx.execute(
+                "DELETE FROM web_agent_vuln_cache WHERE agent_id = ?1",
+                [agent_id],
+            )
+            .map_err(|e| format!("delete vuln cache for {agent_id}: {e}"))?;
             tx.commit()
                 .map_err(|e| format!("commit delete snapshot tx: {e}"))?;
             return Ok(paths);
         }
+        self.in_memory_vuln_cache.lock().unwrap().remove(agent_id);
         let mut map = self.in_memory.lock().unwrap();
         let paths = map
             .remove(agent_id)

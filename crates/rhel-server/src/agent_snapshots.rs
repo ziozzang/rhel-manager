@@ -133,7 +133,7 @@ pub(super) fn remove_agent_artifacts(scan_dir: &Path, agent_id: &str, retired_pa
     }
 }
 
-fn parse_packages_value(val: &Value) -> Result<Vec<InstalledPackage>, String> {
+pub(super) fn parse_packages_value(val: &Value) -> Result<Vec<InstalledPackage>, String> {
     let Some(arr) = val.as_array() else {
         return Ok(Vec::new());
     };
@@ -205,7 +205,7 @@ fn parse_packages_value(val: &Value) -> Result<Vec<InstalledPackage>, String> {
     Ok(pkgs)
 }
 
-fn parse_services_value(val: &Value) -> Vec<ServiceBinding> {
+pub(super) fn parse_services_value(val: &Value) -> Vec<ServiceBinding> {
     let Some(arr) = val.as_array() else {
         return Vec::new();
     };
@@ -236,6 +236,88 @@ fn parse_services_value(val: &Value) -> Vec<ServiceBinding> {
             })
         })
         .collect()
+}
+
+pub(super) fn extract_runtime_from_proc(proc_val: &Value) -> (Vec<String>, Vec<String>) {
+    let mut libs = BTreeSet::new();
+    let mut procs = BTreeSet::new();
+    if let Some(arr) = proc_val.get("mapped_libs").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                libs.insert(s.to_string());
+            }
+        }
+    }
+    if let Some(arr) = proc_val.get("processes").and_then(Value::as_array) {
+        for p in arr {
+            if let Some(c) = p
+                .get("comm")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                procs.insert(c.to_string());
+            }
+            if let Some(ex) = p
+                .get("exe")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                procs.insert(ex.to_string());
+            }
+            if let Some(ml) = p.get("mapped_libs").and_then(Value::as_array) {
+                for v in ml {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        libs.insert(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (libs.into_iter().collect(), procs.into_iter().collect())
+}
+
+pub(super) fn host_scan_from_snapshot(snap: &AgentSnapshotRecord) -> HostScan {
+    let packages = snap
+        .payload
+        .get("packages")
+        .and_then(|v| parse_packages_value(v).ok())
+        .unwrap_or_default();
+    let services = snap
+        .payload
+        .get("services")
+        .map(parse_services_value)
+        .unwrap_or_default();
+    let proc_val = snap
+        .payload
+        .get("proc")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let (mapped_libs, running_procs) = extract_runtime_from_proc(&proc_val);
+    let mut meta = TargetMeta {
+        tags: snap.tags.clone(),
+        kernel: snap.kernel.clone(),
+        mapped_libs,
+        running_procs,
+        ..Default::default()
+    };
+    if snap.bad_blobs > 0 {
+        meta.rpmdb_bad_blobs = Some(snap.bad_blobs);
+    }
+    HostScan {
+        scan_id: snap.snapshot_id.clone(),
+        hostname: snap.hostname.clone(),
+        os_name: snap.os_name.clone(),
+        os_version: snap.os_version.clone(),
+        arch: snap.arch.clone(),
+        kernel: snap.kernel.clone(),
+        scanned_at: snap.scanned_at.to_string(),
+        scanner_version: snap.scanner_version.clone(),
+        meta,
+        packages,
+        services,
+    }
 }
 
 fn extract_proc_counts(proc_val: &Value) -> (usize, usize, usize, usize) {
@@ -650,6 +732,14 @@ pub(super) fn handle_agent_snapshot_upload(
         svc_cnt = services.len();
     }
 
+    let mut scan_meta = meta.clone();
+    let (mapped_libs, running_procs) = extract_runtime_from_proc(&proc_val);
+    scan_meta.mapped_libs = mapped_libs;
+    scan_meta.running_procs = running_procs;
+    if scan_meta.kernel.is_empty() {
+        scan_meta.kernel = kernel.clone();
+    }
+
     let scan = HostScan {
         scan_id: snapshot_id.clone(),
         hostname: hostname.clone(),
@@ -659,7 +749,7 @@ pub(super) fn handle_agent_snapshot_upload(
         kernel: kernel.clone(),
         scanned_at: scanned_at.to_string(),
         scanner_version: scanner_version.clone(),
-        meta: meta.clone(),
+        meta: scan_meta,
         packages: packages.clone(),
         services: services.clone(),
     };
@@ -751,6 +841,7 @@ pub(super) fn handle_agent_snapshot_upload(
             return;
         }
     }
+    crate::vuln_review_api::cache_agent_summary(state, agent_id, &snapshot_id, &summary);
 
     state.audit.record(
         admin_actor,
@@ -810,6 +901,7 @@ pub(super) fn record_legacy_scan_snapshot(
     agent: &AgentRecord,
     scan: &HostScan,
     raw_rpmdb_bytes: Option<&[u8]>,
+    summary: Option<&rhel_core::model::ScanSummary>,
 ) {
     let scanned_at = scan
         .scanned_at
@@ -911,6 +1003,9 @@ pub(super) fn record_legacy_scan_snapshot(
     if let Ok(retired) = state.snapshots.save_snapshot(&rec) {
         remove_retired_paths(&state.scan_dir, &retired);
     }
+    if let Some(sum) = summary {
+        crate::vuln_review_api::cache_agent_summary(state, &agent.agent_id, &scan.scan_id, sum);
+    }
 }
 
 pub(super) fn handle_get_agent_snapshot(stream: &mut TcpStream, agent_id: &str, state: &AppState) {
@@ -922,13 +1017,8 @@ pub(super) fn handle_get_agent_snapshot(stream: &mut TcpStream, agent_id: &str, 
         send_error(stream, 404, "no snapshot available for agent");
         return;
     };
-    let vuln_summary = state
-        .scans
-        .read()
-        .ok()
-        .and_then(|m| m.get(&snap.snapshot_id).cloned())
-        .map(|scan| {
-            let sum = state.matcher.read().unwrap().analyze(&scan);
+    let vuln_summary = crate::vuln_review_api::get_or_analyze_agent_summary(state, &snap.agent_id)
+        .map(|sum| {
             json!({
                 "scan_id": sum.scan_id,
                 "total_packages": sum.total_packages,

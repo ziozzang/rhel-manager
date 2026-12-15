@@ -10,11 +10,12 @@ mod secdb_import;
 mod secdb_jobs;
 mod standalone_analysis;
 mod stream_delivery;
+mod vuln_review_api;
 mod web_auth;
 use maintenance::{Credentials, SecDbVerifier};
 mod updater;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -40,6 +41,7 @@ use rhel_control::jobs::JobQueue;
 use rhel_control::node_ops::NodeOpsStore;
 use rhel_control::rollout::{RolloutCampaign, RolloutManager};
 use rhel_control::snapshots::AgentSnapshotStore;
+use rhel_control::vuln_review::VulnReviewStore;
 use rhel_control::web_store::ControlWebBundle;
 use rhel_core::json::{self, obj, str_array, JsonValue};
 use rhel_core::model::{
@@ -56,7 +58,7 @@ use rhel_repocache::config::{
 use rhel_repocache::sync::RepoSourceSpec;
 use rhel_repocache::RepoCacheStore;
 use rhel_rpmdb::parse_rpmdb_report;
-use rhel_secdb::Matcher;
+use rhel_secdb::{load_threat_intel, Matcher, ThreatIntelOverlay};
 use secdb_jobs::SecDbJobRunner;
 use updater::{
     apply_update_to_binary, check_for_updates, rollback_binary, UpdateCheckResult, UpdaterConfig,
@@ -92,6 +94,8 @@ struct AppState {
     auth: AuthStore,
     snapshots: AgentSnapshotStore,
     node_ops: NodeOpsStore,
+    vuln_review: VulnReviewStore,
+    fleet_summary_cache: RwLock<HashMap<String, vuln_review_api::CachedFleetSummary>>,
     node_ops_signer: stream_delivery::NodeOpsSigner,
     stream_gateway: stream_delivery::StreamGateway,
     jobs: JobQueue,
@@ -1352,7 +1356,7 @@ fn main() {
             eprintln!("cannot restore active security database: {e}");
             std::process::exit(1)
         });
-    let matcher = Matcher::load_active(
+    let mut matcher = Matcher::load_active(
         &active_path,
         &Path::new(&scan_dir).join("secdb-cache"),
         &secdb_sha,
@@ -1361,6 +1365,34 @@ fn main() {
         eprintln!("[server] failed to load sec-db: {e}");
         std::process::exit(1);
     });
+    let effective_intel_root = if !mirror_root_env.trim().is_empty() {
+        PathBuf::from(mirror_root_env.trim())
+    } else {
+        PathBuf::from(stream_delivery::DEFAULT_MIRROR_ROOT)
+    };
+    let kev_env = env::var_os("RHEL_KEV_PATH")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let epss_env = env::var_os("RHEL_EPSS_PATH")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let intel = if kev_env.is_some() || epss_env.is_some() {
+        load_threat_intel(kev_env.as_deref(), epss_env.as_deref())
+    } else if effective_intel_root.join("security-feeds").is_dir() {
+        ThreatIntelOverlay::from_mirror_root(&effective_intel_root)
+    } else {
+        ThreatIntelOverlay::default()
+    };
+    let (kev_loaded, epss_loaded) = (intel.kev.len(), intel.epss.len());
+    matcher.set_threat_intel(intel);
+    if kev_loaded > 0 || epss_loaded > 0 {
+        println!(
+            "[server] loaded ThreatIntel overlay (kev={}, epss={}, mirror_root={})",
+            kev_loaded,
+            epss_loaded,
+            effective_intel_root.display()
+        );
+    }
     println!(
         "[server] v{} (uid={}, non_root={}, detached={}) loaded Sec-DB {} [{}] ({} entries, sha256={}...)",
         CURRENT_SERVER_VERSION,
@@ -1406,6 +1438,7 @@ fn main() {
     let auth = control_bundle.auth;
     let snapshots = control_bundle.snapshots;
     let node_ops = control_bundle.node_ops;
+    let vuln_review = control_bundle.vuln_review;
     let state_dir = Path::new(&state_db_path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1514,6 +1547,8 @@ fn main() {
         auth,
         snapshots,
         node_ops,
+        vuln_review,
+        fleet_summary_cache: RwLock::new(HashMap::new()),
         node_ops_signer,
         stream_gateway,
         jobs: JobQueue::new(),
@@ -2223,6 +2258,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 (
                     "advisory_count",
                     JsonValue::Number(matcher.advisory_count as f64),
+                ),
+                (
+                    "intel_kev_count",
+                    JsonValue::Number(matcher.threat_intel_counts().0 as f64),
+                ),
+                (
+                    "intel_epss_count",
+                    JsonValue::Number(matcher.threat_intel_counts().1 as f64),
                 ),
                 ("repo_engine", JsonValue::String("sqlite-v2".to_string())),
                 ("repos", str_array(&rstats.enabled_repos)),
@@ -3182,7 +3225,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         }
                     };
                     if let (Some(ref agt), Some(ref sc)) = (&scan_agent, &agent_scan_copy) {
-                        agent_snapshots::record_legacy_scan_snapshot(&state, agt, sc, None);
+                        agent_snapshots::record_legacy_scan_snapshot(
+                            &state,
+                            agt,
+                            sc,
+                            None,
+                            Some(&summary),
+                        );
                     }
                     if !summary.meta.assigned_admin.is_empty() {
                         let _ = state
@@ -3298,7 +3347,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         }
                     };
                     if let (Some(ref agt), Some(ref sc)) = (&scan_agent, &agent_scan_copy) {
-                        agent_snapshots::record_legacy_scan_snapshot(&state, agt, sc, Some(&body));
+                        agent_snapshots::record_legacy_scan_snapshot(
+                            &state,
+                            agt,
+                            sc,
+                            Some(&body),
+                            Some(&summary),
+                        );
                     }
                     state.audit.record(
                         &actor,
@@ -3885,6 +3940,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 path,
                 &body,
                 scan_agent.as_ref(),
+                &admin_actor,
+                &state,
+            );
+        }
+        _ if path.starts_with("/api/v1/vulns/") => {
+            vuln_review_api::handle_vulns_route(
+                &mut stream,
+                method,
+                path,
+                &query,
+                &body,
                 &admin_actor,
                 &state,
             );
@@ -5281,6 +5347,7 @@ mod tests {
     mod secdb_operations;
     mod stream_node_ops;
     mod trust_fixture;
+    mod vuln_review;
     use super::*;
     use std::path::Path;
 
@@ -5399,6 +5466,8 @@ mod tests {
             auth: control_bundle.auth,
             snapshots: control_bundle.snapshots,
             node_ops: control_bundle.node_ops,
+            vuln_review: control_bundle.vuln_review,
+            fleet_summary_cache: RwLock::new(HashMap::new()),
             node_ops_signer,
             stream_gateway,
             jobs: JobQueue::new(),

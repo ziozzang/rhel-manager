@@ -2414,9 +2414,11 @@ dependencies = [
 name = "rhel-secdb"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "rhel-core",
  "rhel-secdb-core",
  "rusqlite",
+ "serde_json",
  "tempfile",
 ]
 

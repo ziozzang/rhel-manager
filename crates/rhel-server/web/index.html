@@ -235,6 +235,7 @@
       <button type="button" class="nav-item" data-tab="repo" aria-controls="tab-repo" aria-current="page"><span class="nav-num">01</span><span>저장소 동기화</span></button>
       <button type="button" class="nav-item" data-tab="secdb" aria-controls="tab-secdb"><span class="nav-num">02</span><span>보안 자료 준비</span></button>
       <button type="button" class="nav-item" data-tab="vuln" aria-controls="tab-vuln"><span class="nav-num">03</span><span>취약점 판정</span></button>
+      <button type="button" class="nav-item" data-tab="fleet-cve" aria-controls="tab-fleet-cve"><span>전체 보안버그(Fleet CVE)</span></button>
       <button type="button" class="nav-item" data-tab="graph" aria-controls="tab-graph"><span>의존성 분석</span></button>
       <button type="button" class="nav-item" data-tab="rollout" aria-controls="tab-rollout"><span class="nav-num">04</span><span>패치 배포</span></button>
     </div>
@@ -634,6 +635,91 @@
         </thead>
         <tbody id="findingsBody">
           <tr><td colspan="8" style="text-align:center;color:var(--muted);padding:24px;">데이터 로딩 중...</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+  </section>
+
+  <section id="tab-fleet-cve" class="tab-panel" data-description="전체 호스트의 보안버그(CVE) 현황을 KEV·EPSS·Track 기준으로 검토하고 예외 승인 및 스트림 패치를 실행합니다." data-stage="3" hidden>
+    <div class="metric-strip">
+      <div><span>활성 CVE (예외 제외)</span><strong id="fleetActiveCves">—</strong><span id="fleetActiveSub">전체 — · 예외 —</span></div>
+      <div><span>CISA KEV 악용 CVE</span><strong id="fleetKevCves" style="color:var(--kev);">—</strong><span id="fleetIntelSub">KEV 피드 — · EPSS —</span></div>
+      <div><span>패치 가능 (Track A)</span><strong id="fleetTrackACves">—</strong><span id="fleetTrackSub">Track B — · 영향 호스트 —대</span></div>
+    </div>
+
+    <div class="toolbar">
+      <div class="toolbar-group">
+        <label><input type="checkbox" id="fleetKevOnly" data-change="loadFleetCves" /> KEV만</label>
+        <select id="fleetSeverityFilter" aria-label="심각도 필터" data-change="loadFleetCves">
+          <option value="">전체 심각도</option>
+          <option value="critical">Critical</option>
+          <option value="important">Important</option>
+          <option value="moderate">Moderate</option>
+          <option value="low">Low</option>
+        </select>
+        <select id="fleetTrackFilter" aria-label="Track 필터" data-change="loadFleetCves">
+          <option value="">전체 Track</option>
+          <option value="A">Track A (수정 버전 있음)</option>
+          <option value="B">Track B (미발행)</option>
+        </select>
+        <label><input type="checkbox" id="fleetIncludeExcepted" data-change="loadFleetCves" /> 예외 포함</label>
+        <input type="text" id="fleetSearchInput" aria-label="CVE / Advisory / 패키지 / 호스트 검색" placeholder="CVE / Advisory / 패키지 / 호스트 검색" data-input="renderFleetCves" data-enter="loadFleetCves" style="width:260px;" />
+      </div>
+      <div class="toolbar-group">
+        <button class="primary" data-click="loadFleetCves">전체 보안버그 조회</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="table-scroll" tabindex="0"><table>
+        <thead>
+          <tr>
+            <th>CVE / Advisory</th>
+            <th>심각도 / CVSS / Risk</th>
+            <th>KEV / EPSS</th>
+            <th>Track / 상태</th>
+            <th>영향 패키지</th>
+            <th>영향 호스트</th>
+            <th>예외 / 스트림 패치</th>
+          </tr>
+        </thead>
+        <tbody id="fleetCveBody">
+          <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:24px;">상단에서 전체 보안버그를 조회하세요.</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+
+    <div class="card card-pad" id="fleetExceptionsCard">
+      <div class="card-title">
+        <span>보안버그 예외 승인 (Risk Acceptance / Deferred)</span>
+        <span class="pill" id="fleetExcCountBadge">0건</span>
+      </div>
+      <div class="form-row">
+        <input type="text" id="fleetExcCve" aria-label="예외 CVE ID" placeholder="CVE-2024-XXXX" style="width:155px;" />
+        <input type="text" id="fleetExcAgent" aria-label="대상 Agent ID (비우면 전체 호스트)" placeholder="Agent ID (비우면 전체)" style="width:170px;" />
+        <input type="text" id="fleetExcPackage" aria-label="패키지명 (선택)" placeholder="패키지명 (선택)" style="width:140px;" />
+        <select id="fleetExcDecision" aria-label="예외 결정">
+          <option value="accept_risk">accept_risk (위험 수용)</option>
+          <option value="deferred">deferred (패치 연기)</option>
+          <option value="false_positive">false_positive (오탐)</option>
+        </select>
+        <label>유효일(일): <input type="number" id="fleetExcTtlDays" value="30" min="1" max="3650" style="width:72px;" /></label>
+        <input type="text" id="fleetExcReason" aria-label="예외 승인 사유" placeholder="승인 사유 (필수)" style="flex:1;" />
+        <button class="primary" data-click="createFleetException">예외 등록</button>
+      </div>
+      <div class="table-scroll" tabindex="0"><table>
+        <thead>
+          <tr>
+            <th>Exception ID</th>
+            <th>CVE</th>
+            <th>적용 범위 (호스트 / 패키지)</th>
+            <th>결정 / 사유</th>
+            <th>만료 (UTC) / 상태</th>
+            <th>관리</th>
+          </tr>
+        </thead>
+        <tbody id="fleetExceptionsBody">
+          <tr><td colspan="6" style="text-align:center;color:var(--muted);padding:18px;">등록된 예외가 없습니다.</td></tr>
         </tbody>
       </table></div>
     </div>

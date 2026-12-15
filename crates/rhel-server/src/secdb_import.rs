@@ -275,8 +275,9 @@ impl AppState {
         staged
             .write_all(bytes)
             .map_err(|_| Failed("Sec-DB staging write failed"))?;
-        let next = Matcher::load_active(staged.path(), &self.scan_dir.join("secdb-cache"), &digest)
-            .map_err(|_| Failed("invalid Sec-DB format"))?;
+        let mut next =
+            Matcher::load_active(staged.path(), &self.scan_dir.join("secdb-cache"), &digest)
+                .map_err(|_| Failed("invalid Sec-DB format"))?;
         let path = dest.to_string_lossy().into_owned();
         let result = (
             next.version.clone(),
@@ -286,6 +287,7 @@ impl AppState {
             path.clone(),
         );
         let mut matcher = self.matcher.write().unwrap();
+        next.set_threat_intel(matcher.threat_intel().clone());
         verify(&mut current)?;
 
         staged
@@ -335,6 +337,9 @@ impl AppState {
         };
         *self.secdb_sha256.write().unwrap() = digest;
         *matcher = next;
+        if let Ok(mut fcache) = self.fleet_summary_cache.write() {
+            fcache.clear();
+        }
         directory
             .sync_all()
             .map_err(|_| Failed("checkpoint directory sync failed"))?;

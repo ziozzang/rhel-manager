@@ -9,4 +9,5 @@ mod legacy_rollout;
 pub mod node_ops;
 pub mod rollout;
 pub mod snapshots;
+pub mod vuln_review;
 pub mod web_store;

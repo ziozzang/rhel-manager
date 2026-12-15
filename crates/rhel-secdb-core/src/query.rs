@@ -43,6 +43,124 @@ pub struct CveCheckResult {
     pub rhsa_id: String,
 }
 
+/// Evaluates all CVEs for an installed binary RPM across legacy `vuln_status` and
+/// active CSAF revisions, scoping CSAF checks by `cpe_major_marker` and module stream.
+pub fn check_package_cve_for_scan(
+    conn: &Connection,
+    installed_nevra_str: &str,
+    cpe_major_marker: Option<&str>,
+    pkg_module_stream: Option<&str>,
+) -> Result<Vec<CveCheckResult>> {
+    let installed = binary_rpm(installed_nevra_str)
+        .ok_or_else(|| anyhow!("invalid NEVRA string: {installed_nevra_str}"))?;
+    let marker = cpe_major_marker.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut result = legacy_rows(conn, &installed, None, None, None)?;
+    if let Some(m) = marker {
+        result.retain(|r| r.cpe.is_empty() || r.cpe.contains(m));
+    }
+    if !crate::db::has_source_schema(conn)? {
+        return Ok(result);
+    }
+
+    let is_modular_pkg = installed.release.contains(".module");
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT r.vulnerability,p.cpe,p.module_stream
+        FROM latest_revision r JOIN csaf_product p ON p.revision=r.id
+        WHERE r.source='CSAF' AND r.withdrawn=0 AND p.package=?1 AND (p.arch IS NULL OR p.arch=?2)
+        ORDER BY r.vulnerability,p.cpe,p.module_stream",
+    )?;
+    let mut rows = stmt.query(params![installed.name, installed.arch])?;
+    let mut csaf_results = Vec::new();
+    let mut metric_cache: HashMap<String, (String, Option<f64>)> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        anyhow::ensure!(
+            result.len() + csaf_results.len() < crate::evidence::MAX_ROWS,
+            "too many package results"
+        );
+        let cid: String = row.get(0)?;
+        let cpe: String = row.get(1)?;
+        let stream: String = row.get(2)?;
+        if let Some(m) = marker {
+            if !cpe.is_empty() && !cpe.contains(m) {
+                continue;
+            }
+        }
+        match pkg_module_stream {
+            Some(ms) if stream != ms => continue,
+            None if !is_modular_pkg && !stream.is_empty() => continue,
+            _ => {}
+        }
+        let assessment = crate::vendor::assess_current(conn, &installed, &cid, &cpe, &stream)?;
+        let fixed = assessment.compared_fix.as_deref();
+        let erratum = assessment
+            .evidence
+            .iter()
+            .filter(|e| fixed.is_some() && e.product.fixed_nevra.as_deref() == fixed)
+            .find_map(|e| e.product.erratum.clone().filter(|s| !s.is_empty()))
+            .or_else(|| {
+                assessment
+                    .evidence
+                    .iter()
+                    .find_map(|e| e.product.erratum.clone().filter(|s| !s.is_empty()))
+            })
+            .unwrap_or_default();
+        let (severity, cvss_v3_score) = if let Some(cached) = metric_cache.get(&cid) {
+            cached.clone()
+        } else {
+            let m = vendor_metrics(conn, &cid)?;
+            metric_cache.insert(cid.clone(), m.clone());
+            m
+        };
+        csaf_results.push(CveCheckResult {
+            cve_id: cid,
+            pkg_name: installed.name.clone(),
+            installed_nevra: installed.canonical(),
+            cpe,
+            module_stream: stream,
+            verdict: assessment.verdict,
+            fixed_nevra: assessment.compared_fix.unwrap_or_default(),
+            rhsa_id: erratum,
+            severity,
+            cvss_v3_score,
+        });
+    }
+
+    let concrete_repo_stems: HashSet<(String, String, String)> = csaf_results
+        .iter()
+        .filter(|r| {
+            r.cpe.contains("::")
+                && (!r.fixed_nevra.is_empty()
+                    || r.verdict == Verdict::Fixed
+                    || r.verdict == Verdict::NotAffected)
+        })
+        .map(|r| {
+            (
+                r.cve_id.clone(),
+                r.module_stream.clone(),
+                cpe_product_stem(&r.cpe).to_string(),
+            )
+        })
+        .collect();
+    csaf_results.retain(|r| {
+        if r.fixed_nevra.is_empty() && !r.cpe.contains("::") {
+            !concrete_repo_stems.contains(&(
+                r.cve_id.clone(),
+                r.module_stream.clone(),
+                cpe_product_stem(&r.cpe).to_string(),
+            ))
+        } else {
+            true
+        }
+    });
+
+    result.extend(csaf_results);
+    result.sort_by(|a, b| {
+        (&a.cve_id, &a.cpe, &a.module_stream).cmp(&(&b.cve_id, &b.cpe, &b.module_stream))
+    });
+    Ok(result)
+}
+
 /// Legacy VEX lookups support discovery. Current publisher revisions require
 /// exact product context before exposing a verdict through this compatibility API.
 pub fn check_package_cve(
@@ -186,7 +304,7 @@ pub(crate) fn legacy_rows(
         sql.push_str(&format!(" AND v.module_stream = ?{}", param_values.len()));
     }
 
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
     let params_ref: Vec<&dyn rusqlite::ToSql> = param_values
         .iter()
         .map(|s| s as &dyn rusqlite::ToSql)

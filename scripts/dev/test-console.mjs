@@ -182,3 +182,167 @@ test('bootstrap enrollment generates copyable 1-line curl|sh command without XSS
   await vm.runInContext('copyBootstrapCommand()', context);
   assert.equal(copied, cmd);
 });
+
+test('Fleet CVE view renders safely via textContent without XSS and triggers remediation/exceptions', async () => {
+  const fields = new Map();
+  let innerHtmlSets = 0;
+  function makeStubEl(tag) {
+    const node = {
+      tagName: tag.toUpperCase(),
+      children: [],
+      dataset: {},
+      style: {},
+      _text: '',
+      className: '',
+      colSpan: 1,
+      addEventListener() {},
+      appendChild(child) {
+        if (child) this.children.push(child);
+        return child;
+      },
+      append(...kids) {
+        for (const k of kids) this.appendChild(k);
+      },
+      replaceChildren(...kids) {
+        this.children = [];
+        for (const k of kids) this.appendChild(k);
+      }
+    };
+    Object.defineProperty(node, 'textContent', {
+      get() {
+        return this._text + this.children.map(c => c.textContent || '').join(' ');
+      },
+      set(val) {
+        this._text = String(val);
+      }
+    });
+    Object.defineProperty(node, 'innerHTML', {
+      get() {
+        return '';
+      },
+      set() {
+        innerHtmlSets += 1;
+      }
+    });
+    return node;
+  }
+  const document = {
+    querySelectorAll: () => [],
+    addEventListener() {},
+    createElement: (tag) => makeStubEl(tag),
+    createTextNode: (txt) => ({ textContent: String(txt), children: [] }),
+    getElementById(id) {
+      if (!fields.has(id)) fields.set(id, makeStubEl('div'));
+      return fields.get(id);
+    }
+  };
+  const calls = [];
+  const fetch = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', body: opts.body || null });
+    if (url.startsWith('/api/v1/vulns/fleet')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          total_cves: 1,
+          active_cves: 1,
+          excepted_cves: 0,
+          kev_cves: 1,
+          track_a_cves: 1,
+          track_b_cves: 0,
+          affected_hosts_total: 1,
+          intel_kev_count: 1500,
+          intel_epss_count: 250000,
+          items: [{
+            cve_id: '<img src=x onerror=alert(1)>',
+            advisory_id: 'RHSA-2024:5529<script>',
+            severity: 'Critical',
+            max_cvss: 9.8,
+            max_epss: 0.91,
+            has_kev: true,
+            risk_score: 98.1,
+            track: 'A',
+            pending_reboot: false,
+            in_memory_loaded: true,
+            excepted: false,
+            affected_hosts_count: 1,
+            packages: ['curl-minimal" onclick="evil()'],
+            affected_hosts: [{
+              agent_id: 'agt-000001',
+              hostname: '<script>host</script>',
+              package_name: 'curl-minimal',
+              track: 'A',
+              excepted: false
+            }]
+          }]
+        })
+      };
+    }
+    if (url === '/api/v1/vulns/exceptions' && (!opts.method || opts.method === 'GET')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          count: 1,
+          active_count: 1,
+          items: [{
+            exception_id: 'exc-000001',
+            cve_id: 'CVE-2024-9999',
+            agent_id: '',
+            package_name: 'zlib',
+            decision: 'accept_risk',
+            reason: '<script>alert(3)</script>',
+            expires_at: 1900000000,
+            revoked: false,
+            active: true,
+            expired: false
+          }]
+        })
+      };
+    }
+    if (url === '/api/v1/vulns/remediate' && opts.method === 'POST') {
+      return { ok: true, status: 201, json: async () => ({ ok: true, job_id: 'njob-000001' }) };
+    }
+    if (url === '/api/v1/vulns/exceptions' && opts.method === 'POST') {
+      return { ok: true, status: 201, json: async () => ({ exception_id: 'exc-000002' }) };
+    }
+    if (url.startsWith('/api/v1/vulns/exceptions/') && opts.method === 'DELETE') {
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  const context = vm.createContext({
+    document,
+    fetch,
+    URLSearchParams,
+    clearTimeout() {},
+    setTimeout() {},
+    window: {}
+  });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+  vm.runInContext('setToken("superadmin", "tok-test")', context);
+
+  await vm.runInContext('loadFleetCves()', context);
+  assert.equal(innerHtmlSets, 0, 'Fleet CVE and exception renderers must never assign innerHTML');
+  const fleetText = fields.get('fleetCveBody').textContent;
+  assert.ok(fleetText.includes('<img src=x onerror=alert(1)>'));
+  assert.ok(fleetText.includes('<script>host</script>'));
+  assert.equal(fields.get('fleetKevCves').textContent, '1');
+  const excText = fields.get('fleetExceptionsBody').textContent;
+  assert.ok(excText.includes('<script>alert(3)</script>'));
+
+  await vm.runInContext('remediateFleetCve("agt-000001", "CVE-2024-2398", "RHSA-2024:5529", ["curl-minimal"])', context);
+  const remCall = calls.find(c => c.url === '/api/v1/vulns/remediate');
+  assert.ok(remCall);
+  assert.equal(JSON.parse(remCall.body).agent_id, 'agt-000001');
+  assert.equal(JSON.parse(remCall.body).cve_id, 'CVE-2024-2398');
+
+  document.getElementById('fleetExcCve').value = 'CVE-2024-1234';
+  document.getElementById('fleetExcReason').value = 'accepted temporarily';
+  await vm.runInContext('createFleetException()', context);
+  assert.ok(calls.some(c => c.url === '/api/v1/vulns/exceptions' && c.method === 'POST'));
+
+  await vm.runInContext('revokeFleetException("exc-000001")', context);
+  assert.ok(calls.some(c => c.url === '/api/v1/vulns/exceptions/exc-000001' && c.method === 'DELETE'));
+});

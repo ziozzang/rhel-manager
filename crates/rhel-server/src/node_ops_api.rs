@@ -4,7 +4,9 @@ use std::net::TcpStream;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use rhel_control::node_ops::{is_valid_action_kind, NewNodeJobLog, NodeJobStatusUpdate};
+use rhel_control::node_ops::{
+    is_valid_action_kind, NewNodeJobLog, NodeJobRecord, NodeJobStatusUpdate,
+};
 use rhel_core::model::{AgentRecord, InstalledPackage};
 use rhel_core::rpmver::parse_nevra;
 use rhel_core::sha256::sha256_hex;
@@ -247,7 +249,7 @@ fn send_serde_json<T: serde::Serialize>(stream: &mut TcpStream, status: u16, val
     );
 }
 
-fn extract_installed_packages_from_snapshot(
+pub(super) fn extract_installed_packages_from_snapshot(
     state: &AppState,
     agent_id: &str,
 ) -> Option<Vec<InstalledPackage>> {
@@ -481,19 +483,6 @@ fn handle_create_node_job(
     admin_actor: &str,
     state: &AppState,
 ) {
-    if StorageName::new(agent_id).is_err() {
-        send_error(stream, 400, "invalid agent_id");
-        return;
-    }
-    let Some(agent) = state.auth.get_agent(agent_id) else {
-        send_error(stream, 404, "agent not found");
-        return;
-    };
-    if agent.revoked {
-        send_error(stream, 400, "agent is revoked");
-        return;
-    }
-
     let req: CreateNodeJobPayload = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => {
@@ -501,13 +490,89 @@ fn handle_create_node_job(
             return;
         }
     };
-    if !is_valid_action_kind(&req.action_kind) {
-        send_error(
-            stream,
+    match create_signed_node_job(state, agent_id, admin_actor, req) {
+        Ok(job) => send_serde_json(stream, 201, &job),
+        Err(CreateNodeJobError::Protected(blocked)) => {
+            send_serde_json(
+                stream,
+                400,
+                &json!({
+                    "error": format!("protected_package: removal of {:?} is blocked", blocked),
+                    "code": "protected_package",
+                    "packages": blocked,
+                }),
+            );
+        }
+        Err(CreateNodeJobError::Http(code, msg)) => send_error(stream, code, &msg),
+    }
+}
+
+pub(super) enum CreateNodeJobError {
+    Protected(Vec<String>),
+    Http(u16, String),
+}
+
+pub(super) struct PackageJobSpec<'a> {
+    pub agent_id: &'a str,
+    pub admin_actor: &'a str,
+    pub action_kind: &'a str,
+    pub repos: Vec<String>,
+    pub packages: Vec<String>,
+    pub reason: String,
+    pub expires_in_secs: Option<u64>,
+}
+
+pub(super) fn create_signed_package_job(
+    state: &AppState,
+    spec: PackageJobSpec<'_>,
+) -> Result<NodeJobRecord, (u16, String)> {
+    let req = CreateNodeJobPayload {
+        action_kind: spec.action_kind.to_string(),
+        reason: spec.reason,
+        repos: spec.repos,
+        packages: spec.packages,
+        allow_erasing: false,
+        target_releasever: String::new(),
+        config_files: Vec::new(),
+        services: Vec::new(),
+        service_op: String::new(),
+        expires_in_secs: spec.expires_in_secs,
+    };
+    create_signed_node_job(state, spec.agent_id, spec.admin_actor, req).map_err(|e| match e {
+        CreateNodeJobError::Protected(blocked) => (
             400,
-            &format!("unsupported action_kind: {}", req.action_kind),
-        );
-        return;
+            format!("protected_package: removal of {:?} is blocked", blocked),
+        ),
+        CreateNodeJobError::Http(code, msg) => (code, msg),
+    })
+}
+
+fn create_signed_node_job(
+    state: &AppState,
+    agent_id: &str,
+    admin_actor: &str,
+    req: CreateNodeJobPayload,
+) -> Result<NodeJobRecord, CreateNodeJobError> {
+    if StorageName::new(agent_id).is_err() {
+        return Err(CreateNodeJobError::Http(
+            400,
+            "invalid agent_id".to_string(),
+        ));
+    }
+    let Some(agent) = state.auth.get_agent(agent_id) else {
+        return Err(CreateNodeJobError::Http(404, "agent not found".to_string()));
+    };
+    if agent.revoked {
+        return Err(CreateNodeJobError::Http(
+            400,
+            "agent is revoked".to_string(),
+        ));
+    }
+    if !is_valid_action_kind(&req.action_kind) {
+        return Err(CreateNodeJobError::Http(
+            400,
+            format!("unsupported action_kind: {}", req.action_kind),
+        ));
     }
 
     let installed_snapshot = extract_installed_packages_from_snapshot(state, agent_id);
@@ -537,16 +602,15 @@ fn handle_create_node_job(
                     resolved_repodata = Some(plan.repodata);
                     resolved_nevras = plan.selected_nevras;
                 }
-                Err(e) => {
-                    send_error(stream, 400, &e);
-                    return;
-                }
+                Err(e) => return Err(CreateNodeJobError::Http(400, e)),
             }
         }
         "pkg_remove" => {
             if req.packages.is_empty() {
-                send_error(stream, 400, "packages array must not be empty");
-                return;
+                return Err(CreateNodeJobError::Http(
+                    400,
+                    "packages array must not be empty".to_string(),
+                ));
             }
             let blocked: Vec<String> = req
                 .packages
@@ -562,16 +626,7 @@ fn handle_create_node_job(
                     "denied",
                     &format!("protected_package blocked={blocked:?}"),
                 );
-                send_serde_json(
-                    stream,
-                    400,
-                    &json!({
-                        "error": format!("protected_package: removal of {:?} is blocked", blocked),
-                        "code": "protected_package",
-                        "packages": blocked,
-                    }),
-                );
-                return;
+                return Err(CreateNodeJobError::Protected(blocked));
             }
         }
         "os_minor_upgrade" => {
@@ -583,16 +638,16 @@ fn handle_create_node_job(
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
             {
-                send_error(stream, 400, "invalid target_releasever");
-                return;
+                return Err(CreateNodeJobError::Http(
+                    400,
+                    "invalid target_releasever".to_string(),
+                ));
             }
             if installed_slice.is_empty() {
-                send_error(
-                    stream,
+                return Err(CreateNodeJobError::Http(
                     400,
-                    "agent snapshot is required before os_minor_upgrade",
-                );
-                return;
+                    "agent snapshot is required before os_minor_upgrade".to_string(),
+                ));
             }
             match resolve_os_minor_upgrade(
                 &state.stream_gateway,
@@ -605,47 +660,30 @@ fn handle_create_node_job(
                     resolved_repodata = Some(plan.repodata);
                     resolved_nevras = plan.selected_nevras;
                 }
-                Err(e) => {
-                    send_error(stream, 400, &e);
-                    return;
-                }
+                Err(e) => return Err(CreateNodeJobError::Http(400, e)),
             }
         }
         "config_apply" => {
             if req.config_files.is_empty() {
-                send_error(stream, 400, "config_files array must not be empty");
-                return;
+                return Err(CreateNodeJobError::Http(
+                    400,
+                    "config_files array must not be empty".to_string(),
+                ));
             }
             for cf in &req.config_files {
-                let path = match validate_config_path(&cf.path) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        send_error(stream, 400, &e);
-                        return;
-                    }
-                };
+                let path =
+                    validate_config_path(&cf.path).map_err(|e| CreateNodeJobError::Http(400, e))?;
                 if !VALID_CONFIG_VALIDATORS.contains(&cf.validator.as_str()) {
-                    send_error(
-                        stream,
+                    return Err(CreateNodeJobError::Http(
                         400,
-                        &format!("unsupported config validator: {}", cf.validator),
-                    );
-                    return;
+                        format!("unsupported config validator: {}", cf.validator),
+                    ));
                 }
-                let decoded = match BASE64.decode(cf.content_b64.as_bytes()) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        send_error(stream, 400, &format!("invalid content_b64 for {path}: {e}"));
-                        return;
-                    }
-                };
-                let mode = match parse_mode_value(cf.mode.as_ref()) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        send_error(stream, 400, &e);
-                        return;
-                    }
-                };
+                let decoded = BASE64.decode(cf.content_b64.as_bytes()).map_err(|e| {
+                    CreateNodeJobError::Http(400, format!("invalid content_b64 for {path}: {e}"))
+                })?;
+                let mode = parse_mode_value(cf.mode.as_ref())
+                    .map_err(|e| CreateNodeJobError::Http(400, e))?;
                 resolved_configs.push(ConfigFilePlan {
                     path,
                     content_b64: cf.content_b64.clone(),
@@ -657,50 +695,45 @@ fn handle_create_node_job(
         }
         "service_action" => {
             if req.services.is_empty() {
-                send_error(stream, 400, "services array must not be empty");
-                return;
+                return Err(CreateNodeJobError::Http(
+                    400,
+                    "services array must not be empty".to_string(),
+                ));
             }
             if !matches!(
                 req.service_op.as_str(),
                 "start" | "stop" | "restart" | "reload" | "enable" | "disable"
             ) {
-                send_error(stream, 400, "invalid service_op");
-                return;
+                return Err(CreateNodeJobError::Http(
+                    400,
+                    "invalid service_op".to_string(),
+                ));
             }
             for svc in &req.services {
-                let unit = match validate_unit_name(svc) {
-                    Ok(u) => u,
-                    Err(e) => {
-                        send_error(stream, 400, &e);
-                        return;
-                    }
-                };
+                let unit = validate_unit_name(svc).map_err(|e| CreateNodeJobError::Http(400, e))?;
                 if matches!(req.service_op.as_str(), "stop" | "disable")
                     && is_protected_service(&unit)
                 {
-                    send_error(
-                        stream,
+                    return Err(CreateNodeJobError::Http(
                         400,
-                        &format!("protected service cannot be stopped/disabled: {unit}"),
-                    );
-                    return;
+                        format!("protected service cannot be stopped/disabled: {unit}"),
+                    ));
                 }
                 resolved_services.push(unit);
             }
         }
         _ => {
-            send_error(stream, 400, "unsupported action_kind");
-            return;
+            return Err(CreateNodeJobError::Http(
+                400,
+                "unsupported action_kind".to_string(),
+            ));
         }
     }
 
-    let job_id = match state.node_ops.allocate_job_id() {
-        Ok(id) => id,
-        Err(e) => {
-            send_error(stream, 500, &e);
-            return;
-        }
-    };
+    let job_id = state
+        .node_ops
+        .allocate_job_id()
+        .map_err(|e| CreateNodeJobError::Http(500, e))?;
     let plan_id = format!("plan-{job_id}");
 
     let plan = ActionPlan {
@@ -722,20 +755,12 @@ fn handle_create_node_job(
         service_op: req.service_op.clone(),
     };
 
-    let envelope = match state.node_ops_signer.sign_plan(&plan) {
-        Ok(env) => env,
-        Err(e) => {
-            send_error(stream, 500, &e);
-            return;
-        }
-    };
-    let signed_envelope_json = match serde_json::to_string(&envelope) {
-        Ok(s) => s,
-        Err(e) => {
-            send_error(stream, 500, &format!("serialize signed envelope: {e}"));
-            return;
-        }
-    };
+    let envelope = state
+        .node_ops_signer
+        .sign_plan(&plan)
+        .map_err(|e| CreateNodeJobError::Http(500, e))?;
+    let signed_envelope_json = serde_json::to_string(&envelope)
+        .map_err(|e| CreateNodeJobError::Http(500, format!("serialize signed envelope: {e}")))?;
 
     let total_blob_bytes: u64 = resolved_blobs.iter().map(|b| b.size).sum();
     let spec_json = json!({
@@ -751,23 +776,23 @@ fn handle_create_node_job(
         "service_op": plan.service_op,
     });
 
-    match state.node_ops.create_job(
-        &state.audit,
-        rhel_control::node_ops::CreateNodeJobRequest {
-            job_id: Some(job_id),
-            agent_id: agent.agent_id,
-            action_kind: req.action_kind,
-            actor: admin_actor.to_string(),
-            reason: req.reason,
-            spec_json,
-            signed_envelope_json,
-            plan_sha256: envelope.plan_sha256,
-            signature_hex: envelope.signature_hex,
-            cache_hits: 0,
-            cache_misses: 0,
-        },
-    ) {
-        Ok(job) => send_serde_json(stream, 201, &job),
-        Err(e) => send_error(stream, 500, &e),
-    }
+    state
+        .node_ops
+        .create_job(
+            &state.audit,
+            rhel_control::node_ops::CreateNodeJobRequest {
+                job_id: Some(job_id),
+                agent_id: agent.agent_id,
+                action_kind: req.action_kind,
+                actor: admin_actor.to_string(),
+                reason: req.reason,
+                spec_json,
+                signed_envelope_json,
+                plan_sha256: envelope.plan_sha256,
+                signature_hex: envelope.signature_hex,
+                cache_hits: 0,
+                cache_misses: 0,
+            },
+        )
+        .map_err(|e| CreateNodeJobError::Http(500, e))
 }
