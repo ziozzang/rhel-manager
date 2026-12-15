@@ -1,6 +1,9 @@
 //! HTTP handlers and signed action plan builder for `/api/v1/node-ops/*` endpoints.
 
+use std::collections::HashSet;
+use std::fs;
 use std::net::TcpStream;
+use std::path::Path;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -11,11 +14,13 @@ use rhel_core::model::{AgentRecord, InstalledPackage};
 use rhel_core::rpmver::parse_nevra;
 use rhel_core::sha256::sha256_hex;
 use rhel_core::storage_path::StorageName;
-use serde::Deserialize;
+use rhel_repocache::config::RepoEntryConfig;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::stream_delivery::{
-    resolve_os_minor_upgrade, resolve_package_action, ActionPlan, ConfigFilePlan,
+    resolve_os_minor_upgrade_with_sources, resolve_package_action_with_sources, ActionPlan,
+    ConfigFilePlan, ExternalRepoSource,
 };
 use crate::{send_error, send_response, unix_now, AppState};
 
@@ -309,6 +314,238 @@ pub(super) fn extract_installed_packages_from_snapshot(
     Some(pkgs)
 }
 
+#[derive(Serialize)]
+struct MirrorRepoEntry {
+    id: String,
+    name: String,
+    source_kind: String,
+    url: String,
+    group: String,
+    group_order: u8,
+    minor: String,
+    is_eus: bool,
+    enabled: bool,
+    package_count: Option<u64>,
+    bytes: Option<u64>,
+    published: bool,
+    updated_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CustomRepoPayload {
+    repo_id: String,
+    #[serde(default)]
+    name: String,
+    source_url: String,
+    #[serde(default)]
+    priority: Option<i32>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn classify_mirror_repo(id: &str) -> (&'static str, u8, &'static str, bool) {
+    let is_eus = id.contains("-eus-");
+    if id.starts_with("rhel-9.2-") {
+        ("RHEL 9.2 (EUS)", 1, "9.2", is_eus)
+    } else if id.starts_with("rhel-9.4-") {
+        ("RHEL 9.4 (EUS)", 2, "9.4", is_eus)
+    } else if id.starts_with("rhel-9.6-") {
+        ("RHEL 9.6 (EUS)", 3, "9.6", is_eus)
+    } else if id.starts_with("rhel-9.8-") {
+        ("RHEL 9.8 (EUS)", 4, "9.8", is_eus)
+    } else if id.starts_with("rhel-9-") {
+        ("RHEL 9 최신", 5, "9", false)
+    } else if id.starts_with("cuda-") || id.starts_with("doca-") || id.starts_with("nvidia-") {
+        ("NVIDIA · GPU · InfiniBand", 6, "", false)
+    } else {
+        ("EPEL · 공개 리포", 7, "", false)
+    }
+}
+
+fn classify_custom_repo_source(url: &str) -> (&'static str, &'static str, u8) {
+    let trimmed = url.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        ("remote_http", "원격 HTTP · 커스텀 리포", 9)
+    } else {
+        ("local_file", "로컬 파일 · 커스텀 리포", 8)
+    }
+}
+
+fn validate_custom_repo_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.contains('\0')
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+    {
+        return Err("invalid repository URL or path".to_string());
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(trimmed.to_string());
+    }
+    if trimmed.starts_with("file://") || trimmed.starts_with('/') {
+        let local = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+        if !local.starts_with('/') || local.contains('\\') {
+            return Err("local repository path must be an absolute path".to_string());
+        }
+        for comp in Path::new(local).components() {
+            if matches!(comp, std::path::Component::ParentDir) {
+                return Err("path traversal is not allowed in repository path".to_string());
+            }
+        }
+        return Ok(trimmed.to_string());
+    }
+    Err("source_url must start with https://, http://, file://, or /".to_string())
+}
+
+fn configured_external_sources(state: &AppState) -> Vec<ExternalRepoSource> {
+    let cfg = state.repo_config.read().unwrap();
+    let timeout_secs = cfg.settings.timeout_secs.max(15);
+    let verify_tls = cfg.settings.verify_tls;
+    let proxy_url =
+        (!cfg.settings.proxy_url.trim().is_empty()).then(|| cfg.settings.proxy_url.clone());
+    cfg.repositories
+        .iter()
+        .map(|r| ExternalRepoSource {
+            repo_id: r.repo_id.clone(),
+            resolved_url: cfg.resolve_url(&r.source_url),
+            timeout_secs,
+            verify_tls,
+            proxy_url: proxy_url.clone(),
+        })
+        .collect()
+}
+
+fn read_mirror_repo_report(
+    state_dir: &Path,
+    repo_id: &str,
+) -> (Option<u64>, Option<u64>, Option<bool>, Option<String>) {
+    let report_path = state_dir.join(format!("{repo_id}.report.json"));
+    let Ok(meta) = fs::symlink_metadata(&report_path) else {
+        return (None, None, None, None);
+    };
+    if !meta.file_type().is_file() || meta.len() > 2 * 1024 * 1024 {
+        return (None, None, None, None);
+    }
+    let Ok(raw) = fs::read(&report_path) else {
+        return (None, None, None, None);
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+        return (None, None, None, None);
+    };
+    (
+        v.get("selected_packages").and_then(Value::as_u64),
+        v.get("selected_bytes").and_then(Value::as_u64),
+        v.get("published").and_then(Value::as_bool),
+        v.get("finished_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    )
+}
+
+fn list_all_deploy_repos(state: &AppState) -> Vec<MirrorRepoEntry> {
+    let mirror_root = state.stream_gateway.mirror_root();
+    let repos_dir = mirror_root.join("repos");
+    let state_dir = mirror_root.join("state");
+    let mut items = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    if let Ok(rd) = fs::read_dir(&repos_dir) {
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let Ok(id) = entry.file_name().into_string() else {
+                continue;
+            };
+            if StorageName::new(&id).is_err() {
+                continue;
+            }
+            let repomd = entry.path().join("repodata").join("repomd.xml");
+            let Ok(repomd_meta) = fs::symlink_metadata(&repomd) else {
+                continue;
+            };
+            if !repomd_meta.file_type().is_file() {
+                continue;
+            }
+            let (group, group_order, minor, is_eus) = classify_mirror_repo(&id);
+            let (package_count, bytes, published_opt, updated_at) =
+                read_mirror_repo_report(&state_dir, &id);
+            let url = entry.path().display().to_string();
+            seen_ids.insert(id.clone());
+            items.push(MirrorRepoEntry {
+                name: id.clone(),
+                id,
+                source_kind: "nas_mirror".to_string(),
+                url,
+                group: group.to_string(),
+                group_order,
+                minor: minor.to_string(),
+                is_eus,
+                enabled: true,
+                package_count,
+                bytes,
+                published: published_opt.unwrap_or(true),
+                updated_at,
+            });
+        }
+    }
+
+    // Also include registered local file / remote HTTP / custom repos from repo_config.
+    {
+        let cfg = state.repo_config.read().unwrap();
+        for repo in &cfg.repositories {
+            if StorageName::new(&repo.repo_id).is_err() || seen_ids.contains(&repo.repo_id) {
+                continue;
+            }
+            let resolved = cfg.resolve_url(&repo.source_url);
+            let (source_kind, group, group_order) = classify_custom_repo_source(&resolved);
+            let is_local_ready = if source_kind == "local_file" {
+                let local_p = resolved.strip_prefix("file://").unwrap_or(&resolved);
+                Path::new(local_p).join("repodata/repomd.xml").is_file()
+            } else {
+                true
+            };
+            seen_ids.insert(repo.repo_id.clone());
+            items.push(MirrorRepoEntry {
+                id: repo.repo_id.clone(),
+                name: if repo.name.is_empty() {
+                    repo.repo_id.clone()
+                } else {
+                    repo.name.clone()
+                },
+                source_kind: source_kind.to_string(),
+                url: resolved,
+                group: group.to_string(),
+                group_order,
+                minor: String::new(),
+                is_eus: false,
+                enabled: repo.enabled,
+                package_count: None,
+                bytes: None,
+                published: is_local_ready,
+                updated_at: None,
+            });
+        }
+    }
+
+    items.sort_by(|a, b| {
+        a.group_order
+            .cmp(&b.group_order)
+            .then_with(|| b.is_eus.cmp(&a.is_eus))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    items
+}
+
 pub(super) fn handle_node_ops_route(
     stream: &mut TcpStream,
     method: &str,
@@ -340,6 +577,97 @@ pub(super) fn handle_node_ops_route(
         }
         ("GET", ["cache", "stats"]) => {
             send_serde_json(stream, 200, &state.stream_gateway.cache_stats());
+        }
+        ("GET", ["mirror-repos"]) => {
+            let mirror_root = state.stream_gateway.mirror_root();
+            let repos = list_all_deploy_repos(state);
+            send_serde_json(
+                stream,
+                200,
+                &json!({
+                    "mirror_root": mirror_root.display().to_string(),
+                    "count": repos.len(),
+                    "repos": repos,
+                }),
+            );
+        }
+        ("POST", ["custom-repos"]) => {
+            let req: CustomRepoPayload = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => {
+                    send_error(stream, 400, &format!("invalid custom repo json: {e}"));
+                    return;
+                }
+            };
+            let repo_id = req.repo_id.trim().to_string();
+            if StorageName::new(&repo_id).is_err() {
+                send_error(
+                    stream,
+                    400,
+                    "invalid repo_id (use letters, digits, -, _, .)",
+                );
+                return;
+            }
+            let source_url = match validate_custom_repo_url(&req.source_url) {
+                Ok(u) => u,
+                Err(e) => {
+                    send_error(stream, 400, &e);
+                    return;
+                }
+            };
+            let display_name = if req.name.trim().is_empty() {
+                repo_id.clone()
+            } else {
+                req.name.trim().to_string()
+            };
+            let entry = RepoEntryConfig {
+                repo_id: repo_id.clone(),
+                name: display_name.clone(),
+                source_url: source_url.clone(),
+                priority: req.priority.unwrap_or(50).clamp(1, 999),
+                enabled: req.enabled,
+            };
+            let resolved_url = {
+                let mut current = state.repo_config.write().unwrap();
+                let mut updated = current.clone();
+                updated.upsert_repo(entry);
+                if let Err(e) = updated.save(&state.repo_config_path) {
+                    send_error(stream, 500, &format!("failed to save repo config: {e}"));
+                    return;
+                }
+                let resolved = updated.resolve_url(&source_url);
+                *current = updated;
+                resolved
+            };
+            let (source_kind, group, group_order) = classify_custom_repo_source(&resolved_url);
+            state.audit.record(
+                admin_actor,
+                "node_ops.custom_repo.upsert",
+                &repo_id,
+                "ok",
+                &format!("kind={source_kind} url={resolved_url}"),
+            );
+            send_serde_json(
+                stream,
+                201,
+                &json!({
+                    "repo": MirrorRepoEntry {
+                        id: repo_id,
+                        name: display_name,
+                        source_kind: source_kind.to_string(),
+                        url: resolved_url,
+                        group: group.to_string(),
+                        group_order,
+                        minor: String::new(),
+                        is_eus: false,
+                        enabled: req.enabled,
+                        package_count: None,
+                        bytes: None,
+                        published: true,
+                        updated_at: None,
+                    }
+                }),
+            );
         }
         ("GET", ["jobs"]) => match state.node_ops.list_jobs(None) {
             Ok(jobs) => send_serde_json(stream, 200, &jobs),
@@ -587,15 +915,18 @@ fn create_signed_node_job(
     let mut resolved_configs = Vec::new();
     let mut resolved_services = Vec::new();
 
+    let external_sources = configured_external_sources(state);
+
     match req.action_kind.as_str() {
         "pkg_install" | "pkg_upgrade" | "pkg_downgrade" | "pkg_reinstall" => {
-            match resolve_package_action(
+            match resolve_package_action_with_sources(
                 &state.stream_gateway,
                 &req.repos,
                 &req.packages,
                 &req.action_kind,
                 &agent.arch,
                 installed_slice,
+                &external_sources,
             ) {
                 Ok(plan) => {
                     resolved_blobs = plan.blobs;
@@ -649,11 +980,12 @@ fn create_signed_node_job(
                     "agent snapshot is required before os_minor_upgrade".to_string(),
                 ));
             }
-            match resolve_os_minor_upgrade(
+            match resolve_os_minor_upgrade_with_sources(
                 &state.stream_gateway,
                 &req.repos,
                 &agent.arch,
                 installed_slice,
+                &external_sources,
             ) {
                 Ok(plan) => {
                     resolved_blobs = plan.blobs;

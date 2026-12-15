@@ -470,3 +470,176 @@ fn minimal_repo_resolution_skips_satisfied_deps_and_rewrites_locations() {
     assert!(!primary_xml.contains("<name>glibc</name>"));
     assert!(primary_xml.contains("JSON &amp; text tool"));
 }
+
+#[test]
+fn mirror_repos_endpoint_lists_and_categorizes_published_repos() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mirror = tmp.path().join("mirror");
+    for repo_id in [
+        "epel-9-x86_64",
+        "cuda-rhel9-x86_64-cuda13-latest",
+        "rhel-9.4-baseos-x86_64",
+        "rhel-9.4-eus-baseos-x86_64",
+        "rhel-9-baseos-x86_64",
+    ] {
+        let repodata = mirror.join("repos").join(repo_id).join("repodata");
+        std::fs::create_dir_all(&repodata).unwrap();
+        std::fs::write(repodata.join("repomd.xml"), b"<repomd/>").unwrap();
+    }
+    // Directory without repomd.xml should be ignored.
+    std::fs::create_dir_all(mirror.join("repos").join("incomplete-repo")).unwrap();
+    // Optional report.json supplies package_count & bytes.
+    std::fs::create_dir_all(mirror.join("state")).unwrap();
+    std::fs::write(
+        mirror
+            .join("state")
+            .join("rhel-9.4-eus-baseos-x86_64.report.json"),
+        br#"{"selected_packages": 1272, "selected_bytes": 3971397451, "published": true, "finished_at": "2026-12-15T04:28:31Z"}"#,
+    )
+    .unwrap();
+
+    let mut state = configured_with_mirror(tmp.path());
+    state.stream_gateway =
+        stream_delivery::StreamGateway::new(mirror, tmp.path().join("cache"), 1024 * 1024, 0)
+            .unwrap();
+    let state = Arc::new(state);
+    let (code, _, body) = http_req(&state, "GET", "/api/v1/node-ops/mirror-repos", ADMIN, b"");
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let repos = val["repos"].as_array().unwrap();
+    let mirror_ids: Vec<&str> = repos
+        .iter()
+        .filter(|r| r["source_kind"] == "nas_mirror")
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(
+        mirror_ids,
+        vec![
+            "rhel-9.4-eus-baseos-x86_64",
+            "rhel-9.4-baseos-x86_64",
+            "rhel-9-baseos-x86_64",
+            "cuda-rhel9-x86_64-cuda13-latest",
+            "epel-9-x86_64",
+        ]
+    );
+    let r94 = repos
+        .iter()
+        .find(|r| r["id"] == "rhel-9.4-eus-baseos-x86_64")
+        .unwrap();
+    assert_eq!(r94["group"], "RHEL 9.4 (EUS)");
+    assert_eq!(r94["is_eus"], true);
+    assert_eq!(r94["package_count"], 1272);
+
+    // Create a custom local file RPM repo outside the NAS mirror directory.
+    let local_custom_dir = tmp.path().join("custom-local-repo");
+    let rpm_bytes = b"custom-local-rpm-payload";
+    let rpm_sha = sha256_hex(rpm_bytes);
+    fs::create_dir_all(local_custom_dir.join("Packages")).unwrap();
+    fs::write(
+        local_custom_dir.join("Packages/hello-1.0-1.el9.x86_64.rpm"),
+        rpm_bytes,
+    )
+    .unwrap();
+    let primary_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm">
+  <package type="rpm">
+    <name>hello</name><arch>x86_64</arch>
+    <version epoch="0" ver="1.0" rel="1.el9"/>
+    <checksum type="sha256" pkgid="YES">{rpm_sha}</checksum>
+    <size package="{}" installed="1" archive="1"/>
+    <location href="Packages/hello-1.0-1.el9.x86_64.rpm"/>
+    <format><rpm:provides><rpm:entry name="hello" flags="EQ" epoch="0" ver="1.0" rel="1.el9"/></rpm:provides><rpm:requires/></format>
+  </package>
+</metadata>"#,
+        rpm_bytes.len()
+    );
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(primary_xml.as_bytes()).unwrap();
+    let gz = enc.finish().unwrap();
+    let gz_sha = sha256_hex(&gz);
+    fs::create_dir_all(local_custom_dir.join("repodata")).unwrap();
+    fs::write(local_custom_dir.join("repodata/primary.xml.gz"), &gz).unwrap();
+    fs::write(
+        local_custom_dir.join("repodata/repomd.xml"),
+        format!(
+            r#"<repomd><data type="primary"><checksum type="sha256">{gz_sha}</checksum><location href="repodata/primary.xml.gz"/></data></repomd>"#
+        ),
+    )
+    .unwrap();
+
+    // Register local file custom repo and remote HTTP custom repo via API.
+    let add_local = serde_json::json!({
+        "repo_id": "corp-local-el9",
+        "source_url": format!("file://{}", local_custom_dir.display())
+    });
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        "/api/v1/node-ops/custom-repos",
+        ADMIN,
+        add_local.to_string().as_bytes(),
+    );
+    assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+    let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(created["repo"]["source_kind"], "local_file");
+
+    let add_remote = serde_json::json!({
+        "repo_id": "corp-remote-el9",
+        "source_url": "https://repo.example.invalid/custom/el9"
+    });
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        "/api/v1/node-ops/custom-repos",
+        ADMIN,
+        add_remote.to_string().as_bytes(),
+    );
+    assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+    let created_remote: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(created_remote["repo"]["source_kind"], "remote_http");
+
+    // Path traversal in custom repo URL must be rejected.
+    let bad_req = serde_json::json!({
+        "repo_id": "bad-local",
+        "source_url": "/tmp/../etc"
+    });
+    let (code, _, _) = http_req(
+        &state,
+        "POST",
+        "/api/v1/node-ops/custom-repos",
+        ADMIN,
+        bad_req.to_string().as_bytes(),
+    );
+    assert_eq!(code, 400);
+
+    // Unified mirror-repos list now includes nas_mirror + local_file + remote_http.
+    let (code, _, body) = http_req(&state, "GET", "/api/v1/node-ops/mirror-repos", ADMIN, b"");
+    assert_eq!(code, 200);
+    let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let repos = val["repos"].as_array().unwrap();
+    assert!(repos
+        .iter()
+        .any(|r| r["id"] == "corp-local-el9" && r["source_kind"] == "local_file"));
+    assert!(repos
+        .iter()
+        .any(|r| r["id"] == "corp-remote-el9" && r["source_kind"] == "remote_http"));
+
+    // End-to-end: resolve pkg_install from the registered local file custom repo and stream its blob!
+    let (agent_id, _, _) = enroll_test_agent(&state, "custom-repo-node");
+    let job_req = serde_json::json!({
+        "action_kind": "pkg_install",
+        "repos": ["corp-local-el9"],
+        "packages": ["hello"]
+    });
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/node-ops/agents/{agent_id}/jobs"),
+        ADMIN,
+        job_req.to_string().as_bytes(),
+    );
+    assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+    let resolved = state.stream_gateway.resolve_blob(&rpm_sha).unwrap();
+    assert_eq!(resolved.size, rpm_bytes.len() as u64);
+}

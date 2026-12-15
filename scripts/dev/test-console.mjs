@@ -1163,3 +1163,157 @@ test('hostSelect deduplicates repeated scans per hostname and pkg-ops safely man
   assert.equal(JSON.parse(remCall.body).action_kind, 'pkg_remove');
   assert.deepEqual(JSON.parse(remCall.body).packages, ['jq']);
 });
+
+test('checkbox repo picker and 1-click OS minor upgrade controls work safely without innerHTML', async () => {
+  let pickerInnerHtmlSets = 0;
+  function makeNode(tag, trackInner = false) {
+    const children = [];
+    let text = '';
+    return {
+      tagName: tag.toUpperCase(),
+      value: '',
+      className: '',
+      hidden: false,
+      disabled: false,
+      checked: false,
+      style: {},
+      dataset: {},
+      children,
+      get textContent() { return text + children.map(c => c.textContent || '').join(''); },
+      set textContent(v) { text = String(v); children.length = 0; },
+      get innerHTML() { return ''; },
+      set innerHTML(_v) { if (trackInner) pickerInnerHtmlSets += 1; },
+      add(opt) { children.push(opt); },
+      appendChild(c) { children.push(c); return c; },
+      append(...xs) { xs.forEach(x => { if (x) children.push(x); }); },
+      replaceChildren(...xs) { text = ''; children.length = 0; xs.forEach(x => { if (x) children.push(x); }); },
+      addEventListener() {},
+      setAttribute() {},
+      removeAttribute() {},
+      focus() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; }
+    };
+  }
+
+  const fields = new Map();
+  const trackIds = new Set([
+    'pkgOpsRepoChecklist', 'pkgOpsRepoChips', 'pkgOpsRepoSummary',
+    'nodeOpsRepoChecklist', 'nodeOpsRepoChips', 'nodeOpsRepoSummary',
+    'pkgOpsOsUpgradeButtons', 'nodeOpsOsUpgradeButtons',
+    'pkgOpsCurrentOsBadge', 'nodeOpsCurrentOsBadge', 'pkgOpsOsUpgradeStatus'
+  ]);
+  const document = {
+    getElementById(id) {
+      if (!fields.has(id)) fields.set(id, makeNode('div', trackIds.has(id)));
+      return fields.get(id);
+    },
+    createElement(tag) { return makeNode(tag, true); },
+    createTextNode(t) { return { textContent: String(t) }; },
+    querySelectorAll() { return []; },
+    addEventListener() {}
+  };
+
+  const calls = [];
+  let customAdded = false;
+  const fetch = async (url, options = {}) => {
+    calls.push({ url, method: options.method || 'GET', body: options.body || null });
+    if (url === '/api/v1/agents') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return [{ agent_id: 'agt-94', hostname: 'ubi94-test-node', os_version: '9.4', arch: 'x86_64', revoked: false }];
+        }
+      };
+    }
+    if (url === '/api/v1/node-ops/custom-repos' && options.method === 'POST') {
+      customAdded = true;
+      return { ok: true, status: 201, async json() { return { repo: { id: 'corp-el9', source_kind: 'remote_http' } }; } };
+    }
+    if (url === '/api/v1/node-ops/mirror-repos') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          const repos = [
+            { id: 'rhel-9.4-eus-baseos-x86_64', source_kind: 'nas_mirror', url: '/mnt/mirror/repos/rhel-9.4-eus-baseos-x86_64', group: 'RHEL 9.4 (EUS)', group_order: 2, minor: '9.4', is_eus: true, package_count: 1272 },
+            { id: 'rhel-9.6-eus-baseos-x86_64', source_kind: 'nas_mirror', url: '/mnt/mirror/repos/rhel-9.6-eus-baseos-x86_64', group: 'RHEL 9.6 (EUS)', group_order: 3, minor: '9.6', is_eus: true, package_count: 1310 },
+            { id: 'rhel-9.6-eus-appstream-x86_64', source_kind: 'nas_mirror', url: '/mnt/mirror/repos/rhel-9.6-eus-appstream-x86_64', group: 'RHEL 9.6 (EUS)', group_order: 3, minor: '9.6', is_eus: true, package_count: 4512 },
+            { id: 'epel-9-x86_64', source_kind: 'nas_mirror', url: '/mnt/mirror/repos/epel-9-x86_64', group: 'EPEL · 공개 리포', group_order: 7, minor: '', is_eus: false, package_count: 23000 },
+            { id: 'local-custom', source_kind: 'local_file', url: 'file:///opt/custom-rpms', group: '로컬 파일 · 커스텀 리포', group_order: 8, minor: '', is_eus: false }
+          ];
+          if (customAdded) {
+            repos.push({ id: 'corp-el9', source_kind: 'remote_http', url: 'https://repo.corp.local/el9', group: '원격 HTTP · 커스텀 리포', group_order: 9, minor: '', is_eus: false });
+          }
+          return { count: repos.length, repos };
+        }
+      };
+    }
+    if (url === '/api/v1/node-ops/agents/agt-94/jobs' && options.method === 'POST') {
+      return { ok: true, status: 201, async json() { return { job_id: 'njob-000105' }; } };
+    }
+    return { ok: true, status: 200, async json() { return { jobs: [], logs: [] }; } };
+  };
+
+  const context = vm.createContext({
+    document,
+    fetch,
+    Option: function(text, value) { return { text, value, textContent: text }; },
+    clearTimeout() {},
+    setTimeout() {},
+    window: { scrollTo() {} }
+  });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+  vm.runInContext('setToken("superadmin", "tok-test")', context);
+  vm.runInContext(`state.agents = [{ agent_id: 'agt-94', hostname: 'ubi94-test-node', os_version: '9.4', arch: 'x86_64', revoked: false }];`, context);
+  vm.runInContext('syncPkgOpsAgentSelect(); syncNodeOpsAgentSelect();', context);
+
+  pickerInnerHtmlSets = 0;
+  await vm.runInContext('loadMirrorRepos(true)', context);
+  assert.equal(pickerInnerHtmlSets, 0, 'repo picker and OS upgrade controls must never assign innerHTML');
+
+  const checklistText = fields.get('pkgOpsRepoChecklist').textContent;
+  assert.ok(checklistText.includes('RHEL 9.4 (EUS)'));
+  assert.ok(checklistText.includes('NAS 미러'));
+  assert.ok(checklistText.includes('로컬 파일'));
+  assert.ok(checklistText.includes('local-custom'));
+
+  // Register and auto-select a custom remote HTTP repo inline from the dropdown.
+  document.getElementById('pkgOpsCustomRepoId').value = 'corp-el9';
+  document.getElementById('pkgOpsCustomRepoUrl').value = 'https://repo.corp.local/el9';
+  await vm.runInContext('addCustomMirrorRepo("pkgOps")', context);
+  assert.ok(calls.some(c => c.url === '/api/v1/node-ops/custom-repos' && c.method === 'POST'));
+  assert.ok(fields.get('pkgOpsReposInput').value.includes('corp-el9'));
+  assert.ok(fields.get('pkgOpsRepoChecklist').textContent.includes('원격 HTTP'));
+
+  // Toggle EPEL 9 checkbox and verify synced hidden input + chips + summary.
+  vm.runInContext('toggleMirrorRepo("pkgOps", "epel-9-x86_64")', context);
+  assert.ok(fields.get('pkgOpsReposInput').value.includes('epel-9-x86_64'));
+  assert.ok(fields.get('pkgOpsRepoChips').textContent.includes('epel-9-x86_64'));
+  assert.ok(fields.get('pkgOpsRepoSummary').textContent.includes('4개 선택됨'));
+
+  // Preset 9.6 replaces selection cleanly.
+  vm.runInContext('setPkgOpsRepoPreset("9.6")', context);
+  assert.equal(
+    fields.get('pkgOpsReposInput').value,
+    'rhel-9.6-eus-baseos-x86_64, rhel-9.6-eus-appstream-x86_64'
+  );
+
+  // OS Minor Upgrade buttons for RHEL 9.4 host: 9.4 disabled, 9.6/9.8/9 enabled.
+  const upgradeBtns = fields.get('pkgOpsOsUpgradeButtons').children;
+  assert.equal(upgradeBtns.length, 4);
+  assert.equal(upgradeBtns[0].disabled, true, '9.4 button must be disabled for a 9.4 host');
+  assert.ok(upgradeBtns[0].textContent.includes('현재'));
+  assert.equal(upgradeBtns[1].disabled, false, '9.6 button must be enabled for a 9.4 host');
+  assert.equal(upgradeBtns[2].disabled, false, '9.8 button must be enabled for a 9.4 host');
+  assert.equal(upgradeBtns[3].disabled, false, '9 latest button must be enabled for a 9.4 host');
+
+  // Dispatch 1-click OS minor upgrade to 9.6 EUS.
+  await vm.runInContext('dispatchOsMinorUpgrade("pkgOps", "9.6")', context);
+  const upgCall = calls.find(c => c.url === '/api/v1/node-ops/agents/agt-94/jobs' && c.method === 'POST');
+  assert.ok(upgCall, 'dispatchOsMinorUpgrade must POST to node-ops jobs endpoint');
+  const body = JSON.parse(upgCall.body);
+  assert.equal(body.action_kind, 'os_minor_upgrade');
+  assert.equal(body.target_releasever, '9.6');
+  assert.deepEqual(body.repos, ['rhel-9.6-eus-baseos-x86_64', 'rhel-9.6-eus-appstream-x86_64']);
+});

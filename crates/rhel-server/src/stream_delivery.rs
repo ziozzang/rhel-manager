@@ -389,6 +389,23 @@ pub fn validate_safe_rel_filename(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+#[derive(Debug, Clone)]
+pub struct ExternalRepoSource {
+    pub repo_id: String,
+    pub resolved_url: String,
+    pub timeout_secs: u64,
+    pub verify_tls: bool,
+    pub proxy_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct RemoteBlobOrigin {
+    url: String,
+    timeout_secs: u64,
+    verify_tls: bool,
+    proxy_url: Option<String>,
+}
+
 pub struct StreamGateway {
     mirror_root: PathBuf,
     cache_dir: PathBuf,
@@ -401,6 +418,7 @@ pub struct StreamGateway {
     bytes_streamed: AtomicU64,
     repo_cache: RwLock<HashMap<String, CachedRepoEntry>>,
     sha_fallback_paths: RwLock<HashMap<String, PathBuf>>,
+    sha_remote_urls: RwLock<HashMap<String, RemoteBlobOrigin>>,
 }
 
 struct CachedRepoEntry {
@@ -514,6 +532,7 @@ impl StreamGateway {
             bytes_streamed: AtomicU64::new(0),
             repo_cache: RwLock::new(HashMap::new()),
             sha_fallback_paths: RwLock::new(HashMap::new()),
+            sha_remote_urls: RwLock::new(HashMap::new()),
         };
         gw.evict_over_budget(None);
         Ok(gw)
@@ -590,57 +609,76 @@ impl StreamGateway {
             }
         }
 
-        // 2. Cache miss: resolve safely from mirror pool (reject symlinks & traversal),
-        // falling back to verified mirror repo `<repo>/Packages/...` path if pool lacks a link.
+        // 2. Cache miss: resolve safely from mirror pool, local repo fallback path,
+        // or remote HTTP/HTTPS pull-through origin (always SHA-256 verified before caching).
         let pool_sha_root = self.mirror_root.join("pool").join("sha256");
-        let pool_path = match safe_join(&pool_sha_root, [prefix, &format!("{sha}.rpm")]) {
-            Ok(p)
-                if fs::symlink_metadata(&p)
-                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) =>
-            {
-                p
-            }
-            Ok(p) if fs::symlink_metadata(&p).is_ok() => {
+        let local_path_opt: Option<PathBuf> =
+            match safe_join(&pool_sha_root, [prefix, &format!("{sha}.rpm")]) {
+                Ok(p)
+                    if fs::symlink_metadata(&p)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) =>
+                {
+                    Some(p)
+                }
+                Ok(p) if fs::symlink_metadata(&p).is_ok() => {
+                    return Err(BlobError::BadRequest(
+                        "mirror pool blob must be a regular non-symlink file".to_string(),
+                    ));
+                }
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(BlobError::BadRequest(format!(
+                        "invalid mirror pool blob path: {e}"
+                    )));
+                }
+                Ok(_) | Err(_) => self
+                    .sha_fallback_paths
+                    .read()
+                    .ok()
+                    .and_then(|m| m.get(&sha).cloned()),
+            };
+
+        let mut src: Box<dyn Read> = if let Some(pool_path) = local_path_opt {
+            let pool_meta = fs::symlink_metadata(&pool_path).map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    BlobError::NotFound(format!("blob not found in pool: {sha}"))
+                } else {
+                    BlobError::Internal(format!("stat pool blob: {e}"))
+                }
+            })?;
+            if pool_meta.file_type().is_symlink() || !pool_meta.is_file() {
                 return Err(BlobError::BadRequest(
                     "mirror pool blob must be a regular non-symlink file".to_string(),
                 ));
             }
-            Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                return Err(BlobError::BadRequest(format!(
-                    "invalid mirror pool blob path: {e}"
+            Box::new(
+                open_regular_file(&pool_path)
+                    .map_err(|e| BlobError::Internal(format!("open pool blob: {e}")))?,
+            )
+        } else {
+            let remote = self
+                .sha_remote_urls
+                .read()
+                .ok()
+                .and_then(|m| m.get(&sha).cloned())
+                .ok_or_else(|| BlobError::NotFound(format!("blob not found in pool: {sha}")))?;
+            let client = build_repo_http_client(
+                remote.timeout_secs.max(30),
+                remote.verify_tls,
+                remote.proxy_url.as_deref(),
+            )
+            .map_err(BlobError::Internal)?;
+            let resp = client.get(&remote.url).send().map_err(|e| {
+                BlobError::Internal(format!("pull-through fetch {}: {e}", remote.url))
+            })?;
+            if !resp.status().is_success() {
+                return Err(BlobError::NotFound(format!(
+                    "remote blob {} returned HTTP {}",
+                    remote.url,
+                    resp.status()
                 )));
             }
-            Ok(_) | Err(_) => {
-                let fallback = self
-                    .sha_fallback_paths
-                    .read()
-                    .ok()
-                    .and_then(|m| m.get(&sha).cloned());
-                match fallback {
-                    Some(fp) => fp,
-                    None => {
-                        return Err(BlobError::NotFound(format!(
-                            "blob not found in pool: {sha}"
-                        )))
-                    }
-                }
-            }
+            Box::new(resp.take(2 * 1024 * 1024 * 1024))
         };
-        let pool_meta = fs::symlink_metadata(&pool_path).map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                BlobError::NotFound(format!("blob not found in pool: {sha}"))
-            } else {
-                BlobError::Internal(format!("stat pool blob: {e}"))
-            }
-        })?;
-        if pool_meta.file_type().is_symlink() || !pool_meta.is_file() {
-            return Err(BlobError::BadRequest(
-                "mirror pool blob must be a regular non-symlink file".to_string(),
-            ));
-        }
-
-        let mut src = open_regular_file(&pool_path)
-            .map_err(|e| BlobError::Internal(format!("open pool blob: {e}")))?;
 
         fs::create_dir_all(&cache_bucket)
             .map_err(|e| BlobError::Internal(format!("create cache bucket: {e}")))?;
@@ -746,17 +784,71 @@ impl StreamGateway {
 
     /// Loads or returns cached metadata index for `<mirror_root>/repos/<repo_id>`.
     pub fn load_repo_index(&self, repo_id: &str) -> Result<MirrorRepoIndex, String> {
-        StorageName::new(repo_id).map_err(|e| format!("invalid repo_id {repo_id}: {e}"))?;
+        self.load_repo_index_with_sources(repo_id, &[])
+    }
+
+    /// Loads or returns cached metadata index from any supported repository source:
+    /// 1) Inline URL (`http://`, `https://`) or local directory (`file://`, `/path`),
+    /// 2) NAS/local mirror (`<mirror_root>/repos/<repo_id>`),
+    /// 3) Registered custom local/remote repository from `external_sources`.
+    pub fn load_repo_index_with_sources(
+        &self,
+        repo_spec: &str,
+        external_sources: &[ExternalRepoSource],
+    ) -> Result<MirrorRepoIndex, String> {
+        let trimmed = repo_spec.trim();
+        if trimmed.is_empty() {
+            return Err("repository identifier must not be empty".to_string());
+        }
+        if is_http_url(trimmed) {
+            let inline = ExternalRepoSource {
+                repo_id: trimmed.to_string(),
+                resolved_url: trimmed.to_string(),
+                timeout_secs: 30,
+                verify_tls: true,
+                proxy_url: None,
+            };
+            return self.load_repo_index_from_remote_url(trimmed, &inline);
+        }
+        if trimmed.starts_with("file://") || trimmed.starts_with('/') {
+            let dir = normalize_local_repo_path(trimmed)?;
+            return self.load_repo_index_from_local_dir(trimmed, &dir);
+        }
+
+        StorageName::new(trimmed).map_err(|e| format!("invalid repo_id {trimmed}: {e}"))?;
         let repos_root = self.mirror_root.join("repos");
-        let repo_dir = safe_join(&repos_root, [repo_id])
-            .map_err(|e| format!("mirror repo {repo_id} unavailable: {e}"))?;
+        if let Ok(repo_dir) = safe_join(&repos_root, [trimmed]) {
+            if repo_dir.join("repodata/repomd.xml").is_file() {
+                return self.load_repo_index_from_local_dir(trimmed, &repo_dir);
+            }
+        }
+
+        if let Some(ext) = external_sources.iter().find(|s| s.repo_id == trimmed) {
+            let url = ext.resolved_url.trim();
+            if is_http_url(url) {
+                return self.load_repo_index_from_remote_url(trimmed, ext);
+            }
+            let dir = normalize_local_repo_path(url)?;
+            return self.load_repo_index_from_local_dir(trimmed, &dir);
+        }
+
+        Err(format!(
+            "repository '{trimmed}' not found in NAS mirror or configured local/remote repos"
+        ))
+    }
+
+    fn load_repo_index_from_local_dir(
+        &self,
+        cache_key: &str,
+        repo_dir: &Path,
+    ) -> Result<MirrorRepoIndex, String> {
         let repomd_path = repo_dir.join("repodata/repomd.xml");
         let repomd_bytes =
             fs::read(&repomd_path).map_err(|e| format!("read {}: {e}", repomd_path.display()))?;
         let (primary_href, expected_sha) = parse_repomd_primary_loc(&repomd_bytes)?;
         let primary_rel_parts: Vec<&str> = primary_href.split('/').collect();
-        let primary_path = safe_join(&repo_dir, primary_rel_parts)
-            .map_err(|e| format!("unsafe primary location in {repo_id}: {e}"))?;
+        let primary_path = safe_join(repo_dir, primary_rel_parts)
+            .map_err(|e| format!("unsafe primary location in {cache_key}: {e}"))?;
         let primary_sha = expected_sha.unwrap_or_else(|| {
             fs::read(&primary_path)
                 .map(|b| sha256_hex(&b))
@@ -764,15 +856,15 @@ impl StreamGateway {
         });
 
         if let Ok(guard) = self.repo_cache.read() {
-            if let Some(cached) = guard.get(repo_id) {
+            if let Some(cached) = guard.get(cache_key) {
                 if !primary_sha.is_empty() && cached.primary_sha256 == primary_sha {
                     return Ok(cached.index.clone());
                 }
             }
         }
 
-        let (index, fallback_map) =
-            parse_mirror_primary_xml(repo_id, &repo_dir, &primary_path, &primary_sha)?;
+        let (index, fallback_map, _) =
+            parse_mirror_primary_xml(cache_key, Some(repo_dir), &primary_path, &primary_sha)?;
         if let Ok(mut fb) = self.sha_fallback_paths.write() {
             for (sha, path) in fallback_map {
                 fb.entry(sha).or_insert(path);
@@ -780,7 +872,7 @@ impl StreamGateway {
         }
         if let Ok(mut guard) = self.repo_cache.write() {
             guard.insert(
-                repo_id.to_string(),
+                cache_key.to_string(),
                 CachedRepoEntry {
                     primary_sha256: primary_sha,
                     index: index.clone(),
@@ -789,6 +881,207 @@ impl StreamGateway {
         }
         Ok(index)
     }
+
+    fn load_repo_index_from_remote_url(
+        &self,
+        cache_key: &str,
+        src: &ExternalRepoSource,
+    ) -> Result<MirrorRepoIndex, String> {
+        let base_url = src.resolved_url.trim().trim_end_matches('/');
+        if !is_http_url(base_url) {
+            return Err(format!("unsupported remote repo URL: {base_url}"));
+        }
+        let client = build_repo_http_client(
+            src.timeout_secs.max(15),
+            src.verify_tls,
+            src.proxy_url.as_deref(),
+        )?;
+        let repomd_url = format!("{base_url}/repodata/repomd.xml");
+        let repomd_resp = client
+            .get(&repomd_url)
+            .send()
+            .map_err(|e| format!("fetch {repomd_url}: {e}"))?;
+        if !repomd_resp.status().is_success() {
+            return Err(format!(
+                "fetch {repomd_url} failed with HTTP {}",
+                repomd_resp.status()
+            ));
+        }
+        let mut repomd_bytes = Vec::new();
+        repomd_resp
+            .take(16 * 1024 * 1024)
+            .read_to_end(&mut repomd_bytes)
+            .map_err(|e| format!("read {repomd_url}: {e}"))?;
+        let (primary_href, expected_sha) = parse_repomd_primary_loc(&repomd_bytes)?;
+        let clean_href = validate_remote_rel_href(&primary_href)?;
+
+        if let Some(ref exp_sha) = expected_sha {
+            if let Ok(guard) = self.repo_cache.read() {
+                if let Some(cached) = guard.get(cache_key) {
+                    if !exp_sha.is_empty() && cached.primary_sha256 == *exp_sha {
+                        return Ok(cached.index.clone());
+                    }
+                }
+            }
+        }
+
+        let primary_url = format!("{base_url}/{clean_href}");
+        let meta_dir = self.cache_dir.join("remote-meta");
+        fs::create_dir_all(&meta_dir).map_err(|e| format!("create remote-meta cache dir: {e}"))?;
+        let ext = if clean_href.ends_with(".zst") {
+            "primary.xml.zst"
+        } else if clean_href.ends_with(".gz") {
+            "primary.xml.gz"
+        } else {
+            "primary.xml"
+        };
+
+        let cached_primary_path = if let Some(ref exp_sha) = expected_sha {
+            let p = meta_dir.join(format!("{exp_sha}.{ext}"));
+            if p.is_file() {
+                Some(p)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (primary_path, primary_sha) = if let Some(existing) = cached_primary_path {
+            (existing, expected_sha.unwrap_or_default())
+        } else {
+            let resp = client
+                .get(&primary_url)
+                .send()
+                .map_err(|e| format!("fetch {primary_url}: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "fetch {primary_url} failed with HTTP {}",
+                    resp.status()
+                ));
+            }
+            let mut tmp = NamedTempFile::new_in(&meta_dir)
+                .map_err(|e| format!("create remote-meta temp file: {e}"))?;
+            let mut hasher = Sha256::new();
+            let mut limited = resp.take(256 * 1024 * 1024);
+            let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+            loop {
+                let n = limited
+                    .read(&mut buf)
+                    .map_err(|e| format!("read {primary_url}: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                tmp.write_all(&buf[..n])
+                    .map_err(|e| format!("write remote-meta temp file: {e}"))?;
+            }
+            let actual_sha = format!("{:x}", hasher.finalize());
+            if let Some(ref exp_sha) = expected_sha {
+                if !actual_sha.eq_ignore_ascii_case(exp_sha) {
+                    return Err(format!(
+                        "remote repomd primary sha256 mismatch for {cache_key}: expected {exp_sha}, got {actual_sha}"
+                    ));
+                }
+            }
+            let dest = meta_dir.join(format!("{actual_sha}.{ext}"));
+            match tmp.persist_noclobber(&dest) {
+                Ok(_) => {}
+                Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(format!(
+                        "persist remote primary {}: {}",
+                        dest.display(),
+                        err.error
+                    ));
+                }
+            }
+            (dest, actual_sha)
+        };
+
+        let (index, _, remote_hrefs) =
+            parse_mirror_primary_xml(cache_key, None, &primary_path, &primary_sha)?;
+        if let Ok(mut rm) = self.sha_remote_urls.write() {
+            for (sha, href) in remote_hrefs {
+                if let Ok(rel) = validate_remote_rel_href(&href) {
+                    rm.entry(sha).or_insert(RemoteBlobOrigin {
+                        url: format!("{base_url}/{rel}"),
+                        timeout_secs: src.timeout_secs.max(30),
+                        verify_tls: src.verify_tls,
+                        proxy_url: src.proxy_url.clone(),
+                    });
+                }
+            }
+        }
+        if let Ok(mut guard) = self.repo_cache.write() {
+            guard.insert(
+                cache_key.to_string(),
+                CachedRepoEntry {
+                    primary_sha256: primary_sha,
+                    index: index.clone(),
+                },
+            );
+        }
+        Ok(index)
+    }
+}
+
+fn is_http_url(raw: &str) -> bool {
+    raw.starts_with("http://") || raw.starts_with("https://")
+}
+
+fn validate_remote_rel_href(href: &str) -> Result<String, String> {
+    let clean = href.trim().trim_start_matches("./");
+    if clean.is_empty()
+        || clean.starts_with('/')
+        || clean.contains('\\')
+        || clean.contains('\0')
+        || clean.contains("..")
+    {
+        return Err(format!("unsafe relative href in remote repodata: {href}"));
+    }
+    Ok(clean.to_string())
+}
+
+fn normalize_local_repo_path(raw: &str) -> Result<PathBuf, String> {
+    let stripped = raw
+        .trim()
+        .strip_prefix("file://")
+        .unwrap_or_else(|| raw.trim());
+    if stripped.is_empty()
+        || !stripped.starts_with('/')
+        || stripped.contains('\0')
+        || stripped.contains('\\')
+    {
+        return Err(format!("invalid local repository path: {raw}"));
+    }
+    let path = PathBuf::from(stripped);
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(format!("path traversal rejected in local repo path: {raw}"));
+        }
+    }
+    if !path.is_dir() {
+        return Err(format!("local repository directory not found: {raw}"));
+    }
+    Ok(path)
+}
+
+fn build_repo_http_client(
+    timeout_secs: u64,
+    verify_tls: bool,
+    proxy_url: Option<&str>,
+) -> Result<reqwest::blocking::Client, String> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs.clamp(5, 600)))
+        .danger_accept_invalid_certs(!verify_tls);
+    if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = reqwest::Proxy::all(proxy).map_err(|e| format!("invalid proxy {proxy}: {e}"))?;
+        builder = builder.proxy(p);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("build http client: {e}"))
 }
 
 fn open_regular_file(path: &Path) -> io::Result<File> {
@@ -1189,12 +1482,20 @@ fn open_primary_reader(path: &Path) -> Result<Box<dyn Read>, String> {
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn parse_mirror_primary_xml(
     repo_id: &str,
-    repo_dir: &Path,
+    repo_dir: Option<&Path>,
     primary_path: &Path,
     expected_sha: &str,
-) -> Result<(MirrorRepoIndex, Vec<(String, PathBuf)>), String> {
+) -> Result<
+    (
+        MirrorRepoIndex,
+        Vec<(String, PathBuf)>,
+        Vec<(String, String)>,
+    ),
+    String,
+> {
     if !expected_sha.is_empty() {
         let mut f = open_regular_file(primary_path)
             .map_err(|e| format!("open primary {}: {e}", primary_path.display()))?;
@@ -1224,6 +1525,7 @@ fn parse_mirror_primary_xml(
 
     let mut packages: Vec<MirrorPkg> = Vec::new();
     let mut fallback_paths: Vec<(String, PathBuf)> = Vec::new();
+    let mut remote_hrefs: Vec<(String, String)> = Vec::new();
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     let mut by_cap: HashMap<String, Vec<usize>> = HashMap::new();
     let mut by_file: HashMap<String, Vec<usize>> = HashMap::new();
@@ -1359,10 +1661,16 @@ fn parse_mirror_primary_xml(
                         };
                         if validate_safe_rel_filename(&fname).is_ok() {
                             if !location_href.is_empty() {
-                                let parts: Vec<&str> =
-                                    location_href.split('/').filter(|s| !s.is_empty()).collect();
-                                if let Ok(p) = safe_join(repo_dir, parts) {
-                                    fallback_paths.push((pkg_sha256.clone(), p));
+                                if let Some(dir) = repo_dir {
+                                    let parts: Vec<&str> = location_href
+                                        .split('/')
+                                        .filter(|s| !s.is_empty())
+                                        .collect();
+                                    if let Ok(p) = safe_join(dir, parts) {
+                                        fallback_paths.push((pkg_sha256.clone(), p));
+                                    }
+                                } else {
+                                    remote_hrefs.push((pkg_sha256.clone(), location_href.clone()));
                                 }
                             }
                             let idx = packages.len();
@@ -1409,6 +1717,7 @@ fn parse_mirror_primary_xml(
             by_file,
         },
         fallback_paths,
+        remote_hrefs,
     ))
 }
 
@@ -1929,6 +2238,26 @@ pub fn resolve_package_action(
     target_arch: &str,
     installed: &[InstalledPackage],
 ) -> Result<ResolvedPackagePlan, String> {
+    resolve_package_action_with_sources(
+        gateway,
+        repos,
+        packages,
+        action_kind,
+        target_arch,
+        installed,
+        &[],
+    )
+}
+
+pub fn resolve_package_action_with_sources(
+    gateway: &StreamGateway,
+    repos: &[String],
+    packages: &[String],
+    action_kind: &str,
+    target_arch: &str,
+    installed: &[InstalledPackage],
+    external_sources: &[ExternalRepoSource],
+) -> Result<ResolvedPackagePlan, String> {
     if repos.is_empty() {
         return Err("repos array is required for package actions".to_string());
     }
@@ -1937,7 +2266,7 @@ pub fn resolve_package_action(
     }
     let mut loaded = Vec::with_capacity(repos.len());
     for repo_id in repos {
-        loaded.push(gateway.load_repo_index(repo_id)?);
+        loaded.push(gateway.load_repo_index_with_sources(repo_id, external_sources)?);
     }
     let refs: Vec<&MirrorRepoIndex> = loaded.iter().collect();
     let mut merged = MergedRepos::new(refs, target_arch, installed);
@@ -1953,11 +2282,12 @@ pub fn resolve_package_action(
     build_resolved_package_plan(&merged.selected)
 }
 
-pub fn resolve_os_minor_upgrade(
+pub fn resolve_os_minor_upgrade_with_sources(
     gateway: &StreamGateway,
     repos: &[String],
     target_arch: &str,
     installed: &[InstalledPackage],
+    external_sources: &[ExternalRepoSource],
 ) -> Result<ResolvedPackagePlan, String> {
     if repos.is_empty() {
         return Err("repos array is required for os_minor_upgrade".to_string());
@@ -1967,7 +2297,7 @@ pub fn resolve_os_minor_upgrade(
     }
     let mut loaded = Vec::with_capacity(repos.len());
     for repo_id in repos {
-        loaded.push(gateway.load_repo_index(repo_id)?);
+        loaded.push(gateway.load_repo_index_with_sources(repo_id, external_sources)?);
     }
     let refs: Vec<&MirrorRepoIndex> = loaded.iter().collect();
     let mut merged = MergedRepos::new(refs, target_arch, installed);

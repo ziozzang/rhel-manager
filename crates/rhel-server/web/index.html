@@ -196,6 +196,44 @@
   .candidate-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-top: 1px solid var(--border); font-size: 12.5px; flex-wrap: wrap; }
   .candidate-row:first-child { border-top: 0; }
   .candidate-meta { color: var(--muted); font-size: 11.5px; }
+  .repo-picker { position: relative; width: 100%; }
+  .repo-picker > summary {
+    list-style: none;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    min-height: 36px; padding: 6px 11px;
+    border: 1px solid var(--border); border-radius: 6px;
+    background: var(--panel); color: var(--text); font-size: 13px; cursor: pointer;
+  }
+  .repo-picker > summary::-webkit-details-marker { display: none; }
+  .repo-picker[open] > summary { border-color: var(--edge); background: var(--panel-alt); }
+  .repo-picker-summary-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .repo-picker-caret { flex: none; font-size: 11px; color: var(--muted); }
+  .repo-picker-menu {
+    position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 30;
+    min-width: min(460px, 92vw); max-height: 380px;
+    display: flex; flex-direction: column; gap: 8px; padding: 10px;
+    border: 1px solid var(--edge); border-radius: 8px;
+    background: var(--panel); box-shadow: 0 10px 28px rgba(0,0,0,.18);
+  }
+  .repo-picker-list { overflow-y: auto; max-height: 270px; display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
+  .repo-picker-group-title {
+    font-size: 11.5px; font-weight: 700; color: var(--muted);
+    padding: 4px 6px 2px; border-bottom: 1px solid var(--border);
+  }
+  .repo-picker-item {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 4px 6px; border-radius: 5px; cursor: pointer; color: var(--text); font-size: 12.5px;
+  }
+  .repo-picker-item:hover { background: var(--panel-alt); }
+  .repo-picker-item-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .repo-picker-item-meta { display: flex; align-items: center; gap: 5px; flex: none; font-size: 11px; color: var(--muted); }
+  .chip-removable { display: inline-flex; align-items: center; gap: 4px; }
+  .chip-remove-btn {
+    min-height: 0; padding: 0 4px; border: 0; background: transparent;
+    color: var(--muted); font-size: 13px; line-height: 1; cursor: pointer;
+  }
+  .chip-remove-btn:hover { color: var(--crit); background: transparent; }
+  .os-upgrade-strip { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .graph-matches { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px; border-top: 1px solid var(--border); align-items: center; font-size: 12px; color: var(--muted); }
   .login-overlay { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; padding: 16px; background: rgba(0,0,0,.48); }
   .login-card { width: min(380px, 100%); background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 24px; box-shadow: 0 12px 32px rgba(0,0,0,.22); }
@@ -242,7 +280,7 @@
       <button type="button" class="nav-item" data-tab="fleet-cve" aria-controls="tab-fleet-cve"><span>전체 보안버그(Fleet CVE)</span></button>
       <button type="button" class="nav-item" data-tab="graph" aria-controls="tab-graph"><span>의존성 분석</span></button>
       <button type="button" class="nav-item" data-tab="rollout" aria-controls="tab-rollout"><span class="nav-num">04</span><span>패치 배포</span></button>
-      <button type="button" class="nav-item" data-tab="pkg-ops" aria-controls="tab-pkg-ops"><span>패키지 설치 · 제거</span></button>
+      <button type="button" class="nav-item" data-tab="pkg-ops" aria-controls="tab-pkg-ops"><span>패키지 · 배포판 관리</span></button>
     </div>
     <div class="nav-label">관리</div>
     <div class="nav-group">
@@ -920,6 +958,11 @@
       <div style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">
         중앙 서버가 NAS 미러에서 필요한 패키지만 추려 <strong>Ed25519 서명</strong> 후 스트림으로 주입합니다. 에이전트가 실시간 SHA-256 및 <code>gpgcheck=1</code> 검증 후 설치하고 결과를 감사 로그에 기록합니다.
       </div>
+      <div id="nodeOpsQuickUpgradeBar" class="form-row" style="padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--panel-alt);margin-bottom:10px;gap:8px;align-items:center;">
+        <span style="font-size:12px;font-weight:600;">빠른 배포판 판올림:</span>
+        <span class="pill pill-dep" id="nodeOpsCurrentOsBadge">서버 선택 대기</span>
+        <div id="nodeOpsOsUpgradeButtons" class="os-upgrade-strip"></div>
+      </div>
       <div class="form-row" style="flex-wrap:wrap;gap:8px;margin-bottom:8px;">
         <label style="display:flex;flex-direction:column;gap:3px;min-width:240px;">
           <span style="font-size:12px;color:var(--muted);">대상 노드 (에이전트)</span>
@@ -935,25 +978,47 @@
             <option value="config_apply">선언형 설정 적용 + 자동 롤백 (config_apply)</option>
           </select>
         </label>
-        <label id="nodeOpsReleaseverWrap" style="display:none;flex-direction:column;gap:3px;min-width:160px;">
+        <label id="nodeOpsReleaseverWrap" style="display:none;flex-direction:column;gap:3px;min-width:170px;">
           <span style="font-size:12px;color:var(--muted);">목표 RHEL 마이너 버전</span>
           <select id="nodeOpsReleasever" aria-label="목표 RHEL 마이너 버전" data-change="onNodeOpsReleaseverChange">
-            <option value="9.4">9.4 (EUS)</option>
-            <option value="9.6">9.6 (EUS)</option>
-            <option value="9.8">9.8 (EUS)</option>
+            <option value="9.4">RHEL 9.4 (EUS)</option>
+            <option value="9.6">RHEL 9.6 (EUS)</option>
+            <option value="9.8">RHEL 9.8 (EUS)</option>
+            <option value="9">RHEL 9 최신 (Mainline)</option>
           </select>
         </label>
       </div>
 
-      <div id="nodeOpsPkgFields" class="form-row" style="flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+      <div id="nodeOpsPkgFields" class="form-row" style="flex-wrap:wrap;gap:8px;margin-bottom:8px;align-items:flex-start;">
         <label id="nodeOpsPackagesWrap" style="display:flex;flex-direction:column;gap:3px;flex:1;min-width:260px;">
           <span style="font-size:12px;color:var(--muted);">대상 패키지 (쉼표/공백 구분, 예: curl-minimal, jq)</span>
           <input type="text" id="nodeOpsPackages" aria-label="대상 패키지 목록" placeholder="예: curl-minimal, jq 또는 취약점 탭에서 선택 후 채우기" />
         </label>
-        <label id="nodeOpsReposWrap" style="display:flex;flex-direction:column;gap:3px;flex:1;min-width:280px;">
-          <span style="font-size:12px;color:var(--muted);">NAS 미러 리포지토리 (쉼표 구분, 비우면 노드 OS 기준 자동 선택)</span>
-          <input type="text" id="nodeOpsRepos" aria-label="NAS 미러 리포지토리 목록" placeholder="예: rhel-9.2-eus-baseos-x86_64, rhel-9.2-eus-appstream-x86_64" />
-        </label>
+        <div id="nodeOpsReposWrap" style="display:flex;flex-direction:column;gap:3px;flex:1;min-width:300px;">
+          <span style="font-size:12px;color:var(--muted);">패키지 리포지토리 (NAS 미러 · 로컬 파일 · 원격/커스텀 · 체크박스 선택)</span>
+          <input type="hidden" id="nodeOpsRepos" aria-label="패키지 리포지토리 목록" />
+          <details class="repo-picker" id="nodeOpsRepoPicker">
+            <summary>
+              <span id="nodeOpsRepoSummary" class="repo-picker-summary-text">리포지토리 선택 (자동)</span>
+              <span class="repo-picker-caret" aria-hidden="true">▾</span>
+            </summary>
+            <div class="repo-picker-menu">
+              <div class="form-row" style="margin-bottom:0;gap:6px;">
+                <input type="search" id="nodeOpsRepoSearch" aria-label="리포 검색" placeholder="리포 검색 (예: 9.4, eus, epel, 로컬, 원격, https://)" style="flex:1;" data-input="filterMirrorRepoPicker" data-args='["nodeOps"]' />
+                <button type="button" class="sm" data-click="applyRepoPickerPreset" data-args='["nodeOps","auto"]'>현 판 자동</button>
+                <button type="button" class="sm" data-click="applyRepoPickerPreset" data-args='["nodeOps","epel"]'>+EPEL 9</button>
+                <button type="button" class="sm" data-click="applyRepoPickerPreset" data-args='["nodeOps","clear"]'>전체 해제</button>
+              </div>
+              <div id="nodeOpsRepoChecklist" class="repo-picker-list"></div>
+              <div class="form-row" style="margin:0;padding-top:8px;border-top:1px solid var(--border);gap:6px;">
+                <input type="text" id="nodeOpsCustomRepoId" aria-label="커스텀 리포 ID" placeholder="커스텀 ID (예: corp-el9)" style="width:128px;" />
+                <input type="text" id="nodeOpsCustomRepoUrl" aria-label="커스텀 리포 경로 또는 URL" placeholder="/로컬경로, file://, https:// 원격 URL" style="flex:1;" data-enter="addCustomMirrorRepo" data-args='["nodeOps"]' />
+                <button type="button" class="sm primary" data-click="addCustomMirrorRepo" data-args='["nodeOps"]'>+ 커스텀 추가</button>
+              </div>
+            </div>
+          </details>
+          <div id="nodeOpsRepoChips" class="chip-list" style="margin-top:4px;"></div>
+        </div>
       </div>
 
       <div id="nodeOpsConfigFields" style="display:none;margin-bottom:8px;">
@@ -1086,31 +1151,65 @@
     </div>
   </section>
 
-  <section id="tab-pkg-ops" class="tab-panel" data-description="선택한 서버에 특정 패키지를 서명 스트림으로 신규 설치·강제 업그레이드하거나 안전하게 제거합니다." data-stage="4" hidden>
+  <section id="tab-pkg-ops" class="tab-panel" data-description="선택한 서버의 RHEL 배포판 판올림(마이너 업그레이드)과 특정 패키지 신규 설치·강제 업그레이드·안전 제거를 실행합니다." data-stage="4" hidden>
     <div class="card card-pad">
       <div class="card-title">
-        <span>대상 서버 및 NAS 미러 리포 선택</span>
+        <span>대상 서버 및 패키지 리포지토리 선택</span>
         <div class="toolbar-group">
-          <button class="sm" data-click="setPkgOpsRepoPreset" data-args='["auto"]'>현 판 EUS 자동</button>
-          <button class="sm" data-click="setPkgOpsRepoPreset" data-args='["9.2"]'>9.2 EUS</button>
-          <button class="sm" data-click="setPkgOpsRepoPreset" data-args='["9.4"]'>9.4 EUS</button>
-          <button class="sm" data-click="setPkgOpsRepoPreset" data-args='["9.6"]'>9.6 EUS</button>
-          <button class="sm" data-click="setPkgOpsRepoPreset" data-args='["9.8"]'>9.8 EUS</button>
-          <button class="sm" data-click="setPkgOpsRepoPreset" data-args='["epel"]'>EPEL 9 추가</button>
+          <button type="button" class="sm" data-click="setPkgOpsRepoPreset" data-args='["auto"]'>현 판 EUS 자동</button>
+          <button type="button" class="sm" data-click="setPkgOpsRepoPreset" data-args='["9.2"]'>9.2 EUS</button>
+          <button type="button" class="sm" data-click="setPkgOpsRepoPreset" data-args='["9.4"]'>9.4 EUS</button>
+          <button type="button" class="sm" data-click="setPkgOpsRepoPreset" data-args='["9.6"]'>9.6 EUS</button>
+          <button type="button" class="sm" data-click="setPkgOpsRepoPreset" data-args='["9.8"]'>9.8 EUS</button>
+          <button type="button" class="sm" data-click="setPkgOpsRepoPreset" data-args='["epel"]'>+EPEL 9</button>
+          <button type="button" class="sm" data-click="setPkgOpsRepoPreset" data-args='["clear"]'>선택 해제</button>
         </div>
       </div>
-      <div class="form-row" style="flex-wrap:wrap;gap:8px;">
+      <div class="form-row" style="flex-wrap:wrap;gap:8px;align-items:flex-start;">
         <label style="display:flex;flex-direction:column;gap:3px;min-width:260px;">
           <span style="font-size:12px;color:var(--muted);">대상 서버 (등록된 에이전트)</span>
           <select id="pkgOpsAgentSelect" aria-label="패키지 관리 대상 서버" data-change="loadPkgOpsInstalled"></select>
         </label>
-        <label style="display:flex;flex-direction:column;gap:3px;flex:1;min-width:300px;">
-          <span style="font-size:12px;color:var(--muted);">NAS 미러 리포지토리 (쉼표 구분)</span>
-          <input type="text" id="pkgOpsReposInput" aria-label="패키지 설치용 NAS 리포" placeholder="예: rhel-9.2-eus-baseos-x86_64, rhel-9.2-eus-appstream-x86_64" />
-        </label>
-        <button data-click="loadPkgOpsInstalled" style="align-self:flex-end;">설치 목록 새로고침</button>
+        <div style="display:flex;flex-direction:column;gap:3px;flex:1;min-width:320px;">
+          <span style="font-size:12px;color:var(--muted);">패키지 리포지토리 (NAS 미러 · 로컬 파일 · 원격/커스텀 · 체크박스 선택)</span>
+          <input type="hidden" id="pkgOpsReposInput" aria-label="패키지 설치용 리포지토리" />
+          <details class="repo-picker" id="pkgOpsRepoPicker">
+            <summary>
+              <span id="pkgOpsRepoSummary" class="repo-picker-summary-text">리포지토리 불러오는 중...</span>
+              <span class="repo-picker-caret" aria-hidden="true">▾</span>
+            </summary>
+            <div class="repo-picker-menu">
+              <div class="form-row" style="margin-bottom:0;gap:6px;">
+                <input type="search" id="pkgOpsRepoSearch" aria-label="리포 검색" placeholder="리포 검색 (예: 9.4, eus, epel, 로컬, 원격, https://)" style="flex:1;" data-input="filterMirrorRepoPicker" data-args='["pkgOps"]' />
+                <button type="button" class="sm" data-click="setPkgOpsRepoPreset" data-args='["auto"]'>현 판 자동</button>
+                <button type="button" class="sm" data-click="setPkgOpsRepoPreset" data-args='["epel"]'>+EPEL 9</button>
+                <button type="button" class="sm" data-click="setPkgOpsRepoPreset" data-args='["clear"]'>전체 해제</button>
+              </div>
+              <div id="pkgOpsRepoChecklist" class="repo-picker-list"></div>
+              <div class="form-row" style="margin:0;padding-top:8px;border-top:1px solid var(--border);gap:6px;">
+                <input type="text" id="pkgOpsCustomRepoId" aria-label="커스텀 리포 ID" placeholder="커스텀 ID (예: corp-el9)" style="width:128px;" />
+                <input type="text" id="pkgOpsCustomRepoUrl" aria-label="커스텀 리포 경로 또는 URL" placeholder="/로컬경로, file://, https:// 원격 URL" style="flex:1;" data-enter="addCustomMirrorRepo" data-args='["pkgOps"]' />
+                <button type="button" class="sm primary" data-click="addCustomMirrorRepo" data-args='["pkgOps"]'>+ 커스텀 추가</button>
+              </div>
+            </div>
+          </details>
+          <div id="pkgOpsRepoChips" class="chip-list" style="margin-top:4px;"></div>
+        </div>
+        <button type="button" data-click="loadPkgOpsInstalled" style="margin-top:21px;">설치 목록 새로고침</button>
       </div>
       <div id="pkgOpsStatus" style="font-size:12.5px;color:var(--muted);margin-top:8px;" role="status">대상 서버를 선택하면 설치된 패키지 목록을 불러옵니다.</div>
+    </div>
+
+    <div class="card card-pad" id="pkgOpsOsUpgradeCard">
+      <div class="card-title">
+        <span>배포판 판올림 (RHEL OS 마이너 업그레이드)</span>
+        <span class="pill pill-dep" id="pkgOpsCurrentOsBadge">서버 선택 대기</span>
+      </div>
+      <div style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">
+        선택한 서버의 RHEL 마이너 버전을 NAS 미러의 Ed25519 서명 스트림(<code>dnf distro-sync</code>)으로 업그레이드합니다. 완료되면 <code>/etc/redhat-release</code>와 <code>rpmdb</code>가 자동 갱신되며, 현재 버전 이하로의 버튼은 비활성화됩니다.
+      </div>
+      <div id="pkgOpsOsUpgradeButtons" class="os-upgrade-strip"></div>
+      <div id="pkgOpsOsUpgradeStatus" style="font-size:12px;color:var(--muted);margin-top:8px;" role="status"></div>
     </div>
 
     <div class="grid-2">

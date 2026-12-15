@@ -46,6 +46,10 @@ const state = {
   selectedHostProfile: null,
   pkgOpsInstalled: [],
   pkgOpsMirrorResults: [],
+  mirrorRepos: [],
+  mirrorReposLoaded: false,
+  pkgOpsSelectedRepos: new Set(),
+  nodeOpsSelectedRepos: new Set(),
   plannerPolicy: null,
   plannerProposals: [],
   plannerMirrorSig: ''
@@ -489,12 +493,12 @@ async function switchTab(name) {
   if (name === 'rollout') {
     syncNodeOpsAgentSelect();
     updateNodeOpsForm();
-    await Promise.all([loadPatchPlanner(), loadNodeOpsJobs(), loadJobsAndCampaigns()]);
+    await Promise.all([loadMirrorRepos(), loadPatchPlanner(), loadNodeOpsJobs(), loadJobsAndCampaigns()]);
     if (currentView === 'rollout') await planBundle();
   }
   if (name === 'pkg-ops') {
     syncPkgOpsAgentSelect();
-    await loadPkgOpsInstalled();
+    await Promise.all([loadMirrorRepos(), loadPkgOpsInstalled()]);
   }
   if (name === 'audit') await loadAudit();
   if (name === 'fleet-cve') await loadFleetCves();
@@ -3948,6 +3952,9 @@ function domEl(tag, opts = {}, ...children) {
   if (opts.style) node.style.cssText = opts.style;
   if (opts.type) node.type = opts.type;
   if (opts.title) node.title = opts.title;
+  if (opts.disabled !== undefined) node.disabled = Boolean(opts.disabled);
+  if (opts.checked !== undefined) node.checked = Boolean(opts.checked);
+  if (opts.value !== undefined) node.value = String(opts.value);
   if (opts.text !== undefined) node.textContent = String(opts.text);
   if (opts.dataset) {
     for (const [k, v] of Object.entries(opts.dataset)) {
@@ -4484,6 +4491,393 @@ function isProtectedPackageName(name) {
     || n.startsWith('rhel-agent') || n.startsWith('rhel-manager');
 }
 
+const DEFAULT_MIRROR_REPOS_FALLBACK = [
+  { id: 'rhel-9.2-eus-baseos-x86_64', group: 'RHEL 9.2 (EUS)', group_order: 1, minor: '9.2', is_eus: true },
+  { id: 'rhel-9.2-eus-appstream-x86_64', group: 'RHEL 9.2 (EUS)', group_order: 1, minor: '9.2', is_eus: true },
+  { id: 'rhel-9.4-eus-baseos-x86_64', group: 'RHEL 9.4 (EUS)', group_order: 2, minor: '9.4', is_eus: true },
+  { id: 'rhel-9.4-eus-appstream-x86_64', group: 'RHEL 9.4 (EUS)', group_order: 2, minor: '9.4', is_eus: true },
+  { id: 'rhel-9.6-eus-baseos-x86_64', group: 'RHEL 9.6 (EUS)', group_order: 3, minor: '9.6', is_eus: true },
+  { id: 'rhel-9.6-eus-appstream-x86_64', group: 'RHEL 9.6 (EUS)', group_order: 3, minor: '9.6', is_eus: true },
+  { id: 'rhel-9.8-eus-baseos-x86_64', group: 'RHEL 9.8 (EUS)', group_order: 4, minor: '9.8', is_eus: true },
+  { id: 'rhel-9.8-eus-appstream-x86_64', group: 'RHEL 9.8 (EUS)', group_order: 4, minor: '9.8', is_eus: true },
+  { id: 'rhel-9-baseos-x86_64', group: 'RHEL 9 최신', group_order: 5, minor: '9', is_eus: false },
+  { id: 'rhel-9-appstream-x86_64', group: 'RHEL 9 최신', group_order: 5, minor: '9', is_eus: false },
+  { id: 'epel-9-x86_64', group: 'EPEL · 공개 리포', group_order: 7, minor: '', is_eus: false }
+];
+
+const OS_UPGRADE_TARGETS = [
+  { releasever: '9.4', minorNum: 4, label: 'RHEL 9.4 (EUS)로 판올림', shortLabel: '9.4 EUS' },
+  { releasever: '9.6', minorNum: 6, label: 'RHEL 9.6 (EUS)로 판올림', shortLabel: '9.6 EUS' },
+  { releasever: '9.8', minorNum: 8, label: 'RHEL 9.8 (EUS)로 판올림', shortLabel: '9.8 EUS' },
+  { releasever: '9', minorNum: 99, label: 'RHEL 9 최신으로 판올림', shortLabel: 'RHEL 9 최신' }
+];
+
+function parseRhel9MinorNum(osVersion) {
+  const s = String(osVersion || '').trim();
+  const m = s.match(/9\.(\d+)/);
+  if (m) return parseInt(m[1], 10);
+  if (s === '9' || /^rhel\s*9$/i.test(s)) return 99;
+  return null;
+}
+
+function reposForTargetReleasever(rv) {
+  const clean = String(rv || '').trim();
+  if (clean === '9') {
+    return ['rhel-9-baseos-x86_64', 'rhel-9-appstream-x86_64'];
+  }
+  return [`rhel-${clean}-eus-baseos-x86_64`, `rhel-${clean}-eus-appstream-x86_64`];
+}
+
+const REPO_SOURCE_META = {
+  nas_mirror: { label: 'NAS 미러', cls: 'pill-muted' },
+  local_file: { label: '로컬 파일', cls: 'pill-dep' },
+  remote_http: { label: '원격 HTTP', cls: 'pill-important' }
+};
+
+function getRepoPickerConfig(scope) {
+  if (scope === 'nodeOps') {
+    return {
+      set: state.nodeOpsSelectedRepos,
+      inputId: 'nodeOpsRepos',
+      summaryId: 'nodeOpsRepoSummary',
+      checklistId: 'nodeOpsRepoChecklist',
+      searchId: 'nodeOpsRepoSearch',
+      chipsId: 'nodeOpsRepoChips',
+      customIdInput: 'nodeOpsCustomRepoId',
+      customUrlInput: 'nodeOpsCustomRepoUrl',
+      agentSelectId: 'nodeOpsAgentSelect',
+      emptySummary: '리포지토리 선택 (비우면 노드 OS 기준 자동)'
+    };
+  }
+  return {
+    set: state.pkgOpsSelectedRepos,
+    inputId: 'pkgOpsReposInput',
+    summaryId: 'pkgOpsRepoSummary',
+    checklistId: 'pkgOpsRepoChecklist',
+    searchId: 'pkgOpsRepoSearch',
+    chipsId: 'pkgOpsRepoChips',
+    customIdInput: 'pkgOpsCustomRepoId',
+    customUrlInput: 'pkgOpsCustomRepoUrl',
+    agentSelectId: 'pkgOpsAgentSelect',
+    emptySummary: '리포지토리 선택 (비우면 현 판 EUS 자동)'
+  };
+}
+
+async function addCustomMirrorRepo(scope) {
+  const cfg = getRepoPickerConfig(scope);
+  const idEl = byId(cfg.customIdInput);
+  const urlEl = byId(cfg.customUrlInput);
+  const repoId = (idEl?.value || '').trim();
+  const sourceUrl = (urlEl?.value || '').trim();
+  if (!repoId || !sourceUrl) {
+    notify('커스텀 리포 ID와 로컬 경로(/..., file://) 또는 원격 URL(https://...)을 모두 입력하세요.');
+    return;
+  }
+  const res = await maintenanceFetch('superadmin', '/api/v1/node-ops/custom-repos', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repo_id: repoId, name: repoId, source_url: sourceUrl, enabled: true })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    notify(out.error || `커스텀 리포 등록 실패 (HTTP ${res.status})`);
+    return;
+  }
+  if (idEl) idEl.value = '';
+  if (urlEl) urlEl.value = '';
+  await loadMirrorRepos(true);
+  toggleMirrorRepo(scope, repoId, true);
+  notify(`커스텀 리포 '${repoId}' 등록 및 선택 완료 (${out.repo?.source_kind || 'custom'})`);
+}
+
+function getSelectedMirrorRepos(scope) {
+  const cfg = getRepoPickerConfig(scope);
+  if (cfg.set.size > 0) return [...cfg.set];
+  const raw = (byId(cfg.inputId)?.value || '').trim();
+  return raw ? raw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean) : [];
+}
+
+function setMirrorRepoSelection(scope, repoList) {
+  const cfg = getRepoPickerConfig(scope);
+  cfg.set.clear();
+  for (const r of (repoList || [])) {
+    const clean = String(r || '').trim();
+    if (clean) cfg.set.add(clean);
+  }
+  const hiddenInput = byId(cfg.inputId);
+  if (hiddenInput) hiddenInput.value = [...cfg.set].join(', ');
+  renderMirrorRepoPicker(scope);
+}
+
+function toggleMirrorRepo(scope, repoId, forceState) {
+  const cfg = getRepoPickerConfig(scope);
+  const id = String(repoId || '').trim();
+  if (!id) return;
+  if (typeof forceState === 'boolean') {
+    if (forceState) cfg.set.add(id);
+    else cfg.set.delete(id);
+  } else if (cfg.set.has(id)) {
+    cfg.set.delete(id);
+  } else {
+    cfg.set.add(id);
+  }
+  const hiddenInput = byId(cfg.inputId);
+  if (hiddenInput) hiddenInput.value = [...cfg.set].join(', ');
+  renderMirrorRepoPicker(scope);
+}
+
+function filterMirrorRepoPicker(scope) {
+  renderMirrorRepoPicker(scope);
+}
+
+function applyRepoPickerPreset(scope, preset) {
+  const cfg = getRepoPickerConfig(scope);
+  if (preset === 'clear') {
+    setMirrorRepoSelection(scope, []);
+    return;
+  }
+  if (preset === 'epel') {
+    const cur = getSelectedMirrorRepos(scope);
+    if (!cur.includes('epel-9-x86_64')) cur.push('epel-9-x86_64');
+    setMirrorRepoSelection(scope, cur);
+    return;
+  }
+  if (preset === 'auto') {
+    const aid = byId(cfg.agentSelectId)?.value || '';
+    const agt = (state.agents || []).find(a => a.agent_id === aid);
+    const defaults = defaultReposForOsVersion(agt?.os_version).split(/[\s,]+/).filter(Boolean);
+    setMirrorRepoSelection(scope, defaults);
+    return;
+  }
+  setMirrorRepoSelection(scope, reposForTargetReleasever(preset));
+}
+
+async function loadMirrorRepos(force = false) {
+  if (state.mirrorReposLoaded && !force && state.mirrorRepos.length > 0) {
+    renderMirrorRepoPicker('pkgOps');
+    renderMirrorRepoPicker('nodeOps');
+    return;
+  }
+  try {
+    const res = await apiFetch('/api/v1/node-ops/mirror-repos');
+    if (res && res.ok) {
+      const data = await res.json().catch(() => ({}));
+      const list = Array.isArray(data.repos) ? data.repos : [];
+      state.mirrorRepos = list.length > 0 ? list : DEFAULT_MIRROR_REPOS_FALLBACK;
+      state.mirrorReposLoaded = true;
+    } else if (state.mirrorRepos.length === 0) {
+      state.mirrorRepos = DEFAULT_MIRROR_REPOS_FALLBACK;
+    }
+  } catch {
+    if (state.mirrorRepos.length === 0) {
+      state.mirrorRepos = DEFAULT_MIRROR_REPOS_FALLBACK;
+    }
+  }
+  renderMirrorRepoPicker('pkgOps');
+  renderMirrorRepoPicker('nodeOps');
+}
+
+function renderMirrorRepoPicker(scope) {
+  const cfg = getRepoPickerConfig(scope);
+  const selected = [...cfg.set];
+  const summaryEl = byId(cfg.summaryId);
+  if (summaryEl) {
+    if (selected.length === 0) {
+      summaryEl.textContent = cfg.emptySummary;
+    } else if (selected.length <= 2) {
+      summaryEl.textContent = `${selected.length}개 선택됨 · ${selected.join(', ')}`;
+    } else {
+      summaryEl.textContent = `${selected.length}개 선택됨 · ${selected.slice(0, 2).join(', ')} 외 ${selected.length - 2}개`;
+    }
+  }
+
+  const chipsEl = byId(cfg.chipsId);
+  if (chipsEl) {
+    if (selected.length === 0) {
+      chipsEl.replaceChildren();
+    } else {
+      const chips = selected.map(id => domEl('span', { className: 'chip mono chip-removable' },
+        domEl('span', { text: id }),
+        domEl('button', {
+          type: 'button',
+          className: 'chip-remove-btn',
+          title: `${id} 선택 해제`,
+          text: '×',
+          dataset: { click: 'toggleMirrorRepo', args: JSON.stringify([scope, id, false]) }
+        })
+      ));
+      chipsEl.replaceChildren(...chips);
+    }
+  }
+
+  const listEl = byId(cfg.checklistId);
+  if (!listEl) return;
+  const catalog = state.mirrorRepos.length > 0 ? state.mirrorRepos : DEFAULT_MIRROR_REPOS_FALLBACK;
+  const q = (byId(cfg.searchId)?.value || '').trim().toLowerCase();
+  const filtered = catalog.filter(r => {
+    if (!q) return true;
+    const srcMeta = REPO_SOURCE_META[r.source_kind] || REPO_SOURCE_META.nas_mirror;
+    return String(r.id || '').toLowerCase().includes(q)
+      || String(r.name || '').toLowerCase().includes(q)
+      || String(r.group || '').toLowerCase().includes(q)
+      || String(r.minor || '').toLowerCase().includes(q)
+      || String(r.url || '').toLowerCase().includes(q)
+      || String(r.source_kind || '').toLowerCase().includes(q)
+      || srcMeta.label.toLowerCase().includes(q);
+  });
+
+  if (filtered.length === 0) {
+    listEl.replaceChildren(domEl('div', {
+      style: 'padding:10px;font-size:12px;color:var(--muted);text-align:center;',
+      text: '일치하는 리포지토리가 없습니다. 아래에서 로컬 경로 또는 원격 URL로 직접 추가할 수 있습니다.'
+    }));
+    return;
+  }
+
+  const grouped = new Map();
+  for (const repo of filtered) {
+    const g = repo.group || '기타 리포';
+    if (!grouped.has(g)) grouped.set(g, []);
+    grouped.get(g).push(repo);
+  }
+
+  const nodes = [];
+  for (const [groupName, repos] of grouped.entries()) {
+    nodes.push(domEl('div', { className: 'repo-picker-group-title', text: `${groupName} (${repos.length})` }));
+    for (const repo of repos) {
+      const checked = cfg.set.has(repo.id);
+      const srcMeta = REPO_SOURCE_META[repo.source_kind] || REPO_SOURCE_META.nas_mirror;
+      const cb = domEl('input', {
+        type: 'checkbox',
+        checked,
+        dataset: { change: 'toggleMirrorRepo', args: JSON.stringify([scope, repo.id]) }
+      });
+      const left = domEl('span', { className: 'repo-picker-item-left' },
+        cb,
+        domEl('span', { className: 'mono', text: repo.id })
+      );
+      const meta = domEl('span', { className: 'repo-picker-item-meta' });
+      meta.appendChild(domEl('span', { className: `pill ${srcMeta.cls}`, text: srcMeta.label }));
+      if (repo.is_eus) {
+        meta.appendChild(domEl('span', { className: 'pill pill-safe', text: 'EUS' }));
+      }
+      if (typeof repo.package_count === 'number') {
+        meta.appendChild(domEl('span', { text: `${repo.package_count.toLocaleString()}개` }));
+      }
+      const itemTitle = repo.url ? `${repo.name || repo.id} · ${repo.url}` : (repo.name || repo.id);
+      nodes.push(domEl('label', { className: 'repo-picker-item', title: itemTitle }, left, meta));
+    }
+  }
+  listEl.replaceChildren(...nodes);
+}
+
+function renderOsUpgradeControls(scope) {
+  const isNodeOps = scope === 'nodeOps';
+  const selectId = isNodeOps ? 'nodeOpsAgentSelect' : 'pkgOpsAgentSelect';
+  const badgeId = isNodeOps ? 'nodeOpsCurrentOsBadge' : 'pkgOpsCurrentOsBadge';
+  const btnsId = isNodeOps ? 'nodeOpsOsUpgradeButtons' : 'pkgOpsOsUpgradeButtons';
+  const statusId = isNodeOps ? null : 'pkgOpsOsUpgradeStatus';
+
+  const aid = (byId(selectId)?.value || '').trim();
+  const agt = (state.agents || []).find(a => a.agent_id === aid) || null;
+  const badgeEl = byId(badgeId);
+  const btnsEl = byId(btnsId);
+  const statusEl = statusId ? byId(statusId) : null;
+
+  if (!agt) {
+    if (badgeEl) badgeEl.textContent = '등록된 서버 없음';
+    if (btnsEl) btnsEl.replaceChildren(domEl('span', { style: 'font-size:12px;color:var(--muted);', text: '먼저 대상 서버를 선택하세요.' }));
+    if (statusEl) statusEl.textContent = '';
+    return;
+  }
+
+  const osVer = agt.os_version || '?';
+  const curMinor = parseRhel9MinorNum(osVer);
+  if (badgeEl) {
+    badgeEl.textContent = `${agt.hostname || agt.agent_id} · 현재 RHEL ${osVer} · ${agt.arch || 'x86_64'}`;
+  }
+
+  if (btnsEl) {
+    let firstEligibleMarked = false;
+    const buttons = OS_UPGRADE_TARGETS.map(target => {
+      const isLowerOrEqual = curMinor !== null && target.minorNum <= curMinor;
+      const isCurrent = curMinor !== null && target.minorNum === curMinor;
+      let label = isNodeOps ? target.shortLabel : target.label;
+      if (isCurrent) label += ' (현재)';
+      else if (isLowerOrEqual) label += ' (하위)';
+      const isPrimary = !isLowerOrEqual && !firstEligibleMarked;
+      if (isPrimary) firstEligibleMarked = true;
+      return domEl('button', {
+        type: 'button',
+        className: isNodeOps ? (isPrimary ? 'sm primary' : 'sm') : (isPrimary ? 'primary' : ''),
+        disabled: isLowerOrEqual,
+        title: isLowerOrEqual
+          ? `현재 서버(RHEL ${osVer}) 이하 버전으로는 판올림할 수 없습니다.`
+          : `NAS 미러(${reposForTargetReleasever(target.releasever).join(', ')})에서 RHEL ${target.releasever}로 서명 스트림 판올림`,
+        text: label,
+        dataset: { click: 'dispatchOsMinorUpgrade', args: JSON.stringify([scope, target.releasever]) }
+      });
+    });
+    btnsEl.replaceChildren(...buttons);
+  }
+
+  if (statusEl) {
+    const eligible = OS_UPGRADE_TARGETS.filter(t => curMinor === null || t.minorNum > curMinor);
+    statusEl.textContent = eligible.length > 0
+      ? `판올림 가능 대상: ${eligible.map(t => t.shortLabel).join(', ')} (선택 시 NAS 미러 BaseOS+AppStream으로 자동 서명·스트림 실행)`
+      : `현재 서버(RHEL ${osVer})는 이미 최신 RHEL 9 계열입니다.`;
+  }
+}
+
+async function dispatchOsMinorUpgrade(scope, targetReleasever) {
+  const selectId = scope === 'nodeOps' ? 'nodeOpsAgentSelect' : 'pkgOpsAgentSelect';
+  const statusId = scope === 'nodeOps' ? 'nodeOpsSubmitStatus' : 'pkgOpsOsUpgradeStatus';
+  const aid = (byId(selectId)?.value || '').trim();
+  const statusEl = byId(statusId);
+  if (!aid) {
+    notify('판올림할 대상 서버를 먼저 선택하세요.');
+    return;
+  }
+  const agt = (state.agents || []).find(a => a.agent_id === aid);
+  const rv = String(targetReleasever || '').trim();
+  if (!rv) return;
+  const repos = reposForTargetReleasever(rv);
+  if (statusEl) {
+    statusEl.textContent = `${agt?.hostname || aid} → RHEL ${rv} 서명 판올림 작업 생성 중 (NAS: ${repos.join(', ')})...`;
+  }
+  const res = await maintenanceFetch('superadmin', `/api/v1/node-ops/agents/${encodeURIComponent(aid)}/jobs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action_kind: 'os_minor_upgrade',
+      target_releasever: rv,
+      repos,
+      reason: `console:os_minor_upgrade:${agt?.os_version || '?'}->${rv}`
+    })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = out.error || `배포판 판올림 요청 실패 (HTTP ${res.status})`;
+    if (statusEl) statusEl.textContent = '오류: ' + msg;
+    notify(msg);
+    return;
+  }
+  const jobId = out.job_id || (out.job && out.job.job_id) || '';
+  state.selectedNodeOpsJobId = jobId || state.selectedNodeOpsJobId;
+  if (statusEl) {
+    statusEl.textContent = `RHEL ${rv} 판올림 작업 등록 완료: ${jobId} — 에이전트가 5초 내 dnf distro-sync를 실행합니다.`;
+  }
+  notify(`RHEL ${rv} 배포판 판올림 작업 등록됨: ${jobId}`);
+  if (scope !== 'nodeOps') {
+    await switchTab('rollout');
+  } else {
+    await loadNodeOpsJobs();
+  }
+  if (jobId) await inspectNodeOpsJob(jobId);
+}
+
 function syncPkgOpsAgentSelect() {
   const sel = byId('pkgOpsAgentSelect');
   if (!sel) return;
@@ -4492,6 +4886,7 @@ function syncPkgOpsAgentSelect() {
   const active = (state.agents || []).filter(a => !a.revoked);
   if (active.length === 0) {
     sel.add(new Option('등록된 에이전트가 없습니다', ''));
+    renderOsUpgradeControls('pkgOps');
     return;
   }
   active.forEach(a => {
@@ -4502,29 +4897,18 @@ function syncPkgOpsAgentSelect() {
   } else {
     sel.value = active[0].agent_id;
   }
-  const reposInput = byId('pkgOpsReposInput');
-  if (reposInput && !reposInput.value.trim()) {
+  if (state.pkgOpsSelectedRepos.size === 0) {
     const agt = active.find(a => a.agent_id === sel.value);
-    reposInput.value = defaultReposForOsVersion(agt?.os_version);
+    const defaults = defaultReposForOsVersion(agt?.os_version).split(/[\s,]+/).filter(Boolean);
+    setMirrorRepoSelection('pkgOps', defaults);
+  } else {
+    renderMirrorRepoPicker('pkgOps');
   }
+  renderOsUpgradeControls('pkgOps');
 }
 
 function setPkgOpsRepoPreset(preset) {
-  const input = byId('pkgOpsReposInput');
-  if (!input) return;
-  if (preset === 'epel') {
-    const cur = input.value.split(/[\s,]+/).map(s => s.trim()).filter(Boolean);
-    if (!cur.includes('epel-9-x86_64')) cur.push('epel-9-x86_64');
-    input.value = cur.join(', ');
-    return;
-  }
-  if (preset === 'auto') {
-    const aid = byId('pkgOpsAgentSelect')?.value || '';
-    const agt = (state.agents || []).find(a => a.agent_id === aid);
-    input.value = defaultReposForOsVersion(agt?.os_version);
-    return;
-  }
-  input.value = `rhel-${preset}-eus-baseos-x86_64, rhel-${preset}-eus-appstream-x86_64`;
+  applyRepoPickerPreset('pkgOps', preset);
 }
 
 async function loadPkgOpsInstalled() {
@@ -4533,13 +4917,15 @@ async function loadPkgOpsInstalled() {
   if (!aid) {
     state.pkgOpsInstalled = [];
     renderPkgOpsInstalled();
+    renderOsUpgradeControls('pkgOps');
     return;
   }
   const agt = (state.agents || []).find(a => a.agent_id === aid);
-  const reposInput = byId('pkgOpsReposInput');
-  if (reposInput && agt) {
-    reposInput.value = defaultReposForOsVersion(agt.os_version);
+  if (agt) {
+    const defaults = defaultReposForOsVersion(agt.os_version).split(/[\s,]+/).filter(Boolean);
+    setMirrorRepoSelection('pkgOps', defaults);
   }
+  renderOsUpgradeControls('pkgOps');
   if (statusEl) statusEl.textContent = `${agt?.hostname || aid}의 설치 패키지 목록을 불러오는 중...`;
   const res = await apiFetch(`/api/v1/agents/${encodeURIComponent(aid)}/snapshot`);
   if (!res || !res.ok) {
@@ -4670,10 +5056,10 @@ async function dispatchPkgOps(actionKind, packages) {
     notify('패키지 이름을 하나 이상 입력하세요.');
     return;
   }
-  const reposRaw = (byId('pkgOpsReposInput')?.value || '').trim();
+  const pickedRepos = getSelectedMirrorRepos('pkgOps');
   const agt = (state.agents || []).find(a => a.agent_id === aid);
-  const repos = reposRaw
-    ? reposRaw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean)
+  const repos = pickedRepos.length > 0
+    ? pickedRepos
     : defaultReposForOsVersion(agt?.os_version).split(/[\s,]+/).filter(Boolean);
 
   const payload = {
@@ -4768,22 +5154,22 @@ function syncNodeOpsAgentSelect() {
 }
 
 function onNodeOpsAgentChange() {
+  renderOsUpgradeControls('nodeOps');
   const action = byId('nodeOpsActionSelect')?.value || 'pkg_upgrade';
-  const reposInput = byId('nodeOpsRepos');
-  if (!reposInput || action === 'os_minor_upgrade' || action === 'pkg_remove' || action === 'config_apply') return;
-  if (!reposInput.value.trim()) {
-    const aid = byId('nodeOpsAgentSelect')?.value || '';
-    const agt = (state.agents || []).find(a => a.agent_id === aid);
-    if (agt) reposInput.placeholder = `비우면 자동 선택 (예: ${defaultReposForOsVersion(agt.os_version)})`;
+  if (action === 'os_minor_upgrade' || action === 'pkg_remove' || action === 'config_apply') return;
+  const aid = byId('nodeOpsAgentSelect')?.value || '';
+  const agt = (state.agents || []).find(a => a.agent_id === aid);
+  if (agt && state.nodeOpsSelectedRepos.size === 0 && !(byId('nodeOpsRepos')?.value || '').trim()) {
+    const summaryEl = byId('nodeOpsRepoSummary');
+    if (summaryEl) {
+      summaryEl.textContent = `자동 선택 (${defaultReposForOsVersion(agt.os_version)})`;
+    }
   }
 }
 
 function onNodeOpsReleaseverChange() {
   const rv = byId('nodeOpsReleasever')?.value || '9.4';
-  const reposInput = byId('nodeOpsRepos');
-  if (reposInput) {
-    reposInput.value = `rhel-${rv}-eus-baseos-x86_64, rhel-${rv}-eus-appstream-x86_64`;
-  }
+  setMirrorRepoSelection('nodeOps', reposForTargetReleasever(rv));
 }
 
 function updateNodeOpsForm() {
@@ -4881,8 +5267,7 @@ async function submitNodeOpsJob() {
     notify('먼저 배포할 대상 노드를 선택하세요.');
     return;
   }
-  const reposRaw = (byId('nodeOpsRepos')?.value || '').trim();
-  const repos = reposRaw ? reposRaw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean) : [];
+  const repos = getSelectedMirrorRepos('nodeOps');
   const pkgsRaw = (byId('nodeOpsPackages')?.value || '').trim();
   const packages = pkgsRaw ? pkgsRaw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean) : [];
 
@@ -4890,7 +5275,7 @@ async function submitNodeOpsJob() {
   if (actionKind === 'os_minor_upgrade') {
     const rv = (byId('nodeOpsReleasever')?.value || '9.4').trim();
     payload.target_releasever = rv;
-    payload.repos = repos.length > 0 ? repos : [`rhel-${rv}-eus-baseos-x86_64`, `rhel-${rv}-eus-appstream-x86_64`];
+    payload.repos = repos.length > 0 ? repos : reposForTargetReleasever(rv);
   } else if (actionKind === 'config_apply') {
     const path = (byId('nodeOpsCfgPath')?.value || '').trim();
     const mode = (byId('nodeOpsCfgMode')?.value || '0644').trim();
@@ -5417,6 +5802,11 @@ const consoleActions = new Map(Object.entries({
   submitPkgOpsUpgrade,
   runPkgOpsRowAction,
   setPkgOpsRepoPreset,
+  toggleMirrorRepo,
+  filterMirrorRepoPicker,
+  applyRepoPickerPreset,
+  addCustomMirrorRepo,
+  dispatchOsMinorUpgrade,
   loadPkgOpsInstalled,
   renderPkgOpsInstalled,
   searchPkgOpsMirror,
@@ -5517,6 +5907,15 @@ for (const event of ['click', 'change', 'input', 'keydown']) {
     }
   });
 }
+
+document.addEventListener('click', e => {
+  if (!e || !e.target || typeof document.querySelectorAll !== 'function') return;
+  document.querySelectorAll('details.repo-picker[open]').forEach(d => {
+    if (typeof d.contains === 'function' && !d.contains(e.target)) {
+      d.removeAttribute('open');
+    }
+  });
+});
 
 syncTokenInputs();
 setupListTools();
