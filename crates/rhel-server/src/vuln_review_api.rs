@@ -33,7 +33,7 @@ pub(super) struct CachedFleetSummary {
 fn current_cache_keys(state: &AppState) -> (String, String) {
     let secdb_sha = state.secdb_sha256.read().unwrap().clone();
     let (kev_cnt, epss_cnt) = state.matcher.read().unwrap().threat_intel_counts();
-    let intel_sig = format!("bp2:{kev_cnt}:{epss_cnt}");
+    let intel_sig = format!("bp3:{kev_cnt}:{epss_cnt}");
     (secdb_sha, intel_sig)
 }
 

@@ -11,7 +11,7 @@ use rhel_core::model::{CVEInfo, Finding, HostScan, InstalledPackage, ScanSummary
 use rhel_core::rpmver::compare_evr;
 use rhel_secdb_core::archive::{is_zst_path, open_cached_db, resolve_readable_db};
 use rhel_secdb_core::query::{
-    blast_radius_by_pkg_ids, check_package_cve_for_scan, find_pkg_ids_by_cve,
+    blast_radius_by_pkg_ids, check_package_cve_for_scan, cpe_matches_os_major, find_pkg_ids_by_cve,
     find_pkg_ids_by_name_or_nevra, CveCheckResult, Verdict,
 };
 use rhel_secdb_core::rpmver::parse_nevra;
@@ -848,23 +848,39 @@ fn build_finding_from_checks(
     }
 }
 
-/// Reconciles Red Hat CSAF VEX `known_affected` rows against RHSA backport `fixed` rows
-/// for the same `(package, cve_id)` within the host's OS major stream:
-/// 1. If any matching row is `Verdict::Fixed` (backport already installed) or `Verdict::NotAffected`,
-///    suppress generic `known_affected` rows for that CVE (eliminates backport false positives).
-/// 2. If any vulnerable row has a concrete `fixed_nevra` (Track A backport/rebase),
-///    suppress duplicate generic `known_affected` rows with empty `fixed_nevra`.
-/// 3. Only emit Track B (`fixed_nevra == ""`) when no concrete fix row exists for the CVE.
+fn parse_host_minor(os_version: &str) -> Option<u32> {
+    let mut parts = os_version.trim().split('.');
+    let _major = parts.next()?.parse::<u32>().ok()?;
+    parts.next()?.parse::<u32>().ok()
+}
+
+fn parse_cpe_eus_minor(cpe: &str) -> Option<u32> {
+    for tag in [":rhel_eus:", ":rhel_e4s:", ":rhel_aus:", ":rhel_tus:"] {
+        if let Some(idx) = cpe.find(tag) {
+            let rest = &cpe[idx + tag.len()..];
+            let ver = rest.split(':').next().unwrap_or("");
+            let mut parts = ver.split('.');
+            let _maj = parts.next()?.parse::<u32>().ok()?;
+            return parts.next()?.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+/// 5-Tier Red Hat EUS + Mainline Backport Reconciliation for `(package, cve_id)`:
+/// 1. Exact host minor EUS (`:rhel_eus:9.<H>`): evaluate strictly against this stream.
+/// 2. Mainline concrete fix rows (`:enterprise_linux:9::baseos|appstream|crb`).
+/// 3. Earliest higher minor EUS (`:rhel_eus:9.<M>`, `M > H`): surfaces minor-upgrade backport fix.
+/// 4. Lower minor EUS (`:rhel_eus:9.<L>`, `L < H`) only when no `>= H` row exists (fixed pre-branch).
+/// 5. Genuine Track B (`known_affected` with empty `fixed_nevra`) when no concrete fix exists.
 fn reconcile_backport_checks<'a>(
     checks: &'a [CveCheckResult],
     cpe_major_marker: &str,
+    host_minor: Option<u32>,
 ) -> Vec<&'a CveCheckResult> {
     let mut by_cve: HashMap<String, Vec<&'a CveCheckResult>> = HashMap::new();
     for chk in checks {
-        if !cpe_major_marker.is_empty()
-            && !chk.cpe.is_empty()
-            && !chk.cpe.contains(cpe_major_marker)
-        {
+        if !cpe_matches_os_major(&chk.cpe, cpe_major_marker) {
             continue;
         }
         let key = if chk.cve_id.is_empty() {
@@ -878,30 +894,105 @@ fn reconcile_backport_checks<'a>(
         by_cve.entry(key).or_default().push(chk);
     }
 
+    let select_from_tier = |tier_rows: &[&'a CveCheckResult]| -> Option<Vec<&'a CveCheckResult>> {
+        if tier_rows.is_empty() {
+            return None;
+        }
+        if tier_rows
+            .iter()
+            .any(|r| matches!(r.verdict, Verdict::Fixed | Verdict::NotAffected))
+        {
+            return Some(Vec::new());
+        }
+        let vuln_concrete: Vec<&'a CveCheckResult> = tier_rows
+            .iter()
+            .copied()
+            .filter(|r| r.verdict == Verdict::Vulnerable && !r.fixed_nevra.trim().is_empty())
+            .collect();
+        if !vuln_concrete.is_empty() {
+            let mut best = vuln_concrete[0];
+            for cand in &vuln_concrete[1..] {
+                if cand.cpe.contains("::baseos") && !best.cpe.contains("::baseos") {
+                    best = cand;
+                }
+            }
+            return Some(vec![best]);
+        }
+        None
+    };
+
     let mut out = Vec::new();
     for (_cve, rows) in by_cve {
-        let already_fixed_or_not_affected = rows
+        if let Some(hm) = host_minor {
+            let exact_eus: Vec<&CveCheckResult> = rows
+                .iter()
+                .copied()
+                .filter(|r| parse_cpe_eus_minor(&r.cpe) == Some(hm))
+                .collect();
+            if let Some(decided) = select_from_tier(&exact_eus) {
+                out.extend(decided);
+                continue;
+            }
+        }
+
+        let mainline_concrete: Vec<&CveCheckResult> = rows
             .iter()
-            .any(|r| matches!(r.verdict, Verdict::Fixed | Verdict::NotAffected));
-        if already_fixed_or_not_affected {
+            .copied()
+            .filter(|r| {
+                parse_cpe_eus_minor(&r.cpe).is_none()
+                    && (matches!(r.verdict, Verdict::Fixed | Verdict::NotAffected)
+                        || !r.fixed_nevra.trim().is_empty())
+            })
+            .collect();
+        if let Some(decided) = select_from_tier(&mainline_concrete) {
+            out.extend(decided);
             continue;
         }
-        let vuln_rows: Vec<&CveCheckResult> = rows
+
+        if let Some(hm) = host_minor {
+            let min_higher = rows
+                .iter()
+                .filter_map(|r| parse_cpe_eus_minor(&r.cpe).filter(|m| *m > hm))
+                .min();
+            if let Some(target_m) = min_higher {
+                let higher_eus: Vec<&CveCheckResult> = rows
+                    .iter()
+                    .copied()
+                    .filter(|r| parse_cpe_eus_minor(&r.cpe) == Some(target_m))
+                    .collect();
+                if let Some(decided) = select_from_tier(&higher_eus) {
+                    out.extend(decided);
+                    continue;
+                }
+            }
+
+            let lower_eus: Vec<&CveCheckResult> = rows
+                .iter()
+                .copied()
+                .filter(|r| parse_cpe_eus_minor(&r.cpe).is_some_and(|m| m < hm))
+                .collect();
+            if let Some(decided) = select_from_tier(&lower_eus) {
+                out.extend(decided);
+                continue;
+            }
+        } else {
+            let any_eus: Vec<&CveCheckResult> = rows
+                .iter()
+                .copied()
+                .filter(|r| parse_cpe_eus_minor(&r.cpe).is_some())
+                .collect();
+            if let Some(decided) = select_from_tier(&any_eus) {
+                out.extend(decided);
+                continue;
+            }
+        }
+
+        let generic_vuln: Vec<&CveCheckResult> = rows
             .into_iter()
             .filter(|r| r.verdict == Verdict::Vulnerable)
             .collect();
-        if vuln_rows.is_empty() {
-            continue;
-        }
-        let has_concrete_fix = vuln_rows.iter().any(|r| !r.fixed_nevra.trim().is_empty());
-        if has_concrete_fix {
-            out.extend(
-                vuln_rows
-                    .into_iter()
-                    .filter(|r| !r.fixed_nevra.trim().is_empty()),
-            );
-        } else {
-            out.extend(vuln_rows);
+        if let Some(first) = generic_vuln.first() {
+            out.push(*first);
         }
     }
     out
@@ -911,10 +1002,11 @@ fn build_pkg_findings_template(
     entry: &PkgEntry<'_>,
     checks: &[CveCheckResult],
     cpe_major_marker: &str,
+    host_minor: Option<u32>,
     intel: &ThreatIntelOverlay,
 ) -> Vec<Finding> {
     let mut grouped: HashMap<&str, Vec<&CveCheckResult>> = HashMap::new();
-    for chk in reconcile_backport_checks(checks, cpe_major_marker) {
+    for chk in reconcile_backport_checks(checks, cpe_major_marker, host_minor) {
         let adv_key = if !chk.rhsa_id.is_empty() {
             chk.rhsa_id.as_str()
         } else {
@@ -938,7 +1030,9 @@ fn analyze_sqlite(
     runtime: &RuntimeContext,
     caches: Option<(&PackageVerdictCache, &PackageFindingCache)>,
 ) -> ScanSummary {
-    let os_major = scan.os_version.trim().split('.').next().unwrap_or("");
+    let os_ver_key = scan.os_version.trim();
+    let os_major = os_ver_key.split('.').next().unwrap_or("");
+    let host_minor = parse_host_minor(os_ver_key);
     let cpe_major_marker = if os_major.is_empty() {
         String::new()
     } else {
@@ -958,7 +1052,7 @@ fn analyze_sqlite(
         {
             let fguard = finding_cache.read().unwrap();
             let mut seen_missing = HashSet::new();
-            let mut probe = (String::new(), os_major.to_string());
+            let mut probe = (String::new(), os_ver_key.to_string());
             for (idx, entry) in entries.iter().enumerate() {
                 probe.0.clear();
                 probe.0.push_str(&entry.nevra);
@@ -976,9 +1070,14 @@ fn analyze_sqlite(
                     let entry = &entries[idx];
                     let checks = check_package_cve_for_scan(&conn, &entry.nevra, marker_opt, None)
                         .unwrap_or_default();
-                    let tmpl =
-                        build_pkg_findings_template(entry, &checks, &cpe_major_marker, intel);
-                    let key = (entry.nevra.clone(), os_major.to_string());
+                    let tmpl = build_pkg_findings_template(
+                        entry,
+                        &checks,
+                        &cpe_major_marker,
+                        host_minor,
+                        intel,
+                    );
+                    let key = (entry.nevra.clone(), os_ver_key.to_string());
                     raw_computed.push((key.clone(), checks));
                     tmpl_computed.push((key, tmpl));
                 }
@@ -997,7 +1096,7 @@ fn analyze_sqlite(
             }
         }
         let fguard = finding_cache.read().unwrap();
-        let mut probe = (String::new(), os_major.to_string());
+        let mut probe = (String::new(), os_ver_key.to_string());
         for entry in &entries {
             probe.0.clear();
             probe.0.push_str(&entry.nevra);
@@ -1056,7 +1155,7 @@ fn analyze_sqlite(
         }
         let mut grouped: HashMap<(usize, &str), Vec<&CveCheckResult>> = HashMap::new();
         for (idx, checks) in &per_pkg_checks {
-            for chk in reconcile_backport_checks(checks, &cpe_major_marker) {
+            for chk in reconcile_backport_checks(checks, &cpe_major_marker, host_minor) {
                 let adv_key = if !chk.rhsa_id.is_empty() {
                     chk.rhsa_id.as_str()
                 } else {
@@ -1799,7 +1898,7 @@ mod tests {
             verdict,
         };
         let checks = vec![
-            // Rule 1: CVE-2023-4911 already fixed by backport RHSA-2023:5453 -> suppress generic known_affected
+            // Tier 1 (exact 9.2 EUS Fixed): CVE-2023-4911 already backported in 9.2 -> NOT vulnerable!
             mk(
                 "CVE-2023-4911",
                 "cpe:/o:redhat:enterprise_linux:9",
@@ -1809,12 +1908,12 @@ mod tests {
             ),
             mk(
                 "CVE-2023-4911",
-                "cpe:/o:redhat:enterprise_linux:9::baseos",
+                "cpe:/o:redhat:rhel_eus:9.2::baseos",
                 Verdict::Fixed,
                 "glibc-0:2.34-60.el9_2.7",
                 "RHSA-2023:5453",
             ),
-            // Rule 2: CVE-2024-2961 has concrete Track A backport fix -> suppress duplicate Track B row
+            // Tier 1 (exact 9.2 EUS Vulnerable): CVE-2024-2961 has 9.0 Fixed (older branch!), 9.2 Vulnerable, 9.4 Vulnerable
             mk(
                 "CVE-2024-2961",
                 "cpe:/o:redhat:enterprise_linux:9",
@@ -1824,12 +1923,41 @@ mod tests {
             ),
             mk(
                 "CVE-2024-2961",
-                "cpe:/o:redhat:enterprise_linux:9::baseos",
+                "cpe:/o:redhat:rhel_eus:9.0::baseos",
+                Verdict::Fixed,
+                "glibc-0:2.34-28.el9_0.6",
+                "RHSA-2024:3423",
+            ),
+            mk(
+                "CVE-2024-2961",
+                "cpe:/o:redhat:rhel_eus:9.2::baseos",
+                Verdict::Vulnerable,
+                "glibc-0:2.34-60.el9_2.14",
+                "RHSA-2024:3411",
+            ),
+            mk(
+                "CVE-2024-2961",
+                "cpe:/o:redhat:rhel_eus:9.4::baseos",
                 Verdict::Vulnerable,
                 "glibc-0:2.34-100.el9_4.2",
                 "RHSA-2024:3339",
             ),
-            // Rule 3: Genuine unfixed Track B CVE with no fixed row stays vulnerable
+            // Tier 4 (only 9.0 EUS Fixed, never affected in 9.2+): CVE-2022-32207 -> Fixed!
+            mk(
+                "CVE-2022-32207",
+                "cpe:/o:redhat:enterprise_linux:9",
+                Verdict::Vulnerable,
+                "",
+                "",
+            ),
+            mk(
+                "CVE-2022-32207",
+                "cpe:/o:redhat:rhel_eus:9.0::baseos",
+                Verdict::Fixed,
+                "curl-minimal-0:7.76.1-14.el9_0.5",
+                "RHSA-2022:6157",
+            ),
+            // Tier 5 (genuine Track B): no concrete fix anywhere
             mk(
                 "CVE-2026-99999",
                 "cpe:/o:redhat:enterprise_linux:9",
@@ -1839,18 +1967,22 @@ mod tests {
             ),
         ];
 
-        let kept = reconcile_backport_checks(&checks, ":enterprise_linux:9");
+        let kept = reconcile_backport_checks(&checks, ":enterprise_linux:9", Some(2));
         assert!(
             !kept.iter().any(|c| c.cve_id == "CVE-2023-4911"),
-            "already backport-fixed CVE must not produce false positive"
+            "already backport-fixed CVE-2023-4911 must not produce false positive"
+        );
+        assert!(
+            !kept.iter().any(|c| c.cve_id == "CVE-2022-32207"),
+            "pre-9.2 fixed CVE-2022-32207 must not produce false positive"
         );
         let cve2961: Vec<_> = kept
             .iter()
             .filter(|c| c.cve_id == "CVE-2024-2961")
             .collect();
         assert_eq!(cve2961.len(), 1);
-        assert_eq!(cve2961[0].rhsa_id, "RHSA-2024:3339");
-        assert_eq!(cve2961[0].fixed_nevra, "glibc-0:2.34-100.el9_4.2");
+        assert_eq!(cve2961[0].rhsa_id, "RHSA-2024:3411");
+        assert_eq!(cve2961[0].fixed_nevra, "glibc-0:2.34-60.el9_2.14");
         assert!(kept
             .iter()
             .any(|c| c.cve_id == "CVE-2026-99999" && c.fixed_nevra.is_empty()));

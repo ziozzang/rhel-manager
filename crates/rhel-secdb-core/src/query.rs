@@ -43,6 +43,36 @@ pub struct CveCheckResult {
     pub rhsa_id: String,
 }
 
+/// Matches a CPE against a RHEL major marker such as `:enterprise_linux:9`,
+/// also accepting Red Hat EUS/E4S/AUS/TUS minor streams (`:rhel_eus:9.2`, etc.)
+/// for the same major version so backported EUS advisories are never dropped.
+pub fn cpe_matches_os_major(cpe: &str, cpe_major_marker: &str) -> bool {
+    if cpe.is_empty() || cpe_major_marker.is_empty() {
+        return true;
+    }
+    if let Some(major) = cpe_major_marker.strip_prefix(":enterprise_linux:") {
+        if !major.is_empty() && major.bytes().all(|b| b.is_ascii_digit()) {
+            let matches_prefix = |prefix: &str| {
+                if let Some(idx) = cpe.find(prefix) {
+                    let rest = &cpe[idx + prefix.len()..];
+                    rest.is_empty()
+                        || rest.starts_with(':')
+                        || rest.starts_with('.')
+                        || rest.starts_with('/')
+                } else {
+                    false
+                }
+            };
+            return matches_prefix(&format!(":enterprise_linux:{major}"))
+                || matches_prefix(&format!(":rhel_eus:{major}"))
+                || matches_prefix(&format!(":rhel_e4s:{major}"))
+                || matches_prefix(&format!(":rhel_aus:{major}"))
+                || matches_prefix(&format!(":rhel_tus:{major}"));
+        }
+    }
+    cpe.contains(cpe_major_marker)
+}
+
 /// Evaluates all CVEs for an installed binary RPM across legacy `vuln_status` and
 /// active CSAF revisions, scoping CSAF checks by `cpe_major_marker` and module stream.
 pub fn check_package_cve_for_scan(
@@ -57,7 +87,7 @@ pub fn check_package_cve_for_scan(
 
     let mut result = legacy_rows(conn, &installed, None, None, None)?;
     if let Some(m) = marker {
-        result.retain(|r| r.cpe.is_empty() || r.cpe.contains(m));
+        result.retain(|r| cpe_matches_os_major(&r.cpe, m));
     }
     if !crate::db::has_source_schema(conn)? {
         return Ok(result);
@@ -82,7 +112,7 @@ pub fn check_package_cve_for_scan(
         let cpe: String = row.get(1)?;
         let stream: String = row.get(2)?;
         if let Some(m) = marker {
-            if !cpe.is_empty() && !cpe.contains(m) {
+            if !cpe_matches_os_major(&cpe, m) {
                 continue;
             }
         }
