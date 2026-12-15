@@ -5380,6 +5380,106 @@ async function loadNodeOpsJobs() {
   }
 }
 
+const NODE_OPS_ACTION_LABELS = {
+  pkg_upgrade: '보안 패치 / 업그레이드',
+  pkg_install: '신규 패키지 설치',
+  pkg_remove: '패키지 제거',
+  pkg_downgrade: '패키지 다운그레이드',
+  pkg_reinstall: '패키지 재설치',
+  os_minor_upgrade: '배포판 판올림',
+  config_apply: '설정 파일 적용',
+  service_action: '서비스 제어'
+};
+
+function describeAgentServer(agentId) {
+  const aid = String(agentId || '');
+  const agt = (state.agents || []).find(a => a.agent_id === aid) || null;
+  const hostname = (agt && agt.hostname) ? agt.hostname : '';
+  const osVersion = (agt && agt.os_version) ? agt.os_version : '';
+  const arch = (agt && agt.arch) ? agt.arch : '';
+  const ip = (agt && agt.ip) ? agt.ip : '';
+  const displayName = hostname
+    ? `${hostname}${osVersion ? ` (RHEL ${osVersion})` : ''}`
+    : (aid || '-');
+  const tipLines = [];
+  if (hostname) tipLines.push(`서버: ${hostname}`);
+  if (osVersion || arch) tipLines.push(`OS: RHEL ${osVersion || '?'}${arch ? ` (${arch})` : ''}`);
+  if (ip) tipLines.push(`IP: ${ip}`);
+  if (aid) tipLines.push(`Agent ID: ${aid}`);
+  return {
+    hostname,
+    osVersion,
+    arch,
+    ip,
+    displayName,
+    tooltip: tipLines.join('\n')
+  };
+}
+
+function parseNodeJobSpec(job) {
+  if (!job) return {};
+  const raw = job.spec_json;
+  if (raw && typeof raw === 'object') return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    try { return JSON.parse(raw); } catch { return {}; }
+  }
+  return {};
+}
+
+function formatTooltipList(label, items, maxItems = 40) {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  const shown = items.slice(0, maxItems).join(', ');
+  const extra = items.length > maxItems ? ` 외 ${items.length - maxItems}개` : '';
+  return `${label} (${items.length}개): ${shown}${extra}`;
+}
+
+function buildNodeJobTargetSummary(job) {
+  const kind = String(job?.action_kind || '');
+  const spec = parseNodeJobSpec(job);
+  const pkgs = Array.isArray(spec.packages) ? spec.packages : [];
+  const nevras = Array.isArray(spec.resolved_nevras) ? spec.resolved_nevras : [];
+  const repos = Array.isArray(spec.repos) ? spec.repos : [];
+  const cfgPaths = Array.isArray(spec.config_paths) ? spec.config_paths : [];
+  const services = Array.isArray(spec.services) ? spec.services : [];
+  const targetRv = String(spec.target_releasever || '').trim();
+
+  const label = NODE_OPS_ACTION_LABELS[kind] || kind;
+  let headline = label;
+  if (kind === 'os_minor_upgrade' && targetRv) {
+    headline = `${label} → RHEL ${targetRv}`;
+  }
+
+  let preview = '';
+  if (pkgs.length > 0) {
+    preview = pkgs.slice(0, 3).join(', ') + (pkgs.length > 3 ? ` 외 ${pkgs.length - 3}개` : '');
+  } else if (kind === 'os_minor_upgrade') {
+    const cnt = nevras.length || Number(spec.blobs_count || 0);
+    preview = cnt > 0
+      ? `RHEL ${targetRv || '?'} · RPM ${cnt}개`
+      : `RHEL ${targetRv || '?'}`;
+  } else if (cfgPaths.length > 0) {
+    preview = cfgPaths.slice(0, 2).join(', ') + (cfgPaths.length > 2 ? ` 외 ${cfgPaths.length - 2}개` : '');
+  } else if (services.length > 0) {
+    preview = `${spec.service_op || 'action'}: ${services.slice(0, 3).join(', ')}`;
+  }
+
+  const tipLines = [`작업: ${headline} (${kind})`];
+  if (targetRv) tipLines.push(`목표 RHEL 버전: ${targetRv}`);
+  const pkgLine = formatTooltipList('요청 패키지', pkgs, 40);
+  if (pkgLine) tipLines.push(pkgLine);
+  const nevraLine = formatTooltipList('실제 적용 RPM', nevras, 30);
+  if (nevraLine) tipLines.push(nevraLine);
+  const repoLine = formatTooltipList('사용 리포지토리', repos, 20);
+  if (repoLine) tipLines.push(repoLine);
+  const cfgLine = formatTooltipList('설정 파일', cfgPaths, 20);
+  if (cfgLine) tipLines.push(cfgLine);
+  const svcLine = formatTooltipList('대상 서비스', services, 20);
+  if (svcLine) tipLines.push(svcLine);
+  if (job?.reason) tipLines.push(`사유: ${job.reason}`);
+
+  return { headline, preview, tooltip: tipLines.join('\n') };
+}
+
 function renderNodeOpsJobs() {
   const tbody = byId('nodeOpsJobsBody');
   if (!tbody) return;
@@ -5399,25 +5499,50 @@ function renderNodeOpsJobs() {
   }
   items.forEach(j => {
     const tr = document.createElement('tr');
+    const srv = describeAgentServer(j.agent_id);
+    const target = buildNodeJobTargetSummary(j);
+
     const tdId = document.createElement('td');
+    const hostTip = [srv.tooltip, j.actor ? `실행자: ${j.actor}` : '', j.reason ? `사유: ${j.reason}` : '']
+      .filter(Boolean)
+      .join('\n');
+    tdId.title = hostTip;
     const strong = document.createElement('strong');
     strong.className = 'mono';
     strong.textContent = j.job_id || '';
+    const srvLine = document.createElement('div');
+    srvLine.className = 'has-tip';
+    srvLine.style.fontSize = '12px';
+    srvLine.style.fontWeight = '600';
+    srvLine.title = hostTip;
+    srvLine.textContent = srv.displayName;
     const sub = document.createElement('div');
+    sub.className = 'mono';
     sub.style.fontSize = '11px';
     sub.style.color = 'var(--muted)';
     sub.textContent = j.agent_id || '';
-    tdId.append(strong, sub);
+    tdId.append(strong, srvLine, sub);
 
     const tdKind = document.createElement('td');
-    tdKind.className = 'mono';
-    tdKind.textContent = j.action_kind || '';
+    tdKind.title = target.tooltip;
+    const kindMain = document.createElement('div');
+    kindMain.style.fontSize = '12.5px';
+    kindMain.style.fontWeight = '600';
+    kindMain.textContent = target.headline;
+    const kindCode = document.createElement('div');
+    kindCode.className = 'mono' + (target.preview ? ' has-tip' : '');
+    kindCode.style.fontSize = '11.5px';
+    kindCode.style.color = 'var(--muted)';
+    kindCode.title = target.tooltip;
+    kindCode.textContent = target.preview || (j.action_kind || '');
+    tdKind.append(kindMain, kindCode);
 
     const tdStatus = document.createElement('td');
     const pill = document.createElement('span');
     const st = String(j.status || 'unknown');
     pill.className = 'pill ' + (st === 'completed' ? 'pill-safe' : (st === 'failed' || st === 'rejected' ? 'pill-critical' : (st === 'rolled_back' ? 'pill-important' : 'pill-moderate')));
     pill.textContent = st;
+    if (j.error_reason) pill.title = `오류: ${j.error_reason}`;
     tdStatus.appendChild(pill);
 
     const tdTx = document.createElement('td');
@@ -5458,13 +5583,22 @@ async function inspectNodeOpsJob(jobId) {
   const logs = Array.isArray(logsData.logs) ? logsData.logs : [];
 
   box.textContent = '';
+  const srv = describeAgentServer(job.agent_id);
+  const spec = parseNodeJobSpec(job);
+  const pkgs = Array.isArray(spec.packages) ? spec.packages : [];
+  const nevras = Array.isArray(spec.resolved_nevras) ? spec.resolved_nevras : [];
   const summary = document.createElement('div');
   summary.style.marginBottom = '8px';
   const lines = [
     `Job: ${job.job_id || jobId} (${job.action_kind || ''}) · 상태: ${job.status || ''}`,
-    `대상 노드: ${job.agent_id || ''} · 실행자: ${job.actor || ''} · 사유: ${job.reason || ''}`,
+    `대상 서버: ${srv.displayName} (${job.agent_id || ''}) · 실행자: ${job.actor || ''} · 사유: ${job.reason || ''}`,
     `전송량: ${job.bytes_streamed || 0} bytes · DNF TX: ${job.tx_id || '—'} · Plan SHA-256: ${String(job.plan_sha256 || '').slice(0, 16)}`
   ];
+  if (pkgs.length > 0) {
+    lines.push(`대상 패키지 (${pkgs.length}개): ${pkgs.slice(0, 15).join(', ')}${pkgs.length > 15 ? ` 외 ${pkgs.length - 15}개` : ''}`);
+  } else if (nevras.length > 0) {
+    lines.push(`적용 RPM (${nevras.length}개): ${nevras.slice(0, 10).join(', ')}${nevras.length > 10 ? ` 외 ${nevras.length - 10}개` : ''}`);
+  }
   if (job.error_reason) lines.push(`오류/중단 사유: ${job.error_reason}`);
   lines.forEach(text => {
     const row = document.createElement('div');
@@ -5666,11 +5800,15 @@ function renderPlannerProposals() {
 
   const rows = items.map(p => {
     const tr = domEl('tr');
+    const srv = describeAgentServer(p.agent_id);
+    const hostTip = [srv.tooltip, `제안 ID: ${p.proposal_id || ''}`, `스캔 경과: ${p.scan_age_secs || 0}초`]
+      .filter(Boolean)
+      .join('\n');
 
-    const tdId = domEl('td', {},
+    const tdId = domEl('td', { title: hostTip },
       domEl('strong', { className: 'mono', text: p.proposal_id || '' }),
-      domEl('div', { style: 'font-size:11.5px;color:var(--muted);', text: resolveAgentHostLabel(p.agent_id) }),
-      domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `스캔 경과 ${p.scan_age_secs || 0}초` })
+      domEl('div', { className: 'has-tip', style: 'font-size:12px;font-weight:600;', title: hostTip, text: srv.displayName }),
+      domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `${p.agent_id || ''} · 스캔 경과 ${p.scan_age_secs || 0}초` })
     );
 
     const isLow = p.risk_tier === 'low_auto';
@@ -5699,7 +5837,8 @@ function renderPlannerProposals() {
     );
 
     const svcs = Array.isArray(p.affected_services) ? p.affected_services : [];
-    const tdSvcs = domEl('td', {},
+    const svcTip = formatTooltipList('영향 서비스', svcs, 40) || '영향 서비스 없음';
+    const tdSvcs = domEl('td', { title: svcTip },
       svcs.length > 0
         ? domEl('div', { className: 'chip-list' }, ...svcs.map(s => domEl('span', { className: 'chip mono', text: s })))
         : domEl('span', { style: 'color:var(--muted);', text: '영향 서비스 없음' })
@@ -5708,10 +5847,18 @@ function renderPlannerProposals() {
     const pkgs = Array.isArray(p.packages) ? p.packages : [];
     const cves = Array.isArray(p.cve_ids) ? p.cve_ids : [];
     const pkgPreview = pkgs.slice(0, 3).join(', ') + (pkgs.length > 3 ? ` 외 ${pkgs.length - 3}개` : '');
-    const tdPkgs = domEl('td', {},
-      domEl('div', { className: 'mono', text: `${pkgs.length}개 · ${formatPlannerBytes(p.estimated_bytes)}` }),
-      pkgPreview ? domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: pkgPreview }) : null,
-      cves.length > 0 ? domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: cves.slice(0, 3).join(', ') }) : null
+    const cvePreview = cves.slice(0, 3).join(', ') + (cves.length > 3 ? ` 외 ${cves.length - 3}건` : '');
+    const pkgTipLines = [
+      `대상 서버: ${srv.displayName}`,
+      `예상 전송량: ${formatPlannerBytes(p.estimated_bytes)}`,
+      formatTooltipList('대상 패키지', pkgs, 60),
+      formatTooltipList('관련 CVE', cves, 40)
+    ].filter(Boolean);
+    const pkgTip = pkgTipLines.join('\n');
+    const tdPkgs = domEl('td', { title: pkgTip },
+      domEl('div', { className: 'mono has-tip', title: pkgTip, text: `${pkgs.length}개 · ${formatPlannerBytes(p.estimated_bytes)}` }),
+      pkgPreview ? domEl('div', { className: 'mono has-tip', style: 'font-size:11px;color:var(--muted);', title: pkgTip, text: pkgPreview }) : null,
+      cvePreview ? domEl('div', { className: 'mono has-tip', style: 'font-size:11px;color:var(--muted);', title: pkgTip, text: cvePreview }) : null
     );
 
     const st = String(p.status || 'unknown');

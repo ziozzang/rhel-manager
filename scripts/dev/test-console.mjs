@@ -404,6 +404,14 @@ test('Node Ops deployment panel submits signed streaming jobs and renders logs w
   const calls = [];
   const fetch = async (url, options = {}) => {
     calls.push({ url, method: options.method || 'GET', body: options.body || '' });
+    if (url === '/api/v1/agents') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return [{ agent_id: 'agt-ubi92-test-node-1', hostname: 'ubi92-test-node', os_version: '9.2', arch: 'x86_64', ip: '10.0.0.92', revoked: false }];
+        }
+      };
+    }
     if (url.startsWith('/api/v1/node-ops/agents/agt-ubi92-test-node-1/jobs') && options.method === 'POST') {
       return { ok: true, status: 201, async json() { return { job_id: 'njob-000042', status: 'queued' }; } };
     }
@@ -417,6 +425,12 @@ test('Node Ops deployment panel submits signed streaming jobs and renders logs w
               agent_id: 'agt-ubi92-test-node-1',
               action_kind: 'pkg_upgrade',
               status: 'completed',
+              reason: 'CVE-2024-2961 security patch',
+              spec_json: {
+                packages: ['curl-minimal', 'glibc', 'openssl-libs', 'zlib'],
+                resolved_nevras: ['curl-minimal-7.76.1-23.el9_2.5.x86_64'],
+                repos: ['rhel-9.2-eus-baseos-x86_64']
+              },
               bytes_streamed: 363438,
               tx_id: 3
             }]
@@ -472,6 +486,7 @@ test('Node Ops deployment panel submits signed streaming jobs and renders logs w
   const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
   vm.runInContext(source, context);
   vm.runInContext('setToken("superadmin", "tok-test")', context);
+  vm.runInContext(`state.agents = [{ agent_id: 'agt-ubi92-test-node-1', hostname: 'ubi92-test-node', os_version: '9.2', arch: 'x86_64', ip: '10.0.0.92' }];`, context);
   innerHtmlSets = 0;
 
   await vm.runInContext('submitNodeOpsJob()', context);
@@ -479,7 +494,15 @@ test('Node Ops deployment panel submits signed streaming jobs and renders logs w
   const postCall = calls.find(c => c.url === '/api/v1/node-ops/agents/agt-ubi92-test-node-1/jobs' && c.method === 'POST');
   assert.ok(postCall, 'expected POST to node-ops jobs endpoint');
   assert.deepEqual(JSON.parse(postCall.body).packages, ['curl-minimal']);
-  assert.ok(fields.get('nodeOpsJobsBody').textContent.includes('njob-000042'));
+  const jobsBody = fields.get('nodeOpsJobsBody');
+  assert.ok(jobsBody.textContent.includes('njob-000042'));
+  assert.ok(jobsBody.textContent.includes('ubi92-test-node (RHEL 9.2)'));
+  assert.ok(jobsBody.textContent.includes('curl-minimal, glibc, openssl-libs 외 1개'));
+  const firstRow = jobsBody.children[0];
+  assert.ok(String(firstRow.children[0].title || '').includes('ubi92-test-node'));
+  assert.ok(String(firstRow.children[0].title || '').includes('10.0.0.92'));
+  assert.ok(String(firstRow.children[1].title || '').includes('요청 패키지 (4개): curl-minimal, glibc, openssl-libs, zlib'));
+  assert.ok(String(firstRow.children[1].title || '').includes('rhel-9.2-eus-baseos-x86_64'));
   assert.ok(fields.get('nodeOpsLogDetail').textContent.includes('<script>xss</script>'));
   assert.ok(fields.get('nodeOpsLogDetail').textContent.includes('<img src=x onerror=alert(1)>'));
 });
