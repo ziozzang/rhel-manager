@@ -84,44 +84,6 @@
       "prune": true
     },
     {
-      "id": "rhel-9.3-baseos-x86_64",
-      "name": "RHEL 9.3 BaseOS (x86_64) - mirror",
-      "url": "https://cdn.redhat.com/content/dist/rhel9/9.3/x86_64/baseos/os",
-      "auth": "redhat",
-      "gpg_key_url": "file:///data/scratch/rhel-manager/crates/rhel-mirror/keys/RPM-GPG-KEY-redhat-release",
-      "enabled": true,
-      "select": {
-        "kind": "latest",
-        "count": 1,
-        "overrides": [
-          {
-            "names": "kernel*",
-            "count": 3
-          }
-        ]
-      },
-      "prune": true
-    },
-    {
-      "id": "rhel-9.3-appstream-x86_64",
-      "name": "RHEL 9.3 AppStream (x86_64) - mirror",
-      "url": "https://cdn.redhat.com/content/dist/rhel9/9.3/x86_64/appstream/os",
-      "auth": "redhat",
-      "gpg_key_url": "file:///data/scratch/rhel-manager/crates/rhel-mirror/keys/RPM-GPG-KEY-redhat-release",
-      "enabled": true,
-      "select": {
-        "kind": "latest",
-        "count": 1,
-        "overrides": [
-          {
-            "names": "kernel*",
-            "count": 3
-          }
-        ]
-      },
-      "prune": true
-    },
-    {
       "id": "rhel-9.4-baseos-x86_64",
       "name": "RHEL 9.4 BaseOS (x86_64) - mirror",
       "url": "https://cdn.redhat.com/content/dist/rhel9/9.4/x86_64/baseos/os",
@@ -160,44 +122,6 @@
       "prune": true
     },
     {
-      "id": "rhel-9.5-baseos-x86_64",
-      "name": "RHEL 9.5 BaseOS (x86_64) - mirror",
-      "url": "https://cdn.redhat.com/content/dist/rhel9/9.5/x86_64/baseos/os",
-      "auth": "redhat",
-      "gpg_key_url": "file:///data/scratch/rhel-manager/crates/rhel-mirror/keys/RPM-GPG-KEY-redhat-release",
-      "enabled": true,
-      "select": {
-        "kind": "latest",
-        "count": 1,
-        "overrides": [
-          {
-            "names": "kernel*",
-            "count": 3
-          }
-        ]
-      },
-      "prune": true
-    },
-    {
-      "id": "rhel-9.5-appstream-x86_64",
-      "name": "RHEL 9.5 AppStream (x86_64) - mirror",
-      "url": "https://cdn.redhat.com/content/dist/rhel9/9.5/x86_64/appstream/os",
-      "auth": "redhat",
-      "gpg_key_url": "file:///data/scratch/rhel-manager/crates/rhel-mirror/keys/RPM-GPG-KEY-redhat-release",
-      "enabled": true,
-      "select": {
-        "kind": "latest",
-        "count": 1,
-        "overrides": [
-          {
-            "names": "kernel*",
-            "count": 3
-          }
-        ]
-      },
-      "prune": true
-    },
-    {
       "id": "rhel-9.6-baseos-x86_64",
       "name": "RHEL 9.6 BaseOS (x86_64) - mirror",
       "url": "https://cdn.redhat.com/content/dist/rhel9/9.6/x86_64/baseos/os",
@@ -220,44 +144,6 @@
       "id": "rhel-9.6-appstream-x86_64",
       "name": "RHEL 9.6 AppStream (x86_64) - mirror",
       "url": "https://cdn.redhat.com/content/dist/rhel9/9.6/x86_64/appstream/os",
-      "auth": "redhat",
-      "gpg_key_url": "file:///data/scratch/rhel-manager/crates/rhel-mirror/keys/RPM-GPG-KEY-redhat-release",
-      "enabled": true,
-      "select": {
-        "kind": "latest",
-        "count": 1,
-        "overrides": [
-          {
-            "names": "kernel*",
-            "count": 3
-          }
-        ]
-      },
-      "prune": true
-    },
-    {
-      "id": "rhel-9.7-baseos-x86_64",
-      "name": "RHEL 9.7 BaseOS (x86_64) - mirror",
-      "url": "https://cdn.redhat.com/content/dist/rhel9/9.7/x86_64/baseos/os",
-      "auth": "redhat",
-      "gpg_key_url": "file:///data/scratch/rhel-manager/crates/rhel-mirror/keys/RPM-GPG-KEY-redhat-release",
-      "enabled": true,
-      "select": {
-        "kind": "latest",
-        "count": 1,
-        "overrides": [
-          {
-            "names": "kernel*",
-            "count": 3
-          }
-        ]
-      },
-      "prune": true
-    },
-    {
-      "id": "rhel-9.7-appstream-x86_64",
-      "name": "RHEL 9.7 AppStream (x86_64) - mirror",
-      "url": "https://cdn.redhat.com/content/dist/rhel9/9.7/x86_64/appstream/os",
       "auth": "redhat",
       "gpg_key_url": "file:///data/scratch/rhel-manager/crates/rhel-mirror/keys/RPM-GPG-KEY-redhat-release",
       "enabled": true,
@@ -502,25 +388,6 @@
       "prune": true
     },
     {
-      "id": "rhel-9.3-codeready-builder-x86_64",
-      "name": "RHEL 9.3 CodeReady Builder (x86_64) - mirror",
-      "url": "https://cdn.redhat.com/content/dist/rhel9/9.3/x86_64/codeready-builder/os",
-      "auth": "redhat",
-      "gpg_key_url": "file:///data/scratch/rhel-manager/crates/rhel-mirror/keys/RPM-GPG-KEY-redhat-release",
-      "enabled": true,
-      "select": {
-        "kind": "latest",
-        "count": 1,
-        "overrides": [
-          {
-            "names": "kernel*",
-            "count": 3
-          }
-        ]
-      },
-      "prune": true
-    },
-    {
       "id": "rhel-9.4-codeready-builder-x86_64",
       "name": "RHEL 9.4 CodeReady Builder (x86_64) - mirror",
       "url": "https://cdn.redhat.com/content/dist/rhel9/9.4/x86_64/codeready-builder/os",
@@ -540,47 +407,9 @@
       "prune": true
     },
     {
-      "id": "rhel-9.5-codeready-builder-x86_64",
-      "name": "RHEL 9.5 CodeReady Builder (x86_64) - mirror",
-      "url": "https://cdn.redhat.com/content/dist/rhel9/9.5/x86_64/codeready-builder/os",
-      "auth": "redhat",
-      "gpg_key_url": "file:///data/scratch/rhel-manager/crates/rhel-mirror/keys/RPM-GPG-KEY-redhat-release",
-      "enabled": true,
-      "select": {
-        "kind": "latest",
-        "count": 1,
-        "overrides": [
-          {
-            "names": "kernel*",
-            "count": 3
-          }
-        ]
-      },
-      "prune": true
-    },
-    {
       "id": "rhel-9.6-codeready-builder-x86_64",
       "name": "RHEL 9.6 CodeReady Builder (x86_64) - mirror",
       "url": "https://cdn.redhat.com/content/dist/rhel9/9.6/x86_64/codeready-builder/os",
-      "auth": "redhat",
-      "gpg_key_url": "file:///data/scratch/rhel-manager/crates/rhel-mirror/keys/RPM-GPG-KEY-redhat-release",
-      "enabled": true,
-      "select": {
-        "kind": "latest",
-        "count": 1,
-        "overrides": [
-          {
-            "names": "kernel*",
-            "count": 3
-          }
-        ]
-      },
-      "prune": true
-    },
-    {
-      "id": "rhel-9.7-codeready-builder-x86_64",
-      "name": "RHEL 9.7 CodeReady Builder (x86_64) - mirror",
-      "url": "https://cdn.redhat.com/content/dist/rhel9/9.7/x86_64/codeready-builder/os",
       "auth": "redhat",
       "gpg_key_url": "file:///data/scratch/rhel-manager/crates/rhel-mirror/keys/RPM-GPG-KEY-redhat-release",
       "enabled": true,
