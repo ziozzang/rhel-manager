@@ -38,7 +38,9 @@ const state = {
   lastBootstrapCommand: '',
   filter: 'all',
   fleetCves: null,
-  fleetExceptions: []
+  fleetExceptions: [],
+  nodeOpsJobs: [],
+  selectedNodeOpsJobId: null
 };
 
 const byId = id => document.getElementById(id);
@@ -323,7 +325,9 @@ async function switchTab(name) {
   }
   if (name === 'hosts') await loadHostsAndAdmins();
   if (name === 'rollout') {
-    await loadJobsAndCampaigns();
+    syncNodeOpsAgentSelect();
+    updateNodeOpsForm();
+    await Promise.all([loadNodeOpsJobs(), loadJobsAndCampaigns()]);
     if (currentView === 'rollout') await planBundle();
   }
   if (name === 'audit') await loadAudit();
@@ -492,6 +496,7 @@ async function refreshAll(preferredScanId) {
 
   renderAdminsTable();
   renderAgentsTable();
+  syncNodeOpsAgentSelect();
   renderCampaigns();
   renderJobsTable();
 }
@@ -618,6 +623,7 @@ function renderFindings() {
       <td>${cveHtml}</td>
       <td>
         <button class="sm" data-click="inspectSingleInGraph" data-args="${escapeHtml(JSON.stringify([f.package_name]))}">영향도</button>
+        ${f.fixed_evr ? `<button class="sm primary" data-click="dispatchSingleStreamPatch" data-args="${escapeHtml(JSON.stringify([f.package_name, f.advisory_id || '', (f.cves && f.cves[0] && f.cves[0].id) || '']))}">패치 실행</button>` : ''}
       </td>
     </tr>`;
   }).join('');
@@ -3695,7 +3701,389 @@ async function remediateFleetCve(agentId, cveId, advisoryId, packages) {
     return;
   }
   notify(`서명된 스트림 패치 작업 등록됨: ${out.job_id} (${cveId})`);
-  await loadFleetCves();
+  state.selectedNodeOpsJobId = out.job_id || null;
+  await Promise.all([loadFleetCves(), loadNodeOpsJobs()]);
+}
+
+// --- 서명 스트림 배포 (Node Ops) UI ---
+let nodeOpsPollTimer = null;
+
+function defaultReposForOsVersion(osVersion) {
+  const m = String(osVersion || '').match(/^(\d+)\.(\d+)/);
+  if (m && m[1] === '9' && ['2', '4', '6', '8'].includes(m[2])) {
+    return `rhel-9.${m[2]}-eus-baseos-x86_64, rhel-9.${m[2]}-eus-appstream-x86_64`;
+  }
+  return 'rhel-9-baseos-x86_64, rhel-9-appstream-x86_64';
+}
+
+function findCurrentAgentForScan() {
+  const host = (state.summary && state.summary.hostname) || '';
+  const list = state.agents || [];
+  if (host) {
+    const exact = list.find(a => !a.revoked && a.hostname === host);
+    if (exact) return exact;
+  }
+  return list.find(a => !a.revoked) || null;
+}
+
+function syncNodeOpsAgentSelect() {
+  const sel = byId('nodeOpsAgentSelect');
+  if (!sel) return;
+  const prev = sel.value;
+  sel.textContent = '';
+  const active = (state.agents || []).filter(a => !a.revoked);
+  if (active.length === 0) {
+    sel.add(new Option('등록된 에이전트가 없습니다', ''));
+    return;
+  }
+  active.forEach(a => {
+    const label = `${a.hostname || a.agent_id} (${a.os_version || 'RHEL'}, ${a.agent_id})`;
+    sel.add(new Option(label, a.agent_id));
+  });
+  if (prev && active.some(a => a.agent_id === prev)) {
+    sel.value = prev;
+  } else {
+    const matched = findCurrentAgentForScan();
+    sel.value = matched ? matched.agent_id : active[0].agent_id;
+  }
+  onNodeOpsAgentChange();
+}
+
+function onNodeOpsAgentChange() {
+  const action = byId('nodeOpsActionSelect')?.value || 'pkg_upgrade';
+  const reposInput = byId('nodeOpsRepos');
+  if (!reposInput || action === 'os_minor_upgrade' || action === 'pkg_remove' || action === 'config_apply') return;
+  if (!reposInput.value.trim()) {
+    const aid = byId('nodeOpsAgentSelect')?.value || '';
+    const agt = (state.agents || []).find(a => a.agent_id === aid);
+    if (agt) reposInput.placeholder = `비우면 자동 선택 (예: ${defaultReposForOsVersion(agt.os_version)})`;
+  }
+}
+
+function onNodeOpsReleaseverChange() {
+  const rv = byId('nodeOpsReleasever')?.value || '9.4';
+  const reposInput = byId('nodeOpsRepos');
+  if (reposInput) {
+    reposInput.value = `rhel-${rv}-eus-baseos-x86_64, rhel-${rv}-eus-appstream-x86_64`;
+  }
+}
+
+function updateNodeOpsForm() {
+  const action = byId('nodeOpsActionSelect')?.value || 'pkg_upgrade';
+  const rvWrap = byId('nodeOpsReleaseverWrap');
+  const pkgFields = byId('nodeOpsPkgFields');
+  const pkgWrap = byId('nodeOpsPackagesWrap');
+  const reposWrap = byId('nodeOpsReposWrap');
+  const cfgFields = byId('nodeOpsConfigFields');
+  if (rvWrap) rvWrap.style.display = action === 'os_minor_upgrade' ? 'flex' : 'none';
+  if (cfgFields) cfgFields.style.display = action === 'config_apply' ? 'block' : 'none';
+  if (pkgFields) pkgFields.style.display = action === 'config_apply' ? 'none' : 'flex';
+  if (pkgWrap) pkgWrap.style.display = (action === 'os_minor_upgrade' || action === 'config_apply') ? 'none' : 'flex';
+  if (reposWrap) reposWrap.style.display = (action === 'pkg_remove' || action === 'config_apply') ? 'none' : 'flex';
+  if (action === 'os_minor_upgrade') onNodeOpsReleaseverChange();
+  else onNodeOpsAgentChange();
+}
+
+function fillNodeOpsFromSelected() {
+  const pkgs = [...state.selectedPkgs];
+  if (pkgs.length === 0) {
+    notify('취약점 판정 탭에서 먼저 패치할 패키지를 체크하세요.');
+    return;
+  }
+  const input = byId('nodeOpsPackages');
+  if (input) input.value = pkgs.join(', ');
+  notify(`선택된 패키지 ${pkgs.length}개를 채웠습니다.`);
+}
+
+async function dispatchSingleStreamPatch(pkgName, advisoryId, cveId) {
+  const agt = findCurrentAgentForScan();
+  if (!agt) {
+    notify('스트림 패치를 실행할 등록된 에이전트가 없습니다. 호스트와 관리자 탭에서 에이전트를 먼저 등록하세요.');
+    return;
+  }
+  const res = await maintenanceFetch('superadmin', '/api/v1/vulns/remediate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      agent_id: agt.agent_id,
+      cve_id: cveId || '',
+      advisory_id: advisoryId || '',
+      packages: [pkgName]
+    })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    notify(out.error || '스트림 패치 요청 실패');
+    return;
+  }
+  state.selectedNodeOpsJobId = out.job_id || null;
+  notify(`서명된 스트림 패치 작업 등록됨: ${out.job_id} (${pkgName})`);
+  await switchTab('rollout');
+  if (out.job_id) await inspectNodeOpsJob(out.job_id);
+}
+
+async function dispatchSelectedStreamPatch() {
+  const pkgs = [...state.selectedPkgs];
+  if (pkgs.length === 0) {
+    notify('먼저 패치할 패키지를 하나 이상 선택하세요.');
+    return;
+  }
+  const agt = findCurrentAgentForScan();
+  if (!agt) {
+    notify('등록된 에이전트가 없습니다. 호스트와 관리자 탭에서 에이전트를 먼저 등록하세요.');
+    return;
+  }
+  const res = await maintenanceFetch('superadmin', '/api/v1/vulns/remediate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      agent_id: agt.agent_id,
+      packages: pkgs
+    })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    notify(out.error || '선택 패키지 스트림 패치 요청 실패');
+    return;
+  }
+  state.selectedNodeOpsJobId = out.job_id || null;
+  notify(`서명된 스트림 패치 작업 등록됨: ${out.job_id} (${pkgs.length}개 패키지)`);
+  await switchTab('rollout');
+  if (out.job_id) await inspectNodeOpsJob(out.job_id);
+}
+
+async function submitNodeOpsJob() {
+  const agentId = (byId('nodeOpsAgentSelect')?.value || '').trim();
+  const actionKind = (byId('nodeOpsActionSelect')?.value || 'pkg_upgrade').trim();
+  const reason = (byId('nodeOpsReason')?.value || '').trim() || `console:${actionKind}`;
+  const statusEl = byId('nodeOpsSubmitStatus');
+  if (!agentId) {
+    notify('먼저 배포할 대상 노드를 선택하세요.');
+    return;
+  }
+  const reposRaw = (byId('nodeOpsRepos')?.value || '').trim();
+  const repos = reposRaw ? reposRaw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean) : [];
+  const pkgsRaw = (byId('nodeOpsPackages')?.value || '').trim();
+  const packages = pkgsRaw ? pkgsRaw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean) : [];
+
+  const payload = { action_kind: actionKind, reason };
+  if (actionKind === 'os_minor_upgrade') {
+    const rv = (byId('nodeOpsReleasever')?.value || '9.4').trim();
+    payload.target_releasever = rv;
+    payload.repos = repos.length > 0 ? repos : [`rhel-${rv}-eus-baseos-x86_64`, `rhel-${rv}-eus-appstream-x86_64`];
+  } else if (actionKind === 'config_apply') {
+    const path = (byId('nodeOpsCfgPath')?.value || '').trim();
+    const mode = (byId('nodeOpsCfgMode')?.value || '0644').trim();
+    const validator = (byId('nodeOpsCfgValidator')?.value || 'json').trim();
+    const content = byId('nodeOpsCfgContent')?.value || '';
+    if (!path) {
+      notify('설정 파일 경로를 입력하세요.');
+      return;
+    }
+    const bytes = new TextEncoder().encode(content);
+    let bin = '';
+    bytes.forEach(b => { bin += String.fromCharCode(b); });
+    payload.config_files = [{
+      path,
+      content_b64: btoa(bin),
+      mode,
+      validator
+    }];
+  } else if (actionKind === 'pkg_remove') {
+    if (packages.length === 0) {
+      notify('삭제할 패키지 이름을 입력하세요.');
+      return;
+    }
+    payload.packages = packages;
+  } else {
+    if (packages.length === 0) {
+      notify('설치 또는 업그레이드할 패키지 이름을 입력하세요.');
+      return;
+    }
+    if (repos.length === 0) {
+      const agt = (state.agents || []).find(a => a.agent_id === agentId);
+      payload.repos = defaultReposForOsVersion(agt?.os_version).split(/[\s,]+/).filter(Boolean);
+    } else {
+      payload.repos = repos;
+    }
+    payload.packages = packages;
+  }
+
+  if (statusEl) statusEl.textContent = 'Ed25519 서명 계획 생성 및 배포 요청 중...';
+  const res = await maintenanceFetch('superadmin', `/api/v1/node-ops/agents/${encodeURIComponent(agentId)}/jobs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = out.error || `배포 요청 실패 (HTTP ${res.status})`;
+    if (statusEl) statusEl.textContent = '오류: ' + msg;
+    notify(msg);
+    return;
+  }
+  const jobId = out.job_id || (out.job && out.job.job_id) || '';
+  state.selectedNodeOpsJobId = jobId || state.selectedNodeOpsJobId;
+  if (statusEl) statusEl.textContent = `서명 배포 작업 등록 완료: ${jobId} (${actionKind})`;
+  notify(`서명 스트림 배포 작업이 등록되었습니다: ${jobId}`);
+  await loadNodeOpsJobs();
+  if (jobId) await inspectNodeOpsJob(jobId);
+}
+
+async function loadNodeOpsJobs() {
+  clearTimeout(nodeOpsPollTimer);
+  const tbody = byId('nodeOpsJobsBody');
+  if (!tbody) return;
+  const [jobsRes, cacheRes] = await Promise.all([
+    apiFetch('/api/v1/node-ops/jobs?limit=50'),
+    apiFetch('/api/v1/node-ops/cache/stats')
+  ]);
+  if (cacheRes && cacheRes.ok) {
+    const c = await cacheRes.json().catch(() => null);
+    const badge = byId('nodeOpsCacheBadge');
+    if (c && badge) {
+      const mb = ((c.cache_bytes || 0) / (1024 * 1024)).toFixed(1);
+      badge.textContent = `NVMe 캐시 ${c.cache_entries || 0}건 (${mb} MiB) · 히트 ${c.cache_hits || 0}`;
+    }
+  }
+  if (!jobsRes || !jobsRes.ok) {
+    tbody.textContent = '';
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 5;
+    td.style.textAlign = 'center';
+    td.style.color = 'var(--muted)';
+    td.style.padding = '16px';
+    td.textContent = '스트림 배포 작업을 보려면 관리자 로그인 또는 토큰이 필요합니다.';
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  const data = await jobsRes.json().catch(() => ({}));
+  state.nodeOpsJobs = Array.isArray(data.jobs) ? data.jobs : (Array.isArray(data) ? data : []);
+  renderNodeOpsJobs();
+
+  const active = state.nodeOpsJobs.some(j =>
+    ['queued', 'dispatched', 'streaming', 'applying', 'configuring', 'verifying'].includes(String(j.status || '').toLowerCase())
+  );
+  if (active && currentView === 'rollout') {
+    nodeOpsPollTimer = setTimeout(async () => {
+      await loadNodeOpsJobs();
+      if (state.selectedNodeOpsJobId) await inspectNodeOpsJob(state.selectedNodeOpsJobId);
+    }, 2500);
+  }
+}
+
+function renderNodeOpsJobs() {
+  const tbody = byId('nodeOpsJobsBody');
+  if (!tbody) return;
+  tbody.textContent = '';
+  const items = state.nodeOpsJobs || [];
+  if (items.length === 0) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 5;
+    td.style.textAlign = 'center';
+    td.style.color = 'var(--muted)';
+    td.style.padding = '18px';
+    td.textContent = '등록된 스트림 배포 작업이 없습니다. 위 패널에서 패치나 설치 작업을 실행해 보세요.';
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  items.forEach(j => {
+    const tr = document.createElement('tr');
+    const tdId = document.createElement('td');
+    const strong = document.createElement('strong');
+    strong.className = 'mono';
+    strong.textContent = j.job_id || '';
+    const sub = document.createElement('div');
+    sub.style.fontSize = '11px';
+    sub.style.color = 'var(--muted)';
+    sub.textContent = j.agent_id || '';
+    tdId.append(strong, sub);
+
+    const tdKind = document.createElement('td');
+    tdKind.className = 'mono';
+    tdKind.textContent = j.action_kind || '';
+
+    const tdStatus = document.createElement('td');
+    const pill = document.createElement('span');
+    const st = String(j.status || 'unknown');
+    pill.className = 'pill ' + (st === 'completed' ? 'pill-safe' : (st === 'failed' || st === 'rejected' ? 'pill-critical' : (st === 'rolled_back' ? 'pill-important' : 'pill-moderate')));
+    pill.textContent = st;
+    tdStatus.appendChild(pill);
+
+    const tdTx = document.createElement('td');
+    tdTx.className = 'mono';
+    tdTx.style.fontSize = '11.5px';
+    const kb = ((j.bytes_streamed || 0) / 1024).toFixed(1);
+    tdTx.textContent = `${kb} KiB${j.tx_id ? ` · tx#${j.tx_id}` : ''}`;
+
+    const tdAct = document.createElement('td');
+    const btn = document.createElement('button');
+    btn.className = 'sm';
+    btn.dataset.click = 'inspectNodeOpsJob';
+    btn.dataset.args = JSON.stringify([j.job_id]);
+    btn.textContent = '로그 보기';
+    tdAct.appendChild(btn);
+
+    tr.append(tdId, tdKind, tdStatus, tdTx, tdAct);
+    tbody.appendChild(tr);
+  });
+}
+
+async function inspectNodeOpsJob(jobId) {
+  if (!jobId) return;
+  state.selectedNodeOpsJobId = jobId;
+  const box = byId('nodeOpsLogDetail');
+  if (!box) return;
+  const [jobRes, logsRes] = await Promise.all([
+    apiFetch(`/api/v1/node-ops/jobs/${encodeURIComponent(jobId)}`),
+    apiFetch(`/api/v1/node-ops/jobs/${encodeURIComponent(jobId)}/logs`)
+  ]);
+  if (!jobRes || !jobRes.ok) {
+    box.textContent = '작업 상세를 불러오지 못했습니다.';
+    return;
+  }
+  const jobData = await jobRes.json().catch(() => ({}));
+  const job = jobData.job || jobData;
+  const logsData = (logsRes && logsRes.ok) ? await logsRes.json().catch(() => ({})) : {};
+  const logs = Array.isArray(logsData.logs) ? logsData.logs : [];
+
+  box.textContent = '';
+  const summary = document.createElement('div');
+  summary.style.marginBottom = '8px';
+  const lines = [
+    `Job: ${job.job_id || jobId} (${job.action_kind || ''}) · 상태: ${job.status || ''}`,
+    `대상 노드: ${job.agent_id || ''} · 실행자: ${job.actor || ''} · 사유: ${job.reason || ''}`,
+    `전송량: ${job.bytes_streamed || 0} bytes · DNF TX: ${job.tx_id || '—'} · Plan SHA-256: ${String(job.plan_sha256 || '').slice(0, 16)}`
+  ];
+  if (job.error_reason) lines.push(`오류/중단 사유: ${job.error_reason}`);
+  lines.forEach(text => {
+    const row = document.createElement('div');
+    row.className = 'mono';
+    row.style.fontSize = '11.5px';
+    row.textContent = text;
+    summary.appendChild(row);
+  });
+  box.appendChild(summary);
+
+  const pre = document.createElement('pre');
+  pre.style.maxHeight = '320px';
+  pre.style.overflow = 'auto';
+  pre.style.padding = '8px';
+  pre.style.borderRadius = '6px';
+  pre.style.background = 'var(--surface-2, #11161d)';
+  pre.style.fontSize = '11.5px';
+  pre.style.whiteSpace = 'pre-wrap';
+  pre.textContent = logs.length > 0
+    ? logs.map(l => `[${l.phase || 'run'}/${l.stream || 'event'}] ${l.message || ''}`).join('\n')
+    : '(아직 수집된 실행 로그가 없습니다. 에이전트 폴링 주기 5초 내 실행이 시작됩니다.)';
+  box.appendChild(pre);
 }
 
 const consoleActions = new Map(Object.entries({
@@ -3727,6 +4115,15 @@ const consoleActions = new Map(Object.entries({
   revokeFleetException,
   remediateFleetCve,
   renderFleetCves,
+  updateNodeOpsForm,
+  onNodeOpsAgentChange,
+  onNodeOpsReleaseverChange,
+  fillNodeOpsFromSelected,
+  dispatchSingleStreamPatch,
+  dispatchSelectedStreamPatch,
+  submitNodeOpsJob,
+  loadNodeOpsJobs,
+  inspectNodeOpsJob,
   onGraphNodeClick,
   planBundle,
   probeExternalRepo,

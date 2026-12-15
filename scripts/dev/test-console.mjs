@@ -346,3 +346,140 @@ test('Fleet CVE view renders safely via textContent without XSS and triggers rem
   await vm.runInContext('revokeFleetException("exc-000001")', context);
   assert.ok(calls.some(c => c.url === '/api/v1/vulns/exceptions/exc-000001' && c.method === 'DELETE'));
 });
+
+test('Node Ops deployment panel submits signed streaming jobs and renders logs without XSS', async () => {
+  let innerHtmlSets = 0;
+  function makeNode(tag = 'div', trackInnerHtml = true) {
+    const children = [];
+    const node = {
+      tagName: tag.toUpperCase(),
+      value: '',
+      className: '',
+      colSpan: 1,
+      style: {},
+      dataset: {},
+      children,
+      appendChild(child) { children.push(child); return child; },
+      append(...nodes) { children.push(...nodes); },
+      add(opt) { children.push(opt); },
+      addEventListener() {},
+      get textContent() {
+        return (this._text || '') + children.map(c => c.textContent || '').join('');
+      },
+      set textContent(v) {
+        this._text = String(v);
+        children.length = 0;
+      },
+      set innerHTML(_v) {
+        if (trackInnerHtml) innerHtmlSets += 1;
+      }
+    };
+    return node;
+  }
+
+  const fields = new Map();
+  const ids = [
+    'nodeOpsAgentSelect', 'nodeOpsActionSelect', 'nodeOpsReleasever', 'nodeOpsReleaseverWrap',
+    'nodeOpsPkgFields', 'nodeOpsPackagesWrap', 'nodeOpsReposWrap', 'nodeOpsConfigFields',
+    'nodeOpsPackages', 'nodeOpsRepos', 'nodeOpsReason', 'nodeOpsSubmitStatus',
+    'nodeOpsJobsBody', 'nodeOpsCacheBadge', 'nodeOpsLogDetail', 'toast', 'tokenBadge',
+    'hostSelect', 'scanFileInput'
+  ];
+  for (const id of ids) fields.set(id, makeNode('div', id.startsWith('nodeOps')));
+  fields.get('nodeOpsAgentSelect').value = 'agt-ubi92-test-node-1';
+  fields.get('nodeOpsActionSelect').value = 'pkg_upgrade';
+  fields.get('nodeOpsPackages').value = 'curl-minimal';
+  fields.get('nodeOpsRepos').value = 'rhel-9.2-eus-baseos-x86_64';
+  fields.get('nodeOpsReason').value = 'security patch';
+
+  const document = {
+    getElementById(id) {
+      if (!fields.has(id)) fields.set(id, makeNode('div', id.startsWith('nodeOps')));
+      return fields.get(id);
+    },
+    createElement(tag) { return makeNode(tag, true); },
+    querySelectorAll() { return []; },
+    addEventListener() {}
+  };
+  const calls = [];
+  const fetch = async (url, options = {}) => {
+    calls.push({ url, method: options.method || 'GET', body: options.body || '' });
+    if (url.startsWith('/api/v1/node-ops/agents/agt-ubi92-test-node-1/jobs') && options.method === 'POST') {
+      return { ok: true, status: 201, async json() { return { job_id: 'njob-000042', status: 'queued' }; } };
+    }
+    if (url.startsWith('/api/v1/node-ops/jobs?')) {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            jobs: [{
+              job_id: 'njob-000042',
+              agent_id: 'agt-ubi92-test-node-1',
+              action_kind: 'pkg_upgrade',
+              status: 'completed',
+              bytes_streamed: 363438,
+              tx_id: 3
+            }]
+          };
+        }
+      };
+    }
+    if (url === '/api/v1/node-ops/cache/stats') {
+      return { ok: true, status: 200, async json() { return { cache_entries: 5, cache_bytes: 1048576, cache_hits: 2 }; } };
+    }
+    if (url === '/api/v1/node-ops/jobs/njob-000042') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            job: {
+              job_id: 'njob-000042',
+              agent_id: 'agt-ubi92-test-node-1',
+              action_kind: 'pkg_upgrade',
+              status: 'completed',
+              actor: 'web:admin',
+              reason: '<script>xss</script>',
+              bytes_streamed: 363438,
+              tx_id: 3,
+              plan_sha256: 'abcdef0123456789'
+            }
+          };
+        }
+      };
+    }
+    if (url === '/api/v1/node-ops/jobs/njob-000042/logs') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return { logs: [{ phase: 'apply', stream: 'stdout', message: 'Upgraded <img src=x onerror=alert(1)>' }] };
+        }
+      };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  const context = vm.createContext({
+    document,
+    fetch,
+    Option: function(text, value) { return { text, value }; },
+    TextEncoder,
+    btoa,
+    URLSearchParams,
+    clearTimeout() {},
+    setTimeout() {},
+    window: {}
+  });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+  vm.runInContext('setToken("superadmin", "tok-test")', context);
+  innerHtmlSets = 0;
+
+  await vm.runInContext('submitNodeOpsJob()', context);
+  assert.equal(innerHtmlSets, 0, 'Node Ops renderers must never assign innerHTML');
+  const postCall = calls.find(c => c.url === '/api/v1/node-ops/agents/agt-ubi92-test-node-1/jobs' && c.method === 'POST');
+  assert.ok(postCall, 'expected POST to node-ops jobs endpoint');
+  assert.deepEqual(JSON.parse(postCall.body).packages, ['curl-minimal']);
+  assert.ok(fields.get('nodeOpsJobsBody').textContent.includes('njob-000042'));
+  assert.ok(fields.get('nodeOpsLogDetail').textContent.includes('<script>xss</script>'));
+  assert.ok(fields.get('nodeOpsLogDetail').textContent.includes('<img src=x onerror=alert(1)>'));
+});

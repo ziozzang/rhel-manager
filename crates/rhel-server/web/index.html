@@ -616,6 +616,7 @@
         <button data-click="selectByCriteria" data-args="[&quot;kev&quot;]">KEV 선택</button>
         <button data-click="selectByCriteria" data-args="[&quot;high&quot;]">Critical+Important 선택</button>
         <button data-click="clearSelection">선택 해제</button>
+        <button class="primary" data-click="dispatchSelectedStreamPatch">선택 패키지 스트림 패치 실행</button>
       </div>
     </div>
     <div class="card">
@@ -820,7 +821,121 @@
     </div>
   </section>
 
-  <section id="tab-rollout" class="tab-panel" data-description="오프라인 패치 파일을 준비하고, 승인된 배포의 진행 상황과 사후 검증 기록을 확인합니다." data-stage="4" hidden>
+  <section id="tab-rollout" class="tab-panel" data-description="등록된 노드에 Ed25519 서명 기반 스트림 패치·설치·삭제·설정·OS 마이너 업그레이드를 실행하고 실시간 로그와 오프라인 번들을 관리합니다." data-stage="4" hidden>
+    <div class="card card-pad">
+      <div class="card-title">
+        <span>서명 스트림 패치 · 설치 · 설정 · OS 업그레이드 실행</span>
+        <div class="toolbar-group">
+          <button data-click="fillNodeOpsFromSelected">취약점 선택 패키지 채우기</button>
+          <button data-click="loadNodeOpsJobs">작업 목록 새로고침</button>
+        </div>
+      </div>
+      <div style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">
+        중앙 서버가 NAS 미러에서 필요한 패키지만 추려 <strong>Ed25519 서명</strong> 후 스트림으로 주입합니다. 에이전트가 실시간 SHA-256 및 <code>gpgcheck=1</code> 검증 후 설치하고 결과를 감사 로그에 기록합니다.
+      </div>
+      <div class="form-row" style="flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+        <label style="display:flex;flex-direction:column;gap:3px;min-width:240px;">
+          <span style="font-size:12px;color:var(--muted);">대상 노드 (에이전트)</span>
+          <select id="nodeOpsAgentSelect" aria-label="배포 대상 노드" data-change="onNodeOpsAgentChange"></select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:3px;min-width:220px;">
+          <span style="font-size:12px;color:var(--muted);">작업 종류</span>
+          <select id="nodeOpsActionSelect" aria-label="배포 작업 종류" data-change="updateNodeOpsForm">
+            <option value="pkg_upgrade">패키지 업그레이드 / 보안 패치 (pkg_upgrade)</option>
+            <option value="pkg_install">신규 패키지 설치 (pkg_install)</option>
+            <option value="pkg_remove">패키지 삭제 (pkg_remove · 보호 패키지 차단)</option>
+            <option value="os_minor_upgrade">배포판 마이너 업그레이드 (os_minor_upgrade)</option>
+            <option value="config_apply">선언형 설정 적용 + 자동 롤백 (config_apply)</option>
+          </select>
+        </label>
+        <label id="nodeOpsReleaseverWrap" style="display:none;flex-direction:column;gap:3px;min-width:160px;">
+          <span style="font-size:12px;color:var(--muted);">목표 RHEL 마이너 버전</span>
+          <select id="nodeOpsReleasever" aria-label="목표 RHEL 마이너 버전" data-change="onNodeOpsReleaseverChange">
+            <option value="9.4">9.4 (EUS)</option>
+            <option value="9.6">9.6 (EUS)</option>
+            <option value="9.8">9.8 (EUS)</option>
+          </select>
+        </label>
+      </div>
+
+      <div id="nodeOpsPkgFields" class="form-row" style="flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+        <label id="nodeOpsPackagesWrap" style="display:flex;flex-direction:column;gap:3px;flex:1;min-width:260px;">
+          <span style="font-size:12px;color:var(--muted);">대상 패키지 (쉼표/공백 구분, 예: curl-minimal, jq)</span>
+          <input type="text" id="nodeOpsPackages" aria-label="대상 패키지 목록" placeholder="예: curl-minimal, jq 또는 취약점 탭에서 선택 후 채우기" />
+        </label>
+        <label id="nodeOpsReposWrap" style="display:flex;flex-direction:column;gap:3px;flex:1;min-width:280px;">
+          <span style="font-size:12px;color:var(--muted);">NAS 미러 리포지토리 (쉼표 구분, 비우면 노드 OS 기준 자동 선택)</span>
+          <input type="text" id="nodeOpsRepos" aria-label="NAS 미러 리포지토리 목록" placeholder="예: rhel-9.2-eus-baseos-x86_64, rhel-9.2-eus-appstream-x86_64" />
+        </label>
+      </div>
+
+      <div id="nodeOpsConfigFields" style="display:none;margin-bottom:8px;">
+        <div class="form-row" style="flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+          <label style="display:flex;flex-direction:column;gap:3px;flex:2;min-width:260px;">
+            <span style="font-size:12px;color:var(--muted);">설정 파일 경로 (허용 경로만 가능)</span>
+            <input type="text" id="nodeOpsCfgPath" aria-label="설정 파일 경로" value="/etc/rhel-manager/managed.d/app.json" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;min-width:110px;">
+            <span style="font-size:12px;color:var(--muted);">권한 (8진수)</span>
+            <input type="text" id="nodeOpsCfgMode" aria-label="설정 파일 권한" value="0644" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;min-width:160px;">
+            <span style="font-size:12px;color:var(--muted);">문법 검증기 (실패 시 자동 롤백)</span>
+            <select id="nodeOpsCfgValidator" aria-label="설정 문법 검증기">
+              <option value="json">json (JSON 문법 검증)</option>
+              <option value="ini">ini (INI 구문 검증)</option>
+              <option value="dnf-vars">dnf-vars (releasever 형식)</option>
+              <option value="sshd">sshd (sshd -t)</option>
+              <option value="nginx">nginx (nginx -t)</option>
+              <option value="httpd">httpd (httpd -t)</option>
+              <option value="systemd-verify">systemd-verify</option>
+              <option value="none">none</option>
+            </select>
+          </label>
+        </div>
+        <label style="display:flex;flex-direction:column;gap:3px;">
+          <span style="font-size:12px;color:var(--muted);">설정 파일 내용</span>
+          <textarea id="nodeOpsCfgContent" rows="4" aria-label="설정 파일 내용" style="width:100%;font-family:monospace;padding:8px;">{"enabled": true}</textarea>
+        </label>
+      </div>
+
+      <div class="form-row" style="gap:8px;align-items:center;">
+        <input type="text" id="nodeOpsReason" aria-label="작업 사유 (감사 로그 기록)" placeholder="작업 사유 (감사 로그에 기록, 예: CVE 보안 패치 적용)" style="flex:1;" />
+        <button id="nodeOpsSubmitBtn" class="primary" data-click="submitNodeOpsJob">서명 스트림 배포 실행</button>
+      </div>
+      <div id="nodeOpsSubmitStatus" style="font-size:12px;color:var(--muted);margin-top:6px;" role="status"></div>
+    </div>
+
+    <div class="grid-sidebar" style="margin-bottom:14px;">
+      <div class="card" style="margin-bottom:0;">
+        <div class="card-pad" style="padding-bottom:6px;">
+          <div class="card-title">
+            <span>실시간 스트림 배포 작업</span>
+            <span id="nodeOpsCacheBadge" class="pill" style="font-size:11px;">NVMe 캐시 대기</span>
+          </div>
+        </div>
+        <div class="table-scroll" tabindex="0"><table>
+          <thead>
+            <tr>
+              <th>Job ID / 대상</th>
+              <th>작업 종류</th>
+              <th>상태</th>
+              <th>전송량 / TX</th>
+              <th>상세</th>
+            </tr>
+          </thead>
+          <tbody id="nodeOpsJobsBody">
+            <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:18px;">등록된 스트림 배포 작업이 없습니다.</td></tr>
+          </tbody>
+        </table></div>
+      </div>
+
+      <div class="card card-pad" id="nodeOpsLogPanel" style="margin-bottom:0;">
+        <div class="card-title">스트림 배포 실행 로그 &amp; 검증</div>
+        <div id="nodeOpsLogDetail" style="font-size:12.5px;color:var(--muted);">왼쪽 작업 목록에서 <strong>로그 보기</strong>를 누르면 Ed25519 서명 해시, 전/후 패키지 버전, <code>dnf</code>/검증기 실행 로그 전문이 표시됩니다.</div>
+      </div>
+    </div>
+
     <div class="card card-pad">
       <div class="card-title">
         <span>오프라인 패치 파일</span>
