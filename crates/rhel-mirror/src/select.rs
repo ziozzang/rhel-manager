@@ -382,7 +382,8 @@ fn cuda_latest(
             n if n.ends_with(&minor_tag) || n.contains(&format!("{minor_tag}-")) => pick(&|_| true),
             n if n.contains(&cuda_tag) || n.contains(&cuda_dash) => pick(&|_| true),
             n if n.starts_with("nvidia-container-toolkit")
-                || n.starts_with("libnvidia-container") =>
+                || n.starts_with("libnvidia-container")
+                || n.starts_with("nvidia-fabricmanager-direct") =>
             {
                 pick(&|_| true)
             }

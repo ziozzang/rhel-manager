@@ -1,0 +1,36 @@
+{
+  "dest": "/mnt/smb_storage/rhel-mirror",
+  "jobs": 4,
+  "runtimes": [
+    {
+      "id": "nodejs",
+      "name": "Node.js official Linux x64 releases (nvm / fnm compatible)",
+      "kind": "nodejs-dist",
+      "url": "https://nodejs.org/dist",
+      "majors": [18, 20, 22, 24, 26],
+      "keep_per_major": 2,
+      "suffixes": ["linux-x64.tar.xz", "headers.tar.gz"],
+      "prune": true
+    },
+    {
+      "id": "python",
+      "name": "Python official source tarballs + pyenv sha256 mirror",
+      "kind": "python-source",
+      "url": "https://www.python.org/ftp/python",
+      "minors": ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"],
+      "keep_per_minor": 2,
+      "prune": true
+    },
+    {
+      "id": "go",
+      "name": "Go official Linux amd64 binary releases",
+      "kind": "go-dl",
+      "url": "https://go.dev/dl",
+      "keep_minors": 3,
+      "keep_per_minor": 2,
+      "os": "linux",
+      "arch": "amd64",
+      "prune": true
+    }
+  ]
+}

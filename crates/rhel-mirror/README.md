@@ -46,6 +46,7 @@ cargo build --release -p rhel-mirror
 ./target/release/rhel-mirror -c data/config/mirror-rhel9-public.json
 ./target/release/rhel-mirror -c data/config/mirror-rhel9-subscription.json
 ./target/release/rhel-mirror -c data/config/mirror-rhel9-security-feeds.json
+./target/release/rhel-mirror -c data/config/mirror-rhel9-runtimes.json
 # 특정 저장소만, 바뀌지 않았어도 다시 확인
 ./target/release/rhel-mirror -c data/config/mirror-rhel9-public.json --repo docker-ce-el9-x86_64 --force
 ```
@@ -57,6 +58,7 @@ cargo build --release -p rhel-mirror
 ```
 <dest>/repos/<id>/                # dnf baseurl (RPM과 repodata/)
 <dest>/security-feeds/<id>/       # 오프라인 보안 피드 원본과 SHA256SUMS
+<dest>/runtimes/<id>/             # Node.js(nvm/fnm)·Python(pyenv)·Go 공식 릴리스
 <dest>/pool/sha256/xx/<hash>.rpm  # 같은 패키지를 한 번만 저장
 <dest>/client/<id>.repo           # 클라이언트용 저장소 정의 예시
 <dest>/keys/<id>.gpg              # 공급사 GPG 공개키

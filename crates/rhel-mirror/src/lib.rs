@@ -20,6 +20,7 @@ pub mod feeds;
 pub mod fetch;
 pub mod metadata;
 pub mod redhat;
+pub mod runtimes;
 pub mod select;
 
 use std::collections::{BTreeMap, HashSet};
@@ -77,6 +78,10 @@ pub struct MirrorConfig {
     /// Offline vulnerability / security feeds to mirror under `<dest>/security-feeds/`.
     #[serde(default)]
     pub feeds: Vec<feeds::FeedConfig>,
+    /// Official language runtime releases (`nodejs.org/dist`, `python.org/ftp/python`,
+    /// `go.dev/dl`) to mirror under `<dest>/runtimes/`.
+    #[serde(default)]
+    pub runtimes: Vec<runtimes::RuntimeConfig>,
 }
 
 fn default_jobs() -> usize {
@@ -359,6 +364,23 @@ pub fn run(cfg: &MirrorConfig, opts: &RunOptions) -> Result<Vec<RepoReport>> {
             });
         reports.push(rep);
     }
+    for rt in &cfg.runtimes {
+        if !opts.only.is_empty() && !opts.only.iter().any(|o| o == &rt.id) {
+            continue;
+        }
+        if opts.only.is_empty() && !rt.enabled {
+            continue;
+        }
+        let rep =
+            runtimes::mirror_runtime(&cfg.dest, rt, &client, opts).unwrap_or_else(|e| RepoReport {
+                id: rt.id.clone(),
+                selection: "runtime-release".into(),
+                failed: vec![format!("{e:#}")],
+                finished_at: now_rfc3339(),
+                ..Default::default()
+            });
+        reports.push(rep);
+    }
     let pruned_any = opts.prune
         || cfg
             .repos
@@ -588,13 +610,15 @@ fn mirror_repo(
             write_atomic(&safe_join(&new_dir, [name])?, &bytes)?;
         }
         for extra in ["repomd.xml.asc", "repomd.xml.key"] {
-            if let Some(b) = get_optional(
+            if let Ok(Some(b)) = get_optional(
                 client,
                 join_url(&repo.url, &format!("repodata/{extra}"))?.as_str(),
-                4,
-            )? {
-                write_atomic(&new_dir.join(extra), &b)?;
-                signed_repomd |= extra == "repomd.xml.asc";
+                1,
+            ) {
+                if b.windows(14).any(|w| w == b"-----BEGIN PGP") {
+                    write_atomic(&new_dir.join(extra), &b)?;
+                    signed_repomd |= extra == "repomd.xml.asc";
+                }
             }
         }
         write_atomic(&new_dir.join("repomd.xml"), &repomd_bytes)?;
