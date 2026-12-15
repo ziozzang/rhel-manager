@@ -13,6 +13,7 @@ use crate::admins::AdminStore;
 use crate::auth::AuthStore;
 use crate::node_ops::NodeOpsStore;
 use crate::snapshots::AgentSnapshotStore;
+use crate::vuln_review::VulnReviewStore;
 
 /// Opens or creates the shared `control-web.sqlite` database with `0600` permissions,
 /// WAL journaling, and initialized schema tables.
@@ -210,7 +211,33 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_web_node_job_logs_job
-            ON web_node_job_logs(job_id, seq ASC, id ASC);",
+            ON web_node_job_logs(job_id, seq ASC, id ASC);
+
+        CREATE TABLE IF NOT EXISTS web_vuln_exceptions (
+            exception_id TEXT PRIMARY KEY,
+            cve_id TEXT NOT NULL,
+            advisory_id TEXT NOT NULL DEFAULT '',
+            agent_id TEXT NOT NULL DEFAULT '',
+            package_name TEXT NOT NULL DEFAULT '',
+            decision TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            approver TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            revoked INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_web_vuln_exceptions_cve
+            ON web_vuln_exceptions(cve_id, revoked, expires_at);
+
+        CREATE TABLE IF NOT EXISTS web_agent_vuln_cache (
+            agent_id TEXT PRIMARY KEY,
+            snapshot_id TEXT NOT NULL,
+            secdb_sha256 TEXT NOT NULL,
+            intel_sig TEXT NOT NULL DEFAULT '',
+            summary_json TEXT NOT NULL,
+            analyzed_at INTEGER NOT NULL
+        );",
     )
     .map_err(|e| format!("init control-web schema: {e}"))?;
 
@@ -260,6 +287,7 @@ pub struct ControlWebBundle {
     pub auth: AuthStore,
     pub snapshots: AgentSnapshotStore,
     pub node_ops: NodeOpsStore,
+    pub vuln_review: VulnReviewStore,
 }
 
 impl ControlWebBundle {
@@ -268,12 +296,14 @@ impl ControlWebBundle {
         let admins = AdminStore::open_with_connection(Arc::clone(&db))?;
         let auth = AuthStore::open_with_connection(Arc::clone(&db))?;
         let snapshots = AgentSnapshotStore::open_with_connection(Arc::clone(&db))?;
-        let node_ops = NodeOpsStore::open_with_connection(db)?;
+        let node_ops = NodeOpsStore::open_with_connection(Arc::clone(&db))?;
+        let vuln_review = VulnReviewStore::open_with_connection(db)?;
         Ok(Self {
             admins,
             auth,
             snapshots,
             node_ops,
+            vuln_review,
         })
     }
 }

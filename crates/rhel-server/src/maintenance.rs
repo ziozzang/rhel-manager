@@ -153,8 +153,17 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
         ("POST", p) if p.starts_with("/api/v1/node-ops/") => {
             return Some((Role::SuperAdmin, "node_ops.write"))
         }
+        ("GET", "/api/v1/vulns/fleet" | "/api/v1/vulns/exceptions") => {
+            return Some((Role::SuperAdmin, "vulns.read"))
+        }
+        ("POST", "/api/v1/vulns/exceptions" | "/api/v1/vulns/remediate") => {
+            return Some((Role::SuperAdmin, "vulns.write"))
+        }
+        ("DELETE", p) if p.starts_with("/api/v1/vulns/exceptions/") => {
+            return Some((Role::SuperAdmin, "vulns.write"))
+        }
         (_, p) => match p.strip_prefix("/api/v1/")?.split('/').next()? {
-            "scans" | "audit" | "hosts" | "tokens" | "agents" | "jobs" | "campaigns" => {
+            "scans" | "audit" | "hosts" | "tokens" | "agents" | "jobs" | "campaigns" | "vulns" => {
                 return Some((Role::SuperAdmin, "host.manage"))
             }
             "node-ops" | "stream" | "blobs" => return Some((Role::SuperAdmin, "node_ops.manage")),

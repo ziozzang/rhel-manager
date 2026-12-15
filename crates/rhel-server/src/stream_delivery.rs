@@ -535,6 +535,10 @@ impl StreamGateway {
         }
     }
 
+    pub fn mirror_root(&self) -> &Path {
+        &self.mirror_root
+    }
+
     pub fn record_streamed_bytes(&self, bytes: u64) {
         self.bytes_streamed.fetch_add(bytes, Ordering::Relaxed);
     }

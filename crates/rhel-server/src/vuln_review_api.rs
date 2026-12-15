@@ -1,0 +1,1164 @@
+//! Fleet-wide vulnerability review, incremental snapshot summary cache, exception management,
+//! and closed-loop CVE -> signed Ed25519 streaming remediation endpoints.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::net::TcpStream;
+
+use rhel_control::vuln_review::{
+    select_active_exception, CreateVulnExceptionRequest, VulnExceptionRecord,
+};
+use rhel_core::json as core_json;
+use rhel_core::model::{AgentRecord, Finding, HostScan, InstalledPackage, ScanSummary};
+use rhel_core::rpmver::{compare_evr, parse_nevra};
+use rhel_core::storage_path::StorageName;
+use rhel_secdb::compute_risk_score;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::agent_snapshots;
+use crate::node_ops_api;
+use crate::stream_delivery::resolve_package_action;
+use crate::{send_error, send_response, unix_now, AppState};
+
+#[derive(Clone)]
+pub(super) struct CachedFleetSummary {
+    pub snapshot_id: String,
+    pub secdb_sha256: String,
+    pub intel_sig: String,
+    pub summary: ScanSummary,
+}
+
+fn current_cache_keys(state: &AppState) -> (String, String) {
+    let secdb_sha = state.secdb_sha256.read().unwrap().clone();
+    let (kev_cnt, epss_cnt) = state.matcher.read().unwrap().threat_intel_counts();
+    let intel_sig = format!("{kev_cnt}:{epss_cnt}");
+    (secdb_sha, intel_sig)
+}
+
+pub(super) fn cache_agent_summary(
+    state: &AppState,
+    agent_id: &str,
+    snapshot_id: &str,
+    summary: &ScanSummary,
+) {
+    let (secdb_sha, intel_sig) = current_cache_keys(state);
+    if let Ok(mut guard) = state.fleet_summary_cache.write() {
+        guard.insert(
+            agent_id.to_string(),
+            CachedFleetSummary {
+                snapshot_id: snapshot_id.to_string(),
+                secdb_sha256: secdb_sha.clone(),
+                intel_sig: intel_sig.clone(),
+                summary: summary.clone(),
+            },
+        );
+    }
+    let summary_json = summary.to_json(true).to_json_string();
+    let _ = state.snapshots.put_cached_vuln_summary(
+        agent_id,
+        snapshot_id,
+        &secdb_sha,
+        &intel_sig,
+        &summary_json,
+    );
+}
+
+pub(super) fn get_or_analyze_agent_summary(
+    state: &AppState,
+    agent_id: &str,
+) -> Option<ScanSummary> {
+    let snap_id = state.snapshots.latest_snapshot_id(agent_id)?;
+    let (secdb_sha, intel_sig) = current_cache_keys(state);
+
+    if let Ok(guard) = state.fleet_summary_cache.read() {
+        if let Some(entry) = guard.get(agent_id) {
+            if entry.snapshot_id == snap_id
+                && entry.secdb_sha256 == secdb_sha
+                && entry.intel_sig == intel_sig
+            {
+                return Some(entry.summary.clone());
+            }
+        }
+    }
+
+    if let Some(raw_json) = state
+        .snapshots
+        .get_cached_vuln_summary(agent_id, &snap_id, &secdb_sha, &intel_sig)
+    {
+        if let Ok(parsed) = core_json::parse(&raw_json) {
+            if let Ok(summary) = ScanSummary::from_json(&parsed) {
+                if let Ok(mut guard) = state.fleet_summary_cache.write() {
+                    guard.insert(
+                        agent_id.to_string(),
+                        CachedFleetSummary {
+                            snapshot_id: snap_id,
+                            secdb_sha256: secdb_sha,
+                            intel_sig,
+                            summary: summary.clone(),
+                        },
+                    );
+                }
+                return Some(summary);
+            }
+        }
+    }
+
+    let snap = state.snapshots.latest_for_agent(agent_id)?;
+    let scan = agent_snapshots::host_scan_from_snapshot(&snap);
+    let summary = state.matcher.read().unwrap().analyze(&scan);
+    cache_agent_summary(state, agent_id, &snap.snapshot_id, &summary);
+    Some(summary)
+}
+
+fn get_or_analyze_standalone_scan(state: &AppState, scan: &HostScan) -> ScanSummary {
+    let key = format!("scan:{}", scan.scan_id);
+    let (secdb_sha, intel_sig) = current_cache_keys(state);
+    if let Ok(guard) = state.fleet_summary_cache.read() {
+        if let Some(entry) = guard.get(&key) {
+            if entry.snapshot_id == scan.scan_id
+                && entry.secdb_sha256 == secdb_sha
+                && entry.intel_sig == intel_sig
+            {
+                return entry.summary.clone();
+            }
+        }
+    }
+    let summary = state.matcher.read().unwrap().analyze(scan);
+    if let Ok(mut guard) = state.fleet_summary_cache.write() {
+        guard.insert(
+            key,
+            CachedFleetSummary {
+                snapshot_id: scan.scan_id.clone(),
+                secdb_sha256: secdb_sha,
+                intel_sig,
+                summary: summary.clone(),
+            },
+        );
+    }
+    summary
+}
+
+fn send_serde_json<T: serde::Serialize>(stream: &mut TcpStream, status: u16, value: &T) {
+    let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    send_response(
+        stream,
+        status,
+        "application/json; charset=utf-8",
+        &bytes,
+        None,
+    );
+}
+
+#[derive(Deserialize)]
+struct CreateExceptionPayload {
+    cve_id: String,
+    #[serde(default)]
+    advisory_id: String,
+    #[serde(default)]
+    agent_id: String,
+    #[serde(default)]
+    package_name: String,
+    decision: String,
+    reason: String,
+    #[serde(default)]
+    expires_at: Option<u64>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RemediatePayload {
+    agent_id: String,
+    #[serde(default)]
+    cve_id: String,
+    #[serde(default)]
+    advisory_id: String,
+    #[serde(default)]
+    packages: Vec<String>,
+    #[serde(default)]
+    repos: Vec<String>,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    expires_in_secs: Option<u64>,
+}
+
+pub(super) fn handle_vulns_route(
+    stream: &mut TcpStream,
+    method: &str,
+    path: &str,
+    query: &BTreeMap<String, String>,
+    body: &[u8],
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let trimmed = path.trim_start_matches("/api/v1/vulns/").trim_matches('/');
+    let parts: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.split('/').collect()
+    };
+
+    match (method, parts.as_slice()) {
+        ("GET", ["fleet"]) => handle_get_fleet_cves(stream, query, state),
+        ("GET", ["exceptions"]) => handle_list_exceptions(stream, state),
+        ("POST", ["exceptions"]) => handle_create_exception(stream, body, admin_actor, state),
+        ("DELETE", ["exceptions", exception_id]) => {
+            handle_delete_exception(stream, exception_id, admin_actor, state)
+        }
+        ("POST", ["remediate"]) => handle_remediate(stream, body, admin_actor, state),
+        _ => send_error(stream, 404, "unknown vulnerability review endpoint"),
+    }
+}
+
+struct FleetHostExposure {
+    agent_id: String,
+    hostname: String,
+    os_version: String,
+    arch: String,
+    package_name: String,
+    installed_evr: String,
+    fixed_evr: String,
+    advisory_id: String,
+    track: String,
+    status: String,
+    pending_reboot: bool,
+    in_memory_loaded: bool,
+    excepted: bool,
+    exception: Option<VulnExceptionRecord>,
+}
+
+struct FleetCveAccum {
+    cve_id: String,
+    advisory_id: String,
+    severity: String,
+    max_cvss: f64,
+    max_epss: f64,
+    has_kev: bool,
+    kev_date_added: String,
+    track: String,
+    pending_reboot: bool,
+    in_memory_loaded: bool,
+    hosts: Vec<FleetHostExposure>,
+    seen_host_pkg: HashSet<(String, String, String, String)>,
+    packages: BTreeSet<String>,
+}
+
+fn sev_rank(s: &str) -> u8 {
+    match s.to_ascii_lowercase().as_str() {
+        "critical" => 4,
+        "important" | "high" => 3,
+        "moderate" | "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    }
+}
+
+fn collect_fleet_summaries(state: &AppState) -> Vec<(String, ScanSummary)> {
+    let mut out = Vec::new();
+    let mut covered_hosts = HashSet::new();
+
+    for agt in state.auth.list_agents() {
+        if agt.revoked {
+            continue;
+        }
+        if let Some(summary) = get_or_analyze_agent_summary(state, &agt.agent_id) {
+            covered_hosts.insert(summary.hostname.clone());
+            out.push((agt.agent_id, summary));
+        }
+    }
+
+    let latest_standalone: Vec<HostScan> = {
+        let mut by_host: BTreeMap<String, HostScan> = BTreeMap::new();
+        if let Ok(scans) = state.scans.read() {
+            for s in scans.values() {
+                if covered_hosts.contains(&s.hostname) {
+                    continue;
+                }
+                let replace = by_host
+                    .get(&s.hostname)
+                    .is_none_or(|prev| s.scanned_at >= prev.scanned_at);
+                if replace {
+                    by_host.insert(s.hostname.clone(), s.clone());
+                }
+            }
+        }
+        by_host.into_values().collect()
+    };
+
+    for scan in latest_standalone {
+        let summary = get_or_analyze_standalone_scan(state, &scan);
+        out.push((String::new(), summary));
+    }
+
+    out
+}
+
+fn handle_get_fleet_cves(
+    stream: &mut TcpStream,
+    query: &BTreeMap<String, String>,
+    state: &AppState,
+) {
+    let now = unix_now();
+    let exceptions = match state.vuln_review.list_exceptions() {
+        Ok(e) => e,
+        Err(e) => {
+            send_error(stream, 500, &e);
+            return;
+        }
+    };
+
+    let summaries = collect_fleet_summaries(state);
+    let mut by_cve: HashMap<String, FleetCveAccum> = HashMap::new();
+
+    for (agent_id, summary) in &summaries {
+        let host_key = if agent_id.is_empty() {
+            summary.hostname.clone()
+        } else {
+            agent_id.clone()
+        };
+        for f in &summary.findings {
+            let track = if f.track.is_empty() {
+                Finding::classify_track(&f.fixed_evr).to_string()
+            } else {
+                f.track.clone()
+            };
+            let cve_entries: Vec<(String, f64, f64, bool, String)> = if f.cves.is_empty() {
+                vec![(
+                    f.advisory_id.clone(),
+                    f.max_cvss,
+                    f.max_epss,
+                    f.has_kev,
+                    String::new(),
+                )]
+            } else {
+                f.cves
+                    .iter()
+                    .map(|c| {
+                        (
+                            c.id.trim().to_ascii_uppercase(),
+                            if c.cvss_score > 0.0 {
+                                c.cvss_score
+                            } else {
+                                f.max_cvss
+                            },
+                            c.epss.max(f.max_epss),
+                            c.kev || f.has_kev,
+                            c.kev_date_added.clone(),
+                        )
+                    })
+                    .collect()
+            };
+
+            for (cve_id, cvss, epss, kev, kev_date) in cve_entries {
+                if cve_id.is_empty() {
+                    continue;
+                }
+                let matched_exc = select_active_exception(
+                    &exceptions,
+                    &cve_id,
+                    &f.advisory_id,
+                    agent_id,
+                    &f.package_name,
+                    now,
+                )
+                .cloned();
+                let excepted = matched_exc.is_some();
+
+                let acc = by_cve
+                    .entry(cve_id.clone())
+                    .or_insert_with(|| FleetCveAccum {
+                        cve_id: cve_id.clone(),
+                        advisory_id: f.advisory_id.clone(),
+                        severity: f.severity.clone(),
+                        max_cvss: cvss,
+                        max_epss: epss,
+                        has_kev: kev,
+                        kev_date_added: kev_date.clone(),
+                        track: track.clone(),
+                        pending_reboot: f.pending_reboot,
+                        in_memory_loaded: f.in_memory_loaded,
+                        hosts: Vec::new(),
+                        seen_host_pkg: HashSet::new(),
+                        packages: BTreeSet::new(),
+                    });
+
+                if sev_rank(&f.severity) > sev_rank(&acc.severity) {
+                    acc.severity = f.severity.clone();
+                }
+                if cvss > acc.max_cvss {
+                    acc.max_cvss = cvss;
+                }
+                if epss > acc.max_epss {
+                    acc.max_epss = epss;
+                }
+                if kev {
+                    acc.has_kev = true;
+                }
+                if acc.kev_date_added.is_empty() && !kev_date.is_empty() {
+                    acc.kev_date_added = kev_date;
+                }
+                if track == "A" {
+                    acc.track = "A".to_string();
+                }
+                if (acc.advisory_id.is_empty() || !acc.advisory_id.starts_with("RHSA"))
+                    && f.advisory_id.starts_with("RHSA")
+                {
+                    acc.advisory_id = f.advisory_id.clone();
+                }
+                if f.pending_reboot {
+                    acc.pending_reboot = true;
+                }
+                if f.in_memory_loaded {
+                    acc.in_memory_loaded = true;
+                }
+                acc.packages.insert(f.package_name.clone());
+
+                let dedup_key = (
+                    host_key.clone(),
+                    f.package_name.clone(),
+                    f.installed_evr.clone(),
+                    f.arch.clone(),
+                );
+                if acc.seen_host_pkg.insert(dedup_key) {
+                    acc.hosts.push(FleetHostExposure {
+                        agent_id: agent_id.clone(),
+                        hostname: summary.hostname.clone(),
+                        os_version: summary.os_version.clone(),
+                        arch: if f.arch.is_empty() {
+                            summary.arch.clone()
+                        } else {
+                            f.arch.clone()
+                        },
+                        package_name: f.package_name.clone(),
+                        installed_evr: f.installed_evr.clone(),
+                        fixed_evr: f.fixed_evr.clone(),
+                        advisory_id: f.advisory_id.clone(),
+                        track: track.clone(),
+                        status: if f.status.is_empty() {
+                            if f.pending_reboot {
+                                "pending_reboot".to_string()
+                            } else {
+                                "vulnerable".to_string()
+                            }
+                        } else {
+                            f.status.clone()
+                        },
+                        pending_reboot: f.pending_reboot,
+                        in_memory_loaded: f.in_memory_loaded,
+                        excepted,
+                        exception: matched_exc,
+                    });
+                }
+            }
+        }
+    }
+
+    let include_excepted = query
+        .get("include_excepted")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let kev_only = query
+        .get("kev_only")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let sev_filter = query
+        .get("severity")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let track_filter = query
+        .get("track")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| s == "A" || s == "B");
+    let q_filter = query
+        .get("q")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let offset = query
+        .get("offset")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let limit = query
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(200)
+        .clamp(1, 2000);
+
+    let total_cves = by_cve.len();
+    let mut active_cves = 0usize;
+    let mut excepted_cves = 0usize;
+    let mut kev_cves = 0usize;
+    let mut track_a_cves = 0usize;
+    let mut track_b_cves = 0usize;
+    let mut active_hosts_set: HashSet<String> = HashSet::new();
+
+    struct BuiltItem {
+        has_kev: bool,
+        risk_score: f64,
+        max_epss: f64,
+        max_cvss: f64,
+        affected_hosts_count: usize,
+        cve_id: String,
+        severity: String,
+        track: String,
+        all_excepted: bool,
+        search_haystack: String,
+        json: Value,
+    }
+
+    let mut built_items: Vec<BuiltItem> = Vec::with_capacity(by_cve.len());
+
+    for (_, acc) in by_cve {
+        let all_excepted = acc.hosts.iter().all(|h| h.excepted);
+        if all_excepted {
+            excepted_cves += 1;
+        } else {
+            active_cves += 1;
+            if acc.has_kev {
+                kev_cves += 1;
+            }
+            if acc.track == "A" {
+                track_a_cves += 1;
+            } else {
+                track_b_cves += 1;
+            }
+            for h in &acc.hosts {
+                if !h.excepted {
+                    let hk = if h.agent_id.is_empty() {
+                        h.hostname.clone()
+                    } else {
+                        h.agent_id.clone()
+                    };
+                    active_hosts_set.insert(hk);
+                }
+            }
+        }
+
+        let visible_hosts: Vec<&FleetHostExposure> = if include_excepted {
+            acc.hosts.iter().collect()
+        } else {
+            acc.hosts.iter().filter(|h| !h.excepted).collect()
+        };
+        let top_exc = acc.hosts.iter().find_map(|h| h.exception.as_ref()).cloned();
+        let risk_score = compute_risk_score(acc.max_cvss, acc.max_epss, acc.has_kev, &acc.severity);
+
+        let distinct_host_count: usize = visible_hosts
+            .iter()
+            .map(|h| {
+                if h.agent_id.is_empty() {
+                    h.hostname.as_str()
+                } else {
+                    h.agent_id.as_str()
+                }
+            })
+            .collect::<HashSet<_>>()
+            .len();
+
+        let pkgs_vec: Vec<String> = acc.packages.iter().cloned().collect();
+        let hosts_json: Vec<Value> = visible_hosts
+            .iter()
+            .map(|h| {
+                json!({
+                    "agent_id": h.agent_id,
+                    "hostname": h.hostname,
+                    "os_version": h.os_version,
+                    "arch": h.arch,
+                    "package_name": h.package_name,
+                    "installed_evr": h.installed_evr,
+                    "fixed_evr": h.fixed_evr,
+                    "advisory_id": h.advisory_id,
+                    "track": h.track,
+                    "status": h.status,
+                    "pending_reboot": h.pending_reboot,
+                    "in_memory_loaded": h.in_memory_loaded,
+                    "excepted": h.excepted,
+                    "exception_id": h.exception.as_ref().map(|e| e.exception_id.as_str()),
+                })
+            })
+            .collect();
+
+        let mut hay_parts = vec![
+            acc.cve_id.to_ascii_lowercase(),
+            acc.advisory_id.to_ascii_lowercase(),
+        ];
+        for p in &pkgs_vec {
+            hay_parts.push(p.to_ascii_lowercase());
+        }
+        for h in &visible_hosts {
+            hay_parts.push(h.hostname.to_ascii_lowercase());
+            if !h.agent_id.is_empty() {
+                hay_parts.push(h.agent_id.to_ascii_lowercase());
+            }
+        }
+
+        let item_json = json!({
+            "cve_id": acc.cve_id,
+            "advisory_id": acc.advisory_id,
+            "severity": acc.severity,
+            "max_cvss": acc.max_cvss,
+            "max_epss": acc.max_epss,
+            "has_kev": acc.has_kev,
+            "kev_date_added": acc.kev_date_added,
+            "risk_score": risk_score,
+            "track": acc.track,
+            "pending_reboot": acc.pending_reboot,
+            "in_memory_loaded": acc.in_memory_loaded,
+            "excepted": all_excepted,
+            "affected_hosts_count": distinct_host_count,
+            "affected_hosts": hosts_json,
+            "packages": pkgs_vec,
+            "exception": top_exc,
+        });
+
+        built_items.push(BuiltItem {
+            has_kev: acc.has_kev,
+            risk_score,
+            max_epss: acc.max_epss,
+            max_cvss: acc.max_cvss,
+            affected_hosts_count: distinct_host_count,
+            cve_id: acc.cve_id,
+            severity: acc.severity,
+            track: acc.track,
+            all_excepted,
+            search_haystack: hay_parts.join(" "),
+            json: item_json,
+        });
+    }
+
+    built_items.retain(|it| {
+        if !include_excepted && it.all_excepted {
+            return false;
+        }
+        if kev_only && !it.has_kev {
+            return false;
+        }
+        if let Some(ref sev) = sev_filter {
+            if !it.severity.eq_ignore_ascii_case(sev) {
+                return false;
+            }
+        }
+        if let Some(ref tr) = track_filter {
+            if it.track != *tr {
+                return false;
+            }
+        }
+        if let Some(ref q) = q_filter {
+            if !it.search_haystack.contains(q) {
+                return false;
+            }
+        }
+        true
+    });
+
+    built_items.sort_by(|a, b| {
+        b.has_kev
+            .cmp(&a.has_kev)
+            .then_with(|| {
+                b.risk_score
+                    .partial_cmp(&a.risk_score)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| {
+                b.max_epss
+                    .partial_cmp(&a.max_epss)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| {
+                b.max_cvss
+                    .partial_cmp(&a.max_cvss)
+                    .unwrap_or(Ordering::Equal)
+            })
+            .then_with(|| b.affected_hosts_count.cmp(&a.affected_hosts_count))
+            .then_with(|| a.cve_id.cmp(&b.cve_id))
+    });
+
+    let filtered_total = built_items.len();
+    let paged_items: Vec<Value> = built_items
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|it| it.json)
+        .collect();
+
+    let (intel_kev_count, intel_epss_count) = state.matcher.read().unwrap().threat_intel_counts();
+
+    send_serde_json(
+        stream,
+        200,
+        &json!({
+            "total_cves": total_cves,
+            "active_cves": active_cves,
+            "excepted_cves": excepted_cves,
+            "kev_cves": kev_cves,
+            "track_a_cves": track_a_cves,
+            "track_b_cves": track_b_cves,
+            "affected_hosts_total": active_hosts_set.len(),
+            "intel_kev_count": intel_kev_count,
+            "intel_epss_count": intel_epss_count,
+            "filtered_total": filtered_total,
+            "limit": limit,
+            "offset": offset,
+            "items": paged_items,
+        }),
+    );
+}
+
+fn handle_list_exceptions(stream: &mut TcpStream, state: &AppState) {
+    let now = unix_now();
+    match state.vuln_review.list_exceptions() {
+        Ok(items) => {
+            let active_count = items.iter().filter(|e| e.is_active(now)).count();
+            let enriched: Vec<Value> = items
+                .into_iter()
+                .map(|e| {
+                    let active = e.is_active(now);
+                    let expired = !e.revoked && now >= e.expires_at;
+                    json!({
+                        "exception_id": e.exception_id,
+                        "cve_id": e.cve_id,
+                        "advisory_id": e.advisory_id,
+                        "agent_id": e.agent_id,
+                        "package_name": e.package_name,
+                        "decision": e.decision,
+                        "reason": e.reason,
+                        "approver": e.approver,
+                        "created_at": e.created_at,
+                        "expires_at": e.expires_at,
+                        "revoked": e.revoked,
+                        "active": active,
+                        "expired": expired,
+                    })
+                })
+                .collect();
+            send_serde_json(
+                stream,
+                200,
+                &json!({
+                    "count": enriched.len(),
+                    "active_count": active_count,
+                    "items": enriched,
+                }),
+            );
+        }
+        Err(e) => send_error(stream, 500, &e),
+    }
+}
+
+fn handle_create_exception(
+    stream: &mut TcpStream,
+    body: &[u8],
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let payload: CreateExceptionPayload = match serde_json::from_slice(body) {
+        Ok(p) => p,
+        Err(e) => {
+            send_error(stream, 400, &format!("invalid exception json: {e}"));
+            return;
+        }
+    };
+    match state.vuln_review.create_exception(
+        &state.audit,
+        CreateVulnExceptionRequest {
+            cve_id: payload.cve_id,
+            advisory_id: payload.advisory_id,
+            agent_id: payload.agent_id,
+            package_name: payload.package_name,
+            decision: payload.decision,
+            reason: payload.reason,
+            approver: admin_actor.to_string(),
+            expires_at: payload.expires_at,
+            ttl_secs: payload.ttl_secs,
+        },
+    ) {
+        Ok(rec) => send_serde_json(stream, 201, &rec),
+        Err(e) => send_error(stream, 400, &e),
+    }
+}
+
+fn handle_delete_exception(
+    stream: &mut TcpStream,
+    exception_id: &str,
+    admin_actor: &str,
+    state: &AppState,
+) {
+    if StorageName::new(exception_id).is_err() {
+        send_error(stream, 400, "invalid exception_id");
+        return;
+    }
+    match state
+        .vuln_review
+        .revoke_exception(&state.audit, exception_id, admin_actor)
+    {
+        Ok(rec) => send_serde_json(stream, 200, &json!({ "ok": true, "exception": rec })),
+        Err(e) if e.contains("not found") => send_error(stream, 404, &e),
+        Err(e) => send_error(stream, 400, &e),
+    }
+}
+
+fn parse_minor_tuple(ver: &str) -> Option<(u64, u64)> {
+    let mut parts = ver.trim().split('.');
+    let maj = parts.next()?.parse::<u64>().ok()?;
+    let min = parts.next()?.parse::<u64>().ok()?;
+    Some((maj, min))
+}
+
+fn parse_evr_triplet(evr: &str) -> Option<(String, String, String)> {
+    let t = evr.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let (epoch, rest) = match t.split_once(':') {
+        Some((ep, r)) => (if ep.is_empty() { "0" } else { ep }.to_string(), r),
+        None => ("0".to_string(), t),
+    };
+    let (ver, rel) = rest.rsplit_once('-')?;
+    Some((epoch, ver.to_string(), rel.to_string()))
+}
+
+fn auto_select_repos_for_remediation(
+    state: &AppState,
+    agent: &AgentRecord,
+    packages: &[String],
+    required_fixed_evrs: &HashMap<String, String>,
+    installed_slice: &[InstalledPackage],
+) -> Result<Vec<String>, String> {
+    let repos_dir = state.stream_gateway.mirror_root().join("repos");
+    if !repos_dir.is_dir() {
+        return Err(format!(
+            "repos array is empty and mirror repos dir missing: {}",
+            repos_dir.display()
+        ));
+    }
+    let arch = if agent.arch.is_empty() {
+        "x86_64"
+    } else {
+        agent.arch.as_str()
+    };
+    let os_ver = agent.os_version.trim();
+    let os_major = os_ver.split('.').next().unwrap_or("9");
+    let arch_suffix = format!("-{arch}");
+    let prefix_major = format!("rhel-{os_major}");
+
+    let mut available_repos: BTreeSet<String> = BTreeSet::new();
+    if let Ok(entries) = fs::read_dir(&repos_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() || !p.join("repodata/repomd.xml").is_file() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                if name.ends_with(&arch_suffix) && name.starts_with(&prefix_major) {
+                    available_repos.insert(name.to_string());
+                }
+            }
+        }
+    }
+
+    let mut tiers: Vec<Vec<String>> = Vec::new();
+    let push_tier = |tiers: &mut Vec<Vec<String>>, candidates: Vec<String>| {
+        let filtered: Vec<String> = candidates
+            .into_iter()
+            .filter(|r| available_repos.contains(r))
+            .collect();
+        if !filtered.is_empty() {
+            tiers.push(filtered);
+        }
+    };
+
+    // Tier 0: exact minor stream if present (e.g. 9.2 -> 9.2-eus)
+    if let Some((maj, min)) = parse_minor_tuple(os_ver) {
+        let mv = format!("{maj}.{min}");
+        push_tier(
+            &mut tiers,
+            vec![
+                format!("rhel-{mv}-eus-baseos-{arch}"),
+                format!("rhel-{mv}-eus-appstream-{arch}"),
+                format!("rhel-{mv}-baseos-{arch}"),
+                format!("rhel-{mv}-appstream-{arch}"),
+                format!("rhel-{mv}-codeready-builder-{arch}"),
+            ],
+        );
+    }
+
+    // Tier 1..N: newer minor EUS/baseos streams in ascending minor order
+    let mut minor_versions: BTreeSet<(u64, u64)> = BTreeSet::new();
+    for repo in &available_repos {
+        if let Some(rest) = repo.strip_prefix("rhel-") {
+            if let Some(ver_part) = rest.split('-').next() {
+                if let Some((maj, min)) = parse_minor_tuple(ver_part) {
+                    if maj.to_string() == os_major {
+                        minor_versions.insert((maj, min));
+                    }
+                }
+            }
+        }
+    }
+    let current_minor = parse_minor_tuple(os_ver);
+    for (maj, min) in minor_versions {
+        if current_minor.is_some_and(|c| (maj, min) <= c) {
+            continue;
+        }
+        let mv = format!("{maj}.{min}");
+        push_tier(
+            &mut tiers,
+            vec![
+                format!("rhel-{mv}-eus-baseos-{arch}"),
+                format!("rhel-{mv}-eus-appstream-{arch}"),
+                format!("rhel-{mv}-baseos-{arch}"),
+                format!("rhel-{mv}-appstream-{arch}"),
+                format!("rhel-{mv}-codeready-builder-{arch}"),
+            ],
+        );
+    }
+
+    // Rolling major fallback tier
+    push_tier(
+        &mut tiers,
+        vec![
+            format!("rhel-{os_major}-baseos-{arch}"),
+            format!("rhel-{os_major}-appstream-{arch}"),
+            format!("rhel-{os_major}-codeready-builder-{arch}"),
+        ],
+    );
+
+    // Configured local repo fallback
+    if let Ok(cfg) = state.repo_config.read() {
+        let mut cfg_repos: Vec<String> = cfg
+            .repositories
+            .iter()
+            .filter(|r| r.enabled && available_repos.contains(&r.repo_id))
+            .map(|r| r.repo_id.clone())
+            .collect();
+        if !cfg_repos.is_empty() {
+            cfg_repos.sort();
+            cfg_repos.dedup();
+            tiers.push(cfg_repos);
+        }
+    }
+
+    let mut first_resolvable: Option<Vec<String>> = None;
+    for tier in tiers {
+        let Ok(plan) = resolve_package_action(
+            &state.stream_gateway,
+            &tier,
+            packages,
+            "pkg_upgrade",
+            arch,
+            installed_slice,
+        ) else {
+            continue;
+        };
+        if first_resolvable.is_none() {
+            first_resolvable = Some(tier.clone());
+        }
+        let satisfies_fix = required_fixed_evrs.iter().all(|(pkg_name, req_evr)| {
+            let Some((r_ep, r_ver, r_rel)) = parse_evr_triplet(req_evr) else {
+                return true;
+            };
+            plan.selected_nevras.iter().any(|nevra| {
+                let Some(parsed) = parse_nevra(nevra) else {
+                    return false;
+                };
+                parsed.name == *pkg_name
+                    && compare_evr(
+                        &parsed.epoch,
+                        &parsed.version,
+                        &parsed.release,
+                        &r_ep,
+                        &r_ver,
+                        &r_rel,
+                    ) != Ordering::Less
+            })
+        });
+        if satisfies_fix {
+            return Ok(tier);
+        }
+    }
+
+    first_resolvable.ok_or_else(|| {
+        format!(
+            "could not auto-select mirror repo containing {:?} for os={} arch={}",
+            packages, agent.os_version, arch
+        )
+    })
+}
+
+fn handle_remediate(stream: &mut TcpStream, body: &[u8], admin_actor: &str, state: &AppState) {
+    let payload: RemediatePayload = match serde_json::from_slice(body) {
+        Ok(p) => p,
+        Err(e) => {
+            send_error(stream, 400, &format!("invalid remediate json: {e}"));
+            return;
+        }
+    };
+    let agent_id = payload.agent_id.trim();
+    if StorageName::new(agent_id).is_err() {
+        send_error(stream, 400, "invalid agent_id");
+        return;
+    }
+    let Some(agent) = state.auth.get_agent(agent_id) else {
+        send_error(stream, 404, "agent not found");
+        return;
+    };
+    if agent.revoked {
+        send_error(stream, 400, "agent is revoked");
+        return;
+    }
+
+    let cve_q = payload.cve_id.trim().to_ascii_uppercase();
+    let adv_q = payload.advisory_id.trim().to_ascii_uppercase();
+    let explicit_pkgs: Vec<String> = payload
+        .packages
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if cve_q.is_empty() && adv_q.is_empty() && explicit_pkgs.is_empty() {
+        send_error(
+            stream,
+            400,
+            "at least one of cve_id, advisory_id, or packages is required",
+        );
+        return;
+    }
+
+    let summary = get_or_analyze_agent_summary(state, agent_id);
+    let mut matching_findings: Vec<Finding> = Vec::new();
+    if let Some(ref sum) = summary {
+        for f in &sum.findings {
+            let cve_match = cve_q.is_empty()
+                || f.cves.iter().any(|c| c.id.eq_ignore_ascii_case(&cve_q))
+                || f.advisory_id.eq_ignore_ascii_case(&cve_q);
+            let adv_match = adv_q.is_empty() || f.advisory_id.eq_ignore_ascii_case(&adv_q);
+            if cve_match && adv_match {
+                matching_findings.push(f.clone());
+            }
+        }
+    }
+
+    let mut fixed_evrs: HashMap<String, String> = HashMap::new();
+    let target_packages: Vec<String> = if !explicit_pkgs.is_empty() {
+        for f in &matching_findings {
+            if !f.fixed_evr.is_empty() {
+                fixed_evrs
+                    .entry(f.package_name.clone())
+                    .or_insert_with(|| f.fixed_evr.clone());
+            }
+        }
+        explicit_pkgs
+    } else {
+        if matching_findings.is_empty() {
+            send_error(
+                stream,
+                404,
+                "no matching vulnerability finding on target agent",
+            );
+            return;
+        }
+        let mut pkg_set = BTreeSet::new();
+        for f in &matching_findings {
+            if !f.fixed_evr.is_empty() {
+                pkg_set.insert(f.package_name.clone());
+                fixed_evrs
+                    .entry(f.package_name.clone())
+                    .and_modify(|prev| {
+                        if let (Some((pa, pv, pr)), Some((na, nv, nr))) =
+                            (parse_evr_triplet(prev), parse_evr_triplet(&f.fixed_evr))
+                        {
+                            if compare_evr(&na, &nv, &nr, &pa, &pv, &pr) == Ordering::Greater {
+                                *prev = f.fixed_evr.clone();
+                            }
+                        }
+                    })
+                    .or_insert_with(|| f.fixed_evr.clone());
+            }
+        }
+        if pkg_set.is_empty() {
+            send_error(
+                stream,
+                400,
+                "matching finding has no vendor fix (Track B); provide explicit packages if available",
+            );
+            return;
+        }
+        pkg_set.into_iter().collect()
+    };
+
+    let installed_snapshot =
+        node_ops_api::extract_installed_packages_from_snapshot(state, agent_id);
+    let installed_slice = installed_snapshot.as_deref().unwrap_or(&[]);
+
+    let chosen_repos = if !payload.repos.is_empty() {
+        payload.repos.clone()
+    } else {
+        match auto_select_repos_for_remediation(
+            state,
+            &agent,
+            &target_packages,
+            &fixed_evrs,
+            installed_slice,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                send_error(stream, 400, &e);
+                return;
+            }
+        }
+    };
+
+    let reason = if !payload.reason.trim().is_empty() {
+        payload.reason.trim().to_string()
+    } else {
+        let target_label = if !cve_q.is_empty() {
+            cve_q.clone()
+        } else if !adv_q.is_empty() {
+            adv_q.clone()
+        } else {
+            target_packages.join(",")
+        };
+        format!("CVE remediation: {target_label}")
+    };
+
+    match node_ops_api::create_signed_package_job(
+        state,
+        node_ops_api::PackageJobSpec {
+            agent_id,
+            admin_actor,
+            action_kind: "pkg_upgrade",
+            repos: chosen_repos.clone(),
+            packages: target_packages.clone(),
+            reason,
+            expires_in_secs: payload.expires_in_secs,
+        },
+    ) {
+        Ok(job) => {
+            state.audit.record(
+                admin_actor,
+                "vuln.remediate",
+                agent_id,
+                "ok",
+                &format!(
+                    "job_id={}, cve_id={}, advisory_id={}, packages={:?}, repos={:?}",
+                    job.job_id, cve_q, adv_q, target_packages, chosen_repos
+                ),
+            );
+            send_serde_json(
+                stream,
+                201,
+                &json!({
+                    "ok": true,
+                    "job_id": job.job_id,
+                    "agent_id": job.agent_id,
+                    "cve_id": cve_q,
+                    "advisory_id": adv_q,
+                    "packages": target_packages,
+                    "repos": chosen_repos,
+                    "job": job,
+                }),
+            );
+        }
+        Err((code, msg)) => send_error(stream, code, &msg),
+    }
+}

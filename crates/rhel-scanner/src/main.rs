@@ -729,6 +729,7 @@ fn build_meta(
         tags,
         assigned_admin: assigned_admin.to_string(),
         rpmdb_bad_blobs: None,
+        ..Default::default()
     }
 }
 

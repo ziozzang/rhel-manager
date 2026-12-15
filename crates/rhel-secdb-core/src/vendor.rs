@@ -224,7 +224,7 @@ pub(crate) fn load_scope(
     cpe: &str,
     module_stream: &str,
 ) -> Result<Scope> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT r.advisory,p.arch,p.status,p.action,p.fixed_nevra,p.erratum,c.id IS NULL
         FROM latest_revision r JOIN csaf_product p ON p.revision=r.id
         LEFT JOIN current_revision c ON c.id=r.id

@@ -1,6 +1,6 @@
 use crate::json::{obj, str_array, JsonValue};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TargetMeta {
     pub target_type: String, // "host" | "container"
     pub machine_id: String,
@@ -11,6 +11,9 @@ pub struct TargetMeta {
     pub assigned_admin: String,
     /// Present only when the RPM database was traversed.
     pub rpmdb_bad_blobs: Option<usize>,
+    pub kernel: String,
+    pub mapped_libs: Vec<String>,
+    pub running_procs: Vec<String>,
 }
 
 impl Default for TargetMeta {
@@ -24,6 +27,9 @@ impl Default for TargetMeta {
             tags: Vec::new(),
             assigned_admin: String::new(),
             rpmdb_bad_blobs: None,
+            kernel: String::new(),
+            mapped_libs: Vec::new(),
+            running_procs: Vec::new(),
         }
     }
 }
@@ -47,6 +53,9 @@ impl TargetMeta {
                 .get("rpmdb_bad_blobs")
                 .and_then(JsonValue::as_f64)
                 .map(|n| n as usize),
+            kernel: v.get_str("kernel"),
+            mapped_libs: v.get_string_vec("mapped_libs"),
+            running_procs: v.get_string_vec("running_procs"),
         }
     }
 
@@ -86,6 +95,15 @@ impl TargetMeta {
                 "rpmdb_coverage",
                 JsonValue::String(if count > 0 { "partial" } else { "complete" }.into()),
             ));
+        }
+        if !self.kernel.is_empty() {
+            fields.push(("kernel", JsonValue::String(self.kernel.clone())));
+        }
+        if !self.mapped_libs.is_empty() {
+            fields.push(("mapped_libs", str_array(&self.mapped_libs)));
+        }
+        if !self.running_procs.is_empty() {
+            fields.push(("running_procs", str_array(&self.running_procs)));
         }
         obj(fields)
     }
@@ -158,7 +176,7 @@ pub struct Advisory {
     pub affected: Vec<AffectedEntry>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CVEInfo {
     pub id: String,
     pub cvss_score: f64,
@@ -179,11 +197,12 @@ pub struct AffectedEntry {
     pub fixed_release: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Finding {
     pub package_name: String,
     pub installed_evr: String,
     pub fixed_evr: String,
+    pub arch: String,
     pub advisory_id: String,
     pub advisory_type: String,
     pub severity: String,
@@ -191,11 +210,25 @@ pub struct Finding {
     pub max_cvss: f64,
     pub max_epss: f64,
     pub has_kev: bool,
+    pub track: String,
+    pub status: String,
+    pub pending_reboot: bool,
+    pub in_memory_loaded: bool,
     pub cves: Vec<CVEInfo>,
     pub risk_score: f64,
 }
 
-#[derive(Debug, Clone)]
+impl Finding {
+    pub fn classify_track(fixed_evr: &str) -> &'static str {
+        if fixed_evr.trim().is_empty() {
+            "B"
+        } else {
+            "A"
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ScanSummary {
     pub scan_id: String,
     pub hostname: String,
@@ -815,6 +848,19 @@ impl SecDB {
 }
 
 impl CVEInfo {
+    pub fn from_json(v: &JsonValue) -> Self {
+        Self {
+            id: v.get_str("id"),
+            cvss_score: v.get_f64("cvss_score"),
+            cvss_vector: v.get_str("cvss_vector"),
+            kev: v.get_bool("kev"),
+            kev_date_added: v.get_str("kev_date_added"),
+            exploit_note: v.get_str("exploit_note"),
+            epss: v.get_f64("epss"),
+            summary: v.get_str("summary"),
+        }
+    }
+
     pub fn to_json(&self) -> JsonValue {
         obj(vec![
             ("id", JsonValue::String(self.id.clone())),
@@ -833,7 +879,70 @@ impl CVEInfo {
 }
 
 impl Finding {
+    pub fn from_json(v: &JsonValue) -> Self {
+        let fixed_evr = v.get_str("fixed_evr");
+        let track = {
+            let t = v.get_str("track");
+            if t.is_empty() {
+                Self::classify_track(&fixed_evr).to_string()
+            } else {
+                t
+            }
+        };
+        let pending_reboot = v.get_bool("pending_reboot");
+        let status = {
+            let st = v.get_str("status");
+            if st.is_empty() {
+                if pending_reboot {
+                    "pending_reboot".to_string()
+                } else {
+                    "vulnerable".to_string()
+                }
+            } else {
+                st
+            }
+        };
+        let cves = v
+            .get("cves")
+            .and_then(JsonValue::as_array)
+            .map(|arr| arr.iter().map(CVEInfo::from_json).collect())
+            .unwrap_or_default();
+        Self {
+            package_name: v.get_str("package_name"),
+            installed_evr: v.get_str("installed_evr"),
+            fixed_evr,
+            arch: v.get_str("arch"),
+            advisory_id: v.get_str("advisory_id"),
+            advisory_type: v.get_str("advisory_type"),
+            severity: v.get_str("severity"),
+            title: v.get_str("title"),
+            max_cvss: v.get_f64("max_cvss"),
+            max_epss: v.get_f64("max_epss"),
+            has_kev: v.get_bool("has_kev"),
+            track,
+            status,
+            pending_reboot,
+            in_memory_loaded: v.get_bool("in_memory_loaded"),
+            cves,
+            risk_score: v.get_f64("risk_score"),
+        }
+    }
+
     pub fn to_json(&self) -> JsonValue {
+        let track = if self.track.is_empty() {
+            Self::classify_track(&self.fixed_evr).to_string()
+        } else {
+            self.track.clone()
+        };
+        let status = if self.status.is_empty() {
+            if self.pending_reboot {
+                "pending_reboot".to_string()
+            } else {
+                "vulnerable".to_string()
+            }
+        } else {
+            self.status.clone()
+        };
         obj(vec![
             ("package_name", JsonValue::String(self.package_name.clone())),
             (
@@ -841,6 +950,7 @@ impl Finding {
                 JsonValue::String(self.installed_evr.clone()),
             ),
             ("fixed_evr", JsonValue::String(self.fixed_evr.clone())),
+            ("arch", JsonValue::String(self.arch.clone())),
             ("advisory_id", JsonValue::String(self.advisory_id.clone())),
             (
                 "advisory_type",
@@ -851,6 +961,10 @@ impl Finding {
             ("max_cvss", JsonValue::Number(self.max_cvss)),
             ("max_epss", JsonValue::Number(self.max_epss)),
             ("has_kev", JsonValue::Bool(self.has_kev)),
+            ("track", JsonValue::String(track)),
+            ("status", JsonValue::String(status)),
+            ("pending_reboot", JsonValue::Bool(self.pending_reboot)),
+            ("in_memory_loaded", JsonValue::Bool(self.in_memory_loaded)),
             (
                 "cves",
                 JsonValue::Array(self.cves.iter().map(|c| c.to_json()).collect()),
@@ -861,6 +975,37 @@ impl Finding {
 }
 
 impl ScanSummary {
+    pub fn from_json(v: &JsonValue) -> Result<Self, String> {
+        let scan_id = v.get_str("scan_id");
+        let hostname = v.get_str("hostname");
+        if hostname.is_empty() {
+            return Err("ScanSummary missing hostname".to_string());
+        }
+        let meta = v.get("meta").map(TargetMeta::from_json).unwrap_or_default();
+        let findings = v
+            .get("findings")
+            .and_then(JsonValue::as_array)
+            .map(|arr| arr.iter().map(Finding::from_json).collect())
+            .unwrap_or_default();
+        Ok(Self {
+            scan_id,
+            hostname,
+            os_name: v.get_str("os_name"),
+            os_version: v.get_str("os_version"),
+            arch: v.get_str("arch"),
+            scanned_at: v.get_str("scanned_at"),
+            meta,
+            total_packages: v.get_f64("total_packages") as usize,
+            vulnerable_packages: v.get_f64("vulnerable_packages") as usize,
+            total_findings: v.get_f64("total_findings") as usize,
+            critical_count: v.get_f64("critical_count") as usize,
+            important_count: v.get_f64("important_count") as usize,
+            moderate_count: v.get_f64("moderate_count") as usize,
+            kev_count: v.get_f64("kev_count") as usize,
+            findings,
+        })
+    }
+
     pub fn to_json(&self, include_findings: bool) -> JsonValue {
         let findings_val = if include_findings {
             JsonValue::Array(self.findings.iter().map(|f| f.to_json()).collect())

@@ -36,7 +36,9 @@ const state = {
   standaloneCandidates: [],
   selectedJobId: null,
   lastBootstrapCommand: '',
-  filter: 'all'
+  filter: 'all',
+  fleetCves: null,
+  fleetExceptions: []
 };
 
 const byId = id => document.getElementById(id);
@@ -325,6 +327,7 @@ async function switchTab(name) {
     if (currentView === 'rollout') await planBundle();
   }
   if (name === 'audit') await loadAudit();
+  if (name === 'fleet-cve') await loadFleetCves();
   if (name === 'system' && hasAccess('superadmin')) await loadSystemStatus();
 }
 
@@ -3390,6 +3393,311 @@ async function importSecDb(mode) {
 }
 
 
+function domEl(tag, opts = {}, ...children) {
+  const node = document.createElement(tag);
+  if (opts.className) node.className = opts.className;
+  if (opts.style) node.style.cssText = opts.style;
+  if (opts.type) node.type = opts.type;
+  if (opts.title) node.title = opts.title;
+  if (opts.text !== undefined) node.textContent = String(opts.text);
+  if (opts.dataset) {
+    for (const [k, v] of Object.entries(opts.dataset)) {
+      node.dataset[k] = v;
+    }
+  }
+  for (const child of children) {
+    if (child !== null && child !== undefined) {
+      node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+    }
+  }
+  return node;
+}
+
+async function loadFleetCves() {
+  const params = new URLSearchParams();
+  if (byId('fleetKevOnly')?.checked) params.set('kev_only', '1');
+  const sev = (byId('fleetSeverityFilter')?.value || '').trim();
+  if (sev) params.set('severity', sev);
+  const track = (byId('fleetTrackFilter')?.value || '').trim();
+  if (track) params.set('track', track);
+  if (byId('fleetIncludeExcepted')?.checked) params.set('include_excepted', '1');
+  const q = (byId('fleetSearchInput')?.value || '').trim();
+  if (q) params.set('q', q);
+
+  const qs = params.toString();
+  const [fleetRes, excRes] = await Promise.all([
+    apiFetch('/api/v1/vulns/fleet' + (qs ? '?' + qs : '')),
+    apiFetch('/api/v1/vulns/exceptions')
+  ]);
+  if (!fleetRes.ok) {
+    const tbody = byId('fleetCveBody');
+    if (tbody) {
+      const tr = domEl('tr');
+      const td = domEl('td', { text: '전체 보안버그를 조회할 권한이 없거나 요청에 실패했습니다.' });
+      td.colSpan = 7;
+      tr.appendChild(td);
+      tbody.replaceChildren(tr);
+    }
+    return;
+  }
+  state.fleetCves = await fleetRes.json();
+  if (excRes.ok) {
+    const excData = await excRes.json();
+    state.fleetExceptions = Array.isArray(excData.items) ? excData.items : [];
+  } else {
+    state.fleetExceptions = [];
+  }
+  renderFleetCves();
+  renderFleetExceptions();
+}
+
+function renderFleetCves() {
+  const data = state.fleetCves;
+  const tbody = byId('fleetCveBody');
+  if (!tbody) return;
+  if (!data) {
+    const tr = domEl('tr');
+    const td = domEl('td', { text: '상단에서 전체 보안버그를 조회하세요.' });
+    td.colSpan = 7;
+    tr.appendChild(td);
+    tbody.replaceChildren(tr);
+    return;
+  }
+
+  if (byId('fleetActiveCves')) byId('fleetActiveCves').textContent = String(data.active_cves ?? 0);
+  if (byId('fleetActiveSub')) {
+    byId('fleetActiveSub').textContent = `전체 ${data.total_cves ?? 0} · 예외 ${data.excepted_cves ?? 0}`;
+  }
+  if (byId('fleetKevCves')) byId('fleetKevCves').textContent = String(data.kev_cves ?? 0);
+  if (byId('fleetIntelSub')) {
+    byId('fleetIntelSub').textContent = `KEV 피드 ${data.intel_kev_count ?? 0} · EPSS ${data.intel_epss_count ?? 0}`;
+  }
+  if (byId('fleetTrackACves')) byId('fleetTrackACves').textContent = String(data.track_a_cves ?? 0);
+  if (byId('fleetTrackSub')) {
+    byId('fleetTrackSub').textContent = `Track B ${data.track_b_cves ?? 0} · 영향 호스트 ${data.affected_hosts_total ?? 0}대`;
+  }
+
+  const q = (byId('fleetSearchInput')?.value || '').trim().toLowerCase();
+  const items = (data.items || []).filter(item => {
+    if (!q) return true;
+    const hostNames = (item.affected_hosts || []).map(h => `${h.hostname || ''} ${h.agent_id || ''}`).join(' ');
+    const hay = [item.cve_id || '', item.advisory_id || '', ...(item.packages || []), hostNames].join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+
+  if (items.length === 0) {
+    const tr = domEl('tr');
+    const td = domEl('td', { text: '현재 조건에 해당하는 Fleet CVE가 없습니다.' });
+    td.colSpan = 7;
+    tr.appendChild(td);
+    tbody.replaceChildren(tr);
+    return;
+  }
+
+  const rows = items.map(item => {
+    const sevLower = String(item.severity || 'moderate').toLowerCase();
+    const tr = domEl('tr');
+
+    const tdCve = domEl('td', {},
+      domEl('strong', { className: 'mono', text: item.cve_id || '' }),
+      domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: item.advisory_id || '-' })
+    );
+
+    const tdSev = domEl('td', {},
+      domEl('span', { className: 'pill pill-' + sevLower, text: item.severity || 'Moderate' }),
+      domEl('span', { className: 'mono', style: 'margin-left:6px;', text: Number(item.max_cvss || 0).toFixed(1) }),
+      domEl('div', { style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: 'Risk ' + Number(item.risk_score || 0).toFixed(1) })
+    );
+
+    const epssPct = (Number(item.max_epss || 0) * 100).toFixed(2) + '%';
+    const tdIntel = domEl('td', {},
+      item.has_kev
+        ? domEl('span', { className: 'pill pill-kev', text: 'CISA KEV' })
+        : domEl('span', { className: 'pill pill-muted', text: 'Non-KEV' }),
+      domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: 'EPSS ' + epssPct })
+    );
+
+    const trackLabel = item.track === 'A' ? 'Track A (수정 있음)' : 'Track B (미발행)';
+    const statusParts = [];
+    if (item.pending_reboot) statusParts.push('재부팅 대기');
+    if (item.in_memory_loaded) statusParts.push('메모리 적재됨');
+    if (item.excepted) statusParts.push('예외 승인됨');
+    const tdTrack = domEl('td', {},
+      domEl('span', { className: 'pill ' + (item.track === 'A' ? 'pill-safe' : 'pill-muted'), text: trackLabel }),
+      statusParts.length
+        ? domEl('div', { style: 'font-size:11px;color:var(--imp);margin-top:2px;', text: statusParts.join(' · ') })
+        : null
+    );
+
+    const tdPkgs = domEl('td', { className: 'mono', text: (item.packages || []).join(', ') || '-' });
+
+    const hostsList = item.affected_hosts || [];
+    const tdHosts = domEl('td', {},
+      domEl('strong', { text: `${item.affected_hosts_count ?? hostsList.length}대` }),
+      domEl('div', { className: 'chip-list', style: 'margin-top:4px;' },
+        ...hostsList.slice(0, 4).map(h => {
+          const label = `${h.hostname || h.agent_id} (${h.package_name}${h.pending_reboot ? ' · pending_reboot' : ''})`;
+          return domEl('span', { className: 'chip mono', text: label });
+        })
+      )
+    );
+
+    const actionWrap = domEl('div', { className: 'toolbar-group' });
+    const excBtn = domEl('button', {
+      type: 'button',
+      className: 'sm',
+      text: '예외 등록',
+      dataset: { click: 'prefillFleetException', args: JSON.stringify([item.cve_id || '', (item.packages || [])[0] || '']) }
+    });
+    actionWrap.appendChild(excBtn);
+
+    const patchTarget = hostsList.find(h => h.agent_id && h.track === 'A' && !h.excepted)
+      || hostsList.find(h => h.agent_id);
+    if (patchTarget && item.track === 'A') {
+      const targetPkgs = [...new Set(hostsList
+        .filter(h => h.agent_id === patchTarget.agent_id && h.track === 'A' && !h.excepted && h.package_name)
+        .map(h => h.package_name))];
+      const patchBtn = domEl('button', {
+        type: 'button',
+        className: 'sm primary',
+        text: '스트림 패치',
+        dataset: {
+          click: 'remediateFleetCve',
+          args: JSON.stringify([patchTarget.agent_id, item.cve_id || '', item.advisory_id || '', targetPkgs])
+        }
+      });
+      actionWrap.appendChild(patchBtn);
+    }
+    const tdActions = domEl('td', {}, actionWrap);
+
+    tr.append(tdCve, tdSev, tdIntel, tdTrack, tdPkgs, tdHosts, tdActions);
+    return tr;
+  });
+
+  tbody.replaceChildren(...rows);
+}
+
+function renderFleetExceptions() {
+  const tbody = byId('fleetExceptionsBody');
+  const badge = byId('fleetExcCountBadge');
+  const items = state.fleetExceptions || [];
+  if (badge) {
+    const activeCnt = items.filter(e => e.active).length;
+    badge.textContent = `활성 ${activeCnt} / 전체 ${items.length}`;
+  }
+  if (!tbody) return;
+  if (items.length === 0) {
+    const tr = domEl('tr');
+    const td = domEl('td', { text: '등록된 예외가 없습니다.' });
+    td.colSpan = 6;
+    tr.appendChild(td);
+    tbody.replaceChildren(tr);
+    return;
+  }
+
+  const rows = items.map(e => {
+    const tr = domEl('tr');
+    const scopeText = (e.agent_id || '전체 호스트(Fleet)') + (e.package_name ? ' · ' + e.package_name : '');
+    const expIso = e.expires_at ? new Date(Number(e.expires_at) * 1000).toISOString().slice(0, 16) + ' UTC' : '-';
+    const statusLabel = e.revoked ? '철회됨' : (e.expired ? '만료됨(재노출)' : '활성');
+    const statusCls = e.active ? 'pill-safe' : 'pill-muted';
+
+    const tdId = domEl('td', { className: 'mono', text: e.exception_id || '' });
+    const tdCve = domEl('td', { className: 'mono', text: e.cve_id || '' });
+    const tdScope = domEl('td', { className: 'mono', text: scopeText });
+    const tdDec = domEl('td', {},
+      domEl('span', { className: 'pill pill-dep', text: e.decision || '' }),
+      domEl('div', { style: 'font-size:11.5px;margin-top:2px;', text: e.reason || '' })
+    );
+    const tdStatus = domEl('td', {},
+      domEl('span', { className: 'pill ' + statusCls, text: statusLabel }),
+      domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: expIso })
+    );
+    const tdAct = domEl('td', {},
+      !e.revoked
+        ? domEl('button', {
+            type: 'button',
+            className: 'sm danger',
+            text: '예외 철회',
+            dataset: { click: 'revokeFleetException', args: JSON.stringify([e.exception_id]) }
+          })
+        : domEl('span', { style: 'color:var(--muted);', text: '-' })
+    );
+    tr.append(tdId, tdCve, tdScope, tdDec, tdStatus, tdAct);
+    return tr;
+  });
+
+  tbody.replaceChildren(...rows);
+}
+
+function prefillFleetException(cveId, pkgName) {
+  if (byId('fleetExcCve')) byId('fleetExcCve').value = cveId || '';
+  if (byId('fleetExcPackage')) byId('fleetExcPackage').value = pkgName || '';
+  byId('fleetExcReason')?.focus();
+}
+
+async function createFleetException() {
+  const cve_id = (byId('fleetExcCve')?.value || '').trim();
+  const agent_id = (byId('fleetExcAgent')?.value || '').trim();
+  const package_name = (byId('fleetExcPackage')?.value || '').trim();
+  const decision = (byId('fleetExcDecision')?.value || 'accept_risk').trim();
+  const reason = (byId('fleetExcReason')?.value || '').trim();
+  const days = Math.max(1, Number(byId('fleetExcTtlDays')?.value || 30));
+  if (!cve_id || !reason) {
+    notify('CVE ID와 승인 사유를 모두 입력하세요.');
+    return;
+  }
+  const res = await maintenanceFetch('superadmin', '/api/v1/vulns/exceptions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ cve_id, agent_id, package_name, decision, reason, ttl_secs: Math.round(days * 86400) })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    notify(out.error || '예외 등록 실패');
+    return;
+  }
+  if (byId('fleetExcReason')) byId('fleetExcReason').value = '';
+  notify(`예외 승인 등록 완료 (${out.exception_id || cve_id})`);
+  await loadFleetCves();
+}
+
+async function revokeFleetException(exceptionId) {
+  const res = await maintenanceFetch('superadmin', `/api/v1/vulns/exceptions/${encodeURIComponent(exceptionId)}`, {
+    method: 'DELETE'
+  });
+  if (!res) return;
+  if (!res.ok) {
+    const out = await res.json().catch(() => ({}));
+    notify(out.error || '예외 철회 실패');
+    return;
+  }
+  notify(`예외 ${exceptionId} 철회 완료 (CVE 재노출됨)`);
+  await loadFleetCves();
+}
+
+async function remediateFleetCve(agentId, cveId, advisoryId, packages) {
+  const res = await maintenanceFetch('superadmin', '/api/v1/vulns/remediate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      agent_id: agentId,
+      cve_id: cveId,
+      advisory_id: advisoryId || '',
+      packages: Array.isArray(packages) ? packages : []
+    })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    notify(out.error || '스트림 패치 요청 실패');
+    return;
+  }
+  notify(`서명된 스트림 패치 작업 등록됨: ${out.job_id} (${cveId})`);
+  await loadFleetCves();
+}
+
 const consoleActions = new Map(Object.entries({
   analyzeStandalonePackage, openStandaloneFromRepo, resolveMissingWithRepos, prefillRecommendedRepo,
   searchStandaloneCandidates, toggleStandaloneTarget, clearStandaloneTargets, pickAndAnalyzeStandalone, focusGraphCard,
@@ -3411,8 +3719,14 @@ const consoleActions = new Map(Object.entries({
   issueEnrollmentToken,
   loadAdminList,
   loadAudit,
+  loadFleetCves,
   loadRepoSources,
   loadSystemStatus,
+  prefillFleetException,
+  createFleetException,
+  revokeFleetException,
+  remediateFleetCve,
+  renderFleetCves,
   onGraphNodeClick,
   planBundle,
   probeExternalRepo,
