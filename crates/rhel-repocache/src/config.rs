@@ -5,9 +5,10 @@
 //! by changing a single server setting or editing `data/config/repos.json`.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rhel_core::json::{self, obj, JsonValue};
+use rhel_core::storage_path::{safe_join, StorageName};
 
 use crate::sync::RepoSourceSpec;
 
@@ -383,4 +384,210 @@ impl RepoServerConfig {
             ),
         ])
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredMirrorRepo {
+    pub repo_id: String,
+    pub name: String,
+    pub repo_path: PathBuf,
+    pub source_url: String,
+    pub priority: i32,
+    pub published: Option<bool>,
+    pub selected_packages: Option<u64>,
+    pub finished_at: String,
+    pub upstream_revision: String,
+}
+
+impl DiscoveredMirrorRepo {
+    pub fn to_entry_config(&self, enabled: bool) -> RepoEntryConfig {
+        RepoEntryConfig {
+            repo_id: self.repo_id.clone(),
+            name: self.name.clone(),
+            source_url: self.source_url.clone(),
+            priority: self.priority,
+            enabled,
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        obj(vec![
+            ("repo_id", JsonValue::String(self.repo_id.clone())),
+            ("name", JsonValue::String(self.name.clone())),
+            (
+                "repo_path",
+                JsonValue::String(self.repo_path.to_string_lossy().to_string()),
+            ),
+            ("source_url", JsonValue::String(self.source_url.clone())),
+            ("priority", JsonValue::Number(self.priority as f64)),
+            (
+                "published",
+                self.published
+                    .map(JsonValue::Bool)
+                    .unwrap_or(JsonValue::Null),
+            ),
+            (
+                "selected_packages",
+                self.selected_packages
+                    .map(|n| JsonValue::Number(n as f64))
+                    .unwrap_or(JsonValue::Null),
+            ),
+            ("finished_at", JsonValue::String(self.finished_at.clone())),
+            (
+                "upstream_revision",
+                JsonValue::String(self.upstream_revision.clone()),
+            ),
+        ])
+    }
+}
+
+pub fn mirror_repo_priority(repo_id: &str) -> i32 {
+    let lower = repo_id.to_ascii_lowercase();
+    let is_eus = lower.contains("-eus-") || lower.ends_with("-eus");
+    if lower.contains("baseos") {
+        if is_eus {
+            12
+        } else {
+            10
+        }
+    } else if lower.contains("appstream") {
+        if is_eus {
+            22
+        } else {
+            20
+        }
+    } else if lower.contains("codeready-builder") || lower.contains("-crb") || lower == "crb" {
+        30
+    } else if lower.starts_with("epel-") || lower == "epel" {
+        40
+    } else if lower.starts_with("cuda-")
+        || lower.starts_with("doca-")
+        || lower.starts_with("docker-")
+        || lower.starts_with("k8s-")
+        || lower.starts_with("pgdg-")
+        || lower.starts_with("temurin-")
+        || lower.starts_with("nodesource-")
+        || lower.starts_with("nvidia-")
+    {
+        50
+    } else {
+        100
+    }
+}
+
+/// Safely scans `<mirror_root>/repos/<id>/` for published local RPM repositories.
+/// Validates each `<id>` with `StorageName`, rejects symlinks at root/repos/entry/repomd,
+/// requires `repodata/repomd.xml`, reads optional `<mirror_root>/state/<id>.report.json`
+/// metadata, skips entries with `"published": false`, and assigns priority rankings.
+pub fn discover_local_mirror_repos(
+    mirror_root: &Path,
+) -> Result<Vec<DiscoveredMirrorRepo>, String> {
+    let root_meta = fs::symlink_metadata(mirror_root)
+        .map_err(|e| format!("mirror root {}: {}", mirror_root.display(), e))?;
+    if root_meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlinked mirror root {}",
+            mirror_root.display()
+        ));
+    }
+    if !root_meta.is_dir() {
+        return Err(format!(
+            "mirror root {} is not a directory",
+            mirror_root.display()
+        ));
+    }
+
+    let repos_dir = safe_join(mirror_root, ["repos"])
+        .map_err(|e| format!("invalid mirror repos directory: {e}"))?;
+    let repos_meta = fs::symlink_metadata(&repos_dir)
+        .map_err(|e| format!("missing repos directory {}: {}", repos_dir.display(), e))?;
+    if repos_meta.file_type().is_symlink() || !repos_meta.is_dir() {
+        return Err(format!(
+            "mirror repos path {} must be a real directory",
+            repos_dir.display()
+        ));
+    }
+
+    let state_dir = safe_join(mirror_root, ["state"]).ok().filter(|p| {
+        fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    });
+
+    let entries = fs::read_dir(&repos_dir)
+        .map_err(|e| format!("read mirror repos {}: {}", repos_dir.display(), e))?;
+
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Some(id) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if StorageName::new(&id).is_err() {
+            continue;
+        }
+        let Ok(repo_dir) = safe_join(&repos_dir, [id.as_str()]) else {
+            continue;
+        };
+        if !fs::symlink_metadata(&repo_dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        {
+            continue;
+        }
+        let Ok(repomd_path) = safe_join(&repo_dir, ["repodata", "repomd.xml"]) else {
+            continue;
+        };
+        if !fs::symlink_metadata(&repomd_path)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        {
+            continue;
+        }
+
+        let mut published: Option<bool> = None;
+        let mut selected_packages: Option<u64> = None;
+        let mut finished_at = String::new();
+        let mut upstream_revision = String::new();
+
+        if let Some(ref sdir) = state_dir {
+            let report_name = format!("{id}.report.json");
+            if let Ok(rpath) = safe_join(sdir, [report_name.as_str()]) {
+                if fs::symlink_metadata(&rpath).is_ok_and(|m| {
+                    m.is_file() && !m.file_type().is_symlink() && m.len() <= 4 * 1024 * 1024
+                }) {
+                    if let Ok(raw) = fs::read_to_string(&rpath) {
+                        if let Ok(val) = json::parse(&raw) {
+                            published = val.get("published").and_then(|v| v.as_bool());
+                            selected_packages = val
+                                .get("selected_packages")
+                                .and_then(|v| v.as_f64())
+                                .map(|n| n.max(0.0) as u64);
+                            finished_at = val.get_str("finished_at");
+                            upstream_revision = val.get_str("upstream_revision");
+                        }
+                    }
+                }
+            }
+        }
+
+        if published == Some(false) {
+            continue;
+        }
+
+        let priority = mirror_repo_priority(&id);
+        let source_url = repo_dir.to_string_lossy().to_string();
+        out.push(DiscoveredMirrorRepo {
+            repo_id: id.clone(),
+            name: format!("Local Mirror {}", id),
+            repo_path: repo_dir,
+            source_url,
+            priority,
+            published,
+            selected_packages,
+            finished_at,
+            upstream_revision,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.repo_id.cmp(&b.repo_id))
+    });
+    Ok(out)
 }
