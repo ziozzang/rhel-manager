@@ -571,3 +571,145 @@ fn vendor_repository_urls_match_fifty_csaf_product_ids() {
     }
     assert_eq!(cves.len(), 50);
 }
+
+#[test]
+fn syft_spdx_uses_bongsu_creator_leading_slash_build_deps_and_overlap() {
+    let mut inv = inventory();
+    inv.target = Target::ImageDigest(format!("sha256:{}", "b".repeat(64)));
+    inv.rpmdb_path = "var/lib/rpm/rpmdb.sqlite".into();
+    let mut py_rpm = rpm("python3-urllib3");
+    py_rpm.license = Some("MIT".into());
+    inv.packages.push(py_rpm);
+
+    let extras = vec![
+        ExtraPackage {
+            ecosystem: Ecosystem::Cargo,
+            name: "audit-demo".into(),
+            version: Some("0.1.0".into()),
+            purl: "pkg:cargo/audit-demo@0.1.0".into(),
+            license: None,
+            supplier: None,
+            source_info: Ecosystem::Cargo.source_info("/opt/rustapp/audit-demo"),
+            origin_file: Some("/opt/rustapp/audit-demo".into()),
+            sha1: None,
+            sha256: None,
+            cpes: BTreeSet::new(),
+            parent_purl: None,
+            is_build_dependency: false,
+            owned_by_rpm_purl: None,
+        },
+        ExtraPackage {
+            ecosystem: Ecosystem::Cargo,
+            name: "time".into(),
+            version: Some("0.2.22".into()),
+            purl: "pkg:cargo/time@0.2.22".into(),
+            license: None,
+            supplier: None,
+            source_info: Ecosystem::Cargo.source_info("/opt/rustapp/audit-demo"),
+            origin_file: Some("/opt/rustapp/audit-demo".into()),
+            sha1: None,
+            sha256: None,
+            cpes: BTreeSet::new(),
+            parent_purl: Some("pkg:cargo/audit-demo@0.1.0".into()),
+            is_build_dependency: true,
+            owned_by_rpm_purl: None,
+        },
+        ExtraPackage {
+            ecosystem: Ecosystem::PyPi,
+            name: "urllib3".into(),
+            version: Some("1.26.5".into()),
+            purl: "pkg:pypi/urllib3@1.26.5".into(),
+            license: Some("MIT".into()),
+            supplier: None,
+            source_info: Ecosystem::PyPi
+                .source_info("/usr/lib/python3.9/site-packages/urllib3-1.26.5.egg-info/PKG-INFO"),
+            origin_file: None,
+            sha1: None,
+            sha256: None,
+            cpes: BTreeSet::new(),
+            parent_purl: None,
+            is_build_dependency: false,
+            owned_by_rpm_purl: Some(
+                "pkg:rpm/redhat/python3-urllib3@1-1.el9?arch=x86_64&distro=rhel-9.9".into(),
+            ),
+        },
+    ];
+    let files = vec![EvidenceFile {
+        path: "/var/lib/rpm/rpmdb.sqlite".into(),
+        sha1: sha1_hex(b"rpmdb"),
+        sha256: None,
+        file_types: vec!["OTHER".into()],
+    }];
+
+    let syft_opts = SyftOptions {
+        doc_name_override: Some("rhm-eval-polyglot:latest".into()),
+        ..SyftOptions::default()
+    };
+    let bytes = encode_syft_spdx(
+        &inv,
+        &extras,
+        &files,
+        Options::default(),
+        &syft_opts,
+        time(),
+        Uuid::from_u128(7),
+    )
+    .unwrap();
+    let doc: Value = serde_json::from_slice(&bytes).unwrap();
+    validate(Format::SpdxJson, &doc);
+
+    let creators: Vec<&str> = doc["creationInfo"]["creators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(creators.iter().any(|c| c.starts_with("Tool: bongsu-")));
+    assert!(!creators
+        .iter()
+        .any(|c| c.contains("syft") || c.contains("Anchore")));
+    assert!(!doc["documentNamespace"]
+        .as_str()
+        .unwrap()
+        .contains("anchore.com"));
+
+    let pkgs = doc["packages"].as_array().unwrap();
+    let rpm_pkg = pkgs
+        .iter()
+        .find(|p| p["name"] == "python3-urllib3")
+        .unwrap();
+    assert_eq!(
+        rpm_pkg["sourceInfo"],
+        "acquired package info from RPM DB: /var/lib/rpm/rpmdb.sqlite"
+    );
+    let build_pkg = pkgs.iter().find(|p| p["name"] == "time").unwrap();
+    assert_eq!(
+        build_pkg["annotations"][0]["comment"],
+        "cargo:dependency-kind=build"
+    );
+
+    let rels = doc["relationships"].as_array().unwrap();
+    assert!(rels.iter().any(|r| {
+        r["relationshipType"] == "BUILD_DEPENDENCY_OF" && r["spdxElementId"] == build_pkg["SPDXID"]
+    }));
+    assert!(rels.iter().any(|r| {
+        r["relationshipType"] == "OTHER"
+            && r["comment"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("ownership-by-file-overlap:"))
+            && r["spdxElementId"] == rpm_pkg["SPDXID"]
+    }));
+
+    // Format::SpdxJson also normalizes relative rpmdb_path with a leading slash.
+    let std_doc = document(&inv, Format::SpdxJson, Options::default());
+    let std_rpm = std_doc["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "python3-urllib3")
+        .unwrap();
+    assert_eq!(
+        std_rpm["sourceInfo"],
+        "acquired package info from RPM DB: /var/lib/rpm/rpmdb.sqlite"
+    );
+}

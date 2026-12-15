@@ -11,6 +11,15 @@
 mod document;
 mod identity;
 mod relations;
+pub mod syft;
+
+pub use syft::{
+    encode_syft_spdx, sha1_hex, Ecosystem, EvidenceFile, ExtraPackage, SyftOptions, BONGSU_TOOL,
+};
+
+pub fn rpm_syft_purl(inv: &Inventory, rpm: &Rpm) -> Result<String, Error> {
+    identity::coordinates(inv, rpm, PurlStyle::Syft).map(|c| c.syft)
+}
 
 use clap::{Args, ValueEnum};
 use jiff::Timestamp;
@@ -24,6 +33,7 @@ use uuid::Uuid;
 pub enum Format {
     #[default]
     SpdxJson,
+    SyftSpdxJson,
     CyclonedxJson,
 }
 
@@ -143,7 +153,18 @@ pub fn encode(
     generated_at: Timestamp,
     generation_id: Uuid,
 ) -> Result<Vec<u8>, Error> {
-    document::encode(inventory, format, options, generated_at, generation_id)
+    match format {
+        Format::SyftSpdxJson => syft::encode_syft_spdx(
+            inventory,
+            &[],
+            &[],
+            options,
+            &syft::SyftOptions::default(),
+            generated_at,
+            generation_id,
+        ),
+        _ => document::encode(inventory, format, options, generated_at, generation_id),
+    }
 }
 
 /// SBOM-11. Group observations of a host or image before export. Runtime
