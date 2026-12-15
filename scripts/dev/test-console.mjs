@@ -99,3 +99,35 @@ test('blast-radius view renders backend impacted packages array', async () => {
   assert.ok(html.includes('curl (d=1)'));
   assert.ok(html.includes('nginx (d=2)'));
 });
+
+test('package detail and candidates format build_time in UTC', () => {
+  const { context, fields } = loadConsole();
+  vm.runInContext(`
+    const d = {
+      name: 'openssl-libs',
+      repo_id: 'rhel-9.4-baseos-x86_64',
+      evr: '1:3.0.7-28.el9_4',
+      arch: 'x86_64',
+      size_bytes: 2048000,
+      build_time: 1710000000,
+      build_time_iso: '2024-03-09T16:00:00Z',
+      direct_dependencies: [],
+      reverse_dependents: [],
+      available_versions: []
+    };
+    const box = byId('pkgDetailCard');
+    renderPackageDetail(box, d, 'pkgDetailCard', '9.4');
+    renderStandaloneCandidates([d], '후보 1건');
+  `, context);
+  const detailHtml = fields.get('pkgDetailCard').innerHTML;
+  assert.match(detailHtml, /빌드 일시:\s*<span class="mono">2024-03-09 16:00 UTC<\/span>/);
+  const candHtml = fields.get('standaloneCandidates').innerHTML;
+  assert.ok(candHtml.includes('빌드 일시 2024-03-09 16:00 UTC'));
+});
+
+test('graph fullscreen control and CSS state exist cleanly', () => {
+  const html = readFileSync(new URL('../../crates/rhel-server/web/index.html', import.meta.url), 'utf8');
+  assert.ok(html.includes('id="graphCard"'));
+  assert.ok(html.includes('id="graphFullscreen"'));
+  assert.ok(html.includes('.graph-card-fullscreen'));
+});

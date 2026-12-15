@@ -1630,3 +1630,352 @@ fn migrated_scan_keeps_its_owner_and_linked_scan_files_are_rejected() {
     assert_eq!(fs::read_to_string(outside).unwrap(), "before");
     assert!(!state.scans.read().unwrap().contains_key("new"));
 }
+
+#[test]
+fn repocache_mirror_import_modules_advisories_and_profile_endpoints() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+
+    let gz = |raw: &[u8]| -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mirror_root = tmp.path().join("nas-mirror");
+    let repos_dir = mirror_root.join("repos");
+    let state_dir = mirror_root.join("state");
+    fs::create_dir_all(&repos_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let write_repo =
+        |repo_id: &str, primary: &str, modules: Option<&str>, updateinfo: Option<&str>| {
+            let rd = repos_dir.join(repo_id).join("repodata");
+            fs::create_dir_all(&rd).unwrap();
+            let p_gz = gz(primary.as_bytes());
+            fs::write(rd.join("primary.xml.gz"), &p_gz).unwrap();
+            let mut xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<repomd xmlns="http://linux.duke.edu/metadata/repo">
+  <data type="primary">
+    <checksum type="sha256">{}</checksum>
+    <location href="repodata/primary.xml.gz"/>
+    <size>{}</size>
+    <open-size>{}</open-size>
+  </data>"#,
+                sha256_hex(&p_gz),
+                p_gz.len(),
+                primary.len()
+            );
+            if let Some(m) = modules {
+                let m_gz = gz(m.as_bytes());
+                fs::write(rd.join("modules.yaml.gz"), &m_gz).unwrap();
+                xml.push_str(&format!(
+                    r#"
+  <data type="modules">
+    <checksum type="sha256">{}</checksum>
+    <location href="repodata/modules.yaml.gz"/>
+    <size>{}</size>
+    <open-size>{}</open-size>
+  </data>"#,
+                    sha256_hex(&m_gz),
+                    m_gz.len(),
+                    m.len()
+                ));
+            }
+            if let Some(u) = updateinfo {
+                let u_gz = gz(u.as_bytes());
+                fs::write(rd.join("updateinfo.xml.gz"), &u_gz).unwrap();
+                xml.push_str(&format!(
+                    r#"
+  <data type="updateinfo">
+    <checksum type="sha256">{}</checksum>
+    <location href="repodata/updateinfo.xml.gz"/>
+    <size>{}</size>
+    <open-size>{}</open-size>
+  </data>"#,
+                    sha256_hex(&u_gz),
+                    u_gz.len(),
+                    u.len()
+                ));
+            }
+            xml.push_str("\n</repomd>\n");
+            fs::write(rd.join("repomd.xml"), xml).unwrap();
+        };
+
+    let baseos_primary = r#"<?xml version="1.0"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common" packages="1">
+  <package type="rpm">
+    <name>openssl-libs</name><arch>x86_64</arch><version epoch="1" ver="3.0.7" rel="28.el9_4"/>
+    <checksum type="sha256">1111aaaa</checksum>
+    <time file="1710000010" build="1710000000"/>
+    <size package="1000"/>
+    <location href="Packages/openssl-libs.rpm"/>
+    <format><rpm:provides><rpm:entry name="libssl.so.3()(64bit)"/></rpm:provides></format>
+  </package>
+</metadata>"#;
+    let baseos_adv = r#"<?xml version="1.0"?>
+<updates>
+  <update type="bugfix">
+    <id>RHBA-2024:1000</id>
+    <issued date="2024-05-01"/>
+    <title>openssl bugfix</title>
+    <severity>None</severity>
+  </update>
+</updates>"#;
+    write_repo(
+        "rhel-9.4-baseos-x86_64",
+        baseos_primary,
+        None,
+        Some(baseos_adv),
+    );
+
+    let app_primary = r#"<?xml version="1.0"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common" packages="1">
+  <package type="rpm">
+    <name>ruby</name><arch>x86_64</arch><version epoch="0" ver="3.3.1" rel="2.el9_4"/>
+    <checksum type="sha256">2222bbbb</checksum>
+    <time file="1715000010" build="1715000000"/>
+    <size package="2000"/>
+    <location href="Packages/ruby.rpm"/>
+    <format><rpm:requires><rpm:entry name="libssl.so.3()(64bit)"/></rpm:requires></format>
+  </package>
+</metadata>"#;
+    let app_mods = "---\ndocument: modulemd\nversion: 2\ndata:\n  name: ruby\n  stream: \"3.3\"\n  version: 9040020240503183840\n  context: \"9\"\n  arch: x86_64\n  artifacts:\n    rpms:\n    - ruby-0:3.3.1-2.el9_4.x86_64\n---\ndocument: modulemd-defaults\nversion: 1\ndata:\n  module: ruby\n  stream: \"3.3\"\n";
+    let app_adv = r#"<?xml version="1.0"?>
+<updates>
+  <update type="security">
+    <id>RHSA-2024:3100</id>
+    <issued date="2024-05-15"/>
+    <title>Important: ruby security update</title>
+    <severity>Important</severity>
+    <references><reference type="cve" id="CVE-2024-1234"/></references>
+    <pkglist><collection><package name="ruby" epoch="0" version="3.3.1" release="2.el9_4" arch="x86_64"/></collection></pkglist>
+  </update>
+</updates>"#;
+    write_repo(
+        "rhel-9.4-appstream-x86_64",
+        app_primary,
+        Some(app_mods),
+        Some(app_adv),
+    );
+
+    let epel_primary = r#"<?xml version="1.0"?><metadata xmlns="http://linux.duke.edu/metadata/common" packages="0"></metadata>"#;
+    write_repo("epel-9-x86_64", epel_primary, None, None);
+
+    // Unpublished mirror directory must be skipped by discovery.
+    write_repo("unpublished-repo", epel_primary, None, None);
+    fs::write(
+        state_dir.join("unpublished-repo.report.json"),
+        r#"{"published":false}"#,
+    )
+    .unwrap();
+
+    let mut state = configured(tmp.path());
+    state.allowed_mirror_roots = vec![mirror_root.clone()];
+    state.web_auth = web_auth::WebAuth::new("admin", "mirror-pass-123");
+    let state = Arc::new(state);
+
+    let import_body = obj(vec![
+        (
+            "mirror_root",
+            JsonValue::String(mirror_root.to_string_lossy().to_string()),
+        ),
+        ("enable", JsonValue::Bool(true)),
+        ("sync", JsonValue::Bool(true)),
+    ])
+    .to_json_pretty();
+
+    // Anonymous and wrong-role requests are rejected.
+    for (method, path, body) in [
+        ("POST", "repocache/mirror/import", import_body.as_bytes()),
+        ("GET", "repocache/modules", b"".as_slice()),
+        ("GET", "repocache/advisories", b"".as_slice()),
+        ("GET", "repocache/profile?os_version=9.4", b"".as_slice()),
+    ] {
+        assert_eq!(
+            request(&state, method, path, "", body),
+            401,
+            "{method} {path}"
+        );
+        assert_eq!(
+            request(&state, method, path, ADMIN, body),
+            403,
+            "{method} {path}"
+        );
+    }
+
+    // Cookie POST without CSRF header fails with 403.
+    let login_body = r#"{"username":"admin","password":"mirror-pass-123"}"#;
+    let wire = exchange_wire(
+        &state,
+        format!(
+            "POST /api/v1/auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            login_body.len(),
+            login_body
+        )
+        .as_bytes(),
+    );
+    let (login_head, _) = wire.split_once("\r\n\r\n").unwrap();
+    assert!(login_head.starts_with("HTTP/1.1 200 "), "{login_head}");
+    let cookie = login_head
+        .lines()
+        .find_map(|l| l.strip_prefix("Set-Cookie: "))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let cookie_hdr = format!("Cookie: {cookie}\r\n");
+    assert_eq!(
+        request(
+            &state,
+            "POST",
+            "repocache/mirror/import",
+            &cookie_hdr,
+            import_body.as_bytes()
+        ),
+        403
+    );
+
+    // Disallowed/traversal/symlinked mirror paths fail with 400.
+    let outside = tmp.path().join("outside-mirror");
+    fs::create_dir_all(outside.join("repos")).unwrap();
+    let sym_mirror = tmp.path().join("sym-mirror");
+    symlink(&mirror_root, &sym_mirror).unwrap();
+    for bad_req in [
+        r#"{"mirror_root":""}"#.to_string(),
+        r#"{"mirror_root":"/tmp/../etc"}"#.to_string(),
+        format!(r#"{{"mirror_root":"{}"}}"#, outside.display()),
+        format!(r#"{{"mirror_root":"{}"}}"#, sym_mirror.display()),
+        format!(
+            r#"{{"mirror_root":"{}","only":["../bad"]}}"#,
+            mirror_root.display()
+        ),
+    ] {
+        assert_eq!(
+            request(
+                &state,
+                "POST",
+                "repocache/mirror/import",
+                RELOAD,
+                bad_req.as_bytes()
+            ),
+            400,
+            "{bad_req}"
+        );
+    }
+
+    // Authenticated mirror import + sync succeeds.
+    let (code, body) = response(
+        &state,
+        "POST",
+        "/api/v1/repocache/mirror/import",
+        RELOAD,
+        import_body.as_bytes(),
+    );
+    assert_eq!(code, 200, "{body}");
+    let imp = json::parse(&body).unwrap();
+    assert_eq!(imp.get_f64("discovered_count") as usize, 3);
+    assert_eq!(imp.get_f64("imported_count") as usize, 3);
+    assert!(imp.get_bool("synced"));
+    let persisted = RepoServerConfig::load_or_init(&state.repo_config_path, None).unwrap();
+    assert!(persisted
+        .repositories
+        .iter()
+        .any(|r| r.repo_id == "rhel-9.4-baseos-x86_64" && r.priority == 10 && r.enabled));
+    assert!(!persisted
+        .repositories
+        .iter()
+        .any(|r| r.repo_id == "unpublished-repo"));
+
+    // Query modules endpoint.
+    let (code, mods_body) = response(
+        &state,
+        "GET",
+        "/api/v1/repocache/modules?repo_id=rhel-9.4-appstream-x86_64",
+        RELOAD,
+        b"",
+    );
+    assert_eq!(code, 200, "{mods_body}");
+    let mods_val = json::parse(&mods_body).unwrap();
+    let mods_arr = mods_val.as_array().unwrap();
+    assert_eq!(mods_arr.len(), 1);
+    assert_eq!(mods_arr[0].get_str("module_name"), "ruby");
+    assert!(mods_arr[0].get_bool("is_default"));
+    assert_eq!(
+        request(
+            &state,
+            "GET",
+            "repocache/modules?repo_id=../bad",
+            RELOAD,
+            b""
+        ),
+        400
+    );
+
+    // Query advisories endpoint with CVE filter.
+    let (code, adv_body) = response(
+        &state,
+        "GET",
+        "/api/v1/repocache/advisories?cve=CVE-2024-1234&limit=10",
+        RELOAD,
+        b"",
+    );
+    assert_eq!(code, 200, "{adv_body}");
+    let adv_val = json::parse(&adv_body).unwrap();
+    let adv_arr = adv_val.as_array().unwrap();
+    assert_eq!(adv_arr.len(), 1);
+    assert_eq!(adv_arr[0].get_str("advisory_id"), "RHSA-2024:3100");
+
+    // Query profile endpoint (EUS falls back to 9.4 non-EUS + epel).
+    assert_eq!(
+        request(&state, "GET", "repocache/profile", RELOAD, b""),
+        400
+    );
+    let (code, prof_body) = response(
+        &state,
+        "GET",
+        "/api/v1/repocache/profile?os_version=9.4&eus=true&tags=epel",
+        RELOAD,
+        b"",
+    );
+    assert_eq!(code, 200, "{prof_body}");
+    let prof = json::parse(&prof_body).unwrap();
+    assert!(prof.get_bool("fallback_used"));
+    assert_eq!(
+        prof.get_string_vec("repo_ids"),
+        vec![
+            "rhel-9.4-baseos-x86_64",
+            "rhel-9.4-appstream-x86_64",
+            "epel-9-x86_64"
+        ]
+    );
+
+    // Health and package detail reflect rich metadata + build_time.
+    let (code, health_body) = response(&state, "GET", "/api/v1/health", RELOAD, b"");
+    assert_eq!(code, 200);
+    let health = json::parse(&health_body).unwrap();
+    assert_eq!(health.get_f64("repo_module_streams") as usize, 1);
+    assert_eq!(health.get_f64("repo_advisories") as usize, 2);
+
+    let (code, det_body) = response(
+        &state,
+        "GET",
+        "/api/v1/repocache/package-detail?name=ruby&arch=x86_64&os_version=9.4",
+        "",
+        b"",
+    );
+    assert_eq!(code, 200, "{det_body}");
+    let det = json::parse(&det_body).unwrap();
+    assert_eq!(det.get_f64("build_time") as i64, 1715000000);
+    assert_eq!(det.get_str("build_time_iso"), "2024-05-06T12:53:20Z");
+
+    assert!(state
+        .audit
+        .list(20)
+        .iter()
+        .any(|e| e.action == "repocache.mirror.import" && e.status == "ok"));
+}

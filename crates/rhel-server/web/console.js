@@ -1136,13 +1136,84 @@ function createGraphView() {
   byId('graphMinus').addEventListener('click', () => zoom(scale / 1.25));
   byId('graphPlus').addEventListener('click', () => zoom(scale * 1.25));
   byId('graphReset').addEventListener('click', () => zoom(1));
-  byId('graphFit').addEventListener('click', () => {
+  function fit() {
     scale = fitScale();
     cx = worldW / 2;
     cy = worldH / 2;
     fitting = true;
     invalidate();
-  });
+  }
+  byId('graphFit').addEventListener('click', fit);
+
+  const cardEl = byId('graphCard');
+  const fsBtn = byId('graphFullscreen');
+  function isGraphFullscreen() {
+    return Boolean(
+      cardEl && (
+        (typeof document !== 'undefined' && document.fullscreenElement === cardEl)
+        || cardEl.classList.contains('graph-card-fullscreen')
+      )
+    );
+  }
+  function syncFullscreenUi() {
+    const active = isGraphFullscreen();
+    if (cardEl && typeof document !== 'undefined' && document.fullscreenElement === cardEl) {
+      cardEl.classList.add('graph-card-fullscreen');
+    }
+    if (fsBtn) {
+      fsBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      fsBtn.textContent = active ? '전체 화면 닫기' : '전체 화면';
+      fsBtn.title = active ? '전체 화면을 닫습니다 (Esc / F)' : '그래프를 전체 화면으로 확대합니다 (F)';
+    }
+    const afterLayout = () => {
+      resize();
+      if (cards.length) fit();
+      else invalidate();
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(afterLayout);
+    else afterLayout();
+  }
+  async function exitGraphFullscreen() {
+    if (cardEl) cardEl.classList.remove('graph-card-fullscreen');
+    if (typeof document !== 'undefined' && document.fullscreenElement === cardEl && typeof document.exitFullscreen === 'function') {
+      try {
+        await document.exitFullscreen();
+      } catch {
+        /* fallback already cleared */
+      }
+    }
+    syncFullscreenUi();
+  }
+  async function toggleGraphFullscreen() {
+    if (!cardEl) return;
+    if (isGraphFullscreen()) {
+      await exitGraphFullscreen();
+      return;
+    }
+    let nativeOk = false;
+    if (typeof cardEl.requestFullscreen === 'function') {
+      try {
+        await cardEl.requestFullscreen();
+        nativeOk = true;
+      } catch {
+        nativeOk = false;
+      }
+    }
+    if (!nativeOk) cardEl.classList.add('graph-card-fullscreen');
+    syncFullscreenUi();
+    viewport.focus({ preventScroll: true });
+  }
+  if (fsBtn) {
+    fsBtn.addEventListener('click', () => { toggleGraphFullscreen(); });
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('fullscreenchange', () => {
+      if (cardEl && document.fullscreenElement !== cardEl) {
+        cardEl.classList.remove('graph-card-fullscreen');
+      }
+      syncFullscreenUi();
+    });
+  }
 
   function point(event) {
     const rect = viewport.getBoundingClientRect();
@@ -1201,6 +1272,7 @@ function createGraphView() {
       case 'ArrowDown': cy += 64 / scale; break;
       case '+': case '=': zoom(scale * 1.25); break;
       case '-': zoom(scale / 1.25); break;
+      case 'f': case 'F': event.preventDefault(); toggleGraphFullscreen(); return;
       case 'Enter': if (focused !== null) onGraphNodeClick(focused).catch(reportRequestError); break;
       default: return;
     }
@@ -1209,7 +1281,14 @@ function createGraphView() {
     invalidate();
   });
   byId('tab-graph').addEventListener('keydown', event => {
-    if (event.key === 'Escape') { event.preventDefault(); clearSelection(); }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (isGraphFullscreen()) {
+        exitGraphFullscreen();
+      } else {
+        clearSelection();
+      }
+    }
   });
   readColors();
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', readColors);
@@ -1248,7 +1327,8 @@ function createGraphView() {
       const card = cardsById.get(id);
       if (center && card) locate(card);
       else { focused = card ? id : null; status(); invalidate(); }
-    }
+    },
+    fit
   };
 }
 
@@ -1401,6 +1481,24 @@ function safeHttpUrl(raw) {
   return /^https?:\/\//i.test(s) ? s : '';
 }
 
+function formatBuildTimeUtc(item) {
+  const sec = Number(item && item.build_time);
+  const iso = (item && item.build_time_iso) ? String(item.build_time_iso) : '';
+  let dt = null;
+  if (Number.isFinite(sec) && sec > 0) {
+    dt = new Date(sec * 1000);
+  } else if (iso) {
+    dt = new Date(iso);
+  }
+  if (!dt || Number.isNaN(dt.getTime())) return '';
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(dt.getUTCDate()).padStart(2, '0');
+  const hh = String(dt.getUTCHours()).padStart(2, '0');
+  const mm = String(dt.getUTCMinutes()).padStart(2, '0');
+  return `${y}-${m}-${day} ${hh}:${mm} UTC`;
+}
+
 function closePkgDetail(containerId) {
   const el = byId(containerId || 'pkgDetailCard');
   if (!el) return;
@@ -1444,6 +1542,7 @@ function renderPackageDetail(el, d, containerId, osVer) {
     : '';
   const descText = (d.description || '').trim();
   const sumText = (d.summary || '').trim();
+  const buildTimeStr = formatBuildTimeUtc(d);
   const deps = d.direct_dependencies || [];
   const revs = d.reverse_dependents || [];
   const vers = d.available_versions || [];
@@ -1467,9 +1566,10 @@ function renderPackageDetail(el, d, containerId, osVer) {
          <summary style="font-size:12px;font-weight:600;">저장소 내 다른 버전 (${d.total_versions || vers.length}개)</summary>
          <div style="margin-top:4px;max-height:130px;overflow-y:auto;">${vers.map(v => {
            const badge = v.selected ? '<span class="pill pill-safe">현재 선택</span>' : (v.release_match === 'exact' && osVer ? `<span class="pill pill-safe">RHEL ${escapeHtml(osVer)}</span>` : '');
+           const vBuild = formatBuildTimeUtc(v);
            return `<div class="mono" style="font-size:11px;margin:2px 0;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
              <button class="sm" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([v.nevra, containerId]))}">${escapeHtml(v.evr)}</button>
-             <span class="pill pill-dep">${escapeHtml(v.repo_id)}</span>${badge}
+             <span class="pill pill-dep">${escapeHtml(v.repo_id)}</span>${vBuild ? `<span style="color:var(--muted);">${escapeHtml(vBuild)}</span>` : ''}${badge}
            </div>`;
          }).join('')}</div>
        </details>`
@@ -1498,6 +1598,7 @@ function renderPackageDetail(el, d, containerId, osVer) {
     <div style="font-size:12px;line-height:1.5;white-space:pre-wrap;background:var(--panel-alt);border:1px solid var(--border);border-radius:6px;padding:8px 10px;margin-bottom:8px;max-height:160px;overflow-y:auto;">${descText ? escapeHtml(descText) : '<span style="color:var(--muted);">상세 설명(Description)이 메타데이터에 기록되어 있지 않습니다.</span>'}</div>
     <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px;">
       SRPM: <span class="mono">${escapeHtml(d.srpm_name || '-')}</span>
+      · 빌드 일시: <span class="mono">${escapeHtml(buildTimeStr || '-')}</span>
       ${href ? ` · 홈페이지: <a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(href)}</a>` : ''}
     </div>
     <div style="font-size:12px;font-weight:600;margin-top:6px;">직접 의존 패키지 (${deps.length}개)</div>
@@ -1605,12 +1706,14 @@ function renderStandaloneCandidates(list, note) {
       : p.release_match === 'newer' && osVer
         ? `<span class="pill pill-mod">상위 릴리즈</span>`
         : '';
+    const buildTimeStr = formatBuildTimeUtc(p);
     return `<div class="candidate-row">
       <div>
         <strong>${escapeHtml(p.name)}</strong>
         <span class="pill pill-dep">${escapeHtml(p.repo_id || '')}</span>
         ${relBadge}
         <span class="mono candidate-meta">${escapeHtml(p.version || '')}-${escapeHtml(p.release || '')}.${escapeHtml(p.arch || '')}</span>
+        ${buildTimeStr ? `<span class="mono candidate-meta"> · 빌드 일시 ${escapeHtml(buildTimeStr)}</span>` : ''}
         ${p.summary ? `<div class="candidate-meta">${escapeHtml(p.summary)}</div>` : ''}
       </div>
       <div class="toolbar-group">
@@ -1816,9 +1919,10 @@ async function analyzeStandalonePackage() {
          ).join('')}${unfixedFindings.length > 40 ? `<div style="font-size:11px;color:var(--muted);">외 ${unfixedFindings.length - 40}건</div>` : ''}</div>
        </details>`
     : '';
-  const dlListHtml = dl.slice(0, 80).map(x =>
-    `<div class="mono" style="font-size:11px;">[${escapeHtml(x.repo_id)}] ${escapeHtml(x.nevra)} (${escapeHtml(x.reason)})</div>`
-  ).join('') + (dl.length > 80 ? `<div style="font-size:11px;color:var(--muted);">외 ${dl.length - 80}개 RPM</div>` : '');
+  const dlListHtml = dl.slice(0, 80).map(x => {
+    const bt = formatBuildTimeUtc(x);
+    return `<div class="mono" style="font-size:11px;">[${escapeHtml(x.repo_id)}] ${escapeHtml(x.nevra)} (${escapeHtml(x.reason)})${bt ? ` · 빌드 ${escapeHtml(bt)}` : ''}</div>`;
+  }).join('') + (dl.length > 80 ? `<div style="font-size:11px;color:var(--muted);">외 ${dl.length - 80}개 RPM</div>` : '');
 
   panel.innerHTML = `
     <div class="card-title">
@@ -2151,8 +2255,9 @@ function renderRepoPackages() {
     const relBadge = p.release_match === 'exact' && osVer
       ? ` <span class="pill pill-safe">RHEL ${escapeHtml(osVer)} 우선</span>`
       : '';
+    const buildTimeStr = formatBuildTimeUtc(p);
     return `<tr>
-    <td><strong>${escapeHtml(p.name)}</strong>${relBadge}<div class="mono" style="color:var(--accent);">${escapeHtml(p.nevra)}</div></td>
+    <td><strong>${escapeHtml(p.name)}</strong>${relBadge}<div class="mono" style="color:var(--accent);">${escapeHtml(p.nevra)}</div>${buildTimeStr ? `<div class="mono" style="color:var(--muted);font-size:10.5px;">빌드 일시: ${escapeHtml(buildTimeStr)}</div>` : ''}</td>
     <td><span class="pill pill-dep">${escapeHtml(p.repo_id)}</span></td>
     <td class="mono">${escapeHtml(((p.size_bytes||0)/1024).toFixed(1))} KB</td>
     <td class="mono">${escapeHtml((p.pkg_sha256||'').slice(0,14))}…</td>

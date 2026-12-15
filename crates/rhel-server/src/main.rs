@@ -43,7 +43,9 @@ use rhel_core::storage_path::StorageName;
 use rhel_graph::{
     analyze_impact, analyze_removal_impact, build_dependency_graph, find_unused_leaf_packages,
 };
-use rhel_repocache::config::{RepoConnectionSettings, RepoEntryConfig, RepoServerConfig};
+use rhel_repocache::config::{
+    discover_local_mirror_repos, RepoConnectionSettings, RepoEntryConfig, RepoServerConfig,
+};
 use rhel_repocache::sync::RepoSourceSpec;
 use rhel_repocache::RepoCacheStore;
 use rhel_rpmdb::parse_rpmdb_report;
@@ -66,6 +68,8 @@ struct AppState {
     secdb_path: RwLock<String>,
     secdb_sha256: RwLock<String>,
     repo_dir: RwLock<String>,
+    mirror_root: Option<PathBuf>,
+    allowed_mirror_roots: Vec<PathBuf>,
     repo_config: RwLock<RepoServerConfig>,
     repo_config_path: PathBuf,
     updater_config: RwLock<UpdaterConfig>,
@@ -256,6 +260,15 @@ impl AppState {
             (
                 "config_path",
                 JsonValue::String(self.repo_config_path.to_string_lossy().to_string()),
+            ),
+            (
+                "mirror_root",
+                JsonValue::String(
+                    self.mirror_root
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                ),
             ),
             ("settings", cfg.settings.to_json()),
             ("repositories", JsonValue::Array(merged_repos)),
@@ -626,6 +639,7 @@ fn main() {
     let mut addr = "127.0.0.1:8080".to_string();
     let mut secdb_path = "data/sec-db/rhel9-sec-db.json".to_string();
     let mut repo_dir = "data/repos".to_string();
+    let mut mirror_root_env = env::var("RHEL_MIRROR_ROOT").unwrap_or_default();
     let mut repo_config_path =
         env::var("RHEL_REPO_CONFIG").unwrap_or_else(|_| "data/config/repos.json".to_string());
     let mut updater_config_path =
@@ -690,6 +704,10 @@ fn main() {
             }
             "--repos" | "-repos" if i + 1 < args.len() => {
                 repo_dir = args[i + 1].clone();
+                i += 2;
+            }
+            "--mirror-root" if i + 1 < args.len() => {
+                mirror_root_env = args[i + 1].clone();
                 i += 2;
             }
             "--repo-config" if i + 1 < args.len() => {
@@ -1395,6 +1413,21 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("data/secdb-jobs"));
 
+    let mirror_root =
+        (!mirror_root_env.trim().is_empty()).then(|| PathBuf::from(mirror_root_env.trim()));
+    let allowed_mirror_roots: Vec<PathBuf> = match env::var("RHEL_ALLOWED_MIRROR_ROOTS") {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .split(':')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect(),
+        _ => vec![
+            PathBuf::from(&repo_dir),
+            PathBuf::from("/mnt/smb_storage/rhel-mirror"),
+        ],
+    };
+
     let state = Arc::new(AppState {
         limits,
         scans: RwLock::new(scans),
@@ -1406,6 +1439,8 @@ fn main() {
         secdb_path: RwLock::new(active_path.to_string_lossy().into_owned()),
         secdb_sha256: RwLock::new(secdb_sha),
         repo_dir: RwLock::new(repo_dir),
+        mirror_root,
+        allowed_mirror_roots,
         repo_config: RwLock::new(repo_cfg),
         repo_config_path: PathBuf::from(&repo_config_path),
         updater_config: RwLock::new(updater_cfg),
@@ -1457,6 +1492,8 @@ fn main() {
                     capability_count: 0,
                     resolved_edges: 0,
                     missing_deps: 0,
+                    module_streams_count: 0,
+                    advisories_count: 0,
                     db_size_bytes: 0,
                 });
         let m = state.matcher.read().unwrap();
@@ -2033,6 +2070,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     capability_count: 0,
                     resolved_edges: 0,
                     missing_deps: 0,
+                    module_streams_count: 0,
+                    advisories_count: 0,
                     db_size_bytes: 0,
                 },
             );
@@ -2073,6 +2112,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 (
                     "repo_resolved_edges",
                     JsonValue::Number(rstats.resolved_edges as f64),
+                ),
+                (
+                    "repo_module_streams",
+                    JsonValue::Number(rstats.module_streams_count as f64),
+                ),
+                (
+                    "repo_advisories",
+                    JsonValue::Number(rstats.advisories_count as f64),
                 ),
                 (
                     "repocache_sqlite_bytes",
@@ -2808,6 +2855,81 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     &obj(vec![("error", JsonValue::String(e))]),
                 ),
             }
+        }
+        ("GET", "/api/v1/repocache/modules") => {
+            let repo_id = query
+                .get("repo_id")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            match state.repocache.list_module_streams(repo_id) {
+                Ok(res) => send_json(&mut stream, 200, &res),
+                Err(e) => send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String(e))]),
+                ),
+            }
+        }
+        ("GET", "/api/v1/repocache/advisories") => {
+            let repo_id = query
+                .get("repo_id")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let cve = query.get("cve").map(|s| s.trim()).filter(|s| !s.is_empty());
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(100);
+            match state.repocache.list_advisories(repo_id, cve, limit) {
+                Ok(res) => send_json(&mut stream, 200, &res),
+                Err(e) => send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String(e))]),
+                ),
+            }
+        }
+        ("GET", "/api/v1/repocache/profile") => {
+            let os_version = query.get("os_version").map(|s| s.trim()).unwrap_or("");
+            if os_version.is_empty() {
+                send_error(&mut stream, 400, "os_version query parameter is required");
+                return;
+            }
+            let eus = query.get("eus").is_some_and(|s| {
+                matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+            });
+            let mut extra_tags: Vec<String> = query
+                .get("tags")
+                .or_else(|| query.get("extra_tags"))
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(arch) = query
+                .get("arch")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                extra_tags.push(format!("arch={arch}"));
+            }
+            match state
+                .repocache
+                .resolve_host_repo_profile(os_version, eus, &extra_tags)
+            {
+                Ok(profile) => send_json(&mut stream, 200, &profile.to_json()),
+                Err(e) => send_json(
+                    &mut stream,
+                    400,
+                    &obj(vec![("error", JsonValue::String(e))]),
+                ),
+            }
+        }
+        ("POST", "/api/v1/repocache/mirror/import") => {
+            handle_repocache_mirror_import(&mut stream, &body_str, &admin_actor, &state);
         }
         ("GET", "/api/v1/repos") => {
             let repo_dir = state.repo_dir.read().unwrap().clone();
@@ -3910,6 +4032,236 @@ fn handle_repocache_source_action(
     );
 }
 
+fn validate_mirror_root(state: &AppState, requested: &str) -> Result<PathBuf, String> {
+    let trimmed = requested.trim();
+    let candidate = if trimmed.is_empty() {
+        state.mirror_root.clone().ok_or_else(|| {
+            "mirror_root is required (or configure RHEL_MIRROR_ROOT / --mirror-root)".to_string()
+        })?
+    } else {
+        let p = Path::new(trimmed);
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("mirror_root must not contain parent directory traversal".to_string());
+        }
+        p.to_path_buf()
+    };
+
+    let meta = fs::symlink_metadata(&candidate)
+        .map_err(|e| format!("mirror_root {}: {}", candidate.display(), e))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlinked mirror_root {}",
+            candidate.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "mirror_root {} is not a directory",
+            candidate.display()
+        ));
+    }
+    let canon_candidate = candidate
+        .canonicalize()
+        .map_err(|e| format!("canonicalize mirror_root {}: {}", candidate.display(), e))?;
+
+    let mut allowed: Vec<&PathBuf> = Vec::new();
+    if let Some(ref mr) = state.mirror_root {
+        allowed.push(mr);
+    }
+    for r in &state.allowed_mirror_roots {
+        allowed.push(r);
+    }
+    for root in allowed {
+        let Ok(rmeta) = fs::symlink_metadata(root) else {
+            continue;
+        };
+        if rmeta.file_type().is_symlink() || !rmeta.is_dir() {
+            continue;
+        }
+        if let Ok(canon_root) = root.canonicalize() {
+            if canon_candidate == canon_root || canon_candidate.starts_with(&canon_root) {
+                return Ok(canon_candidate);
+            }
+        }
+    }
+    Err(format!(
+        "mirror_root {} is outside allowed mirror roots",
+        candidate.display()
+    ))
+}
+
+fn handle_repocache_mirror_import(
+    stream: &mut TcpStream,
+    body_str: &str,
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let v = if body_str.trim().is_empty() {
+        obj(vec![])
+    } else {
+        match json::parse(body_str) {
+            Ok(val) => val,
+            Err(_) => {
+                send_error(stream, 400, "invalid json");
+                return;
+            }
+        }
+    };
+    let only = v.get_string_vec("only");
+    for id in &only {
+        if StorageName::new(id).is_err() {
+            send_error(stream, 400, "invalid repository name in only filter");
+            return;
+        }
+    }
+    let enable = v
+        .get("enable")
+        .or_else(|| v.get("enabled"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(true);
+    let sync = v.get_bool("sync");
+    let mirror_root_req = v.get_str("mirror_root");
+
+    let mirror_path = match validate_mirror_root(state, &mirror_root_req) {
+        Ok(p) => p,
+        Err(e) => {
+            state.audit.record(
+                admin_actor,
+                "repocache.mirror.import",
+                &mirror_root_req,
+                "denied",
+                &e,
+            );
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+
+    let discovered = match discover_local_mirror_repos(&mirror_path) {
+        Ok(list) => list,
+        Err(e) => {
+            state.audit.record(
+                admin_actor,
+                "repocache.mirror.import",
+                &mirror_path.to_string_lossy(),
+                "failed",
+                &e,
+            );
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+
+    let only_set: std::collections::BTreeSet<String> = only.into_iter().collect();
+    let selected: Vec<_> = discovered
+        .iter()
+        .filter(|r| only_set.is_empty() || only_set.contains(&r.repo_id))
+        .cloned()
+        .collect();
+
+    let (settings, total_repos) = {
+        let mut cfg = state.repo_config.write().unwrap();
+        let mut updated = cfg.clone();
+        for item in &selected {
+            updated.upsert_repo(item.to_entry_config(enable));
+        }
+        if let Err(e) = updated.save(&state.repo_config_path) {
+            state.audit.record(
+                admin_actor,
+                "repocache.mirror.import",
+                &mirror_path.to_string_lossy(),
+                "failed",
+                &e,
+            );
+            send_error(stream, 500, "could not save repository configuration");
+            return;
+        }
+        let s = updated.settings.clone();
+        let cnt = updated.repositories.len();
+        *cfg = updated;
+        (s, cnt)
+    };
+
+    let sync_result = if sync && !selected.is_empty() {
+        let specs: Vec<RepoSourceSpec> = selected
+            .iter()
+            .map(|r| RepoSourceSpec {
+                repo_id: r.repo_id.clone(),
+                source_url: r.source_url.clone(),
+                priority: r.priority,
+                enabled: enable,
+            })
+            .collect();
+        match state
+            .repocache
+            .sync_sources_with_settings(&specs, &settings, false)
+        {
+            Ok(res) => res,
+            Err(e) => {
+                state.audit.record(
+                    admin_actor,
+                    "repocache.mirror.import",
+                    &mirror_path.to_string_lossy(),
+                    "failed",
+                    &e,
+                );
+                send_error(stream, 400, &e);
+                return;
+            }
+        }
+    } else {
+        JsonValue::Null
+    };
+
+    state.audit.record(
+        admin_actor,
+        "repocache.mirror.import",
+        &mirror_path.to_string_lossy(),
+        "ok",
+        &format!(
+            "discovered={}, imported={}, enabled={}, sync={}",
+            discovered.len(),
+            selected.len(),
+            enable,
+            sync
+        ),
+    );
+
+    let imported_json: Vec<JsonValue> = selected
+        .iter()
+        .map(|r| {
+            let mut j = r.to_json();
+            if let JsonValue::Object(ref mut map) = j {
+                map.insert("enabled".to_string(), JsonValue::Bool(enable));
+            }
+            j
+        })
+        .collect();
+
+    send_json(
+        stream,
+        200,
+        &obj(vec![
+            (
+                "mirror_root",
+                JsonValue::String(mirror_path.to_string_lossy().to_string()),
+            ),
+            (
+                "discovered_count",
+                JsonValue::Number(discovered.len() as f64),
+            ),
+            ("imported_count", JsonValue::Number(selected.len() as f64)),
+            ("enabled", JsonValue::Bool(enable)),
+            ("synced", JsonValue::Bool(sync)),
+            ("imported_repos", JsonValue::Array(imported_json)),
+            ("sync_result", sync_result),
+            ("repositories_total", JsonValue::Number(total_repos as f64)),
+        ]),
+    );
+}
+
 fn handle_admin_action(
     stream: &mut TcpStream,
     method: &str,
@@ -4797,6 +5149,8 @@ mod tests {
             secdb_path: RwLock::new(secdb_file.to_string_lossy().to_string()),
             secdb_sha256: RwLock::new(String::new()),
             repo_dir: RwLock::new(repo_dir.to_string_lossy().to_string()),
+            mirror_root: None,
+            allowed_mirror_roots: Vec::new(),
             repo_config: RwLock::new(repo_cfg),
             repo_config_path: cfg_path,
             updater_config: RwLock::new(upd_cfg),
