@@ -132,6 +132,8 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
             "/api/v1/repos/resolve-deps" | "/api/v1/repocache/plan" | "/api/v1/repocache/analyze",
         ) => return None,
         ("GET", "/api/v1/repocache/config") => "repocache.config.read",
+        ("GET", "/install.sh") => return None,
+        ("GET", p) if p.starts_with("/downloads/") => return None,
         ("POST", "/api/v1/agents/enroll") => return None, // one-time enrollment credential in body
         (_, p) => match p.strip_prefix("/api/v1/")?.split('/').next()? {
             "scans" | "audit" | "hosts" | "tokens" | "agents" | "jobs" | "campaigns" => {

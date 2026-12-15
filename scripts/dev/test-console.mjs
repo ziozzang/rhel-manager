@@ -131,3 +131,54 @@ test('graph fullscreen control and CSS state exist cleanly', () => {
   assert.ok(html.includes('id="graphFullscreen"'));
   assert.ok(html.includes('.graph-card-fullscreen'));
 });
+
+test('bootstrap enrollment generates copyable 1-line curl|sh command without XSS', async () => {
+  const fields = new Map();
+  const document = {
+    querySelectorAll: () => [],
+    addEventListener() {},
+    getElementById(id) {
+      if (!fields.has(id)) fields.set(id, { addEventListener() {}, value: '', style: {} });
+      return fields.get(id);
+    }
+  };
+  let copied = '';
+  const fetch = async (url) => {
+    if (url === '/api/v1/tokens/enrollment') {
+      return {
+        ok: true,
+        status: 201,
+        json: async () => ({
+          enrollment_token: 'rhel_enroll_test123',
+          default_admin: 'ops',
+          expires_at: 9999999999,
+          max_uses: 10
+        })
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  const context = vm.createContext({
+    document,
+    fetch,
+    window: {},
+    clearTimeout() {},
+    setTimeout() {},
+    location: { origin: 'http://10.0.0.5:18095' },
+    navigator: { clipboard: { writeText: async (text) => { copied = text; } } }
+  });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+  document.getElementById('enrollLabel').value = 'prod-wave';
+  document.getElementById('enrollOwner').value = 'qa';
+  document.getElementById('enrollTags').value = 'prod,gpu';
+  await vm.runInContext('issueEnrollmentToken()', context);
+  const cmd = fields.get('bootstrapCmdCode').textContent;
+  assert.equal(
+    cmd,
+    'curl -fsSL http://10.0.0.5:18095/install.sh | RHEL_TOKEN=rhel_enroll_test123 sh -s - --server http://10.0.0.5:18095 --tags prod,gpu --owner qa'
+  );
+  assert.equal(fields.get('bootstrapCmdBox').style.display, 'block');
+  await vm.runInContext('copyBootstrapCommand()', context);
+  assert.equal(copied, cmd);
+});

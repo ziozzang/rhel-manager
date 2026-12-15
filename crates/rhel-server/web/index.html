@@ -819,10 +819,19 @@
         </div>
         <div class="form-row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);">
           <input type="text" id="enrollLabel" aria-label="부트스트랩 등록 토큰 라벨" placeholder="부트스트랩 등록 토큰 라벨 (예: dmz-wave)" style="flex:1;" />
+          <input type="text" id="enrollOwner" aria-label="부트스트랩 소유자" placeholder="소유자 (예: infra)" style="width:120px;" />
+          <input type="text" id="enrollTags" aria-label="부트스트랩 태그" placeholder="태그 (쉼표 구분: prod,was)" style="width:160px;" />
           <select id="enrollAdminSelect" aria-label="등록 토큰 담당자"></select>
           <button data-click="issueEnrollmentToken">부트스트랩 토큰 발급</button>
         </div>
         <div id="issuedTokenBox" class="code-box" style="display:none;margin-top:8px;"></div>
+        <div id="bootstrapCmdBox" style="display:none;margin-top:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <span style="font-size:11.5px;color:var(--muted);">1줄 에이전트 설치 · 등록 · 데몬 실행 명령:</span>
+            <button type="button" class="sm" id="copyBootstrapCmdBtn" data-click="copyBootstrapCommand">명령 복사</button>
+          </div>
+          <div id="bootstrapCmdCode" class="code-box" style="white-space:pre-wrap;word-break:break-all;"></div>
+        </div>
       </div>
 
       <div class="card card-pad">

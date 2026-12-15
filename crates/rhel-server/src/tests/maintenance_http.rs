@@ -55,10 +55,12 @@ fn exchange_wire(state: &Arc<AppState>, wire: &[u8]) -> String {
 pub(super) fn configured(dir: &Path) -> AppState {
     let mut state = make_test_state(dir);
     state.maintenance = Credentials::new("fixture-reload", "fixture-admin", "release-manager");
-    state
-        .admins
-        .create_admin("release-manager", "", "", "super_admin")
-        .unwrap();
+    if state.admins.find_active_admin("release-manager").is_none() {
+        state
+            .admins
+            .create_admin("release-manager", "", "", "super_admin")
+            .unwrap();
+    }
     state
 }
 
@@ -1978,4 +1980,270 @@ fn repocache_mirror_import_modules_advisories_and_profile_endpoints() {
         .list(20)
         .iter()
         .any(|e| e.action == "repocache.mirror.import" && e.status == "ok"));
+}
+
+#[test]
+fn restart_persistence_retains_admins_tokens_agents_and_snapshots() {
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine;
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rpmdb_raw = include_bytes!("../../../rhel-rpmdb/tests/fixtures/partial.sqlite");
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(rpmdb_raw).unwrap();
+    let rpmdb_gz = gz.finish().unwrap();
+    let rpmdb_sha = sha256_hex(rpmdb_raw);
+
+    let (ops_key, enroll_token, agent_id, agent_token, first_snapshot_id);
+    {
+        let state = Arc::new(configured(tmp.path()));
+
+        // 1. Create a second admin via HTTP.
+        let (code, body) = response(
+            &state,
+            "POST",
+            "/api/v1/admins",
+            ADMIN,
+            br#"{"username":"ops-kim","display_name":"Kim Ops","email":"kim@internal","role":"operator"}"#,
+        );
+        assert_eq!(code, 201, "{body}");
+        ops_key = json::parse(&body).unwrap().get_str("api_key");
+        assert!(!ops_key.is_empty());
+
+        // 2. Issue a multi-use bootstrap enrollment token with owner + tags.
+        let (code, body) = response(
+            &state,
+            "POST",
+            "/api/v1/tokens/enrollment",
+            ADMIN,
+            br#"{"label":"wave-persist","default_admin":"ops-kim","owner":"qa","tags":["prod","db"],"ttl_secs":3600,"max_uses":3}"#,
+        );
+        assert_eq!(code, 201, "{body}");
+        enroll_token = json::parse(&body).unwrap().get_str("enrollment_token");
+        assert!(!enroll_token.is_empty());
+
+        // 3. Enroll host agent.
+        let enroll_req = serde_json::json!({
+            "enrollment_token": enroll_token,
+            "hostname": "persisted-host",
+            "os_name": "Rocky Linux",
+            "os_version": "9.5",
+            "arch": "x86_64",
+            "kernel": "5.14.0-503.el9.x86_64",
+            "root_capable": true,
+            "service_mode": "daemon",
+            "owner": "qa",
+            "tags": ["container"],
+            "meta": {
+                "target_type": "host",
+                "machine_id": "mid-12345"
+            }
+        });
+        let (code, body) = response(
+            &state,
+            "POST",
+            "/api/v1/agents/enroll",
+            "",
+            enroll_req.to_string().as_bytes(),
+        );
+        assert_eq!(code, 201, "{body}");
+        let enr: serde_json::Value = serde_json::from_str(&body).unwrap();
+        agent_id = enr["agent"]["agent_id"].as_str().unwrap().to_string();
+        agent_token = enr["agent_token"].as_str().unwrap().to_string();
+
+        // 4. Upload full snapshot with gzip raw rpmdb + /proc + /etc/dnf context.
+        let snap_req = serde_json::json!({
+            "hostname": "persisted-host",
+            "os_name": "Rocky Linux",
+            "os_version": "9.5",
+            "arch": "x86_64",
+            "kernel": "5.14.0-503.el9.x86_64",
+            "service_mode": "daemon",
+            "root_capable": true,
+            "owner": "qa",
+            "raw_rpmdb": {
+                "compression": "gzip",
+                "sha256": rpmdb_sha,
+                "data_b64": BASE64.encode(&rpmdb_gz),
+            },
+            "os_release": { "id": "rocky", "version_id": "9.5" },
+            "proc": {
+                "available": true,
+                "processes": [{"pid": 1, "comm": "systemd", "unit": "init.scope", "mapped_libs": ["/usr/lib64/libc.so.6"]}],
+                "mapped_libs": ["/usr/lib64/libc.so.6"],
+                "listeners": [],
+                "services": [{"unit": "sshd.service", "state": "running"}]
+            },
+            "dnf": {
+                "dnf_conf": {"installonly_limit": "3"},
+                "modules": [{"name": "ruby", "stream": "3.3", "state": "enabled"}],
+                "versionlock": ["openssl-1:3.0.7-27.el9_4.*"]
+            }
+        });
+        let agt_auth = format!("Authorization: Bearer {agent_token}\r\n");
+        let (code, body) = response(
+            &state,
+            "POST",
+            &format!("/api/v1/agents/{agent_id}/snapshot"),
+            &agt_auth,
+            snap_req.to_string().as_bytes(),
+        );
+        assert_eq!(code, 201, "{body}");
+        let snap_resp: serde_json::Value = serde_json::from_str(&body).unwrap();
+        first_snapshot_id = snap_resp["snapshot_id"].as_str().unwrap().to_string();
+        assert_eq!(snap_resp["package_count"].as_u64().unwrap(), 1);
+        assert_eq!(snap_resp["bad_blobs"].as_u64().unwrap(), 1);
+        assert!(snap_resp["raw_rpmdb"]["present"].as_bool().unwrap());
+        let blob_path = PathBuf::from(snap_resp["raw_rpmdb"]["path"].as_str().unwrap());
+        assert!(blob_path.exists());
+        assert!(blob_path
+            .to_string_lossy()
+            .contains(&format!("rpmdb/{agent_id}/")));
+    }
+
+    // 5. Reopen server state (simulating server restart).
+    let state2 = Arc::new(configured(tmp.path()));
+    assert!(state2.admins.verify_api_key(&ops_key).is_some());
+
+    let (code, agents_body) = response(&state2, "GET", "/api/v1/agents", ADMIN, b"");
+    assert_eq!(code, 200, "{agents_body}");
+    let agents_list: serde_json::Value = serde_json::from_str(&agents_body).unwrap();
+    let agt = agents_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["agent_id"] == agent_id)
+        .expect("agent survives restart");
+    assert_eq!(agt["hostname"], "persisted-host");
+    assert_eq!(agt["os_version"], "9.5");
+    assert_eq!(agt["kernel"], "5.14.0-503.el9.x86_64");
+    assert_eq!(agt["owner"], "qa");
+    assert_eq!(agt["service_mode"], "daemon");
+    assert_eq!(agt["status"], "active");
+    assert!(agt["last_seen_at"].as_u64().unwrap() > 0);
+    assert!(agt["last_scan_at"].as_u64().unwrap() > 0);
+    let tags = agt["tags"].as_array().unwrap();
+    assert!(tags.iter().any(|t| t == "prod"));
+    assert!(tags.iter().any(|t| t == "container"));
+
+    let (code, snap_body) = response(
+        &state2,
+        "GET",
+        &format!("/api/v1/agents/{agent_id}/snapshot"),
+        ADMIN,
+        b"",
+    );
+    assert_eq!(code, 200, "{snap_body}");
+    let snap: serde_json::Value = serde_json::from_str(&snap_body).unwrap();
+    assert_eq!(snap["snapshot_id"], first_snapshot_id);
+    assert_eq!(snap["package_count"], 1);
+    assert_eq!(snap["mapped_libs_count"], 1);
+    assert_eq!(snap["dnf"]["modules"][0]["name"], "ruby");
+    assert!(snap["raw_rpmdb"]["present"].as_bool().unwrap());
+
+    // 6. Persisted agent token & enrollment token continue working after restart.
+    let agt_auth = format!("Authorization: Bearer {agent_token}\r\n");
+    let (code, hb_body) = response(
+        &state2,
+        "POST",
+        &format!("/api/v1/agents/{agent_id}/heartbeat"),
+        &agt_auth,
+        br#"{"state_hash":"other"}"#,
+    );
+    assert_eq!(code, 200, "{hb_body}");
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&hb_body).unwrap()["upload_required"]
+            .as_bool()
+            .unwrap()
+    );
+
+    let enroll_req2 = serde_json::json!({
+        "enrollment_token": enroll_token,
+        "hostname": "persisted-host-2",
+        "os_name": "Rocky Linux",
+        "os_version": "9.5",
+        "arch": "x86_64",
+        "root_capable": false
+    });
+    let (code, body2) = response(
+        &state2,
+        "POST",
+        "/api/v1/agents/enroll",
+        "",
+        enroll_req2.to_string().as_bytes(),
+    );
+    assert_eq!(code, 201, "{body2}");
+}
+
+#[test]
+fn install_sh_and_downloads_validate_paths_and_serve_checksums() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("agent-bins");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake_bin = b"#!/bin/sh\necho fake-scanner\n";
+    let expected_sha = sha256_hex(fake_bin);
+    fs::write(bin_dir.join("rhel-sec-scanner-linux-x86_64"), fake_bin).unwrap();
+    symlink(
+        tmp.path().join("outside"),
+        bin_dir.join("rhel-sec-scanner-linux-aarch64"),
+    )
+    .unwrap();
+
+    let mut state = configured(tmp.path());
+    state.agent_bin_dir = Some(bin_dir);
+    let state = Arc::new(state);
+
+    // 1. `/install.sh` returns POSIX sh script with proper Content-Type.
+    let wire = exchange_wire(
+        &state,
+        b"GET /install.sh HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n",
+    );
+    let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+    assert!(head.contains("Content-Type: text/x-shellscript; charset=utf-8"));
+    assert!(body.starts_with("#!/bin/sh\n"));
+    assert!(body.contains("RHEL_TOKEN"));
+    assert!(body.contains("SHA256SUMS"));
+
+    // 2. `/downloads/SHA256SUMS` and binary download succeed.
+    let (code, sums) = response(&state, "GET", "/downloads/SHA256SUMS", "", b"");
+    assert_eq!(code, 200, "{sums}");
+    assert_eq!(
+        sums.trim(),
+        format!("{expected_sha}  rhel-sec-scanner-linux-x86_64")
+    );
+
+    let (code, bin_body) = response(
+        &state,
+        "GET",
+        "/downloads/rhel-sec-scanner-linux-x86_64",
+        "",
+        b"",
+    );
+    assert_eq!(code, 200);
+    assert_eq!(bin_body.as_bytes(), fake_bin);
+
+    // 3. Symlinked artifact and traversal paths are rejected.
+    assert_eq!(
+        request(
+            &state,
+            "GET",
+            "/downloads/rhel-sec-scanner-linux-aarch64",
+            "",
+            b""
+        ),
+        404
+    );
+    assert_eq!(
+        request(&state, "GET", "/downloads/..%2Fetc%2Fpasswd", "", b""),
+        400
+    );
+    assert_eq!(
+        request(&state, "GET", "/downloads/unknown-file", "", b""),
+        404
+    );
 }

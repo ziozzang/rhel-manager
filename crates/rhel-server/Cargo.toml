@@ -22,6 +22,9 @@ rhel-crypto = { path = "../rhel-crypto" }
 rhel-trust-store = { path = "../rhel-trust-store" }
 serde.workspace = true
 serde_json.workspace = true
+base64 = "0.22"
+jiff.workspace = true
+sha2.workspace = true
 flate2 = { workspace = true }
 reqwest = { workspace = true }
 rhel-agent-exec = { path = "../rhel-agent-exec" }

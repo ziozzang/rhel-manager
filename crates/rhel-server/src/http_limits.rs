@@ -21,7 +21,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             body_bytes: 2 << 20,
-            scan_bytes: 16 << 20,
+            scan_bytes: 32 << 20,
             secdb_bytes: rhel_secdb_core::delivery::MAX_PACKAGE,
             header_bytes: 64 << 10,
             header_count: 64,
@@ -68,6 +68,9 @@ impl Limits {
     pub fn body_limit(&self, method: &str, path: &str) -> usize {
         match (method, path) {
             ("POST", "/api/v1/scans" | "/api/v1/scans/rpmdb") => self.scan_bytes,
+            ("POST", p) if p.starts_with("/api/v1/agents/") && p.ends_with("/snapshot") => {
+                self.scan_bytes
+            }
             ("POST", "/api/v1/secdb/upload") => self
                 .secdb_bytes
                 .min(rhel_secdb_core::delivery::MAX_DATABASE),

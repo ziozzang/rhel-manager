@@ -35,6 +35,7 @@ const state = {
   standaloneTargets: new Set(),
   standaloneCandidates: [],
   selectedJobId: null,
+  lastBootstrapCommand: '',
   filter: 'all'
 };
 
@@ -2433,13 +2434,72 @@ async function registerHostDirect() {
   await refreshAll(state.currentScanId);
 }
 
+function shellQuoteArg(value) {
+  const s = String(value || '');
+  if (/^[A-Za-z0-9._:/=,@-]+$/.test(s)) return s;
+  return "'" + s.replace(/'/g, "'\\''") + "'";
+}
+
+function buildBootstrapCommand(token, opts = {}) {
+  const origin = opts.serverOrigin
+    || (typeof location !== 'undefined' && location.origin && location.origin !== 'null' ? location.origin : 'http://127.0.0.1:8080');
+  const base = origin.replace(/\/+$/, '');
+  const parts = [
+    `curl -fsSL ${shellQuoteArg(base + '/install.sh')}`,
+    '|',
+    `RHEL_TOKEN=${shellQuoteArg(token)} sh -s - --server ${shellQuoteArg(base)}`
+  ];
+  const tags = Array.isArray(opts.tags)
+    ? opts.tags.map(t => String(t).trim()).filter(Boolean).join(',')
+    : String(opts.tags || '').split(',').map(t => t.trim()).filter(Boolean).join(',');
+  if (tags) parts.push('--tags', shellQuoteArg(tags));
+  const owner = String(opts.owner || '').trim();
+  if (owner) parts.push('--owner', shellQuoteArg(owner));
+  return parts.join(' ');
+}
+
+async function copyBootstrapCommand() {
+  const codeEl = document.getElementById('bootstrapCmdCode');
+  const cmd = state.lastBootstrapCommand || (codeEl ? codeEl.textContent : '') || '';
+  if (!cmd) {
+    notify('복사할 부트스트랩 명령이 없습니다. 먼저 토큰을 발급하세요.');
+    return;
+  }
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(cmd);
+      notify('1줄 설치 명령을 클립보드에 복사했습니다.');
+      return;
+    }
+  } catch { /* fallback below */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = cmd;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+    document.body.removeChild(ta);
+    notify(ok ? '1줄 설치 명령을 클립보드에 복사했습니다.' : '클립보드 복사를 지원하지 않아 명령을 직접 복사하세요.');
+  } catch {
+    notify('클립보드 복사를 지원하지 않아 명령을 직접 복사하세요.');
+  }
+}
+
 async function issueEnrollmentToken() {
   const label = document.getElementById('enrollLabel').value.trim() || 'prod-enroll';
   const default_admin = document.getElementById('enrollAdminSelect').value;
+  const ownerEl = document.getElementById('enrollOwner');
+  const tagsEl = document.getElementById('enrollTags');
+  const owner = ownerEl ? ownerEl.value.trim() : '';
+  const tagsRaw = tagsEl ? tagsEl.value.trim() : '';
+  const tags = tagsRaw ? tagsRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
   const res = await apiFetch('/api/v1/tokens/enrollment', {
     method: 'POST',
     headers: adminHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ label, ttl_secs: 3600, max_uses: 10, default_admin })
+    body: JSON.stringify({ label, ttl_secs: 3600, max_uses: 10, default_admin, owner, tags })
   });
   let data = null;
   try { data = await res.json(); } catch { /* ignore */ }
@@ -2451,6 +2511,14 @@ async function issueEnrollmentToken() {
   box.style.display = 'block';
   box.textContent =
     `[Enrollment 토큰 발급] ${data.enrollment_token} (기본 담당자: ${data.default_admin || '-'})`;
+  const cmd = buildBootstrapCommand(data.enrollment_token, { tags, owner });
+  state.lastBootstrapCommand = cmd;
+  const cmdBox = document.getElementById('bootstrapCmdBox');
+  const cmdCode = document.getElementById('bootstrapCmdCode');
+  if (cmdBox && cmdCode) {
+    cmdCode.textContent = cmd;
+    cmdBox.style.display = 'block';
+  }
   notify('부트스트랩 Enrollment 토큰 발급 완료');
 }
 
@@ -2526,7 +2594,7 @@ function renderAgentsTable() {
     return;
   }
   const activeAdmins = state.admins.filter(a => a.active);
-  const rows = listItems('agentsBody', state.agents, a => a.hostname, a => [a.hostname, a.agent_id, a.arch, a.assigned_admin]);
+  const rows = listItems('agentsBody', state.agents, a => a.hostname, a => [a.hostname, a.agent_id, a.arch, a.assigned_admin, a.owner || '', (a.tags || []).join(' ')]);
   if (!rows.length) { tbody.innerHTML = emptyRow(6); return; }
   tbody.innerHTML = rows.map(agt => {
     const statusBadge = agt.revoked
@@ -2535,11 +2603,21 @@ function renderAgentsTable() {
     const rootBadge = agt.root_capable
       ? '<span class="pill pill-dep">root 패치 가능</span>'
       : '<span class="pill pill-muted">비루트(스캔 전용)</span>';
+    const modeLabel = agt.service_mode && agt.service_mode !== 'unknown'
+      ? ` <span class="pill pill-muted">${escapeHtml(agt.service_mode)}</span>`
+      : '';
     const rebootBadge = agt.reboot_required
       ? '<span class="pill pill-kev">재부팅 필요!</span>'
       : '<span class="pill pill-safe">재부팅 불필요</span>';
     const pendingSvcs = (agt.pending_services || []).length > 0
       ? `<div style="font-size:11px;color:var(--imp);margin-top:3px;">재시작 대기: ${escapeHtml(agt.pending_services.join(', '))}</div>`
+      : '';
+    const kernelLine = agt.kernel
+      ? `<div class="mono" style="font-size:11px;color:var(--muted);">kernel ${escapeHtml(agt.kernel)}</div>`
+      : '';
+    const tagsList = Array.isArray(agt.tags) ? agt.tags : (agt.meta && Array.isArray(agt.meta.tags) ? agt.meta.tags : []);
+    const ownerTagsLine = (agt.owner || tagsList.length > 0)
+      ? `<div style="font-size:11px;color:var(--muted);margin-top:2px;">${agt.owner ? 'owner: ' + escapeHtml(agt.owner) : ''}${agt.owner && tagsList.length ? ' · ' : ''}${tagsList.length ? 'tags: ' + escapeHtml(tagsList.join(',')) : ''}</div>`
       : '';
 
     const opts = [`<option value="">(미할당)</option>`].concat(
@@ -2549,9 +2627,9 @@ function renderAgentsTable() {
     ).join('');
 
     return `<tr>
-      <td><strong>${escapeHtml(agt.hostname)}</strong><div class="mono" style="color:var(--muted);">${escapeHtml(agt.agent_id)}</div></td>
-      <td>${escapeHtml(agt.os_name)} ${escapeHtml(agt.os_version)}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.arch)}</div></td>
-      <td>${statusBadge} ${rootBadge}</td>
+      <td><strong>${escapeHtml(agt.hostname)}</strong><div class="mono" style="color:var(--muted);">${escapeHtml(agt.agent_id)}</div>${ownerTagsLine}</td>
+      <td>${escapeHtml(agt.os_name || '')} ${escapeHtml(agt.os_version || '')}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.arch || '')}</div>${kernelLine}</td>
+      <td>${statusBadge} ${rootBadge}${modeLabel}</td>
       <td>${rebootBadge}${pendingSvcs}</td>
       <td>
         <select data-change="assignHostAdmin" data-args="${escapeHtml(JSON.stringify([agt.agent_id]))}">${opts}</select>
@@ -3322,6 +3400,7 @@ const consoleActions = new Map(Object.entries({
   importSecDb, importSecDbPackage, refreshSecDbPackage, switchSecDbEdition, exportSecDbEdition, updateSecDbCollectForm,
   assignHostAdmin,
   clearSelection,
+  copyBootstrapCommand,
   createAdminUser,
   deactivateAdmin,
   downloadBundle,

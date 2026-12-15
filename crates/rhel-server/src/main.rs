@@ -1,3 +1,5 @@
+mod agent_snapshots;
+mod bootstrap;
 mod http_limits;
 mod lifecycle;
 mod maintenance;
@@ -34,6 +36,8 @@ use rhel_control::audit::AuditLog;
 use rhel_control::auth::AuthStore;
 use rhel_control::jobs::JobQueue;
 use rhel_control::rollout::{RolloutCampaign, RolloutManager};
+use rhel_control::snapshots::AgentSnapshotStore;
+use rhel_control::web_store::ControlWebBundle;
 use rhel_core::json::{self, obj, str_array, JsonValue};
 use rhel_core::model::{
     AgentRecord, HostScan, PackageJob, PatchVerificationReport, ScanSummary, TargetMeta,
@@ -83,12 +87,14 @@ struct AppState {
     secdb_verifier: Option<Box<dyn SecDbVerifier>>,
     admins: AdminStore,
     auth: AuthStore,
+    snapshots: AgentSnapshotStore,
     jobs: JobQueue,
     secdb_jobs: SecDbJobRunner,
     rollouts: RolloutManager,
     audit: AuditLog,
     scan_dir: PathBuf,
     records: scan_storage::ScanStorage,
+    agent_bin_dir: Option<PathBuf>,
     addr: String,
     pid_file: PathBuf,
     log_file: PathBuf,
@@ -646,6 +652,11 @@ fn main() {
         env::var("RHEL_UPDATER_CONFIG").unwrap_or_else(|_| DEFAULT_UPDATER_CONFIG_PATH.to_string());
     let mut repocache_dir = "data/repocache".to_string();
     let mut scan_dir = "data/uploads".to_string();
+    let mut state_db_path =
+        env::var("RHEL_STATE_DB").unwrap_or_else(|_| "data/state/control-web.sqlite".to_string());
+    let mut agent_bin_dir = env::var_os("RHEL_AGENT_BIN_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let mut audit_path = "data/audit/audit.jsonl".to_string();
     let mut seed_sample = String::new();
     let mut seed_dir = "data/samples".to_string();
@@ -724,6 +735,14 @@ fn main() {
             }
             "--scans" | "-scans" if i + 1 < args.len() => {
                 scan_dir = args[i + 1].clone();
+                i += 2;
+            }
+            "--state-db" if i + 1 < args.len() => {
+                state_db_path = args[i + 1].clone();
+                i += 2;
+            }
+            "--agent-bin-dir" if i + 1 < args.len() => {
+                agent_bin_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--audit" if i + 1 < args.len() => {
@@ -1208,9 +1227,14 @@ fn main() {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let state_db_dir = Path::new(&state_db_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let writable_dirs = [
         Path::new(&repocache_dir),
         Path::new(&scan_dir),
+        state_db_dir,
         audit_dir,
         pid_path
             .parent()
@@ -1365,7 +1389,16 @@ fn main() {
         &env::var("RHEL_SUPER_ADMIN_USER").unwrap_or_default(),
     );
     let web_auth = web_auth::WebAuth::new(&web_user, &web_password);
-    let admins = AdminStore::default();
+    let control_bundle = ControlWebBundle::open(&state_db_path).unwrap_or_else(|e| {
+        eprintln!(
+            "[server] failed to open control-web sqlite {}: {}",
+            state_db_path, e
+        );
+        std::process::exit(1);
+    });
+    let admins = control_bundle.admins;
+    let auth = control_bundle.auth;
+    let snapshots = control_bundle.snapshots;
     if let Some(username) = maintenance.active_super_admin_user() {
         let _ = admins.create_admin(username, username, "", "super_admin");
     }
@@ -1374,10 +1407,11 @@ fn main() {
             let _ = admins.create_admin(username, username, "", "super_admin");
         }
     }
-    let auth = AuthStore::new();
     for s in scans.values_mut() {
-        let _ = admins.assign_host(&s.hostname, &s.meta.assigned_admin);
-        if s.meta.target_type == "host" {
+        if !s.meta.assigned_admin.is_empty() && admins.get_assigned_admin(&s.hostname).is_empty() {
+            let _ = admins.assign_host(&s.hostname, &s.meta.assigned_admin);
+        }
+        if s.meta.target_type == "host" && !auth.has_agent_for_hostname(&s.hostname) {
             let _ = auth.register_host_direct(
                 &s.hostname,
                 &s.os_name,
@@ -1454,12 +1488,14 @@ fn main() {
         secdb_verifier: verifier.map(|p| Box::new(p) as Box<dyn SecDbVerifier>),
         admins,
         auth,
+        snapshots,
         jobs: JobQueue::new(),
         secdb_jobs: SecDbJobRunner::new(secdb_builder_bin, secdb_job_dir),
         rollouts: RolloutManager::new(),
         audit,
         scan_dir: PathBuf::from(scan_dir),
         records,
+        agent_bin_dir,
         addr: addr.clone(),
         pid_file: pid_path.clone(),
         log_file: log_path,
@@ -1736,7 +1772,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         send_response(&mut stream, 204, "text/plain", &[], None);
         return;
     }
-    let scan_upload = method == "POST" && matches!(path, "/api/v1/scans" | "/api/v1/scans/rpmdb");
+    let agent_upload = method == "POST"
+        && path.starts_with("/api/v1/agents/")
+        && (path.ends_with("/snapshot") || path.ends_with("/heartbeat"));
+    let scan_upload = agent_upload
+        || (method == "POST" && matches!(path, "/api/v1/scans" | "/api/v1/scans/rpmdb"));
     let scan_agent = (scan_upload && !duplicate_authorization)
         .then(|| state.auth.verify_bearer(&bearer_token))
         .flatten();
@@ -1911,10 +1951,19 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
     }
     let body_str = match (method, path) {
         ("POST", "/api/v1/scans/rpmdb" | "/api/v1/secdb/upload") => std::borrow::Cow::Borrowed(""),
+        ("POST", p) if p.starts_with("/api/v1/agents/") && p.ends_with("/snapshot") => {
+            std::borrow::Cow::Borrowed("")
+        }
         _ => String::from_utf8_lossy(&body),
     };
 
     match (method, path) {
+        ("GET", "/install.sh") => {
+            bootstrap::handle_install_sh(&mut stream, req_headers.get("host").map(String::as_str));
+        }
+        ("GET", p) if p.starts_with("/downloads/") => {
+            bootstrap::handle_download(&mut stream, p, &state);
+        }
         ("GET", "/secdb") => send_response(
             &mut stream,
             200,
@@ -3048,6 +3097,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     }
 
                     let agent_host = scan_agent.as_ref().map(|a| a.hostname.as_str());
+                    let agent_scan_copy = scan_agent.as_ref().map(|_| scan.clone());
                     let summary = match state.store_scan(scan, agent_host, None) {
                         Ok(summary) => summary,
                         Err((code, reason)) => {
@@ -3055,6 +3105,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             return;
                         }
                     };
+                    if let (Some(ref agt), Some(ref sc)) = (&scan_agent, &agent_scan_copy) {
+                        agent_snapshots::record_legacy_scan_snapshot(&state, agt, sc, None);
+                    }
                     if !summary.meta.assigned_admin.is_empty() {
                         let _ = state
                             .admins
@@ -3160,6 +3213,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         packages: report.packages,
                         services: Vec::new(),
                     };
+                    let agent_scan_copy = scan_agent.as_ref().map(|_| scan.clone());
                     let summary = match state.store_scan(scan, agent_host, Some(&body)) {
                         Ok(summary) => summary,
                         Err((code, reason)) => {
@@ -3167,6 +3221,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             return;
                         }
                     };
+                    if let (Some(ref agt), Some(ref sc)) = (&scan_agent, &agent_scan_copy) {
+                        agent_snapshots::record_legacy_scan_snapshot(&state, agt, sc, Some(&body));
+                    }
                     state.audit.record(
                         &actor,
                         "rpmdb.upload",
@@ -3212,16 +3269,20 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 }
             };
             let default_admin = v.get_str("default_admin");
+            let default_owner = v.get_str("owner");
+            let default_tags = v.get_string_vec("tags");
             let ttl = v.get_f64("ttl_secs") as u64;
             let ttl = if ttl == 0 { 3600 } else { ttl };
             let max_uses = v.get_f64("max_uses") as u32;
             let max_uses = if max_uses == 0 { 5 } else { max_uses };
 
-            let (token, expires_at) = match state.auth.create_enrollment_token_with_admin(
+            let (token, expires_at) = match state.auth.create_enrollment_token_ext(
                 &label,
                 ttl,
                 max_uses,
                 &default_admin,
+                &default_owner,
+                default_tags,
             ) {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -3371,8 +3432,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
             let os_name = v.get_str("os_name");
             let os_version = v.get_str("os_version");
             let arch = v.get_str("arch");
+            let kernel = v.get_str("kernel");
+            let owner = v.get_str("owner");
+            let service_mode = v.get_str("service_mode");
             let root_capable = v.get_bool("root_capable");
-            let meta = match v.get("meta").map(TargetMeta::checked_from_json).transpose() {
+            let mut meta = match v.get("meta").map(TargetMeta::checked_from_json).transpose() {
                 Ok(meta) => meta.unwrap_or_default(),
                 Err(e) => {
                     send_json(
@@ -3383,15 +3447,24 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     return;
                 }
             };
+            let top_tags = v.get_string_vec("tags");
+            for t in top_tags {
+                if !meta.tags.contains(&t) {
+                    meta.tags.push(t);
+                }
+            }
 
-            match state.auth.enroll_agent_ext(
+            match state.auth.enroll_agent_full(
                 &enroll_tok,
                 &hostname,
                 &os_name,
                 &os_version,
                 &arch,
+                &kernel,
                 meta,
                 root_capable,
+                &owner,
+                &service_mode,
             ) {
                 Ok((agent, agent_token)) => {
                     if !agent.assigned_admin.is_empty() {
@@ -3676,8 +3749,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 method,
                 path,
                 &query,
+                &body,
                 &body_str,
                 &bearer_token,
+                scan_agent.as_ref(),
                 &admin_actor,
                 &state,
             );
@@ -4303,8 +4378,10 @@ fn handle_agent_action(
     method: &str,
     path: &str,
     query: &BTreeMap<String, String>,
+    body_bytes: &[u8],
     body_str: &str,
     bearer_token: &str,
+    scan_agent: Option<&AgentRecord>,
     admin_actor: &str,
     state: &AppState,
 ) {
@@ -4336,6 +4413,13 @@ fn handle_agent_action(
         match state.auth.remove_agent(agent_id) {
             Ok(removed) => {
                 if remove_scans {
+                    if let Ok(retired) = state.snapshots.remove_for_agent(agent_id) {
+                        agent_snapshots::remove_agent_artifacts(
+                            &state.scan_dir,
+                            agent_id,
+                            &retired,
+                        );
+                    }
                     if let Ok(mut guard) = state.scans.write() {
                         let to_del: Vec<String> = guard
                             .values()
@@ -4376,6 +4460,25 @@ fn handle_agent_action(
     }
 
     match (method, action.as_str()) {
+        ("POST", "snapshot") => {
+            agent_snapshots::handle_agent_snapshot_upload(
+                stream,
+                agent_id,
+                body_bytes,
+                scan_agent,
+                admin_actor,
+                state,
+            );
+        }
+        ("POST", "heartbeat") => {
+            agent_snapshots::handle_agent_heartbeat(stream, agent_id, body_str, scan_agent, state);
+        }
+        ("GET", "snapshot") => {
+            agent_snapshots::handle_get_agent_snapshot(stream, agent_id, state);
+        }
+        ("GET", "snapshots") => {
+            agent_snapshots::handle_get_agent_snapshots_history(stream, agent_id, state);
+        }
         ("POST", "revoke") => match state.auth.revoke_agent(agent_id) {
             Ok(agt) => {
                 state.audit.record(
@@ -5140,6 +5243,8 @@ mod tests {
         let mut scans = BTreeMap::new();
         load_scans_from_dir(&root.join("data/samples").to_string_lossy(), &mut scans);
 
+        let control_bundle = ControlWebBundle::open(tmp.join("state/control-web.sqlite")).unwrap();
+
         AppState {
             limits: http_limits::Limits::default(),
             scans: RwLock::new(scans),
@@ -5162,13 +5267,15 @@ mod tests {
             trust_dir: None,
             secdb_signing_key: None,
             secdb_verifier: None,
-            admins: AdminStore::default(),
-            auth: AuthStore::new(),
+            admins: control_bundle.admins,
+            auth: control_bundle.auth,
+            snapshots: control_bundle.snapshots,
             jobs: JobQueue::new(),
             secdb_jobs: SecDbJobRunner::new(fixture_builder(tmp), tmp.join("secdb-jobs")),
             rollouts: RolloutManager::new(),
             audit: AuditLog::open(tmp.join("audit.jsonl")),
             records: scan_storage::ScanStorage::open(&scan_dir).unwrap(),
+            agent_bin_dir: None,
             scan_dir,
             addr: "127.0.0.1:0".to_string(),
             pid_file: tmp.join("rhel-sec-server.pid"),
