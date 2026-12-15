@@ -13,6 +13,8 @@ path = "src/main.rs"
 rhel-nodelink = { path = "../rhel-nodelink" }
 rhel-trust-store = { path = "../rhel-trust-store" }
 rustls = { version = "0.23", default-features = false, features = ["std","ring"] }
+ring.workspace = true
+tar.workspace = true
 tempfile.workspace = true
 anyhow.workspace = true
 clap.workspace = true

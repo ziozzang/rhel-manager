@@ -3,11 +3,13 @@ mod bootstrap;
 mod http_limits;
 mod lifecycle;
 mod maintenance;
+mod node_ops_api;
 mod sbom_import;
 mod scan_storage;
 mod secdb_import;
 mod secdb_jobs;
 mod standalone_analysis;
+mod stream_delivery;
 mod web_auth;
 use maintenance::{Credentials, SecDbVerifier};
 mod updater;
@@ -35,6 +37,7 @@ use rhel_control::admins::AdminStore;
 use rhel_control::audit::AuditLog;
 use rhel_control::auth::AuthStore;
 use rhel_control::jobs::JobQueue;
+use rhel_control::node_ops::NodeOpsStore;
 use rhel_control::rollout::{RolloutCampaign, RolloutManager};
 use rhel_control::snapshots::AgentSnapshotStore;
 use rhel_control::web_store::ControlWebBundle;
@@ -88,6 +91,9 @@ struct AppState {
     admins: AdminStore,
     auth: AuthStore,
     snapshots: AgentSnapshotStore,
+    node_ops: NodeOpsStore,
+    node_ops_signer: stream_delivery::NodeOpsSigner,
+    stream_gateway: stream_delivery::StreamGateway,
     jobs: JobQueue,
     secdb_jobs: SecDbJobRunner,
     rollouts: RolloutManager,
@@ -1399,6 +1405,17 @@ fn main() {
     let admins = control_bundle.admins;
     let auth = control_bundle.auth;
     let snapshots = control_bundle.snapshots;
+    let node_ops = control_bundle.node_ops;
+    let state_dir = Path::new(&state_db_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("data/state"));
+    let node_ops_signer =
+        stream_delivery::NodeOpsSigner::load_or_create(&state_dir.join("node-ops-signing.key"))
+            .unwrap_or_else(|e| {
+                eprintln!("[server] failed to initialize node-ops signing key: {e}");
+                std::process::exit(1);
+            });
     if let Some(username) = maintenance.active_super_admin_user() {
         let _ = admins.create_admin(username, username, "", "super_admin");
     }
@@ -1449,6 +1466,13 @@ fn main() {
 
     let mirror_root =
         (!mirror_root_env.trim().is_empty()).then(|| PathBuf::from(mirror_root_env.trim()));
+    let stream_gateway =
+        stream_delivery::StreamGateway::from_env(state_dir, mirror_root.as_deref()).unwrap_or_else(
+            |e| {
+                eprintln!("[server] failed to initialize stream gateway: {e}");
+                std::process::exit(1);
+            },
+        );
     let allowed_mirror_roots: Vec<PathBuf> = match env::var("RHEL_ALLOWED_MIRROR_ROOTS") {
         Ok(raw) if !raw.trim().is_empty() => raw
             .split(':')
@@ -1489,6 +1513,9 @@ fn main() {
         admins,
         auth,
         snapshots,
+        node_ops,
+        node_ops_signer,
+        stream_gateway,
         jobs: JobQueue::new(),
         secdb_jobs: SecDbJobRunner::new(secdb_builder_bin, secdb_job_dir),
         rollouts: RolloutManager::new(),
@@ -1775,13 +1802,62 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
     let agent_upload = method == "POST"
         && path.starts_with("/api/v1/agents/")
         && (path.ends_with("/snapshot") || path.ends_with("/heartbeat"));
+    let agent_node_ops = (method == "GET"
+        && path.starts_with("/api/v1/node-ops/agents/")
+        && path.ends_with("/next"))
+        || (method == "POST"
+            && path.starts_with("/api/v1/node-ops/agents/")
+            && path.ends_with("/status"));
+    let stream_route = (method == "POST" && path == "/api/v1/stream/batch")
+        || (method == "GET" && path.starts_with("/api/v1/blobs/sha256/"));
     let scan_upload = agent_upload
+        || agent_node_ops
+        || stream_route
         || (method == "POST" && matches!(path, "/api/v1/scans" | "/api/v1/scans/rpmdb"));
     let scan_agent = (scan_upload && !duplicate_authorization)
         .then(|| state.auth.verify_bearer(&bearer_token))
         .flatten();
     let admin_actor = if let Some(agent) = &scan_agent {
         format!("agent:{}", agent.agent_id)
+    } else if stream_route {
+        let has_auth_header = duplicate_authorization || req_headers.contains_key("authorization");
+        let cookie_session = (!has_auth_header)
+            .then(|| {
+                req_headers
+                    .get("cookie")
+                    .and_then(|c| state.web_auth.authenticate_cookie(c))
+            })
+            .flatten();
+        if let Some(session) = cookie_session {
+            format!("web:{}", session.username)
+        } else {
+            let token = if duplicate_authorization {
+                ""
+            } else {
+                &bearer_token
+            };
+            match state.maintenance.authenticate(token, &state.admins) {
+                Some((_, actor)) => actor,
+                None => {
+                    state.audit.record(
+                        "unverified",
+                        "node_ops.stream",
+                        path,
+                        "denied",
+                        "stream authentication required",
+                    );
+                    send_json(
+                        &mut stream,
+                        401,
+                        &obj(vec![(
+                            "error",
+                            JsonValue::String("authentication required".into()),
+                        )]),
+                    );
+                    return;
+                }
+            }
+        }
     } else if let Some((required, action)) = maintenance::policy(method, path) {
         let has_auth_header = duplicate_authorization || req_headers.contains_key("authorization");
         let cookie_session = (!has_auth_header)
@@ -3495,6 +3571,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         &obj(vec![
                             ("agent", agent.to_json()),
                             ("agent_token", JsonValue::String(agent_token)),
+                            (
+                                "signing_pubkey_hex",
+                                JsonValue::String(state.node_ops_signer.pubkey_hex().to_string()),
+                            ),
                         ]),
                     );
                 }
@@ -3773,6 +3853,41 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         }
         _ if path.starts_with("/api/v1/campaigns/") => {
             handle_campaign_action(&mut stream, method, path, &admin_actor, &state);
+        }
+        ("POST", "/api/v1/stream/batch") => {
+            stream_delivery::handle_stream_batch(
+                &mut stream,
+                &body,
+                &state.stream_gateway,
+                state
+                    .limits
+                    .write_time
+                    .max(std::time::Duration::from_secs(30)),
+            );
+        }
+        ("GET", p) if p.starts_with("/api/v1/blobs/sha256/") => {
+            let sha_param = p.trim_start_matches("/api/v1/blobs/sha256/");
+            stream_delivery::handle_blob_get(
+                &mut stream,
+                sha_param,
+                req_headers.get("range").map(String::as_str),
+                &state.stream_gateway,
+                state
+                    .limits
+                    .write_time
+                    .max(std::time::Duration::from_secs(30)),
+            );
+        }
+        _ if path.starts_with("/api/v1/node-ops/") => {
+            node_ops_api::handle_node_ops_route(
+                &mut stream,
+                method,
+                path,
+                &body,
+                scan_agent.as_ref(),
+                &admin_actor,
+                &state,
+            );
         }
         _ => {
             send_json(
@@ -5124,6 +5239,7 @@ fn send_response_with_cookie(
         200 => "OK",
         201 => "Created",
         204 => "No Content",
+        206 => "Partial Content",
         400 => "Bad Request",
         413 => "Payload Too Large",
         401 => "Unauthorized",
@@ -5131,6 +5247,7 @@ fn send_response_with_cookie(
         404 => "Not Found",
         409 => "Conflict",
         410 => "Gone",
+        416 => "Range Not Satisfiable",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
@@ -5162,6 +5279,7 @@ fn send_response_with_cookie(
 mod tests {
     mod maintenance_http;
     mod secdb_operations;
+    mod stream_node_ops;
     mod trust_fixture;
     use super::*;
     use std::path::Path;
@@ -5244,6 +5362,16 @@ mod tests {
         load_scans_from_dir(&root.join("data/samples").to_string_lossy(), &mut scans);
 
         let control_bundle = ControlWebBundle::open(tmp.join("state/control-web.sqlite")).unwrap();
+        let node_ops_signer =
+            stream_delivery::NodeOpsSigner::load_or_create(&tmp.join("state/node-ops-signing.key"))
+                .unwrap();
+        let stream_gateway = stream_delivery::StreamGateway::new(
+            tmp.join("mirror"),
+            tmp.join("state/blob-cache"),
+            stream_delivery::DEFAULT_CACHE_MAX_BYTES,
+            0,
+        )
+        .unwrap();
 
         AppState {
             limits: http_limits::Limits::default(),
@@ -5270,6 +5398,9 @@ mod tests {
             admins: control_bundle.admins,
             auth: control_bundle.auth,
             snapshots: control_bundle.snapshots,
+            node_ops: control_bundle.node_ops,
+            node_ops_signer,
+            stream_gateway,
             jobs: JobQueue::new(),
             secdb_jobs: SecDbJobRunner::new(fixture_builder(tmp), tmp.join("secdb-jobs")),
             rollouts: RolloutManager::new(),

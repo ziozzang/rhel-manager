@@ -182,6 +182,7 @@ TAGS=""
 OWNER=""
 INTERVAL=""
 JITTER=""
+JOB_POLL_SECS=""
 NO_SERVICE="0"
 CONFIG_PATH=""
 HOSTNAME_OVERRIDE=""
@@ -198,6 +199,7 @@ Options:
   --owner <name>       Host owner label
   --interval <secs>    Scan interval in seconds (default: 21600)
   --jitter <secs>      Max random jitter in seconds (default: 900)
+  --job-poll-secs <n>  Signed node-ops job poll interval in seconds (default: 10)
   --no-service         Enroll and run initial scan only without daemonizing
   --config <path>      Override agent config path
   --bin-dir <path>     Override install binary directory
@@ -230,6 +232,11 @@ while [ "$#" -gt 0 ]; do
         --jitter)
             [ "$#" -ge 2 ] || {{ echo "error: --jitter requires a value" >&2; exit 2; }}
             JITTER="$2"
+            shift 2
+            ;;
+        --job-poll-secs)
+            [ "$#" -ge 2 ] || {{ echo "error: --job-poll-secs requires a value" >&2; exit 2; }}
+            JOB_POLL_SECS="$2"
             shift 2
             ;;
         --no-service)
@@ -399,6 +406,9 @@ if [ -n "$INTERVAL" ]; then
 fi
 if [ -n "$JITTER" ]; then
     set -- "$@" --jitter "$JITTER"
+fi
+if [ -n "$JOB_POLL_SECS" ]; then
+    set -- "$@" --job-poll-secs "$JOB_POLL_SECS"
 fi
 if [ "$NO_SERVICE" = "1" ]; then
     set -- "$@" --no-service

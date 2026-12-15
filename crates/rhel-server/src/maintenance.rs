@@ -135,10 +135,29 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
         ("GET", "/install.sh") => return None,
         ("GET", p) if p.starts_with("/downloads/") => return None,
         ("POST", "/api/v1/agents/enroll") => return None, // one-time enrollment credential in body
+        ("GET", "/api/v1/node-ops/pubkey") => return None,
+        ("GET", p) if p.starts_with("/api/v1/node-ops/agents/") && p.ends_with("/next") => {
+            return None; // agent bearer auth checked in handler
+        }
+        ("POST", p) if p.starts_with("/api/v1/node-ops/agents/") && p.ends_with("/status") => {
+            return None; // agent bearer auth checked in handler
+        }
+        ("POST", "/api/v1/stream/batch") => return None, // agent or admin auth checked in handler
+        ("GET", p) if p.starts_with("/api/v1/blobs/sha256/") => return None, // agent or admin auth
+        ("GET", "/api/v1/node-ops/cache/stats" | "/api/v1/node-ops/jobs") => {
+            return Some((Role::SuperAdmin, "node_ops.read"))
+        }
+        ("GET", p) if p.starts_with("/api/v1/node-ops/") => {
+            return Some((Role::SuperAdmin, "node_ops.read"))
+        }
+        ("POST", p) if p.starts_with("/api/v1/node-ops/") => {
+            return Some((Role::SuperAdmin, "node_ops.write"))
+        }
         (_, p) => match p.strip_prefix("/api/v1/")?.split('/').next()? {
             "scans" | "audit" | "hosts" | "tokens" | "agents" | "jobs" | "campaigns" => {
                 return Some((Role::SuperAdmin, "host.manage"))
             }
+            "node-ops" | "stream" | "blobs" => return Some((Role::SuperAdmin, "node_ops.manage")),
             "admins" | "system" => return Some((Role::SuperAdmin, "system.manage")),
             "secdb" | "repos" | "repocache" => "repository.manage",
             _ => return None,

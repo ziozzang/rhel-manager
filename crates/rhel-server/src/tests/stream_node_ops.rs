@@ -1,0 +1,472 @@
+use super::*;
+use base64::Engine;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use ring::signature::{UnparsedPublicKey, ED25519};
+use std::io::Cursor;
+use std::net::{Shutdown, TcpListener};
+
+const ADMIN: &str = "Authorization: Bearer fixture-admin\r\n";
+
+fn exchange_raw(state: &Arc<AppState>, wire: &[u8]) -> (u16, String, Vec<u8>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let st = Arc::clone(state);
+    let worker = thread::spawn(move || handle_client(listener.accept().unwrap().0, st));
+    let mut client = TcpStream::connect(addr).unwrap();
+    client.write_all(wire).unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let mut raw = Vec::new();
+    client.read_to_end(&mut raw).unwrap();
+    worker.join().unwrap();
+
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP separator");
+    let head = String::from_utf8_lossy(&raw[..sep]).to_string();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body = raw[sep + 4..].to_vec();
+    (status, head, body)
+}
+
+fn http_req(
+    state: &Arc<AppState>,
+    method: &str,
+    path: &str,
+    headers: &str,
+    body: &[u8],
+) -> (u16, String, Vec<u8>) {
+    let mut wire = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    wire.extend_from_slice(body);
+    exchange_raw(state, &wire)
+}
+
+fn configured_with_mirror(dir: &Path) -> AppState {
+    let mut state = make_test_state(dir);
+    state.maintenance = Credentials::new("fixture-reload", "fixture-admin", "release-manager");
+    if state.admins.find_active_admin("release-manager").is_none() {
+        state
+            .admins
+            .create_admin("release-manager", "", "", "super_admin")
+            .unwrap();
+    }
+    state
+}
+
+fn put_pool_blob(mirror_root: &Path, data: &[u8]) -> String {
+    let sha = sha256_hex(data);
+    let bucket = mirror_root.join("pool/sha256").join(&sha[..2]);
+    fs::create_dir_all(&bucket).unwrap();
+    fs::write(bucket.join(format!("{sha}.rpm")), data).unwrap();
+    sha
+}
+
+fn write_synthetic_mirror_repo(mirror_root: &Path, repo_id: &str, packages_xml: &str) {
+    let repodata = mirror_root.join("repos").join(repo_id).join("repodata");
+    fs::create_dir_all(&repodata).unwrap();
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <metadata xmlns=\"http://linux.duke.edu/metadata/common\" xmlns:rpm=\"http://linux.duke.edu/metadata/rpm\">\n\
+         {packages_xml}\n</metadata>\n"
+    );
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(xml.as_bytes()).unwrap();
+    let gz_bytes = gz.finish().unwrap();
+    let gz_sha = sha256_hex(&gz_bytes);
+    let primary_name = format!("{gz_sha}-primary.xml.gz");
+    fs::write(repodata.join(&primary_name), &gz_bytes).unwrap();
+    let repomd = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <repomd xmlns=\"http://linux.duke.edu/metadata/repo\" xmlns:rpm=\"http://linux.duke.edu/metadata/rpm\">\n\
+           <revision>1</revision>\n\
+           <data type=\"primary\">\n\
+             <checksum type=\"sha256\">{gz_sha}</checksum>\n\
+             <location href=\"repodata/{primary_name}\"/>\n\
+           </data>\n\
+         </repomd>\n"
+    );
+    fs::write(repodata.join("repomd.xml"), repomd).unwrap();
+}
+
+fn enroll_test_agent(state: &Arc<AppState>, hostname: &str) -> (String, String, String) {
+    let (tok, _) = state
+        .auth
+        .create_enrollment_token_ext("test", 3600, 5, "release-manager", "qa", vec![])
+        .unwrap();
+    let req = serde_json::json!({
+        "enrollment_token": tok,
+        "hostname": hostname,
+        "os_name": "Red Hat Enterprise Linux",
+        "os_version": "9.2",
+        "arch": "x86_64",
+        "root_capable": true,
+    });
+    let (code, _, body) = http_req(
+        state,
+        "POST",
+        "/api/v1/agents/enroll",
+        "",
+        req.to_string().as_bytes(),
+    );
+    assert_eq!(code, 201);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    (
+        v["agent"]["agent_id"].as_str().unwrap().to_string(),
+        v["agent_token"].as_str().unwrap().to_string(),
+        v["signing_pubkey_hex"].as_str().unwrap().to_string(),
+    )
+}
+
+#[test]
+fn pubkey_signing_verification_and_auth_boundaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(configured_with_mirror(tmp.path()));
+
+    let (code, _, body) = http_req(&state, "GET", "/api/v1/node-ops/pubkey", "", b"");
+    assert_eq!(code, 200);
+    let pk_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let pubkey_hex = pk_json["signing_pubkey_hex"].as_str().unwrap().to_string();
+    assert_eq!(pubkey_hex.len(), 64);
+
+    let (agent_id, agent_tok, enroll_pk) = enroll_test_agent(&state, "node-a");
+    assert_eq!(enroll_pk, pubkey_hex);
+
+    // Unauthenticated admin routes reject with 401.
+    let (code, _, _) = http_req(&state, "GET", "/api/v1/node-ops/jobs", "", b"");
+    assert_eq!(code, 401);
+    let (code, _, _) = http_req(&state, "GET", "/api/v1/node-ops/cache/stats", "", b"");
+    assert_eq!(code, 401);
+
+    // Protected package guard rejects glibc removal with HTTP 400 protected_package.
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/node-ops/agents/{agent_id}/jobs"),
+        ADMIN,
+        br#"{"action_kind":"pkg_remove","packages":["glibc"]}"#,
+    );
+    assert_eq!(code, 400);
+    assert!(String::from_utf8_lossy(&body).contains("protected_package"));
+
+    // Valid config_apply job signs plan cleanly and verifies with ring Ed25519.
+    let content_b64 = base64::engine::general_purpose::STANDARD.encode(br#"{"ok":true}"#);
+    let cfg_req = serde_json::json!({
+        "action_kind": "config_apply",
+        "reason": "test config",
+        "config_files": [{
+            "path": "/etc/rhel-manager/managed.d/app.json",
+            "content_b64": content_b64,
+            "mode": "0644",
+            "validator": "json"
+        }]
+    });
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/node-ops/agents/{agent_id}/jobs"),
+        ADMIN,
+        cfg_req.to_string().as_bytes(),
+    );
+    assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+    let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let job_id = created["job_id"].as_str().unwrap().to_string();
+
+    // Agent auth required on /next; another agent gets 403.
+    let (code, _, _) = http_req(
+        &state,
+        "GET",
+        &format!("/api/v1/node-ops/agents/{agent_id}/next"),
+        "",
+        b"",
+    );
+    assert_eq!(code, 401);
+    let (_agent2, agent2_tok, _) = enroll_test_agent(&state, "node-b");
+    let (code, _, _) = http_req(
+        &state,
+        "GET",
+        &format!("/api/v1/node-ops/agents/{agent_id}/next"),
+        &format!("Authorization: Bearer {agent2_tok}\r\n"),
+        b"",
+    );
+    assert_eq!(code, 403);
+
+    // Legit agent claims job & verifies Ed25519 signature over canonical plan_json.
+    let agt_hdr = format!("Authorization: Bearer {agent_tok}\r\n");
+    let (code, _, body) = http_req(
+        &state,
+        "GET",
+        &format!("/api/v1/node-ops/agents/{agent_id}/next"),
+        &agt_hdr,
+        b"",
+    );
+    assert_eq!(code, 200);
+    let next_val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let env_val = &next_val["job"]["signed_envelope"];
+    let plan_json = env_val["plan_json"].as_str().unwrap();
+    let sig_hex = env_val["signature_hex"].as_str().unwrap();
+    let pk_bytes = hex::decode(&pubkey_hex).unwrap();
+    let sig_bytes = hex::decode(sig_hex).unwrap();
+    assert!(UnparsedPublicKey::new(&ED25519, &pk_bytes)
+        .verify(plan_json.as_bytes(), &sig_bytes)
+        .is_ok());
+
+    // Tampered plan_json fails verification.
+    let tampered = format!("{plan_json} ");
+    assert!(UnparsedPublicKey::new(&ED25519, &pk_bytes)
+        .verify(tampered.as_bytes(), &sig_bytes)
+        .is_err());
+
+    // Agent reports rolled_back status with logs and preserves audit chain.
+    let status_req = serde_json::json!({
+        "status": "rolled_back",
+        "error_reason": "json parse error",
+        "logs": [{"phase": "config", "seq": 1, "stream": "stderr", "message": "invalid json"}]
+    });
+    let (code, _, _) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/node-ops/agents/{agent_id}/jobs/{job_id}/status"),
+        &agt_hdr,
+        status_req.to_string().as_bytes(),
+    );
+    assert_eq!(code, 200);
+    let (valid, _) = state.audit.verify_chain();
+    assert!(valid);
+}
+
+#[test]
+fn range_206_tar_batch_nvme_cache_lru_eviction_and_sha_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mirror = tmp.path().join("mirror");
+    let blob_a = vec![b'A'; 120];
+    let blob_b = vec![b'B'; 120];
+    let blob_c = vec![b'C'; 120];
+    let sha_a = put_pool_blob(&mirror, &blob_a);
+    let sha_b = put_pool_blob(&mirror, &blob_b);
+    let sha_c = put_pool_blob(&mirror, &blob_c);
+
+    // Corrupt a separate pool blob to verify SHA-256 mismatch rejection.
+    let bad_sha = sha256_hex(b"expected-contents");
+    let bad_bucket = mirror.join("pool/sha256").join(&bad_sha[..2]);
+    fs::create_dir_all(&bad_bucket).unwrap();
+    fs::write(bad_bucket.join(format!("{bad_sha}.rpm")), b"corrupted!").unwrap();
+
+    // 1. Test LRU cache eviction (max_bytes = 250 holds 2 x 120-byte blobs, evicts 1).
+    let gw =
+        stream_delivery::StreamGateway::new(mirror.clone(), tmp.path().join("lru-cache"), 250, 0)
+            .unwrap();
+    assert!(!gw.resolve_blob(&sha_a).unwrap().cache_hit);
+    assert!(!gw.resolve_blob(&sha_b).unwrap().cache_hit);
+    // Re-access A so B becomes LRU oldest.
+    assert!(gw.resolve_blob(&sha_a).unwrap().cache_hit);
+    assert!(!gw.resolve_blob(&sha_c).unwrap().cache_hit);
+    let stats = gw.cache_stats();
+    assert_eq!(stats.cache_entries, 2);
+    assert!(stats.cache_bytes <= 250);
+    assert_eq!(stats.evictions, 1);
+    assert!(stats.cache_hits >= 1);
+    // A must still be a cache hit, B must have been evicted (miss).
+    assert!(gw.resolve_blob(&sha_a).unwrap().cache_hit);
+    assert!(!gw.resolve_blob(&sha_b).unwrap().cache_hit);
+    // Corrupted pool blob must fail SHA-256 check.
+    assert!(gw.resolve_blob(&bad_sha).is_err());
+
+    // 2. Test HTTP Range 206, 416, and TAR batch streaming over HTTP handlers.
+    let state = Arc::new(configured_with_mirror(tmp.path()));
+    let (_agent_id, agent_tok, _) = enroll_test_agent(&state, "stream-host");
+    let agt_hdr = format!("Authorization: Bearer {agent_tok}\r\n");
+
+    // Unauthenticated blob GET returns 401.
+    let (code, _, _) = http_req(
+        &state,
+        "GET",
+        &format!("/api/v1/blobs/sha256/{sha_a}"),
+        "",
+        b"",
+    );
+    assert_eq!(code, 401);
+
+    // Full GET -> 200 (cache miss), Range GET -> 206 (cache hit).
+    let (code, head, body) = http_req(
+        &state,
+        "GET",
+        &format!("/api/v1/blobs/sha256/{sha_a}"),
+        &agt_hdr,
+        b"",
+    );
+    assert_eq!(code, 200);
+    assert!(head.contains("Accept-Ranges: bytes"));
+    assert!(head.contains("Content-Encoding: identity"));
+    assert_eq!(body, blob_a);
+
+    let (code, head, body) = http_req(
+        &state,
+        "GET",
+        &format!("/api/v1/blobs/sha256/{sha_a}"),
+        &format!("{agt_hdr}Range: bytes=10-29\r\n"),
+        b"",
+    );
+    assert_eq!(code, 206);
+    assert!(head.contains("Content-Range: bytes 10-29/120"));
+    assert_eq!(body.len(), 20);
+
+    let (code, _, _) = http_req(
+        &state,
+        "GET",
+        &format!("/api/v1/blobs/sha256/{sha_a}"),
+        &format!("{agt_hdr}Range: bytes=999-\r\n"),
+        b"",
+    );
+    assert_eq!(code, 416);
+
+    // TAR batch streaming of two blobs.
+    let batch_req = serde_json::json!({
+        "blobs": [
+            {"sha256": sha_a, "filename": "a-1.0-1.x86_64.rpm"},
+            {"sha256": sha_b, "filename": "b-1.0-1.x86_64.rpm"}
+        ]
+    });
+    let (code, head, body) = http_req(
+        &state,
+        "POST",
+        "/api/v1/stream/batch",
+        &agt_hdr,
+        batch_req.to_string().as_bytes(),
+    );
+    assert_eq!(code, 200);
+    assert!(head.contains("Content-Type: application/x-tar"));
+    assert!(head.contains("Content-Encoding: identity"));
+
+    let mut archive = tar::Archive::new(Cursor::new(body));
+    let mut extracted = BTreeMap::new();
+    for entry in archive.entries().unwrap() {
+        let mut e = entry.unwrap();
+        let name = e.path().unwrap().to_string_lossy().into_owned();
+        let mut buf = Vec::new();
+        e.read_to_end(&mut buf).unwrap();
+        extracted.insert(name, buf);
+    }
+    assert_eq!(extracted.get("a-1.0-1.x86_64.rpm"), Some(&blob_a));
+    assert_eq!(extracted.get("b-1.0-1.x86_64.rpm"), Some(&blob_b));
+
+    let (code, _, stats_body) = http_req(&state, "GET", "/api/v1/node-ops/cache/stats", ADMIN, b"");
+    assert_eq!(code, 200);
+    let stats_val: serde_json::Value = serde_json::from_slice(&stats_body).unwrap();
+    assert!(stats_val["cache_hits"].as_u64().unwrap() >= 2);
+    assert!(stats_val["cache_entries"].as_u64().unwrap() >= 2);
+}
+
+#[test]
+fn minimal_repo_resolution_skips_satisfied_deps_and_rewrites_locations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mirror = tmp.path().join("mirror");
+    let jq_bytes = b"fake-jq-rpm";
+    let onig_bytes = b"fake-onig-rpm";
+    let base_bytes = b"fake-glibc-rpm";
+    let jq_sha = put_pool_blob(&mirror, jq_bytes);
+    let onig_sha = put_pool_blob(&mirror, onig_bytes);
+    let base_sha = put_pool_blob(&mirror, base_bytes);
+
+    let xml = format!(
+        r#"
+  <package type="rpm">
+    <name>jq</name><arch>x86_64</arch><version epoch="0" ver="1.6" rel="14.el9"/>
+    <checksum type="sha256" pkgid="YES">{jq_sha}</checksum>
+    <summary>JSON &amp; text tool</summary>
+    <size package="{jq_len}"/>
+    <location href="Packages/j/jq-1.6-14.el9.x86_64.rpm"/>
+    <format><rpm:provides><rpm:entry name="jq" flags="EQ" epoch="0" ver="1.6" rel="14.el9"/></rpm:provides>
+    <rpm:requires><rpm:entry name="libonig.so.5()(64bit)"/><rpm:entry name="libc.so.6()(64bit)"/></rpm:requires></format>
+  </package>
+  <package type="rpm">
+    <name>oniguruma</name><arch>x86_64</arch><version epoch="0" ver="6.9.6" rel="1.el9.5"/>
+    <checksum type="sha256" pkgid="YES">{onig_sha}</checksum>
+    <summary>Regex lib</summary>
+    <size package="{onig_len}"/>
+    <location href="Packages/o/oniguruma-6.9.6-1.el9.5.x86_64.rpm"/>
+    <format><rpm:provides><rpm:entry name="libonig.so.5()(64bit)"/></rpm:provides></format>
+  </package>
+  <package type="rpm">
+    <name>glibc</name><arch>x86_64</arch><version epoch="0" ver="2.34" rel="60.el9_2.7"/>
+    <checksum type="sha256" pkgid="YES">{base_sha}</checksum>
+    <summary>C library</summary>
+    <size package="{base_len}"/>
+    <location href="Packages/g/glibc-2.34-60.el9_2.7.x86_64.rpm"/>
+    <format><rpm:provides><rpm:entry name="libc.so.6()(64bit)"/></rpm:provides></format>
+  </package>"#,
+        jq_len = jq_bytes.len(),
+        onig_len = onig_bytes.len(),
+        base_len = base_bytes.len(),
+    );
+    write_synthetic_mirror_repo(&mirror, "rhel-9.2-eus-appstream-x86_64", &xml);
+
+    let state = Arc::new(configured_with_mirror(tmp.path()));
+    let (agent_id, agent_tok, _) = enroll_test_agent(&state, "resolver-host");
+    let agt_hdr = format!("Authorization: Bearer {agent_tok}\r\n");
+
+    // Upload snapshot showing glibc is already installed, oniguruma is NOT installed.
+    let snap = serde_json::json!({
+        "hostname": "resolver-host",
+        "os_name": "Red Hat Enterprise Linux",
+        "os_version": "9.2",
+        "arch": "x86_64",
+        "packages": [{
+            "name": "glibc", "epoch": "0", "version": "2.34", "release": "60.el9_2.7", "arch": "x86_64",
+            "provides": ["libc.so.6()(64bit)"], "requires": []
+        }]
+    });
+    let (code, _, _) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/agents/{agent_id}/snapshot"),
+        &agt_hdr,
+        snap.to_string().as_bytes(),
+    );
+    assert_eq!(code, 201);
+
+    let job_req = serde_json::json!({
+        "action_kind": "pkg_install",
+        "repos": ["rhel-9.2-eus-appstream-x86_64"],
+        "packages": ["jq"]
+    });
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/node-ops/agents/{agent_id}/jobs"),
+        ADMIN,
+        job_req.to_string().as_bytes(),
+    );
+    assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+    let job: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let plan_str = job["signed_envelope_json"]["plan_json"].as_str().unwrap();
+    let plan: serde_json::Value = serde_json::from_str(plan_str).unwrap();
+    let blobs = plan["blobs"].as_array().unwrap();
+    // Should include jq + oniguruma, and NOT glibc (already installed).
+    assert_eq!(blobs.len(), 2);
+
+    let gz_b64 = plan["repodata"]["primary_xml_gz_b64"].as_str().unwrap();
+    let gz_bytes = base64::engine::general_purpose::STANDARD
+        .decode(gz_b64)
+        .unwrap();
+    let mut dec = GzDecoder::new(Cursor::new(gz_bytes));
+    let mut primary_xml = String::new();
+    dec.read_to_string(&mut primary_xml).unwrap();
+    assert!(primary_xml.contains("Packages/jq-1.6-14.el9.x86_64.rpm"));
+    assert!(primary_xml.contains("Packages/oniguruma-6.9.6-1.el9.5.x86_64.rpm"));
+    assert!(!primary_xml.contains("<name>glibc</name>"));
+    assert!(primary_xml.contains("JSON &amp; text tool"));
+}

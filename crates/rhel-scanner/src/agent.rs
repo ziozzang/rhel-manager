@@ -33,6 +33,7 @@ use crate::spool::{ensure_private_dir, SpoolManager};
 
 const DEFAULT_INTERVAL_SECS: u64 = 21_600;
 const DEFAULT_JITTER_SECS: u64 = 900;
+const DEFAULT_JOB_POLL_SECS: u64 = 10;
 const MAX_BACKOFF_SECS: u64 = 900;
 const MAX_RAW_RPMDB_READ: u64 = 64 << 20;
 const RPMDB_CANDIDATE_DIRS: [&str; 3] = ["/var/lib/rpm", "/usr/lib/sysimage/rpm", "/usr/share/rpm"];
@@ -164,12 +165,20 @@ pub fn render_systemd_unit(
     )
 }
 
+fn default_job_poll_secs() -> u64 {
+    DEFAULT_JOB_POLL_SECS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
     pub server_url: String,
     pub agent_id: String,
     pub hostname: String,
     pub agent_token: String,
+    #[serde(default)]
+    pub signing_pubkey_hex: String,
+    #[serde(default = "default_job_poll_secs")]
+    pub job_poll_secs: u64,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -216,6 +225,8 @@ enum AgentCmd {
         interval: u64,
         #[arg(long, default_value_t = DEFAULT_JITTER_SECS)]
         jitter: u64,
+        #[arg(long, default_value_t = DEFAULT_JOB_POLL_SECS)]
+        job_poll_secs: u64,
         #[arg(long)]
         no_service: bool,
         #[arg(long)]
@@ -258,6 +269,7 @@ pub fn run_subcommand(sub: &str) -> Result<()> {
             owner,
             interval,
             jitter,
+            job_poll_secs,
             no_service,
             config,
             state_dir,
@@ -271,6 +283,7 @@ pub fn run_subcommand(sub: &str) -> Result<()> {
             owner,
             interval: interval.max(5),
             jitter,
+            job_poll_secs: job_poll_secs.max(1),
             no_service,
             config,
             state_dir,
@@ -293,6 +306,7 @@ struct BootstrapOpts {
     owner: String,
     interval: u64,
     jitter: u64,
+    job_poll_secs: u64,
     no_service: bool,
     config: Option<PathBuf>,
     state_dir: Option<PathBuf>,
@@ -434,7 +448,7 @@ fn backoff_secs(consecutive_failures: u32, jitter_secs: u64) -> u64 {
     backoff_secs_with_seed(consecutive_failures, jitter_secs, seed)
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1156,6 +1170,14 @@ fn run_bootstrap(opts: BootstrapOpts) -> Result<()> {
         .as_str()
         .context("missing agent_token in enroll response")?
         .to_string();
+    let signing_pubkey_hex = match resp_json["signing_pubkey_hex"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| s.len() == 64)
+    {
+        Some(pk) => pk.to_ascii_lowercase(),
+        None => crate::node_ops::fetch_signing_pubkey(&http, &server_url)?,
+    };
     let final_tags: Vec<String> = resp_json["agent"]["tags"]
         .as_array()
         .map(|a| {
@@ -1185,6 +1207,8 @@ fn run_bootstrap(opts: BootstrapOpts) -> Result<()> {
         agent_id: agent_id.clone(),
         hostname: hostname.clone(),
         agent_token,
+        signing_pubkey_hex,
+        job_poll_secs: opts.job_poll_secs.max(1),
         tags: final_tags,
         owner: final_owner,
         interval_secs: opts.interval,
@@ -1428,47 +1452,85 @@ fn run_daemon(config_opt: Option<PathBuf>, once: bool) -> Result<()> {
     }
 
     let mut consecutive_failures: u32 = 0;
+    let last_st = load_last_scan_state(&cfg.state_dir);
+    let initial_delay = next_cycle_delay_secs(
+        last_st.last_success_unix,
+        unix_now(),
+        cfg.interval_secs,
+        compute_jitter_secs(cfg.jitter_secs),
+    );
+    let mut next_scan_at = std::time::Instant::now() + Duration::from_secs(initial_delay);
+    let job_poll_dur = Duration::from_secs(cfg.job_poll_secs.max(1));
+
     while !stop_flag.load(Ordering::Relaxed) {
         let _ = flush_spool(&http, &cfg, &spool);
-        let last_st = load_last_scan_state(&cfg.state_dir);
-        let delay = if consecutive_failures > 0 {
-            backoff_secs(consecutive_failures, cfg.jitter_secs)
-        } else {
-            next_cycle_delay_secs(
-                last_st.last_success_unix,
-                unix_now(),
-                cfg.interval_secs,
-                compute_jitter_secs(cfg.jitter_secs),
-            )
-        };
 
-        if delay > 0 && wait_or_stop(&wake, &stop_flag, Duration::from_secs(delay)) {
-            break;
+        // Poll for signed central node-ops jobs and execute immediately if queued.
+        match crate::node_ops::poll_and_execute_once(&http, &cfg) {
+            Ok(true) => {
+                if let Ok(resp) = collect_and_upload_or_spool(&http, &cfg, &spool) {
+                    consecutive_failures = 0;
+                    eprintln!(
+                        "[agent-daemon] post-job snapshot {} (pkgs={})",
+                        resp.get("snapshot_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-"),
+                        resp.get("package_count")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                    );
+                }
+                let next_d = cfg
+                    .interval_secs
+                    .saturating_add(compute_jitter_secs(cfg.jitter_secs));
+                next_scan_at = std::time::Instant::now() + Duration::from_secs(next_d);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("[agent-daemon] job poll failed: {e:#}");
+            }
         }
+
         if stop_flag.load(Ordering::Relaxed) {
             break;
         }
 
-        match collect_and_upload_or_spool(&http, &cfg, &spool) {
-            Ok(resp) => {
-                consecutive_failures = 0;
-                eprintln!(
-                    "[agent-daemon] uploaded snapshot {} (pkgs={})",
-                    resp.get("snapshot_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("-"),
-                    resp.get("package_count")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                );
+        let now_inst = std::time::Instant::now();
+        if now_inst >= next_scan_at {
+            match collect_and_upload_or_spool(&http, &cfg, &spool) {
+                Ok(resp) => {
+                    consecutive_failures = 0;
+                    eprintln!(
+                        "[agent-daemon] uploaded snapshot {} (pkgs={})",
+                        resp.get("snapshot_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-"),
+                        resp.get("package_count")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                    );
+                    let delay = cfg
+                        .interval_secs
+                        .saturating_add(compute_jitter_secs(cfg.jitter_secs));
+                    next_scan_at = std::time::Instant::now() + Duration::from_secs(delay);
+                }
+                Err(e) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    eprintln!(
+                        "[agent-daemon] upload failed (attempt={}): {e:#}",
+                        consecutive_failures
+                    );
+                    let delay = backoff_secs(consecutive_failures, cfg.jitter_secs);
+                    next_scan_at = std::time::Instant::now() + Duration::from_secs(delay);
+                }
             }
-            Err(e) => {
-                consecutive_failures = consecutive_failures.saturating_add(1);
-                eprintln!(
-                    "[agent-daemon] upload failed (attempt={}): {e:#}",
-                    consecutive_failures
-                );
-            }
+        }
+
+        let wait_dur = next_scan_at
+            .saturating_duration_since(std::time::Instant::now())
+            .min(job_poll_dur);
+        if !wait_dur.is_zero() && wait_or_stop(&wake, &stop_flag, wait_dur) {
+            break;
         }
     }
 
@@ -1651,6 +1713,8 @@ mod tests {
             agent_id: "agt-test-1".into(),
             hostname: "test-host".into(),
             agent_token: "rhel_agt_secret".into(),
+            signing_pubkey_hex: "00".repeat(32),
+            job_poll_secs: 5,
             tags: vec!["prod".into()],
             owner: "qa".into(),
             interval_secs: 60,

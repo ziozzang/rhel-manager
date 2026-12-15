@@ -11,6 +11,7 @@ use rusqlite::Connection;
 
 use crate::admins::AdminStore;
 use crate::auth::AuthStore;
+use crate::node_ops::NodeOpsStore;
 use crate::snapshots::AgentSnapshotStore;
 
 /// Opens or creates the shared `control-web.sqlite` database with `0600` permissions,
@@ -165,7 +166,51 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_web_agent_snapshots_agent
-            ON web_agent_snapshots(agent_id, scanned_at DESC, created_at DESC);",
+            ON web_agent_snapshots(agent_id, scanned_at DESC, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS web_node_jobs (
+            job_id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL,
+            action_kind TEXT NOT NULL,
+            status TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            spec_json TEXT NOT NULL,
+            signed_envelope_json TEXT NOT NULL,
+            plan_sha256 TEXT NOT NULL,
+            signature_hex TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            started_at INTEGER,
+            finished_at INTEGER,
+            before_json TEXT NOT NULL DEFAULT '{}',
+            after_json TEXT NOT NULL DEFAULT '{}',
+            tx_id TEXT NOT NULL DEFAULT '',
+            bytes_streamed INTEGER NOT NULL DEFAULT 0,
+            cache_hits INTEGER NOT NULL DEFAULT 0,
+            cache_misses INTEGER NOT NULL DEFAULT 0,
+            error_reason TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_web_node_jobs_agent_status
+            ON web_node_jobs(agent_id, status, created_at ASC);
+
+        CREATE INDEX IF NOT EXISTS idx_web_node_jobs_created
+            ON web_node_jobs(created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS web_node_job_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            phase TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            ts INTEGER NOT NULL,
+            stream TEXT NOT NULL,
+            message TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_web_node_job_logs_job
+            ON web_node_job_logs(job_id, seq ASC, id ASC);",
     )
     .map_err(|e| format!("init control-web schema: {e}"))?;
 
@@ -209,11 +254,12 @@ fn ensure_column(conn: &Connection, table: &str, col: &str, decl: &str) -> Resul
     Ok(())
 }
 
-/// Opens all three web control-plane stores backed by one shared SQLite database.
+/// Opens all control-plane stores backed by one shared SQLite database.
 pub struct ControlWebBundle {
     pub admins: AdminStore,
     pub auth: AuthStore,
     pub snapshots: AgentSnapshotStore,
+    pub node_ops: NodeOpsStore,
 }
 
 impl ControlWebBundle {
@@ -221,11 +267,13 @@ impl ControlWebBundle {
         let db = open_control_web_connection(path)?;
         let admins = AdminStore::open_with_connection(Arc::clone(&db))?;
         let auth = AuthStore::open_with_connection(Arc::clone(&db))?;
-        let snapshots = AgentSnapshotStore::open_with_connection(db)?;
+        let snapshots = AgentSnapshotStore::open_with_connection(Arc::clone(&db))?;
+        let node_ops = NodeOpsStore::open_with_connection(db)?;
         Ok(Self {
             admins,
             auth,
             snapshots,
+            node_ops,
         })
     }
 }

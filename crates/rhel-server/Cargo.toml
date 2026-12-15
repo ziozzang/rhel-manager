@@ -17,6 +17,8 @@ rhel-mirror-policy = { path = "../rhel-mirror-policy" }
 anyhow.workspace = true
 rhel-nodelink = { path = "../rhel-nodelink", features = ["server"] }
 rustls = { version = "0.23", default-features = false, features = ["std","ring"] }
+ring.workspace = true
+hex.workspace = true
 rusqlite.workspace = true
 rhel-crypto = { path = "../rhel-crypto" }
 rhel-trust-store = { path = "../rhel-trust-store" }
@@ -26,6 +28,8 @@ base64 = "0.22"
 jiff.workspace = true
 sha2.workspace = true
 flate2 = { workspace = true }
+quick-xml = { workspace = true }
+zstd = { workspace = true }
 reqwest = { workspace = true }
 rhel-agent-exec = { path = "../rhel-agent-exec" }
 rhel-bundler = { path = "../rhel-bundler" }

@@ -3,6 +3,7 @@ mod artifact;
 mod deep;
 mod inventory;
 mod node;
+mod node_ops;
 mod spool;
 
 use std::collections::BTreeSet;

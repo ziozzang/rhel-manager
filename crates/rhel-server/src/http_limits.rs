@@ -71,6 +71,9 @@ impl Limits {
             ("POST", p) if p.starts_with("/api/v1/agents/") && p.ends_with("/snapshot") => {
                 self.scan_bytes
             }
+            ("POST", p) if p.starts_with("/api/v1/node-ops/agents/") && p.ends_with("/status") => {
+                self.scan_bytes
+            }
             ("POST", "/api/v1/secdb/upload") => self
                 .secdb_bytes
                 .min(rhel_secdb_core::delivery::MAX_DATABASE),
