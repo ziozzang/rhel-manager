@@ -1,0 +1,231 @@
+//! Shared SQLite persistence helper for web control-plane state (`control-web.sqlite`).
+//! Persists administrators, host assignments, bootstrap enrollment tokens, enrolled agents,
+//! and agent snapshot history across server restarts.
+
+use std::fs::{self, OpenOptions};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rusqlite::Connection;
+
+use crate::admins::AdminStore;
+use crate::auth::AuthStore;
+use crate::snapshots::AgentSnapshotStore;
+
+/// Opens or creates the shared `control-web.sqlite` database with `0600` permissions,
+/// WAL journaling, and initialized schema tables.
+pub fn open_control_web_connection(
+    path: impl AsRef<Path>,
+) -> Result<Arc<Mutex<Connection>>, String> {
+    let path = path.as_ref();
+    let conn = if path == Path::new(":memory:") {
+        Connection::open_in_memory().map_err(|e| format!("open in-memory control-web db: {e}"))?
+    } else {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create state directory {}: {e}", parent.display()))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("open {}: {e}", path.display()))?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod 0600 {}: {e}", path.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|e| format!("open {}: {e}", path.display()))?;
+        }
+        Connection::open(path).map_err(|e| format!("open sqlite {}: {e}", path.display()))?
+    };
+
+    conn.busy_timeout(Duration::from_secs(10))
+        .map_err(|e| format!("set busy_timeout: {e}"))?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = FULL;",
+    )
+    .map_err(|e| format!("init sqlite pragmas: {e}"))?;
+
+    #[cfg(unix)]
+    if path != Path::new(":memory:") {
+        use std::os::unix::fs::PermissionsExt;
+        let path_str = path.to_string_lossy();
+        for suffix in ["", "-wal", "-shm"] {
+            let candidate = format!("{path_str}{suffix}");
+            match fs::set_permissions(&candidate, fs::Permissions::from_mode(0o600)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !suffix.is_empty() => {}
+                Err(e) => return Err(format!("chmod 0600 {candidate}: {e}")),
+                Ok(()) => {}
+            }
+        }
+    }
+
+    init_schema(&conn)?;
+    Ok(Arc::new(Mutex::new(conn)))
+}
+
+fn init_schema(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS web_sequences (
+            name TEXT PRIMARY KEY,
+            val INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS web_admins (
+            admin_id TEXT PRIMARY KEY,
+            username TEXT NOT NULL UNIQUE,
+            display_name TEXT NOT NULL,
+            email TEXT NOT NULL,
+            role TEXT NOT NULL,
+            api_key_hash TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            active INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS web_host_assignments (
+            host_key TEXT PRIMARY KEY,
+            admin_username TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS web_enrollment_tokens (
+            token_hash TEXT PRIMARY KEY,
+            label TEXT NOT NULL,
+            default_admin TEXT NOT NULL,
+            default_owner TEXT NOT NULL DEFAULT '',
+            default_tags_json TEXT NOT NULL DEFAULT '[]',
+            expires_at INTEGER NOT NULL,
+            remaining_uses INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS web_agents (
+            agent_id TEXT PRIMARY KEY,
+            hostname TEXT NOT NULL,
+            token_hash TEXT NOT NULL,
+            os_name TEXT NOT NULL,
+            os_version TEXT NOT NULL,
+            arch TEXT NOT NULL,
+            kernel TEXT NOT NULL DEFAULT '',
+            meta_json TEXT NOT NULL,
+            assigned_admin TEXT NOT NULL,
+            owner TEXT NOT NULL DEFAULT '',
+            root_capable INTEGER NOT NULL,
+            service_mode TEXT NOT NULL DEFAULT 'unknown',
+            reboot_required INTEGER NOT NULL,
+            pending_services_json TEXT NOT NULL,
+            enrolled_at INTEGER NOT NULL,
+            last_seen INTEGER NOT NULL,
+            last_scan_at INTEGER,
+            revoked INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_web_agents_hostname ON web_agents(hostname);
+
+        CREATE TABLE IF NOT EXISTS web_agent_snapshots (
+            snapshot_id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL,
+            hostname TEXT NOT NULL,
+            os_name TEXT NOT NULL,
+            os_version TEXT NOT NULL,
+            arch TEXT NOT NULL,
+            kernel TEXT NOT NULL,
+            scanned_at INTEGER NOT NULL,
+            scanned_at_iso TEXT NOT NULL,
+            scanner_version TEXT NOT NULL,
+            state_hash TEXT NOT NULL,
+            package_count INTEGER NOT NULL,
+            bad_blobs INTEGER NOT NULL,
+            process_count INTEGER NOT NULL,
+            service_count INTEGER NOT NULL,
+            mapped_libs_count INTEGER NOT NULL,
+            listener_count INTEGER NOT NULL,
+            raw_rpmdb_path TEXT NOT NULL,
+            raw_rpmdb_sha256 TEXT NOT NULL,
+            raw_rpmdb_bytes INTEGER NOT NULL,
+            raw_rpmdb_backend TEXT NOT NULL,
+            raw_rpmdb_compression TEXT NOT NULL,
+            raw_rpmdb_json TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_web_agent_snapshots_agent
+            ON web_agent_snapshots(agent_id, scanned_at DESC, created_at DESC);",
+    )
+    .map_err(|e| format!("init control-web schema: {e}"))?;
+
+    ensure_column(
+        conn,
+        "web_enrollment_tokens",
+        "default_owner",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "web_enrollment_tokens",
+        "default_tags_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_column(conn, "web_agents", "kernel", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(conn, "web_agents", "owner", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(
+        conn,
+        "web_agents",
+        "service_mode",
+        "TEXT NOT NULL DEFAULT 'unknown'",
+    )?;
+    ensure_column(conn, "web_agents", "last_scan_at", "INTEGER")?;
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, col: &str, decl: &str) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("pragma table_info({table}): {e}"))?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("read columns of {table}: {e}"))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| format!("collect columns of {table}: {e}"))?;
+    if !cols.iter().any(|c| c == col) {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"), [])
+            .map_err(|e| format!("alter {table} add {col}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Opens all three web control-plane stores backed by one shared SQLite database.
+pub struct ControlWebBundle {
+    pub admins: AdminStore,
+    pub auth: AuthStore,
+    pub snapshots: AgentSnapshotStore,
+}
+
+impl ControlWebBundle {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+        let db = open_control_web_connection(path)?;
+        let admins = AdminStore::open_with_connection(Arc::clone(&db))?;
+        let auth = AuthStore::open_with_connection(Arc::clone(&db))?;
+        let snapshots = AgentSnapshotStore::open_with_connection(db)?;
+        Ok(Self {
+            admins,
+            auth,
+            snapshots,
+        })
+    }
+}

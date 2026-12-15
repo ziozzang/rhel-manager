@@ -7,3 +7,5 @@ pub mod control;
 pub mod jobs;
 mod legacy_rollout;
 pub mod rollout;
+pub mod snapshots;
+pub mod web_store;

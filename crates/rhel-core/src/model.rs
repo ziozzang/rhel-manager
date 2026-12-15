@@ -422,17 +422,47 @@ pub struct AgentRecord {
     pub os_name: String,
     pub os_version: String,
     pub arch: String,
+    pub kernel: String,
     pub meta: TargetMeta,
     pub assigned_admin: String,
+    pub owner: String,
     pub root_capable: bool,
+    pub service_mode: String,
     pub reboot_required: bool,
     pub pending_services: Vec<String>,
     pub enrolled_at: u64,
     pub last_seen: u64,
+    pub last_scan_at: Option<u64>,
     pub revoked: bool,
 }
 
 impl AgentRecord {
+    pub fn status_label(&self) -> &'static str {
+        if self.revoked {
+            "revoked"
+        } else if self.last_scan_at.is_some() {
+            "active"
+        } else {
+            "enrolled"
+        }
+    }
+
+    pub fn effective_owner(&self) -> &str {
+        if self.owner.is_empty() {
+            &self.assigned_admin
+        } else {
+            &self.owner
+        }
+    }
+
+    pub fn effective_service_mode(&self) -> &str {
+        if self.service_mode.is_empty() {
+            "unknown"
+        } else {
+            &self.service_mode
+        }
+    }
+
     pub fn to_json(&self) -> JsonValue {
         obj(vec![
             ("agent_id", JsonValue::String(self.agent_id.clone())),
@@ -440,16 +470,34 @@ impl AgentRecord {
             ("os_name", JsonValue::String(self.os_name.clone())),
             ("os_version", JsonValue::String(self.os_version.clone())),
             ("arch", JsonValue::String(self.arch.clone())),
+            ("kernel", JsonValue::String(self.kernel.clone())),
             ("meta", self.meta.to_json()),
+            ("tags", str_array(&self.meta.tags)),
             (
                 "assigned_admin",
                 JsonValue::String(self.assigned_admin.clone()),
             ),
+            (
+                "owner",
+                JsonValue::String(self.effective_owner().to_string()),
+            ),
             ("root_capable", JsonValue::Bool(self.root_capable)),
+            (
+                "service_mode",
+                JsonValue::String(self.effective_service_mode().to_string()),
+            ),
+            ("status", JsonValue::String(self.status_label().to_string())),
             ("reboot_required", JsonValue::Bool(self.reboot_required)),
             ("pending_services", str_array(&self.pending_services)),
             ("enrolled_at", JsonValue::Number(self.enrolled_at as f64)),
             ("last_seen", JsonValue::Number(self.last_seen as f64)),
+            ("last_seen_at", JsonValue::Number(self.last_seen as f64)),
+            (
+                "last_scan_at",
+                self.last_scan_at
+                    .map(|ts| JsonValue::Number(ts as f64))
+                    .unwrap_or(JsonValue::Null),
+            ),
             ("revoked", JsonValue::Bool(self.revoked)),
         ])
     }
