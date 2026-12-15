@@ -162,10 +162,21 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
         ("DELETE", p) if p.starts_with("/api/v1/vulns/exceptions/") => {
             return Some((Role::SuperAdmin, "vulns.write"))
         }
+        ("GET", "/api/v1/planner/policies" | "/api/v1/planner/proposals") => {
+            return Some((Role::SuperAdmin, "planner.read"))
+        }
+        ("PUT", p) if p.starts_with("/api/v1/planner/policies/") => {
+            return Some((Role::SuperAdmin, "planner.policy.write"))
+        }
+        ("POST", "/api/v1/planner/evaluate") => {
+            return Some((Role::SuperAdmin, "planner.evaluate"))
+        }
+        ("POST", p) if p.starts_with("/api/v1/planner/proposals/") => {
+            return Some((Role::SuperAdmin, "planner.proposal.decide"))
+        }
         (_, p) => match p.strip_prefix("/api/v1/")?.split('/').next()? {
-            "scans" | "audit" | "hosts" | "tokens" | "agents" | "jobs" | "campaigns" | "vulns" => {
-                return Some((Role::SuperAdmin, "host.manage"))
-            }
+            "scans" | "audit" | "hosts" | "tokens" | "agents" | "jobs" | "campaigns" | "vulns"
+            | "planner" => return Some((Role::SuperAdmin, "host.manage")),
             "node-ops" | "stream" | "blobs" => return Some((Role::SuperAdmin, "node_ops.manage")),
             "admins" | "system" => return Some((Role::SuperAdmin, "system.manage")),
             "secdb" | "repos" | "repocache" => "repository.manage",

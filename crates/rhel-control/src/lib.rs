@@ -8,6 +8,7 @@ pub mod host_meta;
 pub mod jobs;
 mod legacy_rollout;
 pub mod node_ops;
+pub mod patch_policy;
 pub mod rollout;
 pub mod snapshots;
 pub mod vuln_review;

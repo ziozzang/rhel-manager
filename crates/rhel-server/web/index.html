@@ -822,6 +822,58 @@
   </section>
 
   <section id="tab-rollout" class="tab-panel" data-description="등록된 노드에 Ed25519 서명 기반 스트림 패치·설치·삭제·설정·OS 마이너 업그레이드를 실행하고 실시간 로그와 오프라인 번들을 관리합니다." data-stage="4" hidden>
+    <div class="card card-pad" id="plannerApprovalCard">
+      <div class="card-title">
+        <span>자동 패치 vs 승인 대기열 (서버 모의 계산)</span>
+        <div class="toolbar-group">
+          <span id="plannerMirrorBadge" class="pill" style="font-size:11px;">미러 서명 대기</span>
+          <button type="button" class="primary" data-click="evaluatePatchPlanner">NAS 미러 기준 서버 재평가 실행</button>
+          <button type="button" data-click="loadPatchPlanner">목록 새로고침</button>
+        </div>
+      </div>
+      <div style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">
+        호스트를 조회하지 않고 서버에 저장된 <code>rpmdb</code>·프로세스 <code>mapped_libs</code>·NAS 미러 메타데이터로 패치 영향과 GPU 드라이버 호환성을 모의 계산합니다. 재부팅·커널·핵심 패키지·실행 중 서비스 재시작·오래된 스캔·GPU 비호환은 자동으로 <strong>고위험 승인필요</strong>로 격리됩니다.
+      </div>
+      <div class="form-row" style="flex-wrap:wrap;gap:12px;align-items:center;margin-bottom:10px;">
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+          <input type="checkbox" id="plannerAutoPatchEnabled" aria-label="저위험 자동 패치 활성화" />
+          <span>저위험 자동 패치 활성화 (<code>auto_patch_enabled</code>)</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;">
+          <span>스캔 유효 시간(초)</span>
+          <input type="number" id="plannerMaxFreshnessSecs" aria-label="스캔 유효 시간(초)" min="60" max="31536000" value="86400" style="width:120px;" />
+        </label>
+        <label style="display:flex;align-items:center;gap:6px;">
+          <span>상태 필터</span>
+          <select id="plannerStatusFilter" aria-label="제안 상태 필터" data-change="loadPatchPlanner">
+            <option value="">전체 상태</option>
+            <option value="pending_approval">승인 대기 (pending_approval)</option>
+            <option value="auto_eligible">자동 대상 (auto_eligible)</option>
+            <option value="auto_dispatched">자동 배포됨 (auto_dispatched)</option>
+            <option value="approved">승인 실행됨 (approved)</option>
+            <option value="rejected">거부됨 (rejected)</option>
+          </select>
+        </label>
+        <button type="button" data-click="savePlannerPolicy">전역 정책 저장</button>
+      </div>
+      <div id="plannerEvalStatus" style="font-size:12px;color:var(--muted);margin-bottom:8px;" role="status"></div>
+      <div class="table-scroll" tabindex="0"><table>
+        <thead>
+          <tr>
+            <th>Proposal / 호스트</th>
+            <th>위험도 등급</th>
+            <th>판정 사유 &amp; GPU 호환성</th>
+            <th>영향 서비스</th>
+            <th>패키지 / 예상 전송량</th>
+            <th>상태 / 승인 결정</th>
+          </tr>
+        </thead>
+        <tbody id="plannerProposalsBody">
+          <tr><td colspan="6" style="text-align:center;color:var(--muted);padding:18px;">재평가 실행 또는 새로고침으로 승인 대기열을 불러오세요.</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+
     <div class="card card-pad">
       <div class="card-title">
         <span>서명 스트림 패치 · 설치 · 설정 · OS 업그레이드 실행</span>

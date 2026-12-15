@@ -42,7 +42,10 @@ const state = {
   nodeOpsJobs: [],
   selectedNodeOpsJobId: null,
   selectedHostAgentId: null,
-  selectedHostProfile: null
+  selectedHostProfile: null,
+  plannerPolicy: null,
+  plannerProposals: [],
+  plannerMirrorSig: ''
 };
 
 const byId = id => document.getElementById(id);
@@ -329,7 +332,7 @@ async function switchTab(name) {
   if (name === 'rollout') {
     syncNodeOpsAgentSelect();
     updateNodeOpsForm();
-    await Promise.all([loadNodeOpsJobs(), loadJobsAndCampaigns()]);
+    await Promise.all([loadPatchPlanner(), loadNodeOpsJobs(), loadJobsAndCampaigns()]);
     if (currentView === 'rollout') await planBundle();
   }
   if (name === 'audit') await loadAudit();
@@ -4451,6 +4454,278 @@ async function inspectNodeOpsJob(jobId) {
   box.appendChild(pre);
 }
 
+// --- 자동 패치 정책 & 서버 모의 계산 승인 대기열 (W06+W07) ---
+const PLANNER_REASON_LABELS = {
+  reboot_required: '재부팅',
+  kernel_change: '커널 변경',
+  gpu_driver_check: 'GPU 호환성',
+  service_restart_required: '서비스 재시작',
+  package_removal: '패키지 삭제',
+  stale_scan: '오래된 스캔',
+  core_package: '핵심 패키지'
+};
+
+function formatPlannerBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+  return `${(n / 1024).toFixed(1)} KiB`;
+}
+
+function resolveAgentHostLabel(agentId) {
+  const agt = (state.agents || []).find(a => a.agent_id === agentId);
+  return agt && agt.hostname ? `${agt.hostname} (${agentId})` : (agentId || '');
+}
+
+async function loadPatchPlanner() {
+  const tbody = byId('plannerProposalsBody');
+  if (!tbody) return;
+  const statusFilter = (byId('plannerStatusFilter')?.value || '').trim();
+  const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : '';
+  const [polRes, propRes] = await Promise.all([
+    apiFetch('/api/v1/planner/policies'),
+    apiFetch('/api/v1/planner/proposals' + qs)
+  ]);
+
+  if (polRes && polRes.ok) {
+    const pData = await polRes.json().catch(() => null);
+    const g = pData && (pData.global || (Array.isArray(pData.policies) ? pData.policies.find(p => p.scope_key === 'global') : null));
+    if (g) {
+      state.plannerPolicy = g;
+      const chk = byId('plannerAutoPatchEnabled');
+      if (chk) chk.checked = Boolean(g.auto_patch_enabled);
+      const fresh = byId('plannerMaxFreshnessSecs');
+      if (fresh && g.max_scan_freshness_secs) fresh.value = String(g.max_scan_freshness_secs);
+    }
+  }
+
+  if (!propRes || !propRes.ok) {
+    const tr = domEl('tr');
+    const td = domEl('td', {
+      style: 'text-align:center;color:var(--muted);padding:16px;',
+      text: '자동 패치 제안 대기열을 조회하려면 관리자 인증이 필요합니다.'
+    });
+    td.colSpan = 6;
+    tr.appendChild(td);
+    tbody.replaceChildren(tr);
+    return;
+  }
+
+  const data = await propRes.json().catch(() => ({}));
+  state.plannerProposals = Array.isArray(data.proposals) ? data.proposals : [];
+  state.plannerMirrorSig = data.mirror_signature || '';
+  const badge = byId('plannerMirrorBadge');
+  if (badge) {
+    badge.textContent = state.plannerMirrorSig
+      ? `미러 서명 ${String(state.plannerMirrorSig).slice(0, 12)}`
+      : '미러 메타데이터 없음';
+  }
+  renderPlannerProposals();
+}
+
+async function savePlannerPolicy() {
+  const autoPatchEnabled = Boolean(byId('plannerAutoPatchEnabled')?.checked);
+  const rawFresh = Number(byId('plannerMaxFreshnessSecs')?.value || 86400);
+  if (!Number.isFinite(rawFresh) || rawFresh < 1) {
+    notify('스캔 유효 시간(초)은 1 이상의 정수여야 합니다.');
+    return;
+  }
+  const statusEl = byId('plannerEvalStatus');
+  const res = await maintenanceFetch('superadmin', '/api/v1/planner/policies/global', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      auto_patch_enabled: autoPatchEnabled,
+      max_scan_freshness_secs: Math.floor(rawFresh)
+    })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = out.error || `정책 저장 실패 (HTTP ${res.status})`;
+    if (statusEl) statusEl.textContent = '오류: ' + msg;
+    notify(msg);
+    return;
+  }
+  state.plannerPolicy = out;
+  if (statusEl) {
+    statusEl.textContent = `전역 정책 저장 완료: auto_patch_enabled=${Boolean(out.auto_patch_enabled)}, max_scan_freshness_secs=${out.max_scan_freshness_secs}초`;
+  }
+  notify('자동 패치 전역 정책이 저장되었습니다.');
+  await loadPatchPlanner();
+}
+
+async function evaluatePatchPlanner() {
+  const statusEl = byId('plannerEvalStatus');
+  if (statusEl) statusEl.textContent = 'NAS 미러 기준 서버 모의 계산 실행 중...';
+  const res = await maintenanceFetch('superadmin', '/api/v1/planner/evaluate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({})
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = out.error || `재평가 실행 실패 (HTTP ${res.status})`;
+    if (statusEl) statusEl.textContent = '오류: ' + msg;
+    notify(msg);
+    return;
+  }
+  const summary = `서버 모의 계산 완료: 평가 ${out.evaluated_hosts || 0}대 · 제안 ${out.proposals_created || 0}건 · 자동실행 ${out.auto_dispatched_count || 0}건 · 승인대기 ${out.pending_approval_count || 0}건`;
+  if (statusEl) statusEl.textContent = summary;
+  notify(summary);
+  await Promise.all([loadPatchPlanner(), loadNodeOpsJobs()]);
+}
+
+async function approvePatchProposal(proposalId) {
+  if (!proposalId) return;
+  const res = await maintenanceFetch('superadmin', `/api/v1/planner/proposals/${encodeURIComponent(proposalId)}/approve`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({})
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    notify(out.error || `승인 실패 (HTTP ${res.status})`);
+    return;
+  }
+  const jobId = out.job_id || (out.proposal && out.proposal.dispatched_job_id) || '';
+  if (jobId) state.selectedNodeOpsJobId = jobId;
+  notify(`패치 제안 승인 및 서명 스트림 실행됨: ${proposalId} -> ${jobId}`);
+  await Promise.all([loadPatchPlanner(), loadNodeOpsJobs()]);
+  if (jobId) await inspectNodeOpsJob(jobId);
+}
+
+async function rejectPatchProposal(proposalId) {
+  if (!proposalId) return;
+  const res = await maintenanceFetch('superadmin', `/api/v1/planner/proposals/${encodeURIComponent(proposalId)}/reject`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason: '운영자 콘솔에서 거부됨' })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    notify(out.error || `거부 실패 (HTTP ${res.status})`);
+    return;
+  }
+  notify(`패치 제안 거부됨: ${proposalId}`);
+  await loadPatchPlanner();
+}
+
+function renderPlannerProposals() {
+  const tbody = byId('plannerProposalsBody');
+  if (!tbody) return;
+  const items = state.plannerProposals || [];
+  if (items.length === 0) {
+    const tr = domEl('tr');
+    const td = domEl('td', {
+      style: 'text-align:center;color:var(--muted);padding:18px;',
+      text: '표시할 패치 모의 계산 제안이 없습니다.'
+    });
+    td.colSpan = 6;
+    tr.appendChild(td);
+    tbody.replaceChildren(tr);
+    return;
+  }
+
+  const rows = items.map(p => {
+    const tr = domEl('tr');
+
+    const tdId = domEl('td', {},
+      domEl('strong', { className: 'mono', text: p.proposal_id || '' }),
+      domEl('div', { style: 'font-size:11.5px;color:var(--muted);', text: resolveAgentHostLabel(p.agent_id) }),
+      domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `스캔 경과 ${p.scan_age_secs || 0}초` })
+    );
+
+    const isLow = p.risk_tier === 'low_auto';
+    const tdTier = domEl('td', {},
+      domEl('span', {
+        className: 'pill ' + (isLow ? 'pill-safe' : 'pill-critical'),
+        text: isLow ? '저위험 자동' : '고위험 승인필요'
+      })
+    );
+
+    const reasons = Array.isArray(p.risk_reasons) ? p.risk_reasons : [];
+    const reasonChips = reasons.length > 0
+      ? reasons.map(r => domEl('span', { className: 'chip', text: PLANNER_REASON_LABELS[r] || r }))
+      : [domEl('span', { className: 'pill pill-safe', text: '저위험 통과' })];
+    let gpuBadge = null;
+    if (p.gpu_compat_status === 'incompatible_blocked') {
+      gpuBadge = domEl('span', { className: 'pill pill-critical', text: 'GPU 비호환 차단' });
+    } else if (p.gpu_compat_status === 'compatible') {
+      gpuBadge = domEl('span', { className: 'pill pill-safe', text: 'GPU 호환 확인' });
+    }
+    const tdReasons = domEl('td', {},
+      domEl('div', { className: 'chip-list' }, ...reasonChips, gpuBadge),
+      p.gpu_compat_detail
+        ? domEl('div', { style: 'font-size:11px;color:var(--muted);margin-top:4px;', text: p.gpu_compat_detail })
+        : null
+    );
+
+    const svcs = Array.isArray(p.affected_services) ? p.affected_services : [];
+    const tdSvcs = domEl('td', {},
+      svcs.length > 0
+        ? domEl('div', { className: 'chip-list' }, ...svcs.map(s => domEl('span', { className: 'chip mono', text: s })))
+        : domEl('span', { style: 'color:var(--muted);', text: '영향 서비스 없음' })
+    );
+
+    const pkgs = Array.isArray(p.packages) ? p.packages : [];
+    const cves = Array.isArray(p.cve_ids) ? p.cve_ids : [];
+    const pkgPreview = pkgs.slice(0, 3).join(', ') + (pkgs.length > 3 ? ` 외 ${pkgs.length - 3}개` : '');
+    const tdPkgs = domEl('td', {},
+      domEl('div', { className: 'mono', text: `${pkgs.length}개 · ${formatPlannerBytes(p.estimated_bytes)}` }),
+      pkgPreview ? domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: pkgPreview }) : null,
+      cves.length > 0 ? domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: cves.slice(0, 3).join(', ') }) : null
+    );
+
+    const st = String(p.status || 'unknown');
+    const stCls = (st === 'approved' || st === 'auto_dispatched')
+      ? 'pill-safe'
+      : (st === 'rejected' ? 'pill-critical' : (st === 'pending_approval' ? 'pill-important' : 'pill-muted'));
+    const actGroup = domEl('div', { className: 'toolbar-group', style: 'margin-top:6px;' });
+    if (st === 'pending_approval' || st === 'auto_eligible') {
+      actGroup.append(
+        domEl('button', {
+          type: 'button',
+          className: 'sm primary',
+          text: '승인 및 스트림 실행',
+          dataset: { click: 'approvePatchProposal', args: JSON.stringify([p.proposal_id || '']) }
+        }),
+        domEl('button', {
+          type: 'button',
+          className: 'sm danger',
+          text: '거부',
+          dataset: { click: 'rejectPatchProposal', args: JSON.stringify([p.proposal_id || '']) }
+        })
+      );
+    } else if (p.dispatched_job_id) {
+      actGroup.appendChild(domEl('button', {
+        type: 'button',
+        className: 'sm',
+        text: '로그 보기',
+        dataset: { click: 'inspectNodeOpsJob', args: JSON.stringify([p.dispatched_job_id]) }
+      }));
+    }
+
+    const tdStatus = domEl('td', {},
+      domEl('span', { className: 'pill ' + stCls, text: st }),
+      p.dispatched_job_id
+        ? domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: p.dispatched_job_id })
+        : null,
+      p.rejection_reason
+        ? domEl('div', { style: 'font-size:11px;color:var(--crit);margin-top:2px;', text: p.rejection_reason })
+        : null,
+      actGroup
+    );
+
+    tr.append(tdId, tdTier, tdReasons, tdSvcs, tdPkgs, tdStatus);
+    return tr;
+  });
+
+  tbody.replaceChildren(...rows);
+}
+
 const consoleActions = new Map(Object.entries({
   analyzeStandalonePackage, openStandaloneFromRepo, resolveMissingWithRepos, prefillRecommendedRepo,
   searchStandaloneCandidates, toggleStandaloneTarget, clearStandaloneTargets, pickAndAnalyzeStandalone, focusGraphCard,
@@ -4494,6 +4769,11 @@ const consoleActions = new Map(Object.entries({
   submitNodeOpsJob,
   loadNodeOpsJobs,
   inspectNodeOpsJob,
+  loadPatchPlanner,
+  savePlannerPolicy,
+  evaluatePatchPlanner,
+  approvePatchProposal,
+  rejectPatchProposal,
   onGraphNodeClick,
   planBundle,
   probeExternalRepo,
