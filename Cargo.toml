@@ -14,6 +14,7 @@ members = [
     "crates/rhel-graph",
     "crates/rhel-inventory-container",
     "crates/rhel-inventory-host",
+    "crates/rhel-mirror",
     "crates/rhel-mirror-policy",
     "crates/rhel-nodelink",
     "crates/rhel-proc",

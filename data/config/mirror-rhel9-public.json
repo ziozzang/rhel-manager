@@ -1,0 +1,110 @@
+{
+  "dest": "/mnt/smb_storage/rhel-mirror",
+  "jobs": 4,
+  "max_total_gib": 60,
+  "repos": [
+    {
+      "id": "docker-ce-el9-x86_64",
+      "name": "Docker CE Stable (CentOS 9 build, x86_64) - mirror",
+      "url": "https://download.docker.com/linux/centos/9/x86_64/stable",
+      "select": {
+        "kind": "latest",
+        "count": 3
+      },
+      "gpg_key_url": "https://download.docker.com/linux/centos/gpg",
+      "prune": true
+    },
+    {
+      "id": "cuda-rhel9-x86_64-cuda13-latest",
+      "name": "NVIDIA CUDA 13 latest + drivers for RHEL 9.2-9.8 (x86_64) - mirror",
+      "url": "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64",
+      "select": {
+        "kind": "cuda-latest",
+        "major": 13,
+        "drivers": {
+          "el_minors": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8
+          ],
+          "min_branch": 0
+        }
+      },
+      "arches": [
+        "x86_64",
+        "noarch"
+      ],
+      "gpg_key_url": "https://developer.download.nvidia.com/compute/cuda/repos/rhel9/x86_64/D42D0685.pub"
+    },
+    {
+      "id": "temurin-el9-x86_64",
+      "name": "Eclipse Temurin JDK/JRE (Adoptium, RHEL 9, x86_64) - mirror",
+      "url": "https://packages.adoptium.net/artifactory/rpm/rhel/9/x86_64",
+      "select": {
+        "kind": "latest",
+        "count": 2
+      },
+      "gpg_key_url": "https://packages.adoptium.net/artifactory/api/gpg/key/public",
+      "prune": true
+    },
+    {
+      "id": "nodesource-node18-el9-x86_64",
+      "name": "Node.js 18.x (NodeSource, RHEL 9, x86_64) - mirror",
+      "url": "https://rpm.nodesource.com/pub_18.x/nodistro/nodejs/x86_64",
+      "select": {
+        "kind": "latest",
+        "count": 3
+      },
+      "gpg_key_url": "https://rpm.nodesource.com/gpgkey/ns-operations-public.key",
+      "prune": true
+    },
+    {
+      "id": "nodesource-node20-el9-x86_64",
+      "name": "Node.js 20.x (NodeSource, RHEL 9, x86_64) - mirror",
+      "url": "https://rpm.nodesource.com/pub_20.x/nodistro/nodejs/x86_64",
+      "select": {
+        "kind": "latest",
+        "count": 3
+      },
+      "gpg_key_url": "https://rpm.nodesource.com/gpgkey/ns-operations-public.key",
+      "prune": true
+    },
+    {
+      "id": "nodesource-node22-el9-x86_64",
+      "name": "Node.js 22.x (NodeSource, RHEL 9, x86_64) - mirror",
+      "url": "https://rpm.nodesource.com/pub_22.x/nodistro/nodejs/x86_64",
+      "select": {
+        "kind": "latest",
+        "count": 3
+      },
+      "gpg_key_url": "https://rpm.nodesource.com/gpgkey/ns-operations-public.key",
+      "prune": true
+    },
+    {
+      "id": "nodesource-node24-el9-x86_64",
+      "name": "Node.js 24.x (NodeSource, RHEL 9, x86_64) - mirror",
+      "url": "https://rpm.nodesource.com/pub_24.x/nodistro/nodejs/x86_64",
+      "select": {
+        "kind": "latest",
+        "count": 3
+      },
+      "gpg_key_url": "https://rpm.nodesource.com/gpgkey/ns-operations-public.key",
+      "prune": true
+    },
+    {
+      "id": "nodesource-node26-el9-x86_64",
+      "name": "Node.js 26.x (NodeSource, RHEL 9, x86_64) - mirror",
+      "url": "https://rpm.nodesource.com/pub_26.x/nodistro/nodejs/x86_64",
+      "select": {
+        "kind": "latest",
+        "count": 3
+      },
+      "gpg_key_url": "https://rpm.nodesource.com/gpgkey/ns-operations-public.key",
+      "prune": true
+    }
+  ]
+}

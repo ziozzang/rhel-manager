@@ -2247,6 +2247,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhel-mirror"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bzip2",
+ "clap",
+ "flate2",
+ "hex",
+ "jiff",
+ "liblzma",
+ "quick-xml",
+ "reqwest",
+ "rhel-core",
+ "rhel-repocache",
+ "rhel-secdb-core",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "x509-parser",
+ "zip",
+ "zstd",
+]
+
+[[package]]
 name = "rhel-mirror-policy"
 version = "0.1.0"
 dependencies = [

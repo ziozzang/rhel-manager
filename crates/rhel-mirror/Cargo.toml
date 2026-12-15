@@ -1,0 +1,38 @@
+[package]
+rust-version.workspace = true
+name = "rhel-mirror"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Mirror public RPM repositories (whole or policy-selected) onto local or network storage with verified downloads"
+
+[[bin]]
+name = "rhel-mirror"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+bzip2 = { workspace = true }
+flate2 = { workspace = true }
+hex = { workspace = true }
+jiff = { workspace = true }
+liblzma = { workspace = true }
+quick-xml = { workspace = true }
+reqwest = { workspace = true }
+rhel-core = { path = "../rhel-core" }
+rhel-repocache = { path = "../rhel-repocache" }
+rhel-secdb-core = { path = "../rhel-secdb-core" }
+serde = { workspace = true }
+serde-saphyr = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+x509-parser = "0.18"
+zip = { version = "9.3", default-features = false, features = ["deflate-flate2"] }
+zstd = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
