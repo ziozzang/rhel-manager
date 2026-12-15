@@ -1,0 +1,6 @@
+name = "rhel_manager"
+version = "0.1.0"
+defaultTargets = ["RhelManager"]
+
+[[lean_lib]]
+name = "RhelManager"
