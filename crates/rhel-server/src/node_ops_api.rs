@@ -1,6 +1,6 @@
 //! HTTP handlers and signed action plan builder for `/api/v1/node-ops/*` endpoints.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::net::TcpStream;
 use std::path::Path;
@@ -546,10 +546,12 @@ fn list_all_deploy_repos(state: &AppState) -> Vec<MirrorRepoEntry> {
     items
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn handle_node_ops_route(
     stream: &mut TcpStream,
     method: &str,
     path: &str,
+    query: &BTreeMap<String, String>,
     body: &[u8],
     scan_agent: Option<&AgentRecord>,
     admin_actor: &str,
@@ -588,6 +590,99 @@ pub(super) fn handle_node_ops_route(
                     "mirror_root": mirror_root.display().to_string(),
                     "count": repos.len(),
                     "repos": repos,
+                }),
+            );
+        }
+        ("GET", ["repo-packages"]) => {
+            let q = query
+                .get("q")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let repos_raw = query.get("repos").map(String::as_str).unwrap_or("");
+            let limit: usize = query
+                .get("limit")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(60)
+                .clamp(1, 200);
+            let repos: Vec<String> = repos_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if repos.is_empty() {
+                send_error(stream, 400, "select at least one repository to search");
+                return;
+            }
+            let external_sources = configured_external_sources(state);
+            let mut matches: Vec<(u8, Value)> = Vec::new();
+            let mut errors: Vec<String> = Vec::new();
+            let mut seen = HashSet::new();
+            for repo_id in &repos {
+                match state
+                    .stream_gateway
+                    .load_repo_index_with_sources(repo_id, &external_sources)
+                {
+                    Ok(idx) => {
+                        for pkg in &idx.packages {
+                            let name_low = pkg.name.to_ascii_lowercase();
+                            let rank = if q.is_empty() {
+                                2u8
+                            } else if name_low == q {
+                                0u8
+                            } else if name_low.starts_with(&q) {
+                                1u8
+                            } else if name_low.contains(&q)
+                                || pkg.filename.to_ascii_lowercase().contains(&q)
+                            {
+                                2u8
+                            } else {
+                                continue;
+                            };
+                            let evr = pkg.evr();
+                            let dedup_key =
+                                format!("{}|{}|{}|{}", repo_id, pkg.name, evr, pkg.arch);
+                            if !seen.insert(dedup_key) {
+                                continue;
+                            }
+                            matches.push((
+                                rank,
+                                json!({
+                                    "name": pkg.name,
+                                    "epoch": pkg.epoch,
+                                    "version": pkg.version,
+                                    "release": pkg.release,
+                                    "arch": pkg.arch,
+                                    "evr": evr,
+                                    "repo_name": repo_id,
+                                    "size": pkg.size,
+                                }),
+                            ));
+                        }
+                    }
+                    Err(e) => errors.push(format!("{repo_id}: {e}")),
+                }
+            }
+            matches.sort_by(|a, b| {
+                a.0.cmp(&b.0).then_with(|| {
+                    a.1["name"]
+                        .as_str()
+                        .unwrap_or("")
+                        .cmp(b.1["name"].as_str().unwrap_or(""))
+                })
+            });
+            let total = matches.len();
+            let packages: Vec<Value> = matches.into_iter().take(limit).map(|(_, v)| v).collect();
+            send_serde_json(
+                stream,
+                200,
+                &json!({
+                    "query": q,
+                    "repos": repos,
+                    "total": total,
+                    "count": packages.len(),
+                    "packages": packages,
+                    "errors": errors,
                 }),
             );
         }

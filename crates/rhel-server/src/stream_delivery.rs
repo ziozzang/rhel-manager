@@ -930,6 +930,10 @@ impl StreamGateway {
         fs::create_dir_all(&meta_dir).map_err(|e| format!("create remote-meta cache dir: {e}"))?;
         let ext = if clean_href.ends_with(".zst") {
             "primary.xml.zst"
+        } else if clean_href.ends_with(".xz") {
+            "primary.xml.xz"
+        } else if clean_href.ends_with(".bz2") {
+            "primary.xml.bz2"
         } else if clean_href.ends_with(".gz") {
             "primary.xml.gz"
         } else {
@@ -1473,6 +1477,12 @@ fn open_primary_reader(path: &Path) -> Result<Box<dyn Read>, String> {
     let name = path.to_string_lossy();
     if name.ends_with(".gz") {
         Ok(Box::new(GzDecoder::new(BufReader::new(file))))
+    } else if name.ends_with(".xz") {
+        Ok(Box::new(liblzma::read::XzDecoder::new(BufReader::new(
+            file,
+        ))))
+    } else if name.ends_with(".bz2") {
+        Ok(Box::new(bzip2::read::BzDecoder::new(BufReader::new(file))))
     } else if name.ends_with(".zst") {
         let dec = zstd::stream::Decoder::new(BufReader::new(file))
             .map_err(|e| format!("zstd open {}: {e}", path.display()))?;

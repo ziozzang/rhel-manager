@@ -3956,6 +3956,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 &mut stream,
                 method,
                 path,
+                &query,
                 &body,
                 scan_agent.as_ref(),
                 &admin_actor,

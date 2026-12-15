@@ -1157,6 +1157,7 @@ test('hostSelect deduplicates repeated scans per hostname and pkg-ops safely man
   const context = vm.createContext({
     document,
     fetch,
+    URLSearchParams,
     Option: function(text, value) { return { text, value, textContent: text }; },
     clearTimeout() {},
     setTimeout() {},
@@ -1271,6 +1272,19 @@ test('checkbox repo picker and 1-click OS minor upgrade controls work safely wit
         }
       };
     }
+    if (url.startsWith('/api/v1/node-ops/repo-packages?')) {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            total: 1,
+            count: 1,
+            packages: [{ name: 'htop', evr: '0:3.3.0-1.el9', repo_name: 'epel-9-x86_64' }],
+            errors: []
+          };
+        }
+      };
+    }
     if (url === '/api/v1/node-ops/agents/agt-94/jobs' && options.method === 'POST') {
       return { ok: true, status: 201, async json() { return { job_id: 'njob-000105' }; } };
     }
@@ -1280,6 +1294,7 @@ test('checkbox repo picker and 1-click OS minor upgrade controls work safely wit
   const context = vm.createContext({
     document,
     fetch,
+    URLSearchParams,
     Option: function(text, value) { return { text, value, textContent: text }; },
     clearTimeout() {},
     setTimeout() {},
@@ -1314,6 +1329,27 @@ test('checkbox repo picker and 1-click OS minor upgrade controls work safely wit
   assert.ok(fields.get('pkgOpsReposInput').value.includes('epel-9-x86_64'));
   assert.ok(fields.get('pkgOpsRepoChips').textContent.includes('epel-9-x86_64'));
   assert.ok(fields.get('pkgOpsRepoSummary').textContent.includes('4개 선택됨'));
+
+  // Regression: refreshing installed list or syncing agent select MUST NOT reset user-checked repos!
+  await vm.runInContext('loadPkgOpsInstalled()', context);
+  vm.runInContext('syncPkgOpsAgentSelect()', context);
+  assert.ok(
+    fields.get('pkgOpsReposInput').value.includes('epel-9-x86_64'),
+    'loadPkgOpsInstalled/syncPkgOpsAgentSelect must preserve user-selected repos'
+  );
+  assert.ok(
+    fields.get('pkgOpsReposInput').value.includes('corp-el9'),
+    'custom repo selection must survive refresh'
+  );
+
+  // Search packages queries /api/v1/node-ops/repo-packages with the exact selected repos.
+  document.getElementById('pkgOpsMirrorQuery').value = 'htop';
+  await vm.runInContext('searchPkgOpsMirror()', context);
+  const searchCall = calls.find(c => c.url.startsWith('/api/v1/node-ops/repo-packages?'));
+  assert.ok(searchCall, 'searchPkgOpsMirror must query selected repos endpoint');
+  assert.ok(searchCall.url.includes('q=htop'));
+  assert.ok(searchCall.url.includes('epel-9-x86_64'));
+  assert.ok(fields.get('pkgOpsMirrorBody').textContent.includes('htop'));
 
   // Preset 9.6 replaces selection cleanly.
   vm.runInContext('setPkgOpsRepoPreset("9.6")', context);

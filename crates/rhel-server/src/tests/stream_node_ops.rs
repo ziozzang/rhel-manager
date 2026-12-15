@@ -499,9 +499,13 @@ fn mirror_repos_endpoint_lists_and_categorizes_published_repos() {
     .unwrap();
 
     let mut state = configured_with_mirror(tmp.path());
-    state.stream_gateway =
-        stream_delivery::StreamGateway::new(mirror, tmp.path().join("cache"), 1024 * 1024, 0)
-            .unwrap();
+    state.stream_gateway = stream_delivery::StreamGateway::new(
+        mirror.clone(),
+        tmp.path().join("cache"),
+        1024 * 1024,
+        0,
+    )
+    .unwrap();
     let state = Arc::new(state);
     let (code, _, body) = http_req(&state, "GET", "/api/v1/node-ops/mirror-repos", ADMIN, b"");
     assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
@@ -625,6 +629,20 @@ fn mirror_repos_endpoint_lists_and_categorizes_published_repos() {
         .iter()
         .any(|r| r["id"] == "corp-remote-el9" && r["source_kind"] == "remote_http"));
 
+    // Search packages directly from the registered local file custom repo.
+    let (code, _, body) = http_req(
+        &state,
+        "GET",
+        "/api/v1/node-ops/repo-packages?q=hel&repos=corp-local-el9",
+        ADMIN,
+        b"",
+    );
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    let search_val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(search_val["count"], 1);
+    assert_eq!(search_val["packages"][0]["name"], "hello");
+    assert_eq!(search_val["packages"][0]["repo_name"], "corp-local-el9");
+
     // End-to-end: resolve pkg_install from the registered local file custom repo and stream its blob!
     let (agent_id, _, _) = enroll_test_agent(&state, "custom-repo-node");
     let job_req = serde_json::json!({
@@ -642,4 +660,60 @@ fn mirror_repos_endpoint_lists_and_categorizes_published_repos() {
     assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
     let resolved = state.stream_gateway.resolve_blob(&rpm_sha).unwrap();
     assert_eq!(resolved.size, rpm_bytes.len() as u64);
+
+    // Also verify XZ-compressed primary.xml.xz (e.g. EPEL 9) decodes & resolves cleanly.
+    let xz_repo_dir = mirror.join("repos").join("epel-xz-test");
+    let xz_rpm = b"epel-xz-htop-rpm";
+    let xz_rpm_sha = put_pool_blob(&mirror, xz_rpm);
+    let xz_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm">
+  <package type="rpm">
+    <name>htop</name><arch>x86_64</arch>
+    <version epoch="0" ver="3.3.0" rel="1.el9"/>
+    <checksum type="sha256" pkgid="YES">{xz_rpm_sha}</checksum>
+    <size package="{}" installed="1" archive="1"/>
+    <location href="Packages/h/htop-3.3.0-1.el9.x86_64.rpm"/>
+    <format><rpm:provides><rpm:entry name="htop" flags="EQ" epoch="0" ver="3.3.0" rel="1.el9"/></rpm:provides><rpm:requires/></format>
+  </package>
+</metadata>"#,
+        xz_rpm.len()
+    );
+    let mut xz_enc = liblzma::write::XzEncoder::new(Vec::new(), 6);
+    xz_enc.write_all(xz_xml.as_bytes()).unwrap();
+    let xz_bytes = xz_enc.finish().unwrap();
+    let xz_sha = sha256_hex(&xz_bytes);
+    fs::create_dir_all(xz_repo_dir.join("repodata")).unwrap();
+    fs::write(xz_repo_dir.join("repodata/primary.xml.xz"), &xz_bytes).unwrap();
+    fs::write(
+        xz_repo_dir.join("repodata/repomd.xml"),
+        format!(
+            r#"<repomd><data type="primary"><checksum type="sha256">{xz_sha}</checksum><location href="repodata/primary.xml.xz"/></data></repomd>"#
+        ),
+    )
+    .unwrap();
+    let (code, _, body) = http_req(
+        &state,
+        "GET",
+        "/api/v1/node-ops/repo-packages?q=htop&repos=epel-xz-test",
+        ADMIN,
+        b"",
+    );
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    let xz_search: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(xz_search["count"], 1);
+    assert_eq!(xz_search["packages"][0]["name"], "htop");
+    let xz_job = serde_json::json!({
+        "action_kind": "pkg_install",
+        "repos": ["epel-xz-test"],
+        "packages": ["htop"]
+    });
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/node-ops/agents/{agent_id}/jobs"),
+        ADMIN,
+        xz_job.to_string().as_bytes(),
+    );
+    assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
 }

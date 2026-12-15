@@ -50,6 +50,9 @@ const state = {
   mirrorReposLoaded: false,
   pkgOpsSelectedRepos: new Set(),
   nodeOpsSelectedRepos: new Set(),
+  pkgOpsReposInitialized: false,
+  pkgOpsReposUserEdited: false,
+  nodeOpsReposUserEdited: false,
   plannerPolicy: null,
   plannerProposals: [],
   plannerMirrorSig: ''
@@ -4598,8 +4601,12 @@ function getSelectedMirrorRepos(scope) {
   return raw ? raw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean) : [];
 }
 
-function setMirrorRepoSelection(scope, repoList) {
+function setMirrorRepoSelection(scope, repoList, userEdited = false) {
   const cfg = getRepoPickerConfig(scope);
+  if (userEdited) {
+    if (scope === 'nodeOps') state.nodeOpsReposUserEdited = true;
+    else state.pkgOpsReposUserEdited = true;
+  }
   cfg.set.clear();
   for (const r of (repoList || [])) {
     const clean = String(r || '').trim();
@@ -4607,13 +4614,15 @@ function setMirrorRepoSelection(scope, repoList) {
   }
   const hiddenInput = byId(cfg.inputId);
   if (hiddenInput) hiddenInput.value = [...cfg.set].join(', ');
-  renderMirrorRepoPicker(scope);
+  renderMirrorRepoPicker(scope, false);
 }
 
 function toggleMirrorRepo(scope, repoId, forceState) {
   const cfg = getRepoPickerConfig(scope);
   const id = String(repoId || '').trim();
   if (!id) return;
+  if (scope === 'nodeOps') state.nodeOpsReposUserEdited = true;
+  else state.pkgOpsReposUserEdited = true;
   if (typeof forceState === 'boolean') {
     if (forceState) cfg.set.add(id);
     else cfg.set.delete(id);
@@ -4624,39 +4633,41 @@ function toggleMirrorRepo(scope, repoId, forceState) {
   }
   const hiddenInput = byId(cfg.inputId);
   if (hiddenInput) hiddenInput.value = [...cfg.set].join(', ');
-  renderMirrorRepoPicker(scope);
+  renderMirrorRepoPicker(scope, false);
 }
 
 function filterMirrorRepoPicker(scope) {
-  renderMirrorRepoPicker(scope);
+  renderMirrorRepoPicker(scope, true);
 }
 
 function applyRepoPickerPreset(scope, preset) {
   const cfg = getRepoPickerConfig(scope);
   if (preset === 'clear') {
-    setMirrorRepoSelection(scope, []);
+    setMirrorRepoSelection(scope, [], true);
     return;
   }
   if (preset === 'epel') {
     const cur = getSelectedMirrorRepos(scope);
     if (!cur.includes('epel-9-x86_64')) cur.push('epel-9-x86_64');
-    setMirrorRepoSelection(scope, cur);
+    setMirrorRepoSelection(scope, cur, true);
     return;
   }
   if (preset === 'auto') {
     const aid = byId(cfg.agentSelectId)?.value || '';
     const agt = (state.agents || []).find(a => a.agent_id === aid);
     const defaults = defaultReposForOsVersion(agt?.os_version).split(/[\s,]+/).filter(Boolean);
-    setMirrorRepoSelection(scope, defaults);
+    if (scope === 'nodeOps') state.nodeOpsReposUserEdited = false;
+    else state.pkgOpsReposUserEdited = false;
+    setMirrorRepoSelection(scope, defaults, false);
     return;
   }
-  setMirrorRepoSelection(scope, reposForTargetReleasever(preset));
+  setMirrorRepoSelection(scope, reposForTargetReleasever(preset), true);
 }
 
 async function loadMirrorRepos(force = false) {
   if (state.mirrorReposLoaded && !force && state.mirrorRepos.length > 0) {
-    renderMirrorRepoPicker('pkgOps');
-    renderMirrorRepoPicker('nodeOps');
+    renderMirrorRepoPicker('pkgOps', false);
+    renderMirrorRepoPicker('nodeOps', false);
     return;
   }
   try {
@@ -4674,11 +4685,11 @@ async function loadMirrorRepos(force = false) {
       state.mirrorRepos = DEFAULT_MIRROR_REPOS_FALLBACK;
     }
   }
-  renderMirrorRepoPicker('pkgOps');
-  renderMirrorRepoPicker('nodeOps');
+  renderMirrorRepoPicker('pkgOps', true);
+  renderMirrorRepoPicker('nodeOps', true);
 }
 
-function renderMirrorRepoPicker(scope) {
+function renderMirrorRepoPicker(scope, rebuildChecklist = true) {
   const cfg = getRepoPickerConfig(scope);
   const selected = [...cfg.set];
   const summaryEl = byId(cfg.summaryId);
@@ -4713,6 +4724,16 @@ function renderMirrorRepoPicker(scope) {
 
   const listEl = byId(cfg.checklistId);
   if (!listEl) return;
+  const existingBoxes = typeof listEl.querySelectorAll === 'function'
+    ? listEl.querySelectorAll('input[type="checkbox"][data-repo-id]')
+    : [];
+  if (!rebuildChecklist && existingBoxes && existingBoxes.length > 0) {
+    existingBoxes.forEach(cb => {
+      cb.checked = cfg.set.has(cb.dataset.repoId);
+    });
+    return;
+  }
+
   const catalog = state.mirrorRepos.length > 0 ? state.mirrorRepos : DEFAULT_MIRROR_REPOS_FALLBACK;
   const q = (byId(cfg.searchId)?.value || '').trim().toLowerCase();
   const filtered = catalog.filter(r => {
@@ -4751,7 +4772,7 @@ function renderMirrorRepoPicker(scope) {
       const cb = domEl('input', {
         type: 'checkbox',
         checked,
-        dataset: { change: 'toggleMirrorRepo', args: JSON.stringify([scope, repo.id]) }
+        dataset: { change: 'toggleMirrorRepo', repoId: repo.id, args: JSON.stringify([scope, repo.id]) }
       });
       const left = domEl('span', { className: 'repo-picker-item-left' },
         cb,
@@ -4897,18 +4918,30 @@ function syncPkgOpsAgentSelect() {
   } else {
     sel.value = active[0].agent_id;
   }
-  if (state.pkgOpsSelectedRepos.size === 0) {
+  if (!state.pkgOpsReposInitialized) {
     const agt = active.find(a => a.agent_id === sel.value);
     const defaults = defaultReposForOsVersion(agt?.os_version).split(/[\s,]+/).filter(Boolean);
-    setMirrorRepoSelection('pkgOps', defaults);
+    state.pkgOpsReposInitialized = true;
+    setMirrorRepoSelection('pkgOps', defaults, false);
   } else {
-    renderMirrorRepoPicker('pkgOps');
+    renderMirrorRepoPicker('pkgOps', false);
   }
   renderOsUpgradeControls('pkgOps');
 }
 
 function setPkgOpsRepoPreset(preset) {
   applyRepoPickerPreset('pkgOps', preset);
+}
+
+async function onPkgOpsAgentChange() {
+  const aid = (byId('pkgOpsAgentSelect')?.value || '').trim();
+  const agt = (state.agents || []).find(a => a.agent_id === aid);
+  if (agt && !state.pkgOpsReposUserEdited) {
+    const defaults = defaultReposForOsVersion(agt.os_version).split(/[\s,]+/).filter(Boolean);
+    state.pkgOpsReposInitialized = true;
+    setMirrorRepoSelection('pkgOps', defaults, false);
+  }
+  await loadPkgOpsInstalled();
 }
 
 async function loadPkgOpsInstalled() {
@@ -4921,9 +4954,10 @@ async function loadPkgOpsInstalled() {
     return;
   }
   const agt = (state.agents || []).find(a => a.agent_id === aid);
-  if (agt) {
+  if (agt && !state.pkgOpsReposInitialized) {
     const defaults = defaultReposForOsVersion(agt.os_version).split(/[\s,]+/).filter(Boolean);
-    setMirrorRepoSelection('pkgOps', defaults);
+    state.pkgOpsReposInitialized = true;
+    setMirrorRepoSelection('pkgOps', defaults, false);
   }
   renderOsUpgradeControls('pkgOps');
   if (statusEl) statusEl.textContent = `${agt?.hostname || aid}의 설치 패키지 목록을 불러오는 중...`;
@@ -4996,22 +5030,44 @@ function renderPkgOpsInstalled() {
 async function searchPkgOpsMirror() {
   const q = (byId('pkgOpsMirrorQuery')?.value || '').trim();
   const tbody = byId('pkgOpsMirrorBody');
+  const statusEl = byId('pkgOpsStatus');
   if (!tbody) return;
-  if (!q) {
-    notify('검색할 패키지 이름을 입력하세요.');
+  const aid = (byId('pkgOpsAgentSelect')?.value || '').trim();
+  const agt = (state.agents || []).find(a => a.agent_id === aid);
+  const picked = getSelectedMirrorRepos('pkgOps');
+  const repos = picked.length > 0
+    ? picked
+    : defaultReposForOsVersion(agt?.os_version).split(/[\s,]+/).filter(Boolean);
+  if (repos.length === 0) {
+    notify('먼저 검색할 리포지토리를 하나 이상 체크하세요.');
     return;
   }
-  const res = await apiFetch('/api/v1/repocache/packages?limit=50&q=' + encodeURIComponent(q));
+  if (statusEl) {
+    statusEl.textContent = `선택한 리포 ${repos.length}개에서 '${q || '*'}' 검색 중...`;
+  }
+  const params = new URLSearchParams({
+    q,
+    repos: repos.join(','),
+    limit: '60'
+  });
+  const res = await apiFetch('/api/v1/node-ops/repo-packages?' + params.toString());
   if (!res || !res.ok) {
-    notify('저장소 패키지 검색에 실패했습니다.');
+    notify('선택한 리포지토리에서 패키지 검색에 실패했습니다.');
     return;
   }
   const data = await res.json().catch(() => ({}));
-  const items = Array.isArray(data.packages) ? data.packages : (Array.isArray(data.items) ? data.items : []);
+  const items = Array.isArray(data.packages) ? data.packages : [];
+  const errs = Array.isArray(data.errors) ? data.errors : [];
   state.pkgOpsMirrorResults = items;
+  if (statusEl) {
+    const errNote = errs.length > 0 ? ` · 오류: ${errs.join('; ')}` : '';
+    statusEl.textContent = `선택 리포 ${repos.length}개 검색 완료: ${data.total ?? items.length}건 일치 (상위 ${items.length}건 표시)${errNote}`;
+  }
   if (items.length === 0) {
     const tr = domEl('tr');
-    const td = domEl('td', { text: `'${q}' 검색 결과가 캐시에 없습니다. 위 입력창에 패키지 이름을 직접 넣고 [신규 설치]를 누르면 NAS 미러에서 바로 설치합니다.` });
+    const td = domEl('td', {
+      text: `선택한 리포(${repos.join(', ')})에서 '${q}' 패키지를 찾지 못했습니다. 다른 리포(예: EPEL 9 또는 해당 RHEL 버전)를 체크한 뒤 다시 검색하세요.`
+    });
     td.colSpan = 4;
     tr.appendChild(td);
     tbody.replaceChildren(tr);
@@ -5169,7 +5225,7 @@ function onNodeOpsAgentChange() {
 
 function onNodeOpsReleaseverChange() {
   const rv = byId('nodeOpsReleasever')?.value || '9.4';
-  setMirrorRepoSelection('nodeOps', reposForTargetReleasever(rv));
+  setMirrorRepoSelection('nodeOps', reposForTargetReleasever(rv), false);
 }
 
 function updateNodeOpsForm() {
@@ -5184,7 +5240,7 @@ function updateNodeOpsForm() {
   if (pkgFields) pkgFields.style.display = action === 'config_apply' ? 'none' : 'flex';
   if (pkgWrap) pkgWrap.style.display = (action === 'os_minor_upgrade' || action === 'config_apply') ? 'none' : 'flex';
   if (reposWrap) reposWrap.style.display = (action === 'pkg_remove' || action === 'config_apply') ? 'none' : 'flex';
-  if (action === 'os_minor_upgrade') onNodeOpsReleaseverChange();
+  if (action === 'os_minor_upgrade' && !state.nodeOpsReposUserEdited) onNodeOpsReleaseverChange();
   else onNodeOpsAgentChange();
 }
 
@@ -5954,6 +6010,7 @@ const consoleActions = new Map(Object.entries({
   applyRepoPickerPreset,
   addCustomMirrorRepo,
   dispatchOsMinorUpgrade,
+  onPkgOpsAgentChange,
   loadPkgOpsInstalled,
   renderPkgOpsInstalled,
   searchPkgOpsMirror,
@@ -6041,6 +6098,7 @@ for (const event of ['click', 'change', 'input', 'keydown']) {
     const args = JSON.parse(el.dataset.args || '[]');
     if (name === 'assignHostAdmin') args.push(el.value);
     if (name === 'toggleRepoSource') args.push(el);
+    if (name === 'toggleMirrorRepo' && el.type === 'checkbox') args.push(Boolean(el.checked));
     const button = el.tagName === 'BUTTON' && event === 'click';
     if (button && el.hasAttribute('aria-busy')) return;
     try {
@@ -6057,10 +6115,12 @@ for (const event of ['click', 'change', 'input', 'keydown']) {
 
 document.addEventListener('click', e => {
   if (!e || !e.target || typeof document.querySelectorAll !== 'function') return;
+  if (e.target.isConnected === false) return;
+  const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
   document.querySelectorAll('details.repo-picker[open]').forEach(d => {
-    if (typeof d.contains === 'function' && !d.contains(e.target)) {
-      d.removeAttribute('open');
-    }
+    if (path.includes(d)) return;
+    if (typeof d.contains === 'function' && d.contains(e.target)) return;
+    d.removeAttribute('open');
   });
 });
 
