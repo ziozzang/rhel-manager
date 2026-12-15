@@ -483,3 +483,240 @@ test('Node Ops deployment panel submits signed streaming jobs and renders logs w
   assert.ok(fields.get('nodeOpsLogDetail').textContent.includes('<script>xss</script>'));
   assert.ok(fields.get('nodeOpsLogDetail').textContent.includes('<img src=x onerror=alert(1)>'));
 });
+
+test('Patch planner approval queue renders safely without innerHTML and triggers policy/eval/approve/reject', async () => {
+  let innerHtmlSets = 0;
+  function makeStubEl(tag = 'div', trackInnerHtml = true) {
+    const children = [];
+    const node = {
+      tagName: tag.toUpperCase(),
+      value: '',
+      checked: false,
+      className: '',
+      colSpan: 1,
+      style: {},
+      dataset: {},
+      children,
+      appendChild(child) {
+        if (child) children.push(child);
+        return child;
+      },
+      append(...kids) {
+        for (const k of kids) this.appendChild(k);
+      },
+      replaceChildren(...kids) {
+        children.length = 0;
+        for (const k of kids) this.appendChild(k);
+      },
+      addEventListener() {},
+      get textContent() {
+        return (this._text || '') + children.map(c => c.textContent || '').join(' ');
+      },
+      set textContent(v) {
+        this._text = String(v);
+        children.length = 0;
+      },
+      set innerHTML(_v) {
+        if (trackInnerHtml) innerHtmlSets += 1;
+      }
+    };
+    return node;
+  }
+
+  const fields = new Map();
+  const plannerIds = [
+    'plannerAutoPatchEnabled', 'plannerMaxFreshnessSecs', 'plannerStatusFilter',
+    'plannerMirrorBadge', 'plannerEvalStatus', 'plannerProposalsBody',
+    'nodeOpsJobsBody', 'nodeOpsCacheBadge', 'nodeOpsLogDetail', 'toast', 'tokenBadge'
+  ];
+  for (const id of plannerIds) fields.set(id, makeStubEl('div', id.startsWith('planner')));
+  fields.get('plannerAutoPatchEnabled').checked = true;
+  fields.get('plannerMaxFreshnessSecs').value = '3600';
+
+  const document = {
+    getElementById(id) {
+      if (!fields.has(id)) fields.set(id, makeStubEl('div', id.startsWith('planner')));
+      return fields.get(id);
+    },
+    createElement: (tag) => makeStubEl(tag, true),
+    createTextNode: (txt) => ({ textContent: String(txt), children: [] }),
+    querySelectorAll: () => [],
+    addEventListener() {}
+  };
+
+  const calls = [];
+  const fetch = async (url, options = {}) => {
+    calls.push({ url, method: options.method || 'GET', body: options.body || '' });
+    if (url === '/api/v1/planner/policies' && (!options.method || options.method === 'GET')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            global: {
+              scope_key: 'global',
+              auto_patch_enabled: false,
+              max_scan_freshness_secs: 86400
+            }
+          };
+        }
+      };
+    }
+    if (url === '/api/v1/planner/policies/global' && options.method === 'PUT') {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { scope_key: 'global', auto_patch_enabled: true, max_scan_freshness_secs: 3600 };
+        }
+      };
+    }
+    if (url === '/api/v1/planner/evaluate' && options.method === 'POST') {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            evaluated_hosts: 2,
+            proposals_created: 2,
+            auto_dispatched_count: 1,
+            pending_approval_count: 1
+          };
+        }
+      };
+    }
+    if (url.startsWith('/api/v1/planner/proposals?')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            mirror_signature: 'abcdef0123456789',
+            proposals: [
+              {
+                proposal_id: 'prop-000001',
+                agent_id: 'agt-gpu<script>alert(1)</script>',
+                status: 'pending_approval',
+                risk_tier: 'high_approval_required',
+                risk_reasons: ['reboot_required', 'service_restart_required', 'stale_scan', 'gpu_driver_check'],
+                affected_services: ['api.service<img src=x onerror=alert(2)>'],
+                packages: ['kernel-core', 'curl-minimal'],
+                estimated_bytes: 2097152,
+                cve_ids: ['CVE-2024-5555'],
+                gpu_compat_status: 'incompatible_blocked',
+                gpu_compat_detail: 'missing <script>kmod-nvidia</script>',
+                scan_age_secs: 90000
+              },
+              {
+                proposal_id: 'prop-000002',
+                agent_id: 'agt-low-01',
+                status: 'auto_dispatched',
+                risk_tier: 'low_auto',
+                risk_reasons: [],
+                affected_services: [],
+                packages: ['jq'],
+                estimated_bytes: 194560,
+                cve_ids: ['CVE-2024-2398'],
+                gpu_compat_status: 'not_applicable',
+                dispatched_job_id: 'njob-000007',
+                scan_age_secs: 15
+              }
+            ]
+          };
+        }
+      };
+    }
+    if (url === '/api/v1/planner/proposals' && (!options.method || options.method === 'GET')) {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            mirror_signature: 'abcdef0123456789',
+            proposals: [
+              {
+                proposal_id: 'prop-000001',
+                agent_id: 'agt-gpu<script>alert(1)</script>',
+                status: 'pending_approval',
+                risk_tier: 'high_approval_required',
+                risk_reasons: ['reboot_required', 'service_restart_required', 'stale_scan', 'gpu_driver_check'],
+                affected_services: ['api.service<img src=x onerror=alert(2)>'],
+                packages: ['kernel-core', 'curl-minimal'],
+                estimated_bytes: 2097152,
+                cve_ids: ['CVE-2024-5555'],
+                gpu_compat_status: 'incompatible_blocked',
+                gpu_compat_detail: 'missing <script>kmod-nvidia</script>',
+                scan_age_secs: 90000
+              },
+              {
+                proposal_id: 'prop-000002',
+                agent_id: 'agt-low-01',
+                status: 'auto_dispatched',
+                risk_tier: 'low_auto',
+                risk_reasons: [],
+                affected_services: [],
+                packages: ['jq'],
+                estimated_bytes: 194560,
+                cve_ids: ['CVE-2024-2398'],
+                gpu_compat_status: 'not_applicable',
+                dispatched_job_id: 'njob-000007',
+                scan_age_secs: 15
+              }
+            ]
+          };
+        }
+      };
+    }
+    if (url === '/api/v1/planner/proposals/prop-000001/approve' && options.method === 'POST') {
+      return { ok: true, status: 200, async json() { return { ok: true, job_id: 'njob-000008' }; } };
+    }
+    if (url === '/api/v1/planner/proposals/prop-000001/reject' && options.method === 'POST') {
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    }
+    if (url.startsWith('/api/v1/node-ops/')) {
+      return { ok: true, status: 200, async json() { return { jobs: [], logs: [] }; } };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  const context = vm.createContext({
+    document,
+    fetch,
+    URLSearchParams,
+    clearTimeout() {},
+    setTimeout() {},
+    window: {}
+  });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+  vm.runInContext('setToken("superadmin", "tok-test")', context);
+  innerHtmlSets = 0;
+
+  await vm.runInContext('savePlannerPolicy()', context);
+  const putCall = calls.find(c => c.url === '/api/v1/planner/policies/global' && c.method === 'PUT');
+  assert.ok(putCall);
+  assert.deepEqual(JSON.parse(putCall.body), { auto_patch_enabled: true, max_scan_freshness_secs: 3600 });
+
+  await vm.runInContext('evaluatePatchPlanner()', context);
+  assert.ok(calls.some(c => c.url === '/api/v1/planner/evaluate' && c.method === 'POST'));
+  assert.equal(innerHtmlSets, 0, 'Planner renderers must never assign innerHTML');
+
+  const bodyText = fields.get('plannerProposalsBody').textContent;
+  assert.ok(bodyText.includes('prop-000001'));
+  assert.ok(bodyText.includes('고위험 승인필요'));
+  assert.ok(bodyText.includes('저위험 자동'));
+  assert.ok(bodyText.includes('재부팅'));
+  assert.ok(bodyText.includes('서비스 재시작'));
+  assert.ok(bodyText.includes('오래된 스캔'));
+  assert.ok(bodyText.includes('GPU 비호환 차단'));
+  assert.ok(bodyText.includes('승인 및 스트림 실행'));
+  assert.ok(bodyText.includes('거부'));
+  assert.ok(bodyText.includes('agt-gpu<script>alert(1)</script>'));
+  assert.ok(bodyText.includes('api.service<img src=x onerror=alert(2)>'));
+
+  await vm.runInContext('approvePatchProposal("prop-000001")', context);
+  assert.ok(calls.some(c => c.url === '/api/v1/planner/proposals/prop-000001/approve' && c.method === 'POST'));
+
+  await vm.runInContext('rejectPatchProposal("prop-000001")', context);
+  assert.ok(calls.some(c => c.url === '/api/v1/planner/proposals/prop-000001/reject' && c.method === 'POST'));
+});

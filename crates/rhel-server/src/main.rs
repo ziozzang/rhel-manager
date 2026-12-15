@@ -4,6 +4,7 @@ mod http_limits;
 mod lifecycle;
 mod maintenance;
 mod node_ops_api;
+mod patch_planner;
 mod sbom_import;
 mod scan_storage;
 mod secdb_import;
@@ -39,6 +40,7 @@ use rhel_control::audit::AuditLog;
 use rhel_control::auth::AuthStore;
 use rhel_control::jobs::JobQueue;
 use rhel_control::node_ops::NodeOpsStore;
+use rhel_control::patch_policy::PatchPolicyStore;
 use rhel_control::rollout::{RolloutCampaign, RolloutManager};
 use rhel_control::snapshots::AgentSnapshotStore;
 use rhel_control::vuln_review::VulnReviewStore;
@@ -95,6 +97,7 @@ struct AppState {
     snapshots: AgentSnapshotStore,
     node_ops: NodeOpsStore,
     vuln_review: VulnReviewStore,
+    patch_policy: PatchPolicyStore,
     fleet_summary_cache: RwLock<HashMap<String, vuln_review_api::CachedFleetSummary>>,
     node_ops_signer: stream_delivery::NodeOpsSigner,
     stream_gateway: stream_delivery::StreamGateway,
@@ -1439,6 +1442,7 @@ fn main() {
     let snapshots = control_bundle.snapshots;
     let node_ops = control_bundle.node_ops;
     let vuln_review = control_bundle.vuln_review;
+    let patch_policy = control_bundle.patch_policy;
     let state_dir = Path::new(&state_db_path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1548,6 +1552,7 @@ fn main() {
         snapshots,
         node_ops,
         vuln_review,
+        patch_policy,
         fleet_summary_cache: RwLock::new(HashMap::new()),
         node_ops_signer,
         stream_gateway,
@@ -1633,6 +1638,8 @@ fn main() {
         pid_path.display()
     );
 
+    patch_planner::spawn_mirror_watcher_if_enabled(Arc::clone(&state));
+
     static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     for stream in listener.incoming().flatten() {
         let Some(slot) = http_limits::Slot::acquire(&ACTIVE, state.limits.connections) else {
@@ -1683,7 +1690,7 @@ fn load_scans_from_dir(dir: &str, scans: &mut BTreeMap<String, HostScan>) {
     }
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0;
@@ -3955,6 +3962,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 &state,
             );
         }
+        _ if path.starts_with("/api/v1/planner/") => {
+            patch_planner::handle_planner_route(
+                &mut stream,
+                method,
+                path,
+                &query,
+                &body,
+                &admin_actor,
+                &state,
+            );
+        }
         _ => {
             send_json(
                 &mut stream,
@@ -5344,6 +5362,7 @@ fn send_response_with_cookie(
 #[cfg(test)]
 mod tests {
     mod maintenance_http;
+    mod patch_planner;
     mod secdb_operations;
     mod stream_node_ops;
     mod trust_fixture;
@@ -5467,6 +5486,7 @@ mod tests {
             snapshots: control_bundle.snapshots,
             node_ops: control_bundle.node_ops,
             vuln_review: control_bundle.vuln_review,
+            patch_policy: control_bundle.patch_policy,
             fleet_summary_cache: RwLock::new(HashMap::new()),
             node_ops_signer,
             stream_gateway,

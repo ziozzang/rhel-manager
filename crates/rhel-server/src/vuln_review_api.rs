@@ -803,7 +803,7 @@ fn parse_minor_tuple(ver: &str) -> Option<(u64, u64)> {
     Some((maj, min))
 }
 
-fn parse_evr_triplet(evr: &str) -> Option<(String, String, String)> {
+pub(super) fn parse_evr_triplet(evr: &str) -> Option<(String, String, String)> {
     let t = evr.trim();
     if t.is_empty() {
         return None;
@@ -816,7 +816,7 @@ fn parse_evr_triplet(evr: &str) -> Option<(String, String, String)> {
     Some((epoch, ver.to_string(), rel.to_string()))
 }
 
-fn auto_select_repos_for_remediation(
+pub(super) fn auto_select_repos_for_remediation(
     state: &AppState,
     agent: &AgentRecord,
     packages: &[String],

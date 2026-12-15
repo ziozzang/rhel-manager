@@ -12,6 +12,7 @@ use rusqlite::Connection;
 use crate::admins::AdminStore;
 use crate::auth::AuthStore;
 use crate::node_ops::NodeOpsStore;
+use crate::patch_policy::PatchPolicyStore;
 use crate::snapshots::AgentSnapshotStore;
 use crate::vuln_review::VulnReviewStore;
 
@@ -237,7 +238,59 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             intel_sig TEXT NOT NULL DEFAULT '',
             summary_json TEXT NOT NULL,
             analyzed_at INTEGER NOT NULL
-        );",
+        );
+
+        CREATE TABLE IF NOT EXISTS web_patch_policies (
+            scope_key TEXT PRIMARY KEY,
+            auto_patch_enabled INTEGER NOT NULL DEFAULT 0,
+            max_scan_freshness_secs INTEGER NOT NULL DEFAULT 86400,
+            allow_service_restart_auto INTEGER NOT NULL DEFAULT 0,
+            allow_reboot_auto INTEGER NOT NULL DEFAULT 0,
+            allow_kernel_auto INTEGER NOT NULL DEFAULT 0,
+            allow_removal_auto INTEGER NOT NULL DEFAULT 0,
+            maintenance_window TEXT NOT NULL DEFAULT '',
+            updated_by TEXT NOT NULL DEFAULT 'system',
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        INSERT OR IGNORE INTO web_patch_policies (
+            scope_key, auto_patch_enabled, max_scan_freshness_secs,
+            allow_service_restart_auto, allow_reboot_auto, allow_kernel_auto,
+            allow_removal_auto, maintenance_window, updated_by, updated_at
+        ) VALUES ('global', 0, 86400, 0, 0, 0, 0, '', 'system', 0);
+
+        CREATE TABLE IF NOT EXISTS web_patch_proposals (
+            proposal_id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL,
+            snapshot_id TEXT NOT NULL,
+            mirror_signature TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL,
+            risk_tier TEXT NOT NULL,
+            risk_reasons_json TEXT NOT NULL DEFAULT '[]',
+            packages_json TEXT NOT NULL DEFAULT '[]',
+            resolved_nevras_json TEXT NOT NULL DEFAULT '[]',
+            repos_json TEXT NOT NULL DEFAULT '[]',
+            affected_services_json TEXT NOT NULL DEFAULT '[]',
+            reboot_required INTEGER NOT NULL DEFAULT 0,
+            gpu_compat_status TEXT NOT NULL DEFAULT 'not_applicable',
+            gpu_compat_detail TEXT NOT NULL DEFAULT '',
+            scan_age_secs INTEGER NOT NULL DEFAULT 0,
+            estimated_bytes INTEGER NOT NULL DEFAULT 0,
+            cve_ids_json TEXT NOT NULL DEFAULT '[]',
+            dispatched_job_id TEXT NOT NULL DEFAULT '',
+            approved_by TEXT NOT NULL DEFAULT '',
+            approved_at INTEGER,
+            rejected_by TEXT NOT NULL DEFAULT '',
+            rejection_reason TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_web_patch_proposals_agent_status
+            ON web_patch_proposals(agent_id, status, created_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_web_patch_proposals_status
+            ON web_patch_proposals(status, risk_tier, created_at DESC);",
     )
     .map_err(|e| format!("init control-web schema: {e}"))?;
 
@@ -262,6 +315,24 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         "TEXT NOT NULL DEFAULT 'unknown'",
     )?;
     ensure_column(conn, "web_agents", "last_scan_at", "INTEGER")?;
+    ensure_column(
+        conn,
+        "web_patch_proposals",
+        "resolved_nevras_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_column(
+        conn,
+        "web_patch_proposals",
+        "rejected_by",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "web_patch_proposals",
+        "rejection_reason",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
     Ok(())
 }
 
@@ -288,6 +359,7 @@ pub struct ControlWebBundle {
     pub snapshots: AgentSnapshotStore,
     pub node_ops: NodeOpsStore,
     pub vuln_review: VulnReviewStore,
+    pub patch_policy: PatchPolicyStore,
 }
 
 impl ControlWebBundle {
@@ -297,13 +369,15 @@ impl ControlWebBundle {
         let auth = AuthStore::open_with_connection(Arc::clone(&db))?;
         let snapshots = AgentSnapshotStore::open_with_connection(Arc::clone(&db))?;
         let node_ops = NodeOpsStore::open_with_connection(Arc::clone(&db))?;
-        let vuln_review = VulnReviewStore::open_with_connection(db)?;
+        let vuln_review = VulnReviewStore::open_with_connection(Arc::clone(&db))?;
+        let patch_policy = PatchPolicyStore::open_with_connection(db)?;
         Ok(Self {
             admins,
             auth,
             snapshots,
             node_ops,
             vuln_review,
+            patch_policy,
         })
     }
 }
