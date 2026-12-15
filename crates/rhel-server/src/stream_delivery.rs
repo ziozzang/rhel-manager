@@ -99,15 +99,21 @@ pub struct SignedActionEnvelope {
     pub plan_sha256: String,
     pub signature_hex: String,
     pub pubkey_hex: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub signing_key_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_policy: Option<crate::trust_pki::SignedTrustPolicy>,
     pub plan_json: String,
 }
 
 /// Persistent Ed25519 PKCS#8 signing keypair stored with `0600` permissions.
+#[allow(dead_code)]
 pub struct NodeOpsSigner {
     keypair: Ed25519KeyPair,
     pubkey_hex: String,
 }
 
+#[allow(dead_code)]
 impl NodeOpsSigner {
     pub fn load_or_create(key_path: &Path) -> Result<Self, String> {
         if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -199,6 +205,8 @@ impl NodeOpsSigner {
             plan_sha256,
             signature_hex,
             pubkey_hex: self.pubkey_hex.clone(),
+            signing_key_id: String::new(),
+            trust_policy: None,
             plan_json,
         })
     }

@@ -714,6 +714,33 @@ fn mirror_repos_endpoint_lists_and_categorizes_published_repos() {
         "repos": ["epel-xz-test"],
         "packages": ["htop"]
     });
+    // Fail-closed: unpinned GPG key on disk must be rejected before sync/approval!
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/node-ops/agents/{agent_id}/jobs"),
+        ADMIN,
+        xz_job.to_string().as_bytes(),
+    );
+    assert_eq!(
+        code,
+        400,
+        "unpinned GPG key must fail closed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(String::from_utf8_lossy(&body).contains("gpg_key_unapproved"));
+
+    // Pin & approve mirror GPG keys under Root Ed25519 signature via trust API.
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        "/api/v1/trust/gpg-keys/sync-mirror",
+        ADMIN,
+        br#"{"auto_approve":true}"#,
+    );
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+
+    // Now creating the job succeeds and embeds both the pinned GPG key and Root-signed trust policy!
     let (code, _, body) = http_req(
         &state,
         "POST",
@@ -723,6 +750,11 @@ fn mirror_repos_endpoint_lists_and_categorizes_published_repos() {
     );
     assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
     let job_val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        job_val["signed_envelope_json"]["trust_policy"]["root_signature_hex"]
+            .as_str()
+            .is_some_and(|s| s.len() == 128)
+    );
     let plan_str = job_val["signed_envelope_json"]["plan_json"]
         .as_str()
         .unwrap();
@@ -730,4 +762,32 @@ fn mirror_repos_endpoint_lists_and_categorizes_published_repos() {
     let keys = plan_val["gpg_keys_pem"].as_array().unwrap();
     assert_eq!(keys.len(), 1);
     assert!(keys[0].as_str().unwrap().contains("TESTKEYDATA"));
+
+    // Tampering disk GPG key after pinning must fail closed!
+    fs::write(
+        mirror.join("keys").join("epel-xz-test.gpg"),
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\nEVILKEY\n-----END PGP PUBLIC KEY BLOCK-----\n",
+    )
+    .unwrap();
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/node-ops/agents/{agent_id}/jobs"),
+        ADMIN,
+        xz_job.to_string().as_bytes(),
+    );
+    assert_eq!(code, 400);
+    assert!(String::from_utf8_lossy(&body).contains("gpg_key_tampered"));
+
+    // Rotate server signing key via HTTP API and verify monotonic generation bump.
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        "/api/v1/trust/signing-keys/rotate",
+        ADMIN,
+        br#"{"label":"q4-rotate","valid_days":90}"#,
+    );
+    assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+    let rot: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rot["policy"]["generation"], 2);
 }

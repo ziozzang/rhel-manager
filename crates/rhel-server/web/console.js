@@ -55,7 +55,8 @@ const state = {
   nodeOpsReposUserEdited: false,
   plannerPolicy: null,
   plannerProposals: [],
-  plannerMirrorSig: ''
+  plannerMirrorSig: '',
+  trustSummary: null
 };
 
 const byId = id => document.getElementById(id);
@@ -504,6 +505,7 @@ async function switchTab(name) {
     await Promise.all([loadMirrorRepos(), loadPkgOpsInstalled()]);
   }
   if (name === 'audit') await loadAudit();
+  if (name === 'trust') await loadTrustSummary();
   if (name === 'fleet-cve') await loadFleetCves();
   if (name === 'system' && hasAccess('superadmin')) await loadSystemStatus();
 }
@@ -4180,6 +4182,49 @@ function selectFleetCveImpact(cveId) {
   }
 }
 
+function computeHostPatchClearedCves(allItems, selected, hostRow) {
+  if (!hostRow || hostRow.track !== 'A') {
+    return { total: 0, bonusCount: 0, kevCount: 0, cveLines: [], bonusIds: [] };
+  }
+  const hostKey = hostRow.agent_id || hostRow.hostname || '';
+  const pkgName = hostRow.package_name || '';
+  const allowUpgrade = Boolean(hostRow.upgrade_minor);
+  const matched = [];
+  const seen = new Set();
+
+  for (const item of (allItems || [])) {
+    if (!item || !item.cve_id || seen.has(item.cve_id)) continue;
+    const hit = (item.affected_hosts || []).find(ah =>
+      ah && ah.track === 'A'
+      && (ah.agent_id || ah.hostname || '') === hostKey
+      && ah.package_name === pkgName
+      && (allowUpgrade || !ah.upgrade_minor)
+    );
+    if (hit) {
+      seen.add(item.cve_id);
+      matched.push({
+        cve_id: item.cve_id,
+        severity: item.severity || 'Moderate',
+        has_kev: Boolean(item.has_kev),
+        is_selected: item.cve_id === selected.cve_id
+      });
+    }
+  }
+  if (selected.cve_id && !seen.has(selected.cve_id)) {
+    matched.unshift({
+      cve_id: selected.cve_id,
+      severity: selected.severity || 'Moderate',
+      has_kev: Boolean(selected.has_kev),
+      is_selected: true
+    });
+  }
+  matched.sort((a, b) => Number(b.is_selected) - Number(a.is_selected) || Number(b.has_kev) - Number(a.has_kev));
+  const bonusIds = matched.filter(m => !m.is_selected).map(m => m.cve_id);
+  const kevCount = matched.filter(m => m.has_kev).length;
+  const cveLines = matched.map(m => `${m.cve_id} [${m.severity}${m.has_kev ? ' · KEV' : ''}]${m.is_selected ? ' (선택)' : ''}`);
+  return { total: matched.length, bonusCount: bonusIds.length, kevCount, cveLines, bonusIds };
+}
+
 function renderFleetImpactDetail() {
   const tbody = byId('fleetImpactHostsBody');
   const badge = byId('fleetImpactBadge');
@@ -4190,11 +4235,11 @@ function renderFleetImpactDetail() {
   const selected = items.find(i => i.cve_id === state.selectedFleetCveId) || null;
   if (!selected) {
     if (badge) badge.textContent = 'CVE를 선택하세요';
-    if (summary) summary.textContent = '위 표에서 CVE의 임팩트 상세를 누르면 서버별 배포 영향과 변경 버전을 확인할 수 있습니다.';
+    if (summary) summary.textContent = '위 표에서 CVE의 임팩트 상세를 누르면 서버별 배포 영향과 패치 시 해소되는 CVE 목록을 확인할 수 있습니다.';
     if (batchBtn) batchBtn.disabled = true;
     const tr = domEl('tr');
-    const td = domEl('td', { text: '상단 CVE 표에서 항목을 선택하면 서버별 배포 임팩트가 표시됩니다.' });
-    td.colSpan = 7;
+    const td = domEl('td', { text: '상단 CVE 표에서 항목을 선택하면 서버별 배포 임팩트와 해소되는 CVE 목록이 표시됩니다.' });
+    td.colSpan = 8;
     tr.appendChild(td);
     tbody.replaceChildren(tr);
     return;
@@ -4203,13 +4248,24 @@ function renderFleetImpactDetail() {
   const hosts = selected.affected_hosts || [];
   const imp = selected.impact || {};
   const distros = (selected.distros || []).join(', ') || '-';
+  const perHostClear = hosts.map(h => computeHostPatchClearedCves(items, selected, h));
+  const allBonusCves = new Set();
+  perHostClear.forEach(c => c.bonusIds.forEach(id => allBonusCves.add(id)));
+  const fixableHostsCount = hosts.filter(h => h.track === 'A' && !h.excepted).length;
+
   if (badge) {
-    badge.textContent = `${selected.cve_id} · ${selected.severity || ''} · ${imp.summary || '분석됨'}`;
+    const clearTag = fixableHostsCount > 0
+      ? `패치 시 해소 (${fixableHostsCount}/${hosts.length}대${allBonusCves.size > 0 ? ` · 연관 CVE +${allBonusCves.size}건 동시 해소` : ''})`
+      : '수정판 미발행 (Track B)';
+    badge.textContent = `${selected.cve_id} · ${selected.severity || ''} · ${clearTag}`;
   }
   if (summary) {
     const epssPct = (Number(selected.max_epss || 0) * 100).toFixed(2) + '%';
     const svcs = (imp.affected_services || []).length > 0 ? (imp.affected_services || []).join(', ') : '없음';
-    summary.textContent = `Advisory: ${selected.advisory_id || '-'} | 배포판: ${distros} | 영향 서버: ${selected.affected_hosts_count ?? hosts.length}대 | KEV: ${selected.has_kev ? '예' : '아니오'} (EPSS ${epssPct}) | 재부팅 대상: ${imp.reboot_hosts_count || 0}대 · 서비스 재시작: ${imp.service_restart_hosts_count || 0}대 · 메모리 적재: ${imp.in_memory_hosts_count || 0}대 | 영향 서비스: ${svcs}`;
+    const clearSummary = fixableHostsCount > 0
+      ? `패치 시 ${selected.cve_id} 해소 (${fixableHostsCount}/${hosts.length}대)${allBonusCves.size > 0 ? ` + 동일 패키지 연관 CVE ${allBonusCves.size}건 추가 해소` : ''}`
+      : `현재 수정 버전 미발행 (Track B — 패치로 해소 불가, 예외/완화 검토)`;
+    summary.textContent = `${clearSummary} | Advisory: ${selected.advisory_id || '-'} | 배포판: ${distros} | KEV: ${selected.has_kev ? '예' : '아니오'} (EPSS ${epssPct}) | 재부팅: ${imp.reboot_hosts_count || 0}대 · 서비스 재시작: ${imp.service_restart_hosts_count || 0}대 · 영향 서비스: ${svcs}`;
   }
 
   const patchableAgents = [...new Set(hosts.filter(h => h.agent_id && h.track === 'A' && !h.excepted).map(h => h.agent_id))];
@@ -4223,14 +4279,15 @@ function renderFleetImpactDetail() {
   if (hosts.length === 0) {
     const tr = domEl('tr');
     const td = domEl('td', { text: '영향받는 활성 서버가 없습니다.' });
-    td.colSpan = 7;
+    td.colSpan = 8;
     tr.appendChild(td);
     tbody.replaceChildren(tr);
     return;
   }
 
-  const rows = hosts.map(h => {
+  const rows = hosts.map((h, idx) => {
     const tr = domEl('tr');
+    const clearInfo = perHostClear[idx];
     const groupMeta = [h.host_group, h.criticality].filter(Boolean).join(' · ') || '미분류';
     const tdHost = domEl('td', {},
       domEl('strong', { text: h.hostname || h.agent_id || '-' }),
@@ -4249,6 +4306,39 @@ function renderFleetImpactDetail() {
         ? domEl('div', { style: 'font-size:11px;color:var(--accent);margin-top:2px;', text: h.fix_strategy_label })
         : null
     );
+
+    let clearLabel = '미해소 (Track B · 수정판 없음)';
+    let clearCls = 'pill-muted';
+    if (h.track === 'A') {
+      if (h.upgrade_minor) {
+        clearLabel = `RHEL ${h.upgrade_minor} 판올림 시 해소`;
+        clearCls = 'pill-important';
+      } else if (h.reboot_required) {
+        clearLabel = '패치+재부팅 후 해소';
+        clearCls = 'pill-important';
+      } else if ((h.affected_services || []).length > 0 || h.in_memory_loaded) {
+        clearLabel = '패치+서비스 재시작 후 해소';
+        clearCls = 'pill-important';
+      } else {
+        clearLabel = '패치 즉시 CVE 해소';
+        clearCls = 'pill-safe';
+      }
+    }
+    const clearTip = clearInfo.total > 0
+      ? `이 서버의 ${h.package_name} 패치 시 해소되는 CVE (${clearInfo.total}건):\n`
+        + clearInfo.cveLines.slice(0, 35).join('\n')
+        + (clearInfo.cveLines.length > 35 ? `\n… 외 ${clearInfo.cveLines.length - 35}건` : '')
+      : '현재 활성 리포에 수정 버전이 발행되지 않았습니다.';
+    const bonusText = clearInfo.total > 0
+      ? (clearInfo.bonusCount > 0
+        ? `총 ${clearInfo.total}건 해소 (연관 +${clearInfo.bonusCount}건${clearInfo.kevCount > 0 ? ` · KEV ${clearInfo.kevCount}건` : ''})`
+        : `${selected.cve_id} 1건 해소`)
+      : '예외 승인 또는 완화 검토';
+    const tdClear = domEl('td', { title: clearTip },
+      domEl('span', { className: `pill ${clearCls}`, text: clearLabel }),
+      domEl('div', { className: 'mono has-tip', style: 'font-size:11px;color:var(--muted);margin-top:3px;', title: clearTip, text: bonusText })
+    );
+
     const tdImp = domEl('td', {},
       domEl('span', {
         className: 'pill ' + (h.reboot_required ? 'pill-critical' : (h.risk_tier === 'high_approval_required' ? 'pill-important' : 'pill-safe')),
@@ -4285,7 +4375,7 @@ function renderFleetImpactDetail() {
     } else {
       tdAct.appendChild(domEl('span', { style: 'font-size:11px;color:var(--muted);', text: h.excepted ? '예외 승인됨' : (h.track !== 'A' ? 'Track B' : '에이전트 미등록') }));
     }
-    tr.append(tdHost, tdDistro, tdOwners, tdPkg, tdImp, tdSvc, tdAct);
+    tr.append(tdHost, tdDistro, tdOwners, tdPkg, tdClear, tdImp, tdSvc, tdAct);
     return tr;
   });
   tbody.replaceChildren(...rows);
@@ -5964,6 +6054,386 @@ function renderPlannerProposals() {
   tbody.replaceChildren(...rows);
 }
 
+// --- 키 · 서명 관리 (Root 신뢰 체인 · GPG 키링 고정 · 사내 커스텀 RPM 서명) ---
+function formatTrustUnixUtc(ts) {
+  const n = Number(ts || 0);
+  if (!Number.isFinite(n) || n <= 0) return '무기한';
+  try {
+    return new Date(n * 1000).toISOString().replace('T', ' ').slice(0, 16) + 'Z';
+  } catch {
+    return String(n);
+  }
+}
+
+async function loadTrustSummary() {
+  const keysBody = byId('trustSigningKeysBody');
+  const gpgBody = byId('trustGpgKeysBody');
+  const res = await apiFetch('/api/v1/trust/summary');
+  if (!res || !res.ok) {
+    if (keysBody) {
+      const tr = domEl('tr');
+      const td = domEl('td', { text: '키·서명 정보를 보려면 최고 관리자 로그인이 필요합니다.' });
+      td.colSpan = 5;
+      tr.appendChild(td);
+      keysBody.replaceChildren(tr);
+    }
+    if (gpgBody) {
+      const tr = domEl('tr');
+      const td = domEl('td', { text: 'GPG 신뢰 목록을 보려면 최고 관리자 로그인이 필요합니다.' });
+      td.colSpan = 6;
+      tr.appendChild(td);
+      gpgBody.replaceChildren(tr);
+    }
+    return;
+  }
+  state.trustSummary = await res.json().catch(() => null);
+  renderTrustSummary();
+}
+
+function renderTrustSummary() {
+  const data = state.trustSummary;
+  if (!data) return;
+
+  const rootPub = String(data.root_pubkey_hex || '');
+  const pol = data.policy || {};
+  if (byId('trustRootShort')) {
+    byId('trustRootShort').textContent = rootPub ? `${rootPub.slice(0, 16)}…` : '—';
+    byId('trustRootShort').title = rootPub;
+  }
+  if (byId('trustPolicyMeta')) {
+    byId('trustPolicyMeta').textContent = `정책 세대 #${pol.generation || 1} · 활성키 ${pol.active_key_id || '—'} · 폐기 ${(pol.revoked_key_ids || []).length}건`;
+  }
+
+  const kr = data.gpg_keyring || {};
+  if (byId('trustGpgApproved')) {
+    byId('trustGpgApproved').textContent = `${kr.approved_keys ?? 0} / ${kr.total_keys ?? 0}개`;
+  }
+  if (byId('trustGpgMeta')) {
+    byId('trustGpgMeta').textContent = `세대 #${kr.generation || 1} · 승인대기 ${kr.pending_keys ?? 0} · 폐기 ${kr.revoked_keys ?? 0}`;
+  }
+  const sigBadge = byId('trustGpgSigBadge');
+  if (sigBadge) {
+    sigBadge.className = 'pill ' + (kr.root_signature_valid ? 'pill-safe' : 'pill-critical');
+    sigBadge.textContent = kr.root_signature_valid ? 'Root Ed25519 서명 검증됨' : '서명 검증 실패';
+  }
+
+  const ig = data.internal_gpg || null;
+  if (byId('trustInternalGpgState')) {
+    byId('trustInternalGpgState').textContent = ig ? `${ig.algorithm || 'RSA-4096'} 활성` : '미생성';
+  }
+  if (byId('trustInternalGpgFp')) {
+    byId('trustInternalGpgFp').textContent = ig ? `${ig.fingerprint || ''} (${ig.uid || ''})` : '사내 서명키를 생성하면 자동 활성화됩니다.';
+  }
+  const dlBtn = byId('trustDownloadInternalGpgBtn');
+  if (dlBtn) dlBtn.disabled = !ig;
+
+  const keysBody = byId('trustSigningKeysBody');
+  if (keysBody) {
+    const dkeys = Array.isArray(pol.delegated_keys) ? pol.delegated_keys : [];
+    const revokedSet = new Set(Array.isArray(pol.revoked_key_ids) ? pol.revoked_key_ids : []);
+    if (dkeys.length === 0) {
+      const tr = domEl('tr');
+      const td = domEl('td', { text: '등록된 서버 서명키가 없습니다.' });
+      td.colSpan = 5;
+      tr.appendChild(td);
+      keysBody.replaceChildren(tr);
+    } else {
+      const rows = [...dkeys].reverse().map(k => {
+        const isActive = k.key_id === pol.active_key_id;
+        const isRevoked = Boolean(k.revoked || revokedSet.has(k.key_id));
+        const stLabel = isRevoked ? '폐기됨' : (isActive ? '활성 (현재 서명중)' : '유예 (이전 키)');
+        const stCls = isRevoked ? 'pill-critical' : (isActive ? 'pill-safe' : 'pill-important');
+        const tr = domEl('tr');
+        const act = domEl('div', { className: 'toolbar-group' });
+        if (!isRevoked) {
+          act.appendChild(domEl('button', {
+            type: 'button',
+            className: 'sm danger',
+            text: isActive ? '폐기 및 즉시 교체' : '즉시 폐기',
+            dataset: { click: 'revokeServerSigningKey', args: JSON.stringify([k.key_id || '']) }
+          }));
+        } else {
+          act.appendChild(domEl('span', { style: 'font-size:11.5px;color:var(--muted);', text: '영구 차단됨' }));
+        }
+        tr.append(
+          domEl('td', {},
+            domEl('strong', { className: 'mono', text: k.key_id || '' }),
+            domEl('div', { style: 'font-size:11.5px;color:var(--muted);', text: k.label || '' })
+          ),
+          domEl('td', { className: 'mono', title: k.pubkey_hex || '', text: `${String(k.pubkey_hex || '').slice(0, 24)}…` }),
+          domEl('td', { className: 'mono', style: 'font-size:11.5px;', text: `${formatTrustUnixUtc(k.not_before)} ~ ${formatTrustUnixUtc(k.not_after)}` }),
+          domEl('td', {}, domEl('span', { className: `pill ${stCls}`, text: stLabel })),
+          domEl('td', {}, act)
+        );
+        return tr;
+      });
+      keysBody.replaceChildren(...rows);
+    }
+  }
+
+  const gpgBody = byId('trustGpgKeysBody');
+  if (gpgBody) {
+    const gkeys = Array.isArray(kr.keys) ? kr.keys : [];
+    if (gkeys.length === 0) {
+      const tr = domEl('tr');
+      const td = domEl('td', { text: '등록된 GPG 신뢰 키가 없습니다. 상단의 [NAS 미러 GPG 키 동기화·고정]을 누르세요.' });
+      td.colSpan = 6;
+      tr.appendChild(td);
+      gpgBody.replaceChildren(tr);
+    } else {
+      const srcLabels = { nas_mirror: 'NAS 미러', custom: '커스텀', internal_signing: '사내 서명키' };
+      const rows = gkeys.map(k => {
+        const st = String(k.status || 'pending');
+        const stCls = st === 'approved' ? 'pill-safe' : (st === 'revoked' ? 'pill-critical' : 'pill-important');
+        const stTxt = st === 'approved' ? '승인 · 고정됨' : (st === 'revoked' ? '폐기됨' : '승인 대기');
+        const act = domEl('div', { className: 'toolbar-group' });
+        if (st !== 'approved') {
+          act.appendChild(domEl('button', {
+            type: 'button',
+            className: 'sm primary',
+            text: '승인',
+            dataset: { click: 'decideGpgKeyStatus', args: JSON.stringify([k.repo_id || '', k.fingerprint || '', 'approve']) }
+          }));
+        }
+        if (st !== 'revoked') {
+          act.appendChild(domEl('button', {
+            type: 'button',
+            className: 'sm danger',
+            text: '폐기',
+            dataset: { click: 'decideGpgKeyStatus', args: JSON.stringify([k.repo_id || '', k.fingerprint || '', 'revoke']) }
+          }));
+        }
+        const tr = domEl('tr');
+        tr.append(
+          domEl('td', {},
+            domEl('strong', { className: 'mono', text: k.repo_id || '' }),
+            domEl('div', {}, domEl('span', { className: 'pill pill-muted', text: srcLabels[k.source] || k.source || '' }))
+          ),
+          domEl('td', { style: 'font-size:12px;', text: k.uid || '-' }),
+          domEl('td', {},
+            domEl('div', { className: 'mono', style: 'font-size:11.5px;', text: k.fingerprint || '' }),
+            domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `${k.algorithm || 'PGP'} · SHA256 ${String(k.pem_sha256 || '').slice(0, 12)}` })
+          ),
+          domEl('td', { className: 'mono', style: 'font-size:11.5px;', text: formatTrustUnixUtc(k.expires_at) }),
+          domEl('td', {}, domEl('span', { className: `pill ${stCls}`, text: stTxt })),
+          domEl('td', {}, act)
+        );
+        return tr;
+      });
+      gpgBody.replaceChildren(...rows);
+    }
+  }
+}
+
+async function rotateServerSigningKey() {
+  const label = (byId('trustRotateLabel')?.value || '').trim();
+  const validDays = Number(byId('trustRotateDays')?.value || 180);
+  const statusEl = byId('trustChainStatus');
+  if (statusEl) statusEl.textContent = '새 Ed25519 서버 서명키 생성 및 Root 위임 서명 중...';
+  const res = await maintenanceFetch('superadmin', '/api/v1/trust/signing-keys/rotate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ label, valid_days: Math.max(7, Math.floor(validDays || 180)) })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = out.error || `서명키 교체 실패 (HTTP ${res.status})`;
+    if (statusEl) statusEl.textContent = '오류: ' + msg;
+    notify(msg);
+    return;
+  }
+  if (byId('trustRotateLabel')) byId('trustRotateLabel').value = '';
+  const msg = `서버 서명키 교체 완료: ${out.new_key?.key_id || ''} (정책 세대 #${out.policy?.generation || ''})`;
+  if (statusEl) statusEl.textContent = msg;
+  notify(msg);
+  await loadTrustSummary();
+}
+
+async function revokeServerSigningKey(keyId) {
+  if (!keyId) return;
+  const statusEl = byId('trustChainStatus');
+  const res = await maintenanceFetch('superadmin', `/api/v1/trust/signing-keys/${encodeURIComponent(keyId)}/revoke`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = out.error || `서명키 폐기 실패 (HTTP ${res.status})`;
+    if (statusEl) statusEl.textContent = '오류: ' + msg;
+    notify(msg);
+    return;
+  }
+  const msg = `서명키 '${keyId}' 영구 폐기 완료 (세대 #${out.policy?.generation || ''} · 현 활성키 ${out.policy?.active_key_id || ''})`;
+  if (statusEl) statusEl.textContent = msg;
+  notify(msg);
+  await loadTrustSummary();
+}
+
+async function syncMirrorGpgKeys() {
+  const statusEl = byId('trustGpgStatus');
+  if (statusEl) statusEl.textContent = 'NAS 미러 GPG 키 지문 검사 및 Root 서명 고정 중...';
+  const res = await maintenanceFetch('superadmin', '/api/v1/trust/gpg-keys/sync-mirror', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ auto_approve: true })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = out.error || `동기화 실패 (HTTP ${res.status})`;
+    if (statusEl) statusEl.textContent = '오류: ' + msg;
+    notify(msg);
+    return;
+  }
+  const warnCnt = Array.isArray(out.tamper_warnings) ? out.tamper_warnings.length : 0;
+  const msg = `동기화 완료: 검사 ${out.scanned || 0}건 · 신규 고정 ${out.added || 0}건 · 기존 일치 ${out.unchanged || 0}건`
+    + (warnCnt > 0 ? ` · 변조 경고 ${warnCnt}건: ${out.tamper_warnings.join('; ')}` : '');
+  if (statusEl) statusEl.textContent = msg;
+  notify(msg);
+  await loadTrustSummary();
+}
+
+async function importCustomGpgKey() {
+  const repoId = (byId('trustGpgImportRepo')?.value || '').trim();
+  const pem = (byId('trustGpgImportPem')?.value || '').trim();
+  const statusEl = byId('trustGpgStatus');
+  if (!repoId || !pem) {
+    notify('리포 ID와 PGP 공개키 블록(PEM)을 모두 입력하세요.');
+    return;
+  }
+  const res = await maintenanceFetch('superadmin', '/api/v1/trust/gpg-keys/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repo_id: repoId, pem, approve: true })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = out.error || `GPG 키 등록 실패 (HTTP ${res.status})`;
+    if (statusEl) statusEl.textContent = '오류: ' + msg;
+    notify(msg);
+    return;
+  }
+  if (byId('trustGpgImportRepo')) byId('trustGpgImportRepo').value = '';
+  if (byId('trustGpgImportPem')) byId('trustGpgImportPem').value = '';
+  const msg = `GPG 키 등록·승인 완료: ${out.key?.repo_id || repoId} (${out.key?.fingerprint || ''})`;
+  if (statusEl) statusEl.textContent = msg;
+  notify(msg);
+  await loadTrustSummary();
+}
+
+async function decideGpgKeyStatus(repoId, fingerprint, action) {
+  if (!fingerprint) return;
+  const res = await maintenanceFetch('superadmin', `/api/v1/trust/gpg-keys/${encodeURIComponent(fingerprint)}/${encodeURIComponent(action)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repo_id: repoId || '' })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    notify(out.error || `키 상태 변경 실패 (HTTP ${res.status})`);
+    return;
+  }
+  notify(`GPG 키 ${action === 'approve' ? '승인' : '폐기'} 완료: ${fingerprint.slice(0, 16)}…`);
+  await loadTrustSummary();
+}
+
+async function initInternalGpgKey() {
+  const name = (byId('trustInternalName')?.value || '').trim();
+  const email = (byId('trustInternalEmail')?.value || '').trim();
+  const expireDays = Number(byId('trustInternalExpire')?.value || 1095);
+  const statusEl = byId('trustInternalInitStatus');
+  if (statusEl) statusEl.textContent = '사내 RSA-4096 GPG 키 생성 및 신뢰 목록 고정 중...';
+  const res = await maintenanceFetch('superadmin', '/api/v1/trust/internal-gpg/init', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, email, expire_days: Math.max(30, Math.floor(expireDays || 1095)) })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = out.error || `사내 GPG 키 생성 실패 (HTTP ${res.status})`;
+    if (statusEl) statusEl.textContent = '오류: ' + msg;
+    notify(msg);
+    return;
+  }
+  const msg = `사내 GPG 서명키 생성 완료: ${out.internal_gpg?.fingerprint || ''}`;
+  if (statusEl) statusEl.textContent = msg;
+  notify(msg);
+  await loadTrustSummary();
+}
+
+async function downloadInternalGpgPubkey() {
+  const res = await maintenanceFetch('superadmin', '/api/v1/trust/internal-gpg/pubkey');
+  if (!res || !res.ok) {
+    notify('사내 GPG 공개키가 아직 생성되지 않았습니다.');
+    return;
+  }
+  saveBlob(await res.blob(), 'RPM-GPG-KEY-rhel-manager-internal.asc');
+  notify('사내 GPG 공개키(.asc)를 다운로드했습니다.');
+}
+
+async function signUploadedRpmFile() {
+  const fileInput = byId('trustSignRpmFile');
+  const file = fileInput && fileInput.files ? fileInput.files[0] : null;
+  const statusEl = byId('trustSignRpmStatus');
+  if (!file) {
+    notify('서명할 .rpm 파일을 먼저 선택하세요.');
+    return;
+  }
+  if (statusEl) statusEl.textContent = `'${file.name}'에 사내 GPG 서명 중...`;
+  const res = await maintenanceFetch('superadmin', '/api/v1/trust/internal-gpg/sign-rpm', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: file
+  });
+  if (!res) return;
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    const msg = err.error || `RPM 서명 실패 (HTTP ${res.status})`;
+    if (statusEl) statusEl.textContent = '오류: ' + msg;
+    notify(msg);
+    return;
+  }
+  const blob = await res.blob();
+  const signedName = file.name.endsWith('.rpm') ? file.name.replace(/\.rpm$/i, '.signed.rpm') : `${file.name}.signed.rpm`;
+  saveBlob(blob, signedName);
+  const fp = (res.headers && res.headers.get && res.headers.get('X-RPM-GPG-Fingerprint')) || '';
+  const msg = `서명 완료: ${signedName}${fp ? ` (GPG ${fp.slice(0, 16)}…)` : ''}`;
+  if (statusEl) statusEl.textContent = msg;
+  notify(msg);
+}
+
+async function signLocalCustomRepo() {
+  const repoId = (byId('trustSignLocalRepoId')?.value || '').trim();
+  const statusEl = byId('trustSignRpmStatus');
+  if (!repoId) {
+    notify('서명할 로컬 커스텀 리포 ID를 입력하세요.');
+    return;
+  }
+  if (statusEl) statusEl.textContent = `로컬 커스텀 리포 '${repoId}' 내 RPM 일괄 서명 및 메타데이터 갱신 중...`;
+  const res = await maintenanceFetch('superadmin', '/api/v1/trust/internal-gpg/sign-repo', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repo_id: repoId })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = out.error || `로컬 리포 서명 실패 (HTTP ${res.status})`;
+    if (statusEl) statusEl.textContent = '오류: ' + msg;
+    notify(msg);
+    return;
+  }
+  const msg = `로컬 리포 '${repoId}' 서명 완료: ${out.signed_count || 0}개 RPM 서명 및 repodata 갱신됨`;
+  if (statusEl) statusEl.textContent = msg;
+  notify(msg);
+}
+
 const consoleActions = new Map(Object.entries({
   analyzeStandalonePackage, openStandaloneFromRepo, resolveMissingWithRepos, prefillRecommendedRepo,
   searchStandaloneCandidates, toggleStandaloneTarget, clearStandaloneTargets, pickAndAnalyzeStandalone, focusGraphCard,
@@ -6028,6 +6498,16 @@ const consoleActions = new Map(Object.entries({
   evaluatePatchPlanner,
   approvePatchProposal,
   rejectPatchProposal,
+  loadTrustSummary,
+  rotateServerSigningKey,
+  revokeServerSigningKey,
+  syncMirrorGpgKeys,
+  importCustomGpgKey,
+  decideGpgKeyStatus,
+  initInternalGpgKey,
+  downloadInternalGpgPubkey,
+  signUploadedRpmFile,
+  signLocalCustomRepo,
   onGraphNodeClick,
   planBundle,
   probeExternalRepo,

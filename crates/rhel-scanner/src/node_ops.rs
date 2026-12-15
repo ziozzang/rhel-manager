@@ -101,6 +101,48 @@ pub struct ActionPlan {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelegatedSigningKey {
+    pub key_id: String,
+    pub pubkey_hex: String,
+    #[serde(default)]
+    pub label: String,
+    pub not_before: u64,
+    pub not_after: u64,
+    #[serde(default)]
+    pub revoked: bool,
+    #[serde(default)]
+    pub revoked_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustPolicyDoc {
+    pub schema_version: u32,
+    pub generation: u64,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub active_key_id: String,
+    #[serde(default)]
+    pub delegated_keys: Vec<DelegatedSigningKey>,
+    #[serde(default)]
+    pub revoked_key_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedTrustPolicy {
+    pub policy_json: String,
+    pub policy_sha256: String,
+    pub root_pubkey_hex: String,
+    pub root_signature_hex: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct TrustPolicyCheckpoint {
+    generation: u64,
+    #[serde(default)]
+    revoked_key_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedActionEnvelope {
     pub schema_version: u32,
     pub job_id: String,
@@ -108,6 +150,10 @@ pub struct SignedActionEnvelope {
     pub plan_sha256: String,
     pub signature_hex: String,
     pub pubkey_hex: String,
+    #[serde(default)]
+    pub signing_key_id: String,
+    #[serde(default)]
+    pub trust_policy: Option<SignedTrustPolicy>,
     pub plan_json: String,
 }
 
@@ -338,7 +384,30 @@ fn record_replay_journal(path: &Path, plan_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Verifies Ed25519 signature, plan SHA-256, target `agent_id`, expiration, replay journal,
+fn load_trust_checkpoint(path: &Path) -> TrustPolicyCheckpoint {
+    fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<TrustPolicyCheckpoint>(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_trust_checkpoint(path: &Path, cp: &TrustPolicyCheckpoint) -> Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("trust checkpoint has no parent"))?;
+    ensure_private_dir(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    tmp.write_all(&serde_json::to_vec_pretty(cp)?)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .map_err(|e| anyhow!("persist trust checkpoint {}: {}", path.display(), e.error))?;
+    Ok(())
+}
+
+/// Verifies Root -> Delegated Signing Key trust chain (monotonic generation + revocation),
+/// Ed25519 signature, plan SHA-256, target `agent_id`, expiration, replay journal,
 /// and action-specific safety guards.
 pub fn verify_envelope_and_plan(
     envelope: &SignedActionEnvelope,
@@ -346,18 +415,110 @@ pub fn verify_envelope_and_plan(
     now_unix: u64,
     replay_journal_path: &Path,
 ) -> Result<ActionPlan> {
-    if cfg.signing_pubkey_hex.trim().is_empty() {
-        bail!("missing_pinned_signing_pubkey");
-    }
-    let pubkey_bytes = validate_pubkey_hex(&cfg.signing_pubkey_hex)?;
-    if !envelope.pubkey_hex.trim().is_empty()
-        && !envelope
-            .pubkey_hex
+    let pubkey_bytes = if !cfg.root_pubkey_hex.trim().is_empty() {
+        let root_pk_bytes = validate_pubkey_hex(&cfg.root_pubkey_hex)?;
+        let tp = envelope
+            .trust_policy
+            .as_ref()
+            .ok_or_else(|| anyhow!("missing_trust_policy_for_pinned_root"))?;
+        if !tp
+            .root_pubkey_hex
             .trim()
-            .eq_ignore_ascii_case(cfg.signing_pubkey_hex.trim())
-    {
-        bail!("signing_pubkey_mismatch");
-    }
+            .eq_ignore_ascii_case(cfg.root_pubkey_hex.trim())
+        {
+            bail!("root_pubkey_mismatch");
+        }
+        if !sha256_hex(tp.policy_json.as_bytes()).eq_ignore_ascii_case(tp.policy_sha256.trim()) {
+            bail!("trust_policy_sha256_mismatch");
+        }
+        let root_sig_hex = tp.root_signature_hex.trim();
+        if root_sig_hex.len() != 128 {
+            bail!("malformed_root_signature");
+        }
+        let mut root_sig_bytes = [0u8; 64];
+        hex::decode_to_slice(root_sig_hex, &mut root_sig_bytes)
+            .map_err(|_| anyhow!("malformed_root_signature"))?;
+        if UnparsedPublicKey::new(&ED25519, &root_pk_bytes)
+            .verify(tp.policy_json.as_bytes(), &root_sig_bytes)
+            .is_err()
+        {
+            bail!("invalid_root_ed25519_signature");
+        }
+
+        let policy: TrustPolicyDoc = serde_json::from_str(&tp.policy_json)
+            .map_err(|e| anyhow!("invalid_trust_policy_json: {e}"))?;
+        if policy.schema_version != 1 {
+            bail!("unsupported_trust_policy_schema");
+        }
+        if policy.issued_at > policy.expires_at || now_unix >= policy.expires_at {
+            bail!("trust_policy_expired");
+        }
+
+        let cp_path = cfg.state_dir.join("trust-policy.checkpoint.json");
+        let cp = load_trust_checkpoint(&cp_path);
+        if policy.generation < cp.generation {
+            bail!("trust_policy_rollback");
+        }
+        for prev_rev in &cp.revoked_key_ids {
+            if !policy.revoked_key_ids.iter().any(|r| r == prev_rev) {
+                bail!("trust_revocation_rollback");
+            }
+        }
+
+        let key_id = envelope.signing_key_id.trim();
+        if key_id.is_empty() {
+            bail!("missing_signing_key_id");
+        }
+        if policy.revoked_key_ids.iter().any(|r| r == key_id) {
+            bail!("signing_key_revoked");
+        }
+        let delegated = policy
+            .delegated_keys
+            .iter()
+            .find(|k| k.key_id == key_id)
+            .ok_or_else(|| anyhow!("unknown_signing_key"))?;
+        if delegated.revoked {
+            bail!("signing_key_revoked");
+        }
+        if now_unix < delegated.not_before || now_unix >= delegated.not_after {
+            bail!("signing_key_expired");
+        }
+        if !envelope.pubkey_hex.trim().is_empty()
+            && !envelope
+                .pubkey_hex
+                .trim()
+                .eq_ignore_ascii_case(delegated.pubkey_hex.trim())
+        {
+            bail!("signing_pubkey_mismatch");
+        }
+
+        if policy.generation > cp.generation
+            || policy.revoked_key_ids.len() > cp.revoked_key_ids.len()
+        {
+            let _ = save_trust_checkpoint(
+                &cp_path,
+                &TrustPolicyCheckpoint {
+                    generation: policy.generation,
+                    revoked_key_ids: policy.revoked_key_ids.clone(),
+                },
+            );
+        }
+        validate_pubkey_hex(&delegated.pubkey_hex)?
+    } else {
+        if cfg.signing_pubkey_hex.trim().is_empty() {
+            bail!("missing_pinned_signing_pubkey");
+        }
+        let pk = validate_pubkey_hex(&cfg.signing_pubkey_hex)?;
+        if !envelope.pubkey_hex.trim().is_empty()
+            && !envelope
+                .pubkey_hex
+                .trim()
+                .eq_ignore_ascii_case(cfg.signing_pubkey_hex.trim())
+        {
+            bail!("signing_pubkey_mismatch");
+        }
+        pk
+    };
 
     let computed_sha = sha256_hex(envelope.plan_json.as_bytes());
     if !computed_sha.eq_ignore_ascii_case(envelope.plan_sha256.trim()) {
@@ -1698,6 +1859,7 @@ mod tests {
             hostname: "test-host".into(),
             agent_token: "rhel_agt_secret".into(),
             signing_pubkey_hex: pubkey_hex.into(),
+            root_pubkey_hex: String::new(),
             job_poll_secs: 2,
             tags: vec![],
             owner: "".into(),
@@ -1724,8 +1886,115 @@ mod tests {
             plan_sha256,
             signature_hex: hex::encode(sig.as_ref()),
             pubkey_hex: hex::encode(keypair.public_key().as_ref()),
+            signing_key_id: String::new(),
+            trust_policy: None,
             plan_json,
         }
+    }
+
+    #[test]
+    fn root_chain_accepts_rotated_key_and_rejects_revoked_and_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rng = SystemRandom::new();
+        let root_kp =
+            Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref())
+                .unwrap();
+        let root_pub = hex::encode(root_kp.public_key().as_ref());
+        let sk1_kp =
+            Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref())
+                .unwrap();
+        let sk1_pub = hex::encode(sk1_kp.public_key().as_ref());
+        let sk2_kp =
+            Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref())
+                .unwrap();
+        let sk2_pub = hex::encode(sk2_kp.public_key().as_ref());
+
+        let sign_policy = |pol: &TrustPolicyDoc| -> SignedTrustPolicy {
+            let policy_json = serde_json::to_string(pol).unwrap();
+            let policy_sha256 = sha256_hex(policy_json.as_bytes());
+            let sig = root_kp.sign(policy_json.as_bytes());
+            SignedTrustPolicy {
+                policy_json,
+                policy_sha256,
+                root_pubkey_hex: root_pub.clone(),
+                root_signature_hex: hex::encode(sig.as_ref()),
+            }
+        };
+
+        let mut cfg = test_cfg(tmp.path(), &sk1_pub);
+        cfg.root_pubkey_hex = root_pub.clone();
+        let journal = tmp.path().join("executed_plans.json");
+
+        let pol_gen2 = TrustPolicyDoc {
+            schema_version: 1,
+            generation: 2,
+            issued_at: 1000,
+            expires_at: 5000,
+            active_key_id: "key-2".into(),
+            delegated_keys: vec![
+                DelegatedSigningKey {
+                    key_id: "key-1".into(),
+                    pubkey_hex: sk1_pub.clone(),
+                    label: "old".into(),
+                    not_before: 900,
+                    not_after: 5000,
+                    revoked: true,
+                    revoked_at: Some(1100),
+                },
+                DelegatedSigningKey {
+                    key_id: "key-2".into(),
+                    pubkey_hex: sk2_pub.clone(),
+                    label: "new".into(),
+                    not_before: 900,
+                    not_after: 5000,
+                    revoked: false,
+                    revoked_at: None,
+                },
+            ],
+            revoked_key_ids: vec!["key-1".into()],
+        };
+        let signed_pol2 = sign_policy(&pol_gen2);
+
+        let plan_ok = base_plan("agt-test-1", "pkg_upgrade");
+        let mut env_ok = sign_test_plan(&sk2_kp, &plan_ok);
+        env_ok.signing_key_id = "key-2".into();
+        env_ok.trust_policy = Some(signed_pol2.clone());
+        verify_envelope_and_plan(&env_ok, &cfg, 1500, &journal).unwrap();
+
+        let mut plan_rev = base_plan("agt-test-1", "pkg_upgrade");
+        plan_rev.plan_id = "plan-rev-1".into();
+        let mut env_rev = sign_test_plan(&sk1_kp, &plan_rev);
+        env_rev.signing_key_id = "key-1".into();
+        env_rev.trust_policy = Some(signed_pol2);
+        let err = verify_envelope_and_plan(&env_rev, &cfg, 1500, &journal)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("signing_key_revoked"), "{err}");
+
+        let pol_gen1 = TrustPolicyDoc {
+            schema_version: 1,
+            generation: 1,
+            issued_at: 900,
+            expires_at: 5000,
+            active_key_id: "key-1".into(),
+            delegated_keys: vec![DelegatedSigningKey {
+                key_id: "key-1".into(),
+                pubkey_hex: sk1_pub,
+                label: "old".into(),
+                not_before: 900,
+                not_after: 5000,
+                revoked: false,
+                revoked_at: None,
+            }],
+            revoked_key_ids: vec![],
+        };
+        let mut env_rb = sign_test_plan(&sk1_kp, &plan_rev);
+        env_rb.signing_key_id = "key-1".into();
+        env_rb.trust_policy = Some(sign_policy(&pol_gen1));
+        let err_rb = verify_envelope_and_plan(&env_rb, &cfg, 1500, &journal)
+            .unwrap_err()
+            .to_string();
+        assert!(err_rb.contains("trust_policy_rollback"), "{err_rb}");
     }
 
     fn base_plan(agent_id: &str, action_kind: &str) -> ActionPlan {

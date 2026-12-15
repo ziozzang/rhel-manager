@@ -573,7 +573,9 @@ pub(super) fn handle_node_ops_route(
                 200,
                 &json!({
                     "algorithm": "ed25519",
-                    "signing_pubkey_hex": state.node_ops_signer.pubkey_hex(),
+                    "root_pubkey_hex": state.trust_pki.root_pubkey_hex(),
+                    "signing_key_id": state.trust_pki.active_signing_key_id(),
+                    "signing_pubkey_hex": state.trust_pki.active_signing_pubkey_hex(),
                 }),
             );
         }
@@ -970,49 +972,6 @@ pub(super) fn create_signed_package_job(
     })
 }
 
-fn collect_repo_gpg_keys(mirror_root: &Path, repos: &[String]) -> Vec<String> {
-    let keys_dir = mirror_root.join("keys");
-    let mut keys = Vec::new();
-    let mut seen_hashes = HashSet::new();
-
-    for repo_spec in repos {
-        let trimmed = repo_spec.trim();
-        if StorageName::new(trimmed).is_err() {
-            continue;
-        }
-        let repo_id = trimmed;
-        let candidates = [
-            keys_dir.join(format!("{repo_id}.gpg")),
-            keys_dir.join(format!("{repo_id}.asc")),
-        ];
-        for cand in candidates {
-            let Ok(meta) = fs::symlink_metadata(&cand) else {
-                continue;
-            };
-            if meta.file_type().is_symlink()
-                || !meta.file_type().is_file()
-                || meta.len() > 512 * 1024
-            {
-                continue;
-            }
-            let Ok(raw) = fs::read_to_string(&cand) else {
-                continue;
-            };
-            let normalized = raw.replace("\r\n", "\n").trim().to_string();
-            if !normalized.contains("-----BEGIN PGP PUBLIC KEY BLOCK-----")
-                || !normalized.contains("-----END PGP PUBLIC KEY BLOCK-----")
-            {
-                continue;
-            }
-            let hash = sha256_hex(normalized.as_bytes());
-            if seen_hashes.insert(hash) {
-                keys.push(normalized);
-            }
-        }
-    }
-    keys
-}
-
 fn create_signed_node_job(
     state: &AppState,
     agent_id: &str,
@@ -1208,7 +1167,23 @@ fn create_signed_node_job(
 
     let gpg_keys_pem = match req.action_kind.as_str() {
         "pkg_install" | "pkg_upgrade" | "pkg_downgrade" | "pkg_reinstall" | "os_minor_upgrade" => {
-            collect_repo_gpg_keys(state.stream_gateway.mirror_root(), &req.repos)
+            match state.trust_pki.verify_and_collect_gpg_keys(
+                state.stream_gateway.mirror_root(),
+                &req.repos,
+                now,
+            ) {
+                Ok(keys) => keys,
+                Err(e) => {
+                    state.audit.record(
+                        admin_actor,
+                        "node_ops.gpg_keyring.verify",
+                        agent_id,
+                        "denied",
+                        &e,
+                    );
+                    return Err(CreateNodeJobError::Http(400, e));
+                }
+            }
         }
         _ => Vec::new(),
     };
@@ -1234,8 +1209,8 @@ fn create_signed_node_job(
     };
 
     let envelope = state
-        .node_ops_signer
-        .sign_plan(&plan)
+        .trust_pki
+        .sign_action_plan(&plan)
         .map_err(|e| CreateNodeJobError::Http(500, e))?;
     let signed_envelope_json = serde_json::to_string(&envelope)
         .map_err(|e| CreateNodeJobError::Http(500, format!("serialize signed envelope: {e}")))?;

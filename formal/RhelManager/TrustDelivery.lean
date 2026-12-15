@@ -818,4 +818,98 @@ theorem protected_package_preservation
           env.plan actual ih_prot_inst hguards h_same
   exact h_inv.2.2
 
+/-! ### 8. Root -> Delegated Signing Key Chain & Root-Signed GPG Keyring Pinning -/
+
+abbrev KeyId := String
+
+structure DelegatedKey where
+  keyId     : KeyId
+  pubKey    : PubKey
+  notBefore : Nat
+  notAfter  : Nat
+  revoked   : Bool
+  deriving DecidableEq, Repr
+
+structure TrustPolicy where
+  generation    : Nat
+  expiresAt     : Nat
+  delegatedKeys : List DelegatedKey
+  revokedIds    : List KeyId
+  deriving DecidableEq, Repr
+
+structure PolicyCheckpoint where
+  generation : Nat
+  revokedIds : List KeyId
+  deriving DecidableEq, Repr
+
+def TrustPolicyUpdateValid (cp : PolicyCheckpoint) (pol : TrustPolicy) (now : Nat) : Prop :=
+  now < pol.expiresAt ∧
+  cp.generation ≤ pol.generation ∧
+  (∀ k, k ∈ cp.revokedIds → k ∈ pol.revokedIds)
+
+def DelegatedKeyAdmitted (pol : TrustPolicy) (kid : KeyId) (now : Nat) : Prop :=
+  kid ∉ pol.revokedIds ∧
+  ∃ dk ∈ pol.delegatedKeys,
+    dk.keyId = kid ∧ dk.revoked = false ∧ dk.notBefore ≤ now ∧ now < dk.notAfter
+
+/-- Theorem 23: A revoked delegated signing key is never admitted under any trust policy
+    update preserving monotonic revocations. -/
+theorem revoked_signing_key_never_valid
+    (cp : PolicyCheckpoint) (pol : TrustPolicy) (kid : KeyId) (now : Nat)
+    (h_upd : TrustPolicyUpdateValid cp pol now)
+    (h_rev : kid ∈ cp.revokedIds) :
+    ¬ DelegatedKeyAdmitted pol kid now := by
+  intro hadm
+  exact hadm.1 (h_upd.2.2 kid h_rev)
+
+/-- Theorem 24: Trust policy generation and revocation sets evolve monotonically across
+    any chain of accepted policy updates (no rollback). -/
+theorem trust_policy_generation_monotonic
+    (cp₁ cp₂ : PolicyCheckpoint) (pol : TrustPolicy) (now₁ now₂ : Nat)
+    (h₁ : TrustPolicyUpdateValid cp₁ pol now₁)
+    (h_cp2 : cp₂ = { generation := pol.generation, revokedIds := pol.revokedIds })
+    (pol₂ : TrustPolicy)
+    (h₂ : TrustPolicyUpdateValid cp₂ pol₂ now₂) :
+    cp₁.generation ≤ pol₂.generation ∧
+    (∀ k, k ∈ cp₁.revokedIds → k ∈ pol₂.revokedIds) := by
+  subst h_cp2
+  refine ⟨Nat.le_trans h₁.2.1 h₂.2.1, fun k hk => ?_⟩
+  exact h₂.2.2 k (h₁.2.2 k hk)
+
+inductive GpgKeyStatus where
+  | approved
+  | pending
+  | revoked
+  deriving DecidableEq, Repr
+
+structure PinnedGpgKey where
+  repoId    : String
+  pemSha256 : Digest
+  expiresAt : Option Nat
+  status    : GpgKeyStatus
+  deriving DecidableEq, Repr
+
+def GpgKeyAdmitted (pin : PinnedGpgKey) (diskSha : Digest) (now : Nat) : Prop :=
+  pin.status = GpgKeyStatus.approved ∧
+  pin.pemSha256 = diskSha ∧
+  match pin.expiresAt with
+  | none     => True
+  | some exp => now < exp
+
+/-- Theorem 25: Fail-closed GPG keyring pinning — any disk tampering, non-approval
+    (pending/revoked), or expiry prevents a GPG key from being admitted to an ActionPlan. -/
+theorem tampered_or_unapproved_gpg_key_rejected
+    (pin : PinnedGpgKey) (diskSha : Digest) (now : Nat)
+    (h_bad : pin.status ≠ GpgKeyStatus.approved ∨
+             pin.pemSha256 ≠ diskSha ∨
+             (∃ exp, pin.expiresAt = some exp ∧ exp ≤ now)) :
+    ¬ GpgKeyAdmitted pin diskSha now := by
+  intro hadm
+  rcases hadm with ⟨hst, hsha, hexp⟩
+  rcases h_bad with h1 | h2 | ⟨exp, heq, hle⟩
+  · exact h1 hst
+  · exact h2 hsha
+  · rw [heq] at hexp
+    exact Nat.not_lt.mpr hle hexp
+
 end RhelManager.TrustDelivery

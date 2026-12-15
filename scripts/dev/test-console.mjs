@@ -1376,3 +1376,123 @@ test('checkbox repo picker and 1-click OS minor upgrade controls work safely wit
   assert.equal(body.target_releasever, '9.6');
   assert.deepEqual(body.repos, ['rhel-9.6-eus-baseos-x86_64', 'rhel-9.6-eus-appstream-x86_64']);
 });
+
+test('Trust PKI tab renders Root chain, GPG keyring pinning, and internal RPM signing safely without innerHTML', async () => {
+  let trustInnerHtmlSets = 0;
+  function makeNode(tag, trackInner = false) {
+    const children = [];
+    let text = '';
+    return {
+      tagName: tag.toUpperCase(),
+      value: '',
+      className: '',
+      hidden: false,
+      disabled: false,
+      title: '',
+      style: {},
+      dataset: {},
+      children,
+      get textContent() { return text + children.map(c => c.textContent || '').join(''); },
+      set textContent(v) { text = String(v); children.length = 0; },
+      get innerHTML() { return ''; },
+      set innerHTML(_v) { if (trackInner) trustInnerHtmlSets += 1; },
+      appendChild(c) { children.push(c); return c; },
+      append(...xs) { xs.forEach(x => { if (x) children.push(x); }); },
+      replaceChildren(...xs) { text = ''; children.length = 0; xs.forEach(x => { if (x) children.push(x); }); },
+      addEventListener() {},
+      setAttribute() {},
+      removeAttribute() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; }
+    };
+  }
+
+  const fields = new Map();
+  const trackIds = new Set(['trustSigningKeysBody', 'trustGpgKeysBody', 'trustRootShort', 'trustGpgSigBadge', 'trustChainStatus', 'trustGpgStatus']);
+  const document = {
+    getElementById(id) {
+      if (!fields.has(id)) fields.set(id, makeNode('div', trackIds.has(id)));
+      return fields.get(id);
+    },
+    createElement(tag) { return makeNode(tag, true); },
+    createTextNode(t) { return { textContent: String(t) }; },
+    querySelectorAll() { return []; },
+    addEventListener() {}
+  };
+
+  const calls = [];
+  const fetch = async (url, options = {}) => {
+    calls.push({ url, method: options.method || 'GET', body: options.body || null });
+    if (url === '/api/v1/trust/summary') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            root_pubkey_hex: 'a'.repeat(64),
+            policy: {
+              generation: 2,
+              active_key_id: 'key-active-2',
+              revoked_key_ids: ['key-old-1'],
+              delegated_keys: [
+                { key_id: 'key-old-1', pubkey_hex: 'b'.repeat(64), label: 'old', not_before: 1700000000, not_after: 1800000000, revoked: true },
+                { key_id: 'key-active-2', pubkey_hex: 'c'.repeat(64), label: 'active', not_before: 1700000000, not_after: 1900000000, revoked: false }
+              ]
+            },
+            gpg_keyring: {
+              generation: 3,
+              root_signature_valid: true,
+              total_keys: 1,
+              approved_keys: 1,
+              pending_keys: 0,
+              revoked_keys: 0,
+              keys: [
+                {
+                  repo_id: 'temurin-el9-x86_64',
+                  fingerprint: '3B04D753C9050D9A5D34323984DBA37C5E37571D',
+                  uid: 'Adoptium <script>alert(1)</script>',
+                  algorithm: 'RSA-2048',
+                  pem_sha256: 'd'.repeat(64),
+                  status: 'approved',
+                  source: 'nas_mirror'
+                }
+              ]
+            },
+            internal_gpg: null
+          };
+        }
+      };
+    }
+    if (url === '/api/v1/trust/signing-keys/rotate' && options.method === 'POST') {
+      return { ok: true, status: 201, async json() { return { new_key: { key_id: 'key-new-3' }, policy: { generation: 3 } }; } };
+    }
+    if (url === '/api/v1/trust/gpg-keys/sync-mirror' && options.method === 'POST') {
+      return { ok: true, status: 200, async json() { return { scanned: 42, added: 0, unchanged: 42, tamper_warnings: [] }; } };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  const context = vm.createContext({
+    document,
+    fetch,
+    URLSearchParams,
+    clearTimeout() {},
+    setTimeout() {},
+    window: { scrollTo() {} }
+  });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+  vm.runInContext('setToken("superadmin", "tok-test")', context);
+
+  trustInnerHtmlSets = 0;
+  await vm.runInContext('loadTrustSummary()', context);
+  assert.equal(trustInnerHtmlSets, 0, 'Trust PKI renderers must never assign innerHTML');
+  assert.ok(fields.get('trustSigningKeysBody').textContent.includes('key-active-2'));
+  assert.ok(fields.get('trustSigningKeysBody').textContent.includes('폐기됨'));
+  assert.ok(fields.get('trustGpgKeysBody').textContent.includes('Adoptium <script>alert(1)</script>'));
+  assert.ok(fields.get('trustGpgSigBadge').textContent.includes('Root Ed25519'));
+
+  await vm.runInContext('rotateServerSigningKey()', context);
+  assert.ok(calls.some(c => c.url === '/api/v1/trust/signing-keys/rotate' && c.method === 'POST'));
+  await vm.runInContext('syncMirrorGpgKeys()', context);
+  assert.ok(calls.some(c => c.url === '/api/v1/trust/gpg-keys/sync-mirror' && c.method === 'POST'));
+});

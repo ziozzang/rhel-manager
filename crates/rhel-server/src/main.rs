@@ -12,6 +12,8 @@ mod secdb_import;
 mod secdb_jobs;
 mod standalone_analysis;
 mod stream_delivery;
+mod trust_pki;
+mod trust_pki_api;
 mod vuln_review_api;
 mod web_auth;
 use maintenance::{Credentials, SecDbVerifier};
@@ -102,7 +104,9 @@ struct AppState {
     host_meta: HostMetaStore,
     patch_policy: PatchPolicyStore,
     fleet_summary_cache: RwLock<HashMap<String, vuln_review_api::CachedFleetSummary>>,
+    #[allow(dead_code)]
     node_ops_signer: stream_delivery::NodeOpsSigner,
+    trust_pki: trust_pki::TrustPki,
     stream_gateway: stream_delivery::StreamGateway,
     jobs: JobQueue,
     secdb_jobs: SecDbJobRunner,
@@ -1514,6 +1518,15 @@ fn main() {
                 std::process::exit(1);
             },
         );
+    let trust_pki = trust_pki::TrustPki::load_or_create(
+        state_dir,
+        &state_dir.join("node-ops-signing.key"),
+        stream_gateway.mirror_root(),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("[server] failed to initialize trust PKI: {e}");
+        std::process::exit(1);
+    });
     let allowed_mirror_roots: Vec<PathBuf> = match env::var("RHEL_ALLOWED_MIRROR_ROOTS") {
         Ok(raw) if !raw.trim().is_empty() => raw
             .split(':')
@@ -1560,6 +1573,7 @@ fn main() {
         patch_policy,
         fleet_summary_cache: RwLock::new(HashMap::new()),
         node_ops_signer,
+        trust_pki,
         stream_gateway,
         jobs: JobQueue::new(),
         secdb_jobs: SecDbJobRunner::new(secdb_builder_bin, secdb_job_dir),
@@ -3646,7 +3660,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             ("agent_token", JsonValue::String(agent_token)),
                             (
                                 "signing_pubkey_hex",
-                                JsonValue::String(state.node_ops_signer.pubkey_hex().to_string()),
+                                JsonValue::String(state.trust_pki.active_signing_pubkey_hex()),
+                            ),
+                            (
+                                "root_pubkey_hex",
+                                JsonValue::String(state.trust_pki.root_pubkey_hex().to_string()),
                             ),
                         ]),
                     );
@@ -3949,6 +3967,16 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     .limits
                     .write_time
                     .max(std::time::Duration::from_secs(30)),
+            );
+        }
+        _ if path.starts_with("/api/v1/trust/") => {
+            trust_pki_api::handle_trust_route(
+                &mut stream,
+                method,
+                path,
+                &body,
+                &admin_actor,
+                &state,
             );
         }
         _ if path.starts_with("/api/v1/node-ops/") => {
@@ -5474,6 +5502,12 @@ mod tests {
         let node_ops_signer =
             stream_delivery::NodeOpsSigner::load_or_create(&tmp.join("state/node-ops-signing.key"))
                 .unwrap();
+        let trust_pki = trust_pki::TrustPki::load_or_create(
+            &tmp.join("state"),
+            &tmp.join("state/node-ops-signing.key"),
+            &tmp.join("mirror"),
+        )
+        .unwrap();
         let stream_gateway = stream_delivery::StreamGateway::new(
             tmp.join("mirror"),
             tmp.join("state/blob-cache"),
@@ -5513,6 +5547,7 @@ mod tests {
             patch_policy: control_bundle.patch_policy,
             fleet_summary_cache: RwLock::new(HashMap::new()),
             node_ops_signer,
+            trust_pki,
             stream_gateway,
             jobs: JobQueue::new(),
             secdb_jobs: SecDbJobRunner::new(fixture_builder(tmp), tmp.join("secdb-jobs")),

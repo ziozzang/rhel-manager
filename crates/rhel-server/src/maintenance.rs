@@ -135,7 +135,13 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
         ("GET", "/install.sh") => return None,
         ("GET", p) if p.starts_with("/downloads/") => return None,
         ("POST", "/api/v1/agents/enroll") => return None, // one-time enrollment credential in body
-        ("GET", "/api/v1/node-ops/pubkey") => return None,
+        ("GET", "/api/v1/node-ops/pubkey" | "/api/v1/trust/root-pubkey") => return None,
+        ("GET", p) if p.starts_with("/api/v1/trust/") => {
+            return Some((Role::SuperAdmin, "trust.read"))
+        }
+        ("POST", p) if p.starts_with("/api/v1/trust/") => {
+            return Some((Role::SuperAdmin, "trust.write"))
+        }
         ("GET", p) if p.starts_with("/api/v1/node-ops/agents/") && p.ends_with("/next") => {
             return None; // agent bearer auth checked in handler
         }

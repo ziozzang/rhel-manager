@@ -286,6 +286,7 @@
     <div class="nav-label">관리</div>
     <div class="nav-group">
       <button type="button" class="nav-item" data-tab="hosts" aria-controls="tab-hosts"><span>호스트와 관리자</span></button>
+      <button type="button" class="nav-item" data-tab="trust" aria-controls="tab-trust"><span>키 · 서명 관리</span></button>
       <button type="button" class="nav-item" data-tab="audit" aria-controls="tab-audit"><span>감사 기록</span></button>
       <button type="button" class="nav-item" data-tab="system" aria-controls="tab-system"><span>서버와 릴리스</span></button>
     </div>
@@ -753,13 +754,14 @@
             <th>배포판 (OS / Arch)</th>
             <th>담당자</th>
             <th>패키지 (현재 → 패치 버전)</th>
+            <th>패치 시 CVE 해소 효과</th>
             <th>배포 임팩트</th>
             <th>영향 서비스</th>
             <th>작업</th>
           </tr>
         </thead>
         <tbody id="fleetImpactHostsBody">
-          <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">상단 CVE 표에서 항목을 선택하면 서버별 배포 임팩트가 표시됩니다.</td></tr>
+          <tr><td colspan="8" style="text-align:center;color:var(--muted);padding:18px;">상단 CVE 표에서 항목을 선택하면 서버별 배포 임팩트와 해소되는 CVE 목록이 표시됩니다.</td></tr>
         </tbody>
       </table></div>
     </div>
@@ -1467,6 +1469,118 @@
         </thead>
         <tbody id="auditBody"></tbody>
       </table></div>
+    </div>
+  </section>
+
+  <section id="tab-trust" class="tab-panel" data-description="Root→서버 Ed25519 신뢰 체인(교체·폐기), 서명 고정 GPG 키링, 사내 커스텀 RPM 서명 키를 통합 관리합니다." hidden>
+    <div class="metric-strip">
+      <div><span>Root 신뢰 앵커 (Ed25519)</span><strong id="trustRootShort" class="mono">—</strong><span id="trustPolicyMeta">정책 세대 —</span></div>
+      <div><span>승인된 GPG 신뢰 키</span><strong id="trustGpgApproved">—</strong><span id="trustGpgMeta">Root 서명 검증 대기</span></div>
+      <div><span>사내 RPM 서명키 (RSA-4096)</span><strong id="trustInternalGpgState">미생성</strong><span id="trustInternalGpgFp" class="mono">—</span></div>
+    </div>
+
+    <div class="card card-pad">
+      <div class="card-title">
+        <span>1. 에이전트 신뢰 체인 (Root → 서버 서명키 교체 · 폐기)</span>
+        <div class="toolbar-group">
+          <button type="button" class="sm" data-click="loadTrustSummary">새로고침</button>
+        </div>
+      </div>
+      <div style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">
+        에이전트는 Root 공개키만 고정하고, 서버 서명키(Ed25519)는 Root가 서명한 위임 정책으로 검증합니다. 서버 서명키를 교체해도 노드를 다시 등록할 필요가 없으며, 폐기된 키로 서명된 작업은 즉시 차단됩니다.
+      </div>
+      <div class="form-row" style="gap:8px;margin-bottom:10px;">
+        <input type="text" id="trustRotateLabel" aria-label="새 서버 서명키 라벨" placeholder="새 서명키 라벨 (예: 2026-Q4-rotation)" style="width:240px;" />
+        <label>유효기간(일): <input type="number" id="trustRotateDays" value="180" min="7" max="3650" style="width:82px;" /></label>
+        <button type="button" class="primary" data-click="rotateServerSigningKey">서버 서명키 교체 (Rotate)</button>
+        <span id="trustChainStatus" style="font-size:12px;color:var(--muted);" role="status"></span>
+      </div>
+      <div class="table-scroll" tabindex="0"><table>
+        <thead>
+          <tr>
+            <th>Key ID / 라벨</th>
+            <th>공개키 (Ed25519)</th>
+            <th>유효 기간 (UTC)</th>
+            <th>상태</th>
+            <th>작업</th>
+          </tr>
+        </thead>
+        <tbody id="trustSigningKeysBody">
+          <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:16px;">키 목록을 불러오는 중...</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+
+    <div class="card card-pad">
+      <div class="card-title">
+        <span>2. GPG 키 신뢰 목록 (Root 서명 고정 · 변조/미승인 차단)</span>
+        <div class="toolbar-group">
+          <span class="pill" id="trustGpgSigBadge">검증 대기</span>
+          <button type="button" class="primary" data-click="syncMirrorGpgKeys">NAS 미러 GPG 키 동기화·고정</button>
+        </div>
+      </div>
+      <div style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">
+        NAS 미러나 커스텀 리포의 GPG 공개키는 지문(Fingerprint)과 SHA-256을 Root 서명 목록에 고정합니다. 디스크 키가 변조되거나 미승인·폐기·만료된 키가 감지되면 배포 전 즉시 차단(Fail-Closed)됩니다.
+      </div>
+      <div class="form-row" style="gap:8px;margin-bottom:8px;align-items:flex-start;">
+        <input type="text" id="trustGpgImportRepo" aria-label="대상 리포 ID" placeholder="리포 ID (예: corp-el9 또는 *)" style="width:200px;" />
+        <textarea id="trustGpgImportPem" rows="3" aria-label="커스텀 GPG 공개키 PEM" placeholder="-----BEGIN PGP PUBLIC KEY BLOCK----- ..." style="flex:1;font-family:monospace;padding:6px;border:1px solid var(--border);border-radius:6px;background:var(--panel);color:var(--text);"></textarea>
+        <button type="button" class="primary" data-click="importCustomGpgKey">커스텀 GPG 키 등록·승인</button>
+      </div>
+      <div id="trustGpgStatus" style="font-size:12px;color:var(--muted);margin-bottom:8px;" role="status"></div>
+      <div class="table-scroll" style="max-height:420px;" tabindex="0"><table>
+        <thead>
+          <tr>
+            <th>리포지토리 / 출처</th>
+            <th>발급자 (UID)</th>
+            <th>지문 (Fingerprint) / 알고리즘</th>
+            <th>만료일</th>
+            <th>상태</th>
+            <th>작업</th>
+          </tr>
+        </thead>
+        <tbody id="trustGpgKeysBody">
+          <tr><td colspan="6" style="text-align:center;color:var(--muted);padding:16px;">GPG 키 목록을 불러오는 중...</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+
+    <div class="card card-pad">
+      <div class="card-title">
+        <span>3. 사내 커스텀 RPM 서명 (Internal Corporate GPG)</span>
+        <div class="toolbar-group">
+          <button type="button" class="sm" id="trustDownloadInternalGpgBtn" data-click="downloadInternalGpgPubkey" disabled>사내 GPG 공개키 다운로드 (.asc)</button>
+        </div>
+      </div>
+      <div style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">
+        자체 제작한 RPM 패키지나 사내 커스텀 리포에 전용 RSA-4096 GPG 키로 직접 서명합니다. 생성된 사내 공개키는 자동으로 GPG 신뢰 목록(<code>*</code>)에 고정되어 오프라인 노드의 <code>gpgcheck=1</code>을 통과합니다.
+      </div>
+      <div class="grid-2">
+        <div style="border:1px solid var(--border);border-radius:8px;padding:12px;">
+          <div style="font-size:13px;font-weight:600;margin-bottom:8px;">사내 GPG 서명키 생성 / 정보</div>
+          <div class="form-row" style="gap:6px;">
+            <input type="text" id="trustInternalName" aria-label="서명키 이름" value="RHEL Manager Internal Signing Key" style="flex:1;" />
+            <input type="text" id="trustInternalEmail" aria-label="서명키 이메일" value="rpm-sign@rhel-manager.local" style="flex:1;" />
+            <label>유효(일): <input type="number" id="trustInternalExpire" value="1095" min="30" max="3650" style="width:78px;" /></label>
+          </div>
+          <div class="form-row" style="margin-bottom:0;">
+            <button type="button" class="primary" data-click="initInternalGpgKey">사내 RSA-4096 GPG 서명키 생성</button>
+            <span id="trustInternalInitStatus" style="font-size:12px;color:var(--muted);" role="status"></span>
+          </div>
+        </div>
+        <div style="border:1px solid var(--border);border-radius:8px;padding:12px;">
+          <div style="font-size:13px;font-weight:600;margin-bottom:8px;">RPM 파일 / 로컬 커스텀 리포 서명</div>
+          <div class="form-row" style="gap:6px;">
+            <label class="upload" style="min-height:32px;padding:4px 10px;font-size:12px;">.rpm 파일 선택<input type="file" id="trustSignRpmFile" accept=".rpm" aria-label="서명할 RPM 파일" /></label>
+            <button type="button" class="primary" data-click="signUploadedRpmFile">단일 RPM 서명 후 다운로드</button>
+          </div>
+          <div class="form-row" style="gap:6px;margin-bottom:0;padding-top:8px;border-top:1px solid var(--border);">
+            <input type="text" id="trustSignLocalRepoId" aria-label="서명할 로컬 커스텀 리포 ID" placeholder="로컬 커스텀 리포 ID (예: corp-local-el9)" style="flex:1;" />
+            <button type="button" data-click="signLocalCustomRepo">리포 내 RPM 일괄 서명</button>
+          </div>
+          <div id="trustSignRpmStatus" style="font-size:12px;color:var(--muted);margin-top:6px;" role="status"></div>
+        </div>
+      </div>
     </div>
   </section>
 

@@ -16,6 +16,9 @@ import RhelManager
 #print axioms RhelManager.TrustDelivery.stream_blob_integrity
 #print axioms RhelManager.TrustDelivery.protected_package_preservation
 #print axioms RhelManager.TrustDelivery.preflight_exact_change_set
+#print axioms RhelManager.TrustDelivery.revoked_signing_key_never_valid
+#print axioms RhelManager.TrustDelivery.trust_policy_generation_monotonic
+#print axioms RhelManager.TrustDelivery.tampered_or_unapproved_gpg_key_rejected
 
 -- Module 2: VulnerabilitySoundness
 #print axioms RhelManager.VulnerabilitySoundness.indexed_eval_equiv_naive

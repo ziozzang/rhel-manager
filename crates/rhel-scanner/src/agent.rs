@@ -178,6 +178,8 @@ pub struct AgentConfig {
     pub agent_token: String,
     #[serde(default)]
     pub signing_pubkey_hex: String,
+    #[serde(default)]
+    pub root_pubkey_hex: String,
     #[serde(default = "default_job_poll_secs")]
     pub job_poll_secs: u64,
     #[serde(default)]
@@ -1041,6 +1043,12 @@ fn run_bootstrap(opts: BootstrapOpts) -> Result<()> {
         Some(pk) => pk.to_ascii_lowercase(),
         None => crate::node_ops::fetch_signing_pubkey(&http, &server_url)?,
     };
+    let root_pubkey_hex = resp_json["root_pubkey_hex"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| s.len() == 64)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
     let final_tags: Vec<String> = resp_json["agent"]["tags"]
         .as_array()
         .map(|a| {
@@ -1071,6 +1079,7 @@ fn run_bootstrap(opts: BootstrapOpts) -> Result<()> {
         hostname: hostname.clone(),
         agent_token,
         signing_pubkey_hex,
+        root_pubkey_hex,
         job_poll_secs: opts.job_poll_secs.max(1),
         tags: final_tags,
         owner: final_owner,
@@ -1578,6 +1587,7 @@ mod tests {
             hostname: "test-host".into(),
             agent_token: "rhel_agt_secret".into(),
             signing_pubkey_hex: "00".repeat(32),
+            root_pubkey_hex: String::new(),
             job_poll_secs: 5,
             tags: vec!["prod".into()],
             owner: "qa".into(),
@@ -1635,6 +1645,7 @@ mod tests {
             hostname: "gpu-node01".into(),
             agent_token: "rhel_agt_secret".into(),
             signing_pubkey_hex: "00".repeat(32),
+            root_pubkey_hex: String::new(),
             job_poll_secs: 5,
             tags: vec!["gpu".into()],
             owner: "ml-team".into(),
