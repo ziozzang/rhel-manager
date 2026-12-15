@@ -372,7 +372,7 @@ pub(super) fn handle_trust_route(
                 200,
                 "application/pgp-keys; charset=utf-8",
                 meta.public_key_pem.as_bytes(),
-                Some("Content-Disposition: attachment; filename=\"RPM-GPG-KEY-rhel-manager-internal.asc\"\r\n"),
+                Some("attachment; filename=\"RPM-GPG-KEY-rhel-manager-internal.asc\""),
             ),
             None => send_error(stream, 404, "internal GPG signing key not initialized"),
         },
@@ -395,16 +395,12 @@ pub(super) fn handle_trust_route(
                             &report.signed_sha256[..16]
                         ),
                     );
-                    let extra = format!(
-                        "X-RPM-GPG-Fingerprint: {}\r\nX-RPM-GPG-Key-ID: {}\r\nX-RPM-SHA256: {}\r\nContent-Disposition: attachment; filename=\"signed.rpm\"\r\n",
-                        report.fingerprint, report.key_id, report.signed_sha256
-                    );
                     send_response(
                         stream,
                         200,
                         "application/x-rpm",
                         &signed_bytes,
-                        Some(&extra),
+                        Some("attachment; filename=\"signed.rpm\""),
                     );
                 }
                 Err(e) => send_error(stream, 400, &e),
