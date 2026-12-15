@@ -1491,6 +1491,25 @@
       </div>
     </div>
 
+    <div class="card card-pad" id="agentBinaryCard">
+      <div class="card-title">
+        <div>
+          <span>에이전트 워커 바이너리 자동 배포 · 셀프 업그레이드</span>
+          <div id="agentBinarySummary" class="status-banner" style="margin-top:2px;">서버 배포 에이전트 바이너리 상태를 불러오는 중...</div>
+        </div>
+        <div class="toolbar-group">
+          <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;">
+            <input type="checkbox" id="agentAutoUpdateToggle" data-change="toggleAgentAutoUpdate" checked />
+            <span>자동 셀프 업그레이드 켜기</span>
+          </label>
+          <button type="button" class="sm primary" id="agentDeployAllBtn" data-click="deployAgentBinary" data-args='["parallel"]'>구버전 전체 배포</button>
+          <button type="button" class="sm" id="agentDeployCanaryBtn" data-click="deployAgentBinary" data-args='["canary"]'>카나리 1대 우선</button>
+          <button type="button" class="sm" id="agentBinaryRefreshBtn" data-click="loadAgentBinaryStatus">새로고침</button>
+        </div>
+      </div>
+      <div id="agentBinaryActionStatus" class="status-banner" style="margin-top:6px;">서명 검증(Ed25519) + SHA-256 + ELF/헬스체크 통과 후 무중단(execve) 교체되며, 실패 시 직전 버전(.prev)으로 자동 복구됩니다.</div>
+    </div>
+
     <div class="card">
       <div class="card-pad" style="padding-bottom:6px;">
         <div class="card-title">

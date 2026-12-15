@@ -1270,3 +1270,138 @@ fn reverse_dep_and_srpm_sibling_co_upgrade_prevents_openssl_libs_conflict() {
         plan.selected_nevras
     );
 }
+
+#[test]
+fn agent_binary_auto_update_policy_and_canary_deploy() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let fake_bin = b"\x7fELF\x02\x01\x01\x00fake-scanner-v0.5.0-payload";
+    let bin_path = bin_dir.join("rhel-sec-scanner-linux-x86_64");
+    fs::write(&bin_path, fake_bin).unwrap();
+    let expected_sha = sha256_hex(fake_bin);
+    fs::write(
+        bin_dir.join("SHA256SUMS"),
+        format!("{expected_sha}  rhel-sec-scanner-linux-x86_64\n"),
+    )
+    .unwrap();
+
+    let mut st = configured_with_mirror(dir.path());
+    st.agent_bin_dir = Some(bin_dir);
+    let state = Arc::new(st);
+
+    let (agt1, tok1, _pk) = enroll_test_agent(&state, "auto-node-1");
+    let (agt2, _tok2, _) = enroll_test_agent(&state, "auto-node-2");
+
+    // 1. Default status has auto_update_enabled=true and exposes the staged x86_64 artifact.
+    let (code, _, body) = http_req(
+        &state,
+        "GET",
+        "/api/v1/node-ops/agent-binary/status",
+        ADMIN,
+        b"",
+    );
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    let st_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(st_json["policy"]["auto_update_enabled"], true);
+    assert_eq!(st_json["artifacts"][0]["sha256"], expected_sha);
+
+    // 2. Agent1 polls /next with an older binary SHA-256 -> server automatically signs and dispatches agent_self_update!
+    let old_sha = "1".repeat(64);
+    let hdrs1 = format!(
+        "Authorization: Bearer {tok1}\r\nX-Agent-Version: 0.4.0\r\nX-Agent-Binary-Sha256: {old_sha}\r\n"
+    );
+    let (code, _, body) = http_req(
+        &state,
+        "GET",
+        &format!("/api/v1/node-ops/agents/{agt1}/next"),
+        &hdrs1,
+        b"",
+    );
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    let poll1: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(poll1["job"]["action_kind"], "agent_self_update");
+    let env_plan: serde_json::Value = serde_json::from_str(
+        poll1["job"]["signed_envelope"]["plan_json"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(env_plan["agent_update"]["sha256"], expected_sha);
+    assert_eq!(
+        env_plan["agent_update"]["download_path"],
+        "/downloads/rhel-sec-scanner-linux-x86_64"
+    );
+
+    // 3. Immediate second poll with old_sha respects cooldown/active job (no infinite loop!).
+    let (code, _, body) = http_req(
+        &state,
+        "GET",
+        &format!("/api/v1/node-ops/agents/{agt1}/next"),
+        &hdrs1,
+        b"",
+    );
+    assert_eq!(code, 200);
+    let poll2: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(poll2["job"].is_null());
+
+    // 4. Mark job completed & poll with matching SHA -> agent reports up_to_date in /api/v1/agents!
+    let job_id = poll1["job"]["job_id"].as_str().unwrap();
+    let (code, _, _) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/node-ops/agents/{agt1}/jobs/{job_id}/status"),
+        &format!("Authorization: Bearer {tok1}\r\n"),
+        br#"{"status":"completed"}"#,
+    );
+    assert_eq!(code, 200);
+    let hdrs_new = format!(
+        "Authorization: Bearer {tok1}\r\nX-Agent-Version: 0.5.0-agent-self-update\r\nX-Agent-Binary-Sha256: {expected_sha}\r\n"
+    );
+    let (code, _, body) = http_req(
+        &state,
+        "GET",
+        &format!("/api/v1/node-ops/agents/{agt1}/next"),
+        &hdrs_new,
+        b"",
+    );
+    assert_eq!(code, 200);
+    assert!(serde_json::from_slice::<serde_json::Value>(&body).unwrap()["job"].is_null());
+
+    let (code, _, body) = http_req(&state, "GET", "/api/v1/agents", ADMIN, b"");
+    assert_eq!(code, 200);
+    let agents: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+    let a1 = agents.iter().find(|a| a["agent_id"] == agt1).unwrap();
+    assert_eq!(a1["agent_binary_state"], "up_to_date");
+    assert_eq!(a1["agent_update_available"], false);
+
+    // 5. Toggle auto_update_enabled=false via PUT policy and dispatch canary deploy for agt1+agt2.
+    let (code, _, body) = http_req(
+        &state,
+        "PUT",
+        "/api/v1/node-ops/agent-binary/policy",
+        ADMIN,
+        br#"{"auto_update_enabled":false,"cooldown_secs":600}"#,
+    );
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    let pol: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(pol["policy"]["auto_update_enabled"], false);
+    assert_eq!(pol["policy"]["cooldown_secs"], 600);
+
+    let deploy_req = serde_json::json!({
+        "agent_ids": [agt1, agt2],
+        "mode": "canary"
+    });
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        "/api/v1/node-ops/agent-binary/deploy",
+        ADMIN,
+        deploy_req.to_string().as_bytes(),
+    );
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    let dep: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(dep["mode"], "canary");
+    assert_eq!(dep["dispatched"], 1);
+    assert_eq!(dep["remaining_agent_ids"].as_array().unwrap().len(), 1);
+}

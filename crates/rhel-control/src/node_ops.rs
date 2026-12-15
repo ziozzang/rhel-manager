@@ -19,6 +19,7 @@ pub const VALID_ACTION_KINDS: &[&str] = &[
     "config_apply",
     "os_minor_upgrade",
     "service_action",
+    "agent_self_update",
 ];
 
 pub const VALID_JOB_STATUSES: &[&str] = &[
@@ -136,6 +137,35 @@ pub struct NodeJobStatusUpdate {
     pub cache_misses: Option<u64>,
     pub error_reason: Option<String>,
     pub logs: Vec<NewNodeJobLog>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentBinaryStatus {
+    pub agent_id: String,
+    pub scanner_version: String,
+    pub binary_sha256: String,
+    pub reported_at: u64,
+    pub last_auto_attempt_sha256: String,
+    pub last_auto_attempt_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentUpdatePolicy {
+    pub auto_update_enabled: bool,
+    pub cooldown_secs: u64,
+    pub updated_by: String,
+    pub updated_at: u64,
+}
+
+impl Default for AgentUpdatePolicy {
+    fn default() -> Self {
+        Self {
+            auto_update_enabled: true,
+            cooldown_secs: 300,
+            updated_by: "system".to_string(),
+            updated_at: 0,
+        }
+    }
 }
 
 pub struct NodeOpsStore {
@@ -289,6 +319,178 @@ impl NodeOpsStore {
             }
         }
         self.set_pinned_repos(agent_id, &merged, actor)
+    }
+
+    pub fn record_agent_binary_report(
+        &self,
+        agent_id: &str,
+        scanner_version: &str,
+        binary_sha256: &str,
+    ) {
+        let ver = scanner_version.trim();
+        let sha = binary_sha256.trim().to_ascii_lowercase();
+        if ver.is_empty() && sha.is_empty() {
+            return;
+        }
+        let now = unix_now();
+        let Ok(conn) = self.db.lock() else {
+            return;
+        };
+        let _ = conn.execute(
+            "INSERT INTO web_agent_binary_status (
+                agent_id, scanner_version, binary_sha256, reported_at
+             ) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(agent_id) DO UPDATE SET
+               scanner_version = CASE WHEN excluded.scanner_version != '' THEN excluded.scanner_version ELSE web_agent_binary_status.scanner_version END,
+               binary_sha256 = CASE WHEN excluded.binary_sha256 != '' THEN excluded.binary_sha256 ELSE web_agent_binary_status.binary_sha256 END,
+               reported_at = excluded.reported_at",
+            params![agent_id, ver, sha, now as i64],
+        );
+    }
+
+    pub fn record_auto_update_attempt(&self, agent_id: &str, target_sha256: &str) {
+        let sha = target_sha256.trim().to_ascii_lowercase();
+        let now = unix_now();
+        let Ok(conn) = self.db.lock() else {
+            return;
+        };
+        let _ = conn.execute(
+            "INSERT INTO web_agent_binary_status (
+                agent_id, last_auto_attempt_sha256, last_auto_attempt_at
+             ) VALUES (?1, ?2, ?3)
+             ON CONFLICT(agent_id) DO UPDATE SET
+               last_auto_attempt_sha256 = excluded.last_auto_attempt_sha256,
+               last_auto_attempt_at = excluded.last_auto_attempt_at",
+            params![agent_id, sha, now as i64],
+        );
+    }
+
+    pub fn get_agent_binary_status(&self, agent_id: &str) -> Option<AgentBinaryStatus> {
+        let conn = self.db.lock().ok()?;
+        conn.query_row(
+            "SELECT agent_id, scanner_version, binary_sha256, reported_at,
+                    last_auto_attempt_sha256, last_auto_attempt_at
+             FROM web_agent_binary_status WHERE agent_id = ?1",
+            params![agent_id],
+            |r| {
+                Ok(AgentBinaryStatus {
+                    agent_id: r.get(0)?,
+                    scanner_version: r.get(1)?,
+                    binary_sha256: r.get(2)?,
+                    reported_at: r.get::<_, i64>(3)?.max(0) as u64,
+                    last_auto_attempt_sha256: r.get(4)?,
+                    last_auto_attempt_at: r.get::<_, i64>(5)?.max(0) as u64,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn list_all_agent_binary_status(
+        &self,
+    ) -> std::collections::BTreeMap<String, AgentBinaryStatus> {
+        let mut out = std::collections::BTreeMap::new();
+        let Ok(conn) = self.db.lock() else {
+            return out;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT agent_id, scanner_version, binary_sha256, reported_at,
+                    last_auto_attempt_sha256, last_auto_attempt_at
+             FROM web_agent_binary_status",
+        ) else {
+            return out;
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok(AgentBinaryStatus {
+                agent_id: r.get(0)?,
+                scanner_version: r.get(1)?,
+                binary_sha256: r.get(2)?,
+                reported_at: r.get::<_, i64>(3)?.max(0) as u64,
+                last_auto_attempt_sha256: r.get(4)?,
+                last_auto_attempt_at: r.get::<_, i64>(5)?.max(0) as u64,
+            })
+        }) else {
+            return out;
+        };
+        for row in rows.flatten() {
+            out.insert(row.agent_id.clone(), row);
+        }
+        out
+    }
+
+    pub fn has_active_job_for_agent(&self, agent_id: &str) -> bool {
+        let Ok(conn) = self.db.lock() else {
+            return false;
+        };
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM web_node_jobs
+                 WHERE agent_id = ?1
+                   AND status NOT IN ('completed', 'rolled_back', 'failed', 'rejected')",
+                params![agent_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        count > 0
+    }
+
+    pub fn get_agent_update_policy(&self) -> AgentUpdatePolicy {
+        let Ok(conn) = self.db.lock() else {
+            return AgentUpdatePolicy::default();
+        };
+        conn.query_row(
+            "SELECT auto_update_enabled, cooldown_secs, updated_by, updated_at
+             FROM web_agent_update_policy WHERE scope_key = 'global'",
+            [],
+            |r| {
+                Ok(AgentUpdatePolicy {
+                    auto_update_enabled: r.get::<_, i64>(0)? != 0,
+                    cooldown_secs: (r.get::<_, i64>(1)?.max(30)) as u64,
+                    updated_by: r.get(2)?,
+                    updated_at: r.get::<_, i64>(3)?.max(0) as u64,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    }
+
+    pub fn set_agent_update_policy(
+        &self,
+        auto_update_enabled: bool,
+        cooldown_secs: u64,
+        actor: &str,
+    ) -> Result<AgentUpdatePolicy, String> {
+        let now = unix_now();
+        let cooldown = cooldown_secs.clamp(30, 86_400);
+        let conn = self.db.lock().map_err(|_| "lock poisoned".to_string())?;
+        conn.execute(
+            "INSERT INTO web_agent_update_policy (
+                scope_key, auto_update_enabled, cooldown_secs, updated_by, updated_at
+             ) VALUES ('global', ?1, ?2, ?3, ?4)
+             ON CONFLICT(scope_key) DO UPDATE SET
+               auto_update_enabled = excluded.auto_update_enabled,
+               cooldown_secs = excluded.cooldown_secs,
+               updated_by = excluded.updated_by,
+               updated_at = excluded.updated_at",
+            params![
+                if auto_update_enabled { 1i64 } else { 0i64 },
+                cooldown as i64,
+                actor,
+                now as i64
+            ],
+        )
+        .map_err(|e| format!("persist agent update policy: {e}"))?;
+        Ok(AgentUpdatePolicy {
+            auto_update_enabled,
+            cooldown_secs: cooldown,
+            updated_by: actor.to_string(),
+            updated_at: now,
+        })
     }
 
     /// Allocates the next sequential `njob-XXXXXX` identifier without creating a row yet.

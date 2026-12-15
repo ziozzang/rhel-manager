@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::stream_delivery::{
     resolve_os_minor_upgrade_with_sources, resolve_package_action_with_sources, ActionPlan,
-    ConfigFilePlan, ExternalRepoSource,
+    AgentBinaryUpdatePlan, ConfigFilePlan, ExternalRepoSource,
 };
 use crate::{send_error, send_response, unix_now, AppState};
 
@@ -662,6 +662,7 @@ pub(super) fn handle_node_ops_route(
     method: &str,
     path: &str,
     query: &BTreeMap<String, String>,
+    req_headers: &BTreeMap<String, String>,
     body: &[u8],
     scan_agent: Option<&AgentRecord>,
     admin_actor: &str,
@@ -691,6 +692,15 @@ pub(super) fn handle_node_ops_route(
         }
         ("GET", ["cache", "stats"]) => {
             send_serde_json(stream, 200, &state.stream_gateway.cache_stats());
+        }
+        ("GET", ["agent-binary", "status"]) => {
+            handle_agent_binary_status(stream, state);
+        }
+        ("PUT", ["agent-binary", "policy"]) => {
+            handle_update_agent_binary_policy(stream, body, admin_actor, state);
+        }
+        ("POST", ["agent-binary", "deploy"]) => {
+            handle_deploy_agent_binary(stream, body, admin_actor, state);
         }
         ("GET", ["mirror-repos"]) => {
             let mirror_root = state.stream_gateway.mirror_root();
@@ -1254,8 +1264,22 @@ pub(super) fn handle_node_ops_route(
             let Some(agent) = authorize_agent(stream, agent_id, scan_agent) else {
                 return;
             };
+            let hdr_ver = req_headers
+                .get("x-agent-version")
+                .map(|s| s.trim())
+                .unwrap_or("");
+            let hdr_sha = req_headers
+                .get("x-agent-binary-sha256")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .unwrap_or_default();
+            if !hdr_ver.is_empty() || !hdr_sha.is_empty() {
+                state
+                    .node_ops
+                    .record_agent_binary_report(&agent.agent_id, hdr_ver, &hdr_sha);
+            }
+
             match state.node_ops.claim_next_job(&agent.agent_id) {
-                Ok(None) => send_serde_json(stream, 200, &json!({ "job": Value::Null })),
                 Ok(Some(job)) => send_serde_json(
                     stream,
                     200,
@@ -1268,6 +1292,26 @@ pub(super) fn handle_node_ops_route(
                         }
                     }),
                 ),
+                Ok(None) => {
+                    if let Some(auto_job) =
+                        maybe_schedule_auto_agent_self_update(state, agent, &hdr_sha)
+                    {
+                        send_serde_json(
+                            stream,
+                            200,
+                            &json!({
+                                "job": {
+                                    "job_id": auto_job.job_id,
+                                    "agent_id": auto_job.agent_id,
+                                    "action_kind": auto_job.action_kind,
+                                    "signed_envelope": auto_job.signed_envelope_json,
+                                }
+                            }),
+                        );
+                    } else {
+                        send_serde_json(stream, 200, &json!({ "job": Value::Null }));
+                    }
+                }
                 Err(e) => send_error(stream, 500, &e),
             }
         }
@@ -1457,6 +1501,7 @@ fn create_signed_node_job(
     let mut resolved_nevras = Vec::new();
     let mut resolved_configs = Vec::new();
     let mut resolved_services = Vec::new();
+    let mut resolved_agent_update: Option<AgentBinaryUpdatePlan> = None;
 
     let external_sources = configured_external_sources(state);
 
@@ -1597,6 +1642,28 @@ fn create_signed_node_job(
                 resolved_services.push(unit);
             }
         }
+        "agent_self_update" => {
+            let dirs = crate::bootstrap::candidate_bin_dirs(state);
+            let artifact =
+                match crate::bootstrap::resolve_agent_artifact_for_arch(&dirs, &agent.arch) {
+                    Ok(Some(art)) => art,
+                    Ok(None) => {
+                        return Err(CreateNodeJobError::Http(
+                            404,
+                            format!("no agent binary artifact available for arch {}", agent.arch),
+                        ));
+                    }
+                    Err((code, msg)) => return Err(CreateNodeJobError::Http(code, msg)),
+                };
+            resolved_agent_update = Some(AgentBinaryUpdatePlan {
+                version: artifact.version,
+                arch: artifact.arch,
+                filename: artifact.filename,
+                sha256: artifact.sha256,
+                size: artifact.size_bytes,
+                download_path: artifact.download_path,
+            });
+        }
         _ => {
             return Err(CreateNodeJobError::Http(
                 400,
@@ -1652,6 +1719,7 @@ fn create_signed_node_job(
         services: resolved_services,
         service_op: req.service_op.clone(),
         gpg_keys_pem,
+        agent_update: resolved_agent_update.clone(),
     };
 
     let envelope = state
@@ -1661,7 +1729,11 @@ fn create_signed_node_job(
     let signed_envelope_json = serde_json::to_string(&envelope)
         .map_err(|e| CreateNodeJobError::Http(500, format!("serialize signed envelope: {e}")))?;
 
-    let total_blob_bytes: u64 = resolved_blobs.iter().map(|b| b.size).sum();
+    let total_blob_bytes: u64 = if let Some(ref au) = resolved_agent_update {
+        au.size
+    } else {
+        resolved_blobs.iter().map(|b| b.size).sum()
+    };
     let spec_json = json!({
         "repos": req.repos,
         "packages": req.packages,
@@ -1673,6 +1745,7 @@ fn create_signed_node_job(
         "config_paths": plan.config_files.iter().map(|c| &c.path).collect::<Vec<_>>(),
         "services": plan.services,
         "service_op": plan.service_op,
+        "agent_update": resolved_agent_update,
     });
 
     let created = state
@@ -2328,4 +2401,312 @@ fn handle_plan_preview(stream: &mut TcpStream, agent_id: &str, body: &[u8], stat
             "plan-preview supports pkg_install, pkg_upgrade, pkg_downgrade, pkg_reinstall, pkg_remove",
         ),
     }
+}
+
+fn maybe_schedule_auto_agent_self_update(
+    state: &AppState,
+    agent: &AgentRecord,
+    reported_sha: &str,
+) -> Option<NodeJobRecord> {
+    if agent.revoked || reported_sha.len() != 64 {
+        return None;
+    }
+    let policy = state.node_ops.get_agent_update_policy();
+    if !policy.auto_update_enabled {
+        return None;
+    }
+    let dirs = crate::bootstrap::candidate_bin_dirs(state);
+    let artifact = match crate::bootstrap::resolve_agent_artifact_for_arch(&dirs, &agent.arch) {
+        Ok(Some(a)) => a,
+        _ => return None,
+    };
+    if artifact.sha256.eq_ignore_ascii_case(reported_sha) {
+        return None;
+    }
+    if state.node_ops.has_active_job_for_agent(&agent.agent_id) {
+        return None;
+    }
+    let now = unix_now();
+    if let Some(st) = state.node_ops.get_agent_binary_status(&agent.agent_id) {
+        if st
+            .last_auto_attempt_sha256
+            .eq_ignore_ascii_case(&artifact.sha256)
+            && now.saturating_sub(st.last_auto_attempt_at) < policy.cooldown_secs
+        {
+            return None;
+        }
+    }
+    state
+        .node_ops
+        .record_auto_update_attempt(&agent.agent_id, &artifact.sha256);
+
+    let req = CreateNodeJobPayload {
+        action_kind: "agent_self_update".to_string(),
+        reason: format!(
+            "자동 에이전트 바이너리 최신화 ({} -> {})",
+            &reported_sha[..reported_sha.len().min(12)],
+            &artifact.sha256[..artifact.sha256.len().min(12)]
+        ),
+        repos: Vec::new(),
+        packages: Vec::new(),
+        allow_erasing: false,
+        target_releasever: String::new(),
+        config_files: Vec::new(),
+        services: Vec::new(),
+        service_op: String::new(),
+        expires_in_secs: Some(900),
+    };
+    match create_signed_node_job(state, &agent.agent_id, "auto-agent-updater", req) {
+        Ok(_created) => state
+            .node_ops
+            .claim_next_job(&agent.agent_id)
+            .ok()
+            .flatten(),
+        Err(_) => None,
+    }
+}
+
+fn handle_agent_binary_status(stream: &mut TcpStream, state: &AppState) {
+    let policy = state.node_ops.get_agent_update_policy();
+    let artifacts = crate::bootstrap::list_agent_artifacts(state);
+    let art_by_arch: std::collections::HashMap<String, &crate::bootstrap::AgentArtifactInfo> =
+        artifacts.iter().map(|a| (a.arch.clone(), a)).collect();
+    let bin_status_map = state.node_ops.list_all_agent_binary_status();
+    let agents = state.auth.list_agents();
+
+    let mut agents_total = 0usize;
+    let mut agents_up_to_date = 0usize;
+    let mut agents_outdated = 0usize;
+    let mut agents_unknown = 0usize;
+    let mut outdated_agent_ids = Vec::new();
+
+    for agt in &agents {
+        if agt.revoked {
+            continue;
+        }
+        agents_total += 1;
+        let norm_arch = match agt.arch.trim() {
+            "aarch64" | "arm64" => "aarch64",
+            _ => "x86_64",
+        };
+        let Some(art) = art_by_arch.get(norm_arch) else {
+            agents_unknown += 1;
+            continue;
+        };
+        let cur_sha = bin_status_map
+            .get(&agt.agent_id)
+            .map(|b| b.binary_sha256.as_str())
+            .unwrap_or("");
+        if cur_sha.is_empty() {
+            agents_unknown += 1;
+        } else if cur_sha.eq_ignore_ascii_case(&art.sha256) {
+            agents_up_to_date += 1;
+        } else {
+            agents_outdated += 1;
+            outdated_agent_ids.push(agt.agent_id.clone());
+        }
+    }
+
+    send_serde_json(
+        stream,
+        200,
+        &json!({
+            "policy": policy,
+            "artifacts": artifacts,
+            "agents_total": agents_total,
+            "agents_up_to_date": agents_up_to_date,
+            "agents_outdated": agents_outdated,
+            "agents_unknown": agents_unknown,
+            "outdated_agent_ids": outdated_agent_ids,
+        }),
+    );
+}
+
+#[derive(Deserialize)]
+struct UpdateAgentBinaryPolicyPayload {
+    auto_update_enabled: bool,
+    #[serde(default)]
+    cooldown_secs: Option<u64>,
+}
+
+fn handle_update_agent_binary_policy(
+    stream: &mut TcpStream,
+    body: &[u8],
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let Ok(req) = serde_json::from_slice::<UpdateAgentBinaryPolicyPayload>(body) else {
+        send_error(stream, 400, "invalid agent binary policy payload");
+        return;
+    };
+    let current = state.node_ops.get_agent_update_policy();
+    let cooldown = req.cooldown_secs.unwrap_or(current.cooldown_secs);
+    match state
+        .node_ops
+        .set_agent_update_policy(req.auto_update_enabled, cooldown, admin_actor)
+    {
+        Ok(policy) => {
+            state.audit.record(
+                admin_actor,
+                "node_ops.agent_binary.policy",
+                "global",
+                "ok",
+                &format!(
+                    "auto_update_enabled={} cooldown_secs={}",
+                    policy.auto_update_enabled, policy.cooldown_secs
+                ),
+            );
+            send_serde_json(stream, 200, &json!({ "policy": policy }));
+        }
+        Err(e) => send_error(stream, 500, &e),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeployAgentBinaryPayload {
+    #[serde(default)]
+    agent_ids: Vec<String>,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    reason: String,
+}
+
+fn handle_deploy_agent_binary(
+    stream: &mut TcpStream,
+    body: &[u8],
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let req: DeployAgentBinaryPayload = if body.is_empty() {
+        DeployAgentBinaryPayload {
+            agent_ids: Vec::new(),
+            mode: "parallel".to_string(),
+            force: false,
+            reason: String::new(),
+        }
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(_) => {
+                send_error(stream, 400, "invalid deploy agent binary payload");
+                return;
+            }
+        }
+    };
+
+    let canary = req.mode.trim().eq_ignore_ascii_case("canary");
+    let artifacts = crate::bootstrap::list_agent_artifacts(state);
+    let art_by_arch: std::collections::HashMap<String, &crate::bootstrap::AgentArtifactInfo> =
+        artifacts.iter().map(|a| (a.arch.clone(), a)).collect();
+    let bin_status_map = state.node_ops.list_all_agent_binary_status();
+
+    let target_ids: Vec<String> = if !req.agent_ids.is_empty() {
+        let mut dedup = Vec::new();
+        let mut seen = HashSet::new();
+        for id in &req.agent_ids {
+            let t = id.trim();
+            if !t.is_empty() && seen.insert(t.to_string()) {
+                dedup.push(t.to_string());
+            }
+        }
+        dedup
+    } else {
+        state
+            .auth
+            .list_agents()
+            .into_iter()
+            .filter(|a| {
+                if a.revoked {
+                    return false;
+                }
+                if req.force {
+                    return true;
+                }
+                let norm_arch = match a.arch.trim() {
+                    "aarch64" | "arm64" => "aarch64",
+                    _ => "x86_64",
+                };
+                let Some(art) = art_by_arch.get(norm_arch) else {
+                    return false;
+                };
+                let cur_sha = bin_status_map
+                    .get(&a.agent_id)
+                    .map(|b| b.binary_sha256.as_str())
+                    .unwrap_or("");
+                cur_sha.is_empty() || !cur_sha.eq_ignore_ascii_case(&art.sha256)
+            })
+            .map(|a| a.agent_id)
+            .collect()
+    };
+
+    let (dispatch_ids, remaining_ids): (Vec<String>, Vec<String>) =
+        if canary && target_ids.len() > 1 {
+            (target_ids[..1].to_vec(), target_ids[1..].to_vec())
+        } else {
+            (target_ids, Vec::new())
+        };
+
+    let reason = if req.reason.trim().is_empty() {
+        if canary {
+            "에이전트 바이너리 카나리 배포 (1대 우선)".to_string()
+        } else {
+            "에이전트 바이너리 일괄 배포".to_string()
+        }
+    } else {
+        req.reason.trim().to_string()
+    };
+
+    let mut jobs = Vec::new();
+    let mut errors = Vec::new();
+    for aid in &dispatch_ids {
+        let payload = CreateNodeJobPayload {
+            action_kind: "agent_self_update".to_string(),
+            reason: reason.clone(),
+            repos: Vec::new(),
+            packages: Vec::new(),
+            allow_erasing: false,
+            target_releasever: String::new(),
+            config_files: Vec::new(),
+            services: Vec::new(),
+            service_op: String::new(),
+            expires_in_secs: Some(900),
+        };
+        match create_signed_node_job(state, aid, admin_actor, payload) {
+            Ok(job) => jobs.push(job),
+            Err(CreateNodeJobError::Http(_, msg)) => {
+                errors.push(json!({ "agent_id": aid, "error": msg }));
+            }
+            Err(CreateNodeJobError::Protected(p)) => {
+                errors.push(json!({ "agent_id": aid, "error": format!("protected: {p:?}") }));
+            }
+        }
+    }
+
+    state.audit.record(
+        admin_actor,
+        "node_ops.agent_binary.deploy",
+        if canary { "canary" } else { "parallel" },
+        if errors.is_empty() { "ok" } else { "partial" },
+        &format!(
+            "dispatched={} errors={} remaining={}",
+            jobs.len(),
+            errors.len(),
+            remaining_ids.len()
+        ),
+    );
+
+    send_serde_json(
+        stream,
+        200,
+        &json!({
+            "mode": if canary { "canary" } else { "parallel" },
+            "dispatched": jobs.len(),
+            "jobs": jobs,
+            "remaining_agent_ids": remaining_ids,
+            "errors": errors,
+        }),
+    );
 }

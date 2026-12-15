@@ -65,12 +65,17 @@ pub(super) fn persist_facts_from_value(
         .save_hardware_facts(agent_id, &hw_val, &dnf_val, collected_at);
 }
 
-/// Lists all enrolled agents enriched with `hardware_summary` and `operator_meta`.
+/// Lists all enrolled agents enriched with `hardware_summary`, `operator_meta`,
+/// `pinned_repos`, and agent worker binary version/update status.
 pub(super) fn handle_list_agents(stream: &mut TcpStream, state: &AppState) {
     let agents = state.auth.list_agents();
     let hw_summaries = state.host_meta.list_hardware_summaries();
     let op_metas = state.host_meta.list_operator_meta();
     let pinned_map = state.node_ops.list_all_pinned_repos();
+    let bin_status_map = state.node_ops.list_all_agent_binary_status();
+    let artifacts = crate::bootstrap::list_agent_artifacts(state);
+    let artifact_by_arch: std::collections::HashMap<String, crate::bootstrap::AgentArtifactInfo> =
+        artifacts.into_iter().map(|a| (a.arch.clone(), a)).collect();
 
     let mut out = Vec::with_capacity(agents.len());
     for agt in agents {
@@ -82,6 +87,27 @@ pub(super) fn handle_list_agents(stream: &mut TcpStream, state: &AppState) {
             .cloned()
             .unwrap_or_else(|| HostOperatorMeta::empty_for(&agt.agent_id));
         let pinned_repos = pinned_map.get(&agt.agent_id).cloned().unwrap_or_default();
+        let bin_st = bin_status_map.get(&agt.agent_id);
+        let norm_arch = match agt.arch.trim() {
+            "aarch64" | "arm64" => "aarch64",
+            _ => "x86_64",
+        };
+        let latest_art = artifact_by_arch.get(norm_arch);
+        let cur_sha = bin_st.map(|b| b.binary_sha256.as_str()).unwrap_or("");
+        let cur_ver = bin_st.map(|b| b.scanner_version.as_str()).unwrap_or("");
+        let latest_sha = latest_art.map(|a| a.sha256.as_str()).unwrap_or("");
+        let latest_ver = latest_art.map(|a| a.version.as_str()).unwrap_or("");
+        let update_available =
+            !latest_sha.is_empty() && !cur_sha.is_empty() && cur_sha != latest_sha;
+        let binary_state = if latest_sha.is_empty() {
+            "no_artifact"
+        } else if cur_sha.is_empty() {
+            "unknown"
+        } else if cur_sha == latest_sha {
+            "up_to_date"
+        } else {
+            "outdated"
+        };
         if let Some(map) = obj.as_object_mut() {
             map.insert(
                 "hardware_summary".to_string(),
@@ -95,6 +121,15 @@ pub(super) fn handle_list_agents(stream: &mut TcpStream, state: &AppState) {
                 "pinned_repos".to_string(),
                 serde_json::to_value(&pinned_repos).unwrap_or_else(|_| json!([])),
             );
+            map.insert("agent_version".to_string(), json!(cur_ver));
+            map.insert("agent_binary_sha256".to_string(), json!(cur_sha));
+            map.insert("latest_agent_version".to_string(), json!(latest_ver));
+            map.insert("latest_agent_sha256".to_string(), json!(latest_sha));
+            map.insert(
+                "agent_update_available".to_string(),
+                json!(update_available),
+            );
+            map.insert("agent_binary_state".to_string(), json!(binary_state));
         }
         out.push(obj);
     }

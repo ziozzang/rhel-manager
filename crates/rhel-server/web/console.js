@@ -508,7 +508,7 @@ async function switchTab(name) {
   if (name === 'secdb') {
     await Promise.all([pollSecDbJobs(), loadSecDbImportStatus(), loadSecDbCatalog()]);
   }
-  if (name === 'hosts') await loadHostsAndAdmins();
+  if (name === 'hosts') await Promise.all([loadHostsAndAdmins(), loadAgentBinaryStatus()]);
   if (name === 'rollout') {
     syncNodeOpsAgentSelect();
     updateNodeOpsForm();
@@ -2846,6 +2846,23 @@ function renderAgentsTable() {
     const modeLabel = agt.service_mode && agt.service_mode !== 'unknown'
       ? ` <span class="pill pill-muted">${escapeHtml(agt.service_mode)}</span>`
       : '';
+    const binState = String(agt.agent_binary_state || '');
+    const curVer = String(agt.agent_version || '');
+    const curShaShort = String(agt.agent_binary_sha256 || '').slice(0, 10);
+    const latShaShort = String(agt.latest_agent_sha256 || '').slice(0, 10);
+    const latVer = String(agt.latest_agent_version || '');
+    const binTip = [
+      `현재 에이전트: ${curVer || '(미보고)'}${curShaShort ? ` (${curShaShort})` : ''}`,
+      latShaShort ? `서버 최신본: ${latVer || '-'} (${latShaShort})` : '서버 배포 바이너리 없음'
+    ].join('\n');
+    let binBadge = '';
+    if (binState === 'up_to_date') {
+      binBadge = `<div style="margin-top:4px;"><span class="pill pill-safe has-tip" title="${escapeHtml(binTip)}">에이전트 최신${curVer ? ` (${escapeHtml(curVer)})` : ''}</span></div>`;
+    } else if (binState === 'outdated') {
+      binBadge = `<div style="margin-top:4px;"><span class="pill pill-important has-tip" title="${escapeHtml(binTip)}">에이전트 업데이트 필요${curVer ? ` (${escapeHtml(curVer)})` : ''}</span></div>`;
+    } else if (curVer || latShaShort) {
+      binBadge = `<div style="margin-top:4px;"><span class="pill pill-muted has-tip" title="${escapeHtml(binTip)}">에이전트 버전 대기${curVer ? ` (${escapeHtml(curVer)})` : ''}</span></div>`;
+    }
     const rebootBadge = agt.reboot_required
       ? '<span class="pill pill-kev">재부팅 필요!</span>'
       : '<span class="pill pill-safe">재부팅 불필요</span>';
@@ -2888,7 +2905,7 @@ function renderAgentsTable() {
     return `<tr>
       <td data-click="selectHostProfile" data-args="${agtArgs}" style="cursor:pointer;"><strong>${escapeHtml(agt.hostname)}</strong>${hostInfoIcon}${critPill}${groupPill}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.agent_id)}</div>${ownerTagsLine}</td>
       <td>${escapeHtml(agt.os_name || '')} ${escapeHtml(agt.os_version || '')}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.arch || '')}</div>${kernelLine}${hwLine}</td>
-      <td>${statusBadge} ${rootBadge}${modeLabel}</td>
+      <td>${statusBadge} ${rootBadge}${modeLabel}${binBadge}</td>
       <td>${rebootBadge}${pendingSvcs}</td>
       <td>
         <select data-change="assignHostAdmin" data-args="${agtArgs}">${opts}</select>
@@ -2896,6 +2913,7 @@ function renderAgentsTable() {
       <td>
         <div class="toolbar-group">
           <button type="button" class="sm" data-click="selectHostProfile" data-args="${agtArgs}">상세·메타</button>
+          ${!agt.revoked && binState === 'outdated' ? `<button type="button" class="sm primary" data-click="deployAgentBinary" data-args="${escapeHtml(JSON.stringify(['parallel', agt.agent_id]))}">에이전트 업그레이드</button>` : ''}
           ${!agt.revoked ? `<button class="sm" data-click="revokeAgent" data-args="${agtArgs}">토큰 회수</button>` : ''}
           <button class="sm danger" data-click="removeAgent" data-args="${agtArgs}">영구 제거</button>
         </div>
@@ -7139,7 +7157,7 @@ async function loadNodeOpsJobs() {
 
   if (justCompleted.length > 0) {
     const doneOk = justCompleted.filter(j => String(j.status || '').toLowerCase() === 'completed');
-    const refreshes = [loadAgents()];
+    const refreshes = [loadAgents(), loadAgentBinaryStatus()];
     if (state.fleetCves || currentView === 'fleet-cve') refreshes.push(loadFleetCves());
     if (currentView === 'pkg-ops' || (state.pkgOpsInstalled && state.pkgOpsInstalled.length > 0)) {
       refreshes.push(loadPkgOpsInstalled());
@@ -7169,7 +7187,8 @@ const NODE_OPS_ACTION_LABELS = {
   pkg_reinstall: '패키지 재설치',
   os_minor_upgrade: '배포판 판올림',
   config_apply: '설정 파일 적용',
-  service_action: '서비스 제어'
+  service_action: '서비스 제어',
+  agent_self_update: '에이전트 셀프 업그레이드'
 };
 
 function describeAgentServer(agentId) {
@@ -7242,6 +7261,11 @@ function buildNodeJobTargetSummary(job) {
     preview = cfgPaths.slice(0, 2).join(', ') + (cfgPaths.length > 2 ? ` 외 ${cfgPaths.length - 2}개` : '');
   } else if (services.length > 0) {
     preview = `${spec.service_op || 'action'}: ${services.slice(0, 3).join(', ')}`;
+  } else if (kind === 'agent_self_update' && spec.agent_update) {
+    const au = spec.agent_update;
+    const ver = au.version ? `v${au.version}` : (au.filename || 'scanner');
+    const sha = au.sha256 ? ` (${String(au.sha256).slice(0, 10)})` : '';
+    preview = `${ver}${sha}`;
   }
 
   const tipLines = [`작업: ${headline} (${kind})`];
@@ -7256,6 +7280,10 @@ function buildNodeJobTargetSummary(job) {
   if (cfgLine) tipLines.push(cfgLine);
   const svcLine = formatTooltipList('대상 서비스', services, 20);
   if (svcLine) tipLines.push(svcLine);
+  if (spec.agent_update) {
+    const au = spec.agent_update;
+    tipLines.push(`대상 에이전트 바이너리: ${au.filename || '-'} (${au.version || '-'}, sha256=${String(au.sha256 || '').slice(0, 12)}...)`);
+  }
   if (job?.reason) tipLines.push(`사유: ${job.reason}`);
 
   return { headline, preview, tooltip: tipLines.join('\n') };
@@ -8069,6 +8097,85 @@ async function signLocalCustomRepo() {
   notify(msg);
 }
 
+async function loadAgentBinaryStatus() {
+  const sumEl = byId('agentBinarySummary');
+  const toggleEl = byId('agentAutoUpdateToggle');
+  const res = await maintenanceFetch('superadmin', '/api/v1/node-ops/agent-binary/status');
+  if (!res || !res.ok) return;
+  const data = await res.json().catch(() => null);
+  if (!data) return;
+  state.agentBinaryStatus = data;
+  if (toggleEl && data.policy) {
+    toggleEl.checked = Boolean(data.policy.auto_update_enabled);
+  }
+  if (sumEl) {
+    const arts = Array.isArray(data.artifacts) ? data.artifacts : [];
+    const artSummary = arts.length > 0
+      ? arts.map(a => `${a.arch}: ${a.version || 'binary'} (${String(a.sha256 || '').slice(0, 10)}, ${formatPlannerBytes(a.size_bytes || 0)})`).join(' · ')
+      : '서버에 배포용 에이전트 바이너리 없음';
+    const counts = `전체 ${Number(data.agents_total || 0)}대 · 최신 ${Number(data.agents_up_to_date || 0)}대 · 업데이트 필요 ${Number(data.agents_outdated || 0)}대${Number(data.agents_unknown || 0) > 0 ? ` · 미보고 ${Number(data.agents_unknown || 0)}대` : ''}`;
+    sumEl.textContent = `${artSummary} | ${counts}`;
+  }
+}
+
+async function toggleAgentAutoUpdate() {
+  const toggleEl = byId('agentAutoUpdateToggle');
+  const statusEl = byId('agentBinaryActionStatus');
+  if (!toggleEl) return;
+  const enabled = Boolean(toggleEl.checked);
+  const res = await maintenanceFetch('superadmin', '/api/v1/node-ops/agent-binary/policy', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ auto_update_enabled: enabled })
+  });
+  if (!res || !res.ok) {
+    toggleEl.checked = !enabled;
+    const err = res ? await res.json().catch(() => ({})) : {};
+    const msg = '자동 업데이트 정책 저장 실패: ' + (err.error || (res ? res.status : '연결 오류'));
+    if (statusEl) statusEl.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const msg = enabled
+    ? '에이전트 바이너리 자동 셀프 업그레이드가 활성화되었습니다. 새 바이너리가 서버에 배치되면 구버전 노드가 다음 폴링 때 자동 교체합니다.'
+    : '에이전트 바이너리 자동 셀프 업그레이드가 비활성화되었습니다. 필요 시 수동 배포 버튼을 사용하세요.';
+  if (statusEl) statusEl.textContent = msg;
+  notify(msg);
+  await loadAgentBinaryStatus();
+}
+
+async function deployAgentBinary(mode = 'parallel', singleAgentId = '') {
+  const statusEl = byId('agentBinaryActionStatus');
+  const payload = { mode: mode === 'canary' ? 'canary' : 'parallel' };
+  if (singleAgentId) {
+    payload.agent_ids = [singleAgentId];
+    payload.force = true;
+  }
+  if (statusEl) statusEl.textContent = '서명된 에이전트 셀프 업그레이드 작업을 배포하는 중...';
+  const res = await maintenanceFetch('superadmin', '/api/v1/node-ops/agent-binary/deploy', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  if (!res) return;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = '에이전트 배포 실패: ' + (data.error || res.status);
+    if (statusEl) statusEl.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const dispatched = Number(data.dispatched || 0);
+  const remaining = Array.isArray(data.remaining_agent_ids) ? data.remaining_agent_ids.length : 0;
+  const errCnt = Array.isArray(data.errors) ? data.errors.length : 0;
+  const msg = dispatched === 0
+    ? '업데이트가 필요한 구버전 에이전트가 없습니다.'
+    : `에이전트 셀프 업그레이드 ${dispatched}대 배포됨${remaining > 0 ? ` (카나리 대기 ${remaining}대)` : ''}${errCnt > 0 ? ` · 오류 ${errCnt}건` : ''}. 완료 시 에이전트가 무중단 재시작됩니다.`;
+  if (statusEl) statusEl.textContent = msg;
+  notify(msg);
+  await Promise.all([loadAgentBinaryStatus(), loadNodeOpsJobs()]);
+}
+
 const consoleActions = new Map(Object.entries({
   analyzeStandalonePackage, openStandaloneFromRepo, resolveMissingWithRepos, prefillRecommendedRepo,
   searchStandaloneCandidates, toggleStandaloneTarget, clearStandaloneTargets, pickAndAnalyzeStandalone, focusGraphCard,
@@ -8080,6 +8187,9 @@ const consoleActions = new Map(Object.entries({
   assignHostAdmin,
   selectHostProfile,
   reloadSelectedHostProfile,
+  loadAgentBinaryStatus,
+  toggleAgentAutoUpdate,
+  deployAgentBinary,
   saveHostMetadata,
   exportHostMetadataCsv,
   importHostMetadataCsv,

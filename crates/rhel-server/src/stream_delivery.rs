@@ -61,6 +61,16 @@ pub struct RepoMetadataPlan {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentBinaryUpdatePlan {
+    pub version: String,
+    pub arch: String,
+    pub filename: String,
+    pub sha256: String,
+    pub size: u64,
+    pub download_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionPlan {
     pub schema_version: u32,
     pub plan_id: String,
@@ -89,6 +99,8 @@ pub struct ActionPlan {
     pub service_op: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpg_keys_pem: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_update: Option<AgentBinaryUpdatePlan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

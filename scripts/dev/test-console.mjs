@@ -2200,3 +2200,121 @@ test('Package Ops multi-server basket dispatches parallel batch-jobs and canary-
   assert.equal(sameOsBody.targets[0].action_kind, 'pkg_upgrade');
   assert.deepEqual(sameOsBody.targets[0].packages, ['*']);
 });
+
+test('Agent binary auto-update controls load status, toggle policy, and dispatch canary/parallel self-upgrades', async () => {
+  const fields = new Map();
+  const makeEl = (id, init = {}) => {
+    const el = {
+      id,
+      value: init.value || '',
+      checked: Boolean(init.checked),
+      textContent: '',
+      innerHTML: '',
+      children: [],
+      style: {},
+      dataset: {},
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      addEventListener() {},
+      removeAttribute() {},
+      setAttribute() {},
+      focus() {},
+      replaceChildren(...nodes) { this.children = nodes; },
+      append(...nodes) { this.children.push(...nodes); },
+      appendChild(n) { this.children.push(n); return n; },
+      querySelectorAll() { return []; },
+      querySelector() { return null; }
+    };
+    fields.set(id, el);
+    return el;
+  };
+  makeEl('agentBinarySummary');
+  makeEl('agentAutoUpdateToggle', { checked: true });
+  makeEl('agentBinaryActionStatus');
+  makeEl('agentsBody');
+  makeEl('hostSelect');
+  makeEl('scanFileInput');
+  makeEl('noticeBar');
+
+  const document = {
+    getElementById(id) { return fields.get(id) || makeEl(id); },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    createElement(tag) { return makeEl(`_${tag}`); },
+    addEventListener() {}
+  };
+
+  const calls = [];
+  const fetch = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', body: opts.body || '' });
+    if (url === '/api/v1/auth/me') {
+      return { ok: true, status: 200, async json() { return { authenticated: true, role: 'super_admin' }; } };
+    }
+    if (url === '/api/v1/node-ops/agent-binary/status') {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            policy: { auto_update_enabled: true, cooldown_secs: 300 },
+            artifacts: [{ arch: 'x86_64', version: '0.5.0-agent-self-update', sha256: 'abcdef1234567890'.repeat(4), size_bytes: 12000000 }],
+            agents_total: 4,
+            agents_up_to_date: 3,
+            agents_outdated: 1,
+            agents_unknown: 0
+          };
+        }
+      };
+    }
+    if (url === '/api/v1/node-ops/agent-binary/policy' && opts.method === 'PUT') {
+      return { ok: true, status: 200, async json() { return { policy: JSON.parse(opts.body) }; } };
+    }
+    if (url === '/api/v1/node-ops/agent-binary/deploy' && opts.method === 'POST') {
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { mode: 'canary', dispatched: 1, remaining_agent_ids: ['agt-2'], errors: [] }; }
+      };
+    }
+    if (url.startsWith('/api/v1/node-ops/jobs')) {
+      return { ok: true, status: 200, async json() { return { jobs: [] }; } };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  const context = vm.createContext({
+    document,
+    window: { scrollTo() {}, addEventListener() {} },
+    localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    fetch,
+    Intl,
+    URL,
+    URLSearchParams,
+    Blob: class {},
+    FormData: class {},
+    setTimeout() {},
+    clearTimeout() {},
+    confirm: () => true,
+    console
+  });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+  vm.runInContext("state.session = { authenticated: true, role: 'super_admin' };", context);
+
+  await vm.runInContext('loadAgentBinaryStatus()', context);
+  assert.ok(fields.get('agentBinarySummary').textContent.includes('0.5.0-agent-self-update'));
+  assert.ok(fields.get('agentBinarySummary').textContent.includes('업데이트 필요 1대'));
+
+  fields.get('agentAutoUpdateToggle').checked = false;
+  await vm.runInContext('toggleAgentAutoUpdate()', context);
+  const putCall = calls.find(c => c.url === '/api/v1/node-ops/agent-binary/policy');
+  assert.ok(putCall);
+  assert.equal(JSON.parse(putCall.body).auto_update_enabled, false);
+
+  await vm.runInContext("deployAgentBinary('canary')", context);
+  const depCall = calls.find(c => c.url === '/api/v1/node-ops/agent-binary/deploy');
+  assert.ok(depCall);
+  assert.equal(JSON.parse(depCall.body).mode, 'canary');
+  assert.ok(fields.get('agentBinaryActionStatus').textContent.includes('1대 배포됨'));
+  assert.ok(fields.get('agentBinaryActionStatus').textContent.includes('카나리 대기 1대'));
+});

@@ -271,6 +271,27 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             updated_at INTEGER NOT NULL DEFAULT 0
         );
 
+        CREATE TABLE IF NOT EXISTS web_agent_binary_status (
+            agent_id TEXT PRIMARY KEY,
+            scanner_version TEXT NOT NULL DEFAULT '',
+            binary_sha256 TEXT NOT NULL DEFAULT '',
+            reported_at INTEGER NOT NULL DEFAULT 0,
+            last_auto_attempt_sha256 TEXT NOT NULL DEFAULT '',
+            last_auto_attempt_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS web_agent_update_policy (
+            scope_key TEXT PRIMARY KEY,
+            auto_update_enabled INTEGER NOT NULL DEFAULT 1,
+            cooldown_secs INTEGER NOT NULL DEFAULT 300,
+            updated_by TEXT NOT NULL DEFAULT 'system',
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+
+        INSERT OR IGNORE INTO web_agent_update_policy (
+            scope_key, auto_update_enabled, cooldown_secs, updated_by, updated_at
+        ) VALUES ('global', 1, 300, 'system', 0);
+
         CREATE TABLE IF NOT EXISTS web_patch_policies (
             scope_key TEXT PRIMARY KEY,
             auto_patch_enabled INTEGER NOT NULL DEFAULT 0,

@@ -2,11 +2,13 @@
 //! local SHA-256 CAS, DNF/config/OS-minor execution engine, and automatic rollback.
 
 use std::collections::{BTreeSet, HashMap};
+use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -70,6 +72,16 @@ pub struct RepoMetadataPlan {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentBinaryUpdatePlan {
+    pub version: String,
+    pub arch: String,
+    pub filename: String,
+    pub sha256: String,
+    pub size: u64,
+    pub download_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionPlan {
     pub schema_version: u32,
     pub plan_id: String,
@@ -98,6 +110,15 @@ pub struct ActionPlan {
     pub service_op: String,
     #[serde(default)]
     pub gpg_keys_pem: Vec<String>,
+    #[serde(default)]
+    pub agent_update: Option<AgentBinaryUpdatePlan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollOutcome {
+    Idle,
+    JobExecuted,
+    RestartSelf { target_bin: PathBuf },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -579,6 +600,35 @@ pub fn verify_envelope_and_plan(
             if !sha256_hex(&decoded).eq_ignore_ascii_case(&cf.content_sha256) {
                 bail!("config_content_sha256_mismatch for {}", cf.path);
             }
+        }
+    }
+    if plan.action_kind == "agent_self_update" {
+        let au = plan
+            .agent_update
+            .as_ref()
+            .ok_or_else(|| anyhow!("missing_agent_update_spec"))?;
+        if au.sha256.len() != 64 || !au.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid_agent_update_sha256");
+        }
+        if au.size == 0 || au.size > 128 * 1024 * 1024 {
+            bail!("invalid_agent_update_size: {}", au.size);
+        }
+        if !au.download_path.starts_with("/downloads/")
+            || au.download_path.contains("..")
+            || au.download_path.contains('\0')
+        {
+            bail!(
+                "disallowed_agent_update_download_path: {}",
+                au.download_path
+            );
+        }
+        let expected_arch = env::consts::ARCH;
+        if !au.arch.eq_ignore_ascii_case(expected_arch) {
+            bail!(
+                "agent_update_arch_mismatch: plan={} host={}",
+                au.arch,
+                expected_arch
+            );
         }
     }
 
@@ -1424,22 +1474,235 @@ fn post_job_status(
     }
 }
 
-/// Polls `/api/v1/node-ops/agents/:id/next` once. Returns `Ok(true)` if a job was claimed
-/// and handled (meaning the caller should upload a fresh host snapshot immediately).
-pub fn poll_and_execute_once(http: &ureq::Agent, cfg: &AgentConfig) -> Result<bool> {
+fn current_binary_sha256() -> String {
+    static BIN_SHA: OnceLock<String> = OnceLock::new();
+    BIN_SHA
+        .get_or_init(|| {
+            let Ok(exe) = env::current_exe() else {
+                return String::new();
+            };
+            sha256_file(&exe).unwrap_or_default()
+        })
+        .clone()
+}
+
+fn resolve_self_binary_path(cfg: &AgentConfig) -> Result<PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        let s = exe.to_string_lossy();
+        if let Some(stripped) = s.strip_suffix(" (deleted)") {
+            return Ok(PathBuf::from(stripped));
+        }
+        return Ok(exe);
+    }
+    if let Some(ref installed) = cfg.installed_bin {
+        return Ok(installed.clone());
+    }
+    bail!("cannot determine current agent binary path")
+}
+
+fn verify_elf64_for_host(path: &Path) -> Result<()> {
+    let mut f =
+        File::open(path).with_context(|| format!("open staged binary {}", path.display()))?;
+    let mut hdr = [0u8; 20];
+    f.read_exact(&mut hdr)
+        .context("staged binary too small for ELF header")?;
+    if &hdr[0..4] != b"\x7fELF" {
+        bail!("staged binary is not an ELF executable");
+    }
+    if hdr[4] != 2 {
+        bail!("staged binary is not 64-bit ELF (class={})", hdr[4]);
+    }
+    let e_machine = u16::from_le_bytes([hdr[18], hdr[19]]);
+    let expected_machine = match env::consts::ARCH {
+        "x86_64" => 0x3Eu16,
+        "aarch64" => 0xB7u16,
+        _ => e_machine,
+    };
+    if e_machine != expected_machine {
+        bail!(
+            "staged ELF machine mismatch: got 0x{:x}, expected 0x{:x}",
+            e_machine,
+            expected_machine
+        );
+    }
+    Ok(())
+}
+
+fn perform_agent_self_update(
+    stream_http: &ureq::Agent,
+    cfg: &AgentConfig,
+    au: &AgentBinaryUpdatePlan,
+    logs: &mut LogCollector,
+) -> Result<(PathBuf, String, u64)> {
+    let target_bin = resolve_self_binary_path(cfg)?;
+    let parent = target_bin
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "target binary has no parent directory: {}",
+                target_bin.display()
+            )
+        })?;
+
+    let url = format!(
+        "{}{}",
+        cfg.server_url.trim_end_matches('/'),
+        au.download_path
+    );
+    logs.push(
+        "stream",
+        "event",
+        format!(
+            "downloading signed agent binary {} ({} bytes, sha256={}...)",
+            au.filename,
+            au.size,
+            &au.sha256[..au.sha256.len().min(12)]
+        ),
+    );
+    let mut resp = stream_http
+        .get(&url)
+        .header("Authorization", &format!("Bearer {}", cfg.agent_token))
+        .call()
+        .with_context(|| format!("GET {url}"))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        let body = resp.body_mut().read_to_vec().unwrap_or_default();
+        bail!(
+            "download agent binary failed HTTP {status}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    let mut tmp = NamedTempFile::new_in(parent)
+        .with_context(|| format!("create staged temp binary in {}", parent.display()))?;
+    let mut reader = resp.body_mut().as_reader();
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; STREAM_BUF_BYTES];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf).context("read agent binary stream")?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > au.size {
+            bail!(
+                "downloaded binary exceeds signed size (expected {}, got >{})",
+                au.size,
+                total
+            );
+        }
+        hasher.update(&buf[..n]);
+        tmp.write_all(&buf[..n])
+            .context("write staged agent binary")?;
+    }
+    if total != au.size {
+        bail!(
+            "downloaded binary size mismatch (expected {}, got {})",
+            au.size,
+            total
+        );
+    }
+    let actual_sha = format!("{:x}", hasher.finalize());
+    if !actual_sha.eq_ignore_ascii_case(&au.sha256) {
+        bail!(
+            "agent binary sha256 mismatch (expected {}, got {})",
+            au.sha256,
+            actual_sha
+        );
+    }
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o755))
+        .context("chmod 0755 staged binary")?;
+    tmp.as_file().sync_all().context("fsync staged binary")?;
+    // Close the writable file descriptor before executing `--version` so Linux never returns ETXTBSY.
+    let staged_path = tmp.into_temp_path();
+    logs.push("verify", "event", format!("verified SHA-256 {actual_sha}"));
+
+    verify_elf64_for_host(&staged_path)?;
+    logs.push("verify", "event", "verified ELF64 host architecture header");
+
+    let ver_out = Command::new(&staged_path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .context("run staged binary --version health check")?;
+    if !ver_out.status.success() {
+        bail!(
+            "staged binary --version health check failed ({}): {}",
+            ver_out.status,
+            String::from_utf8_lossy(&ver_out.stderr).trim()
+        );
+    }
+    let ver_stdout = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
+    if !ver_stdout.contains("rhel-sec-scanner") {
+        bail!("staged binary --version returned unexpected output: {ver_stdout}");
+    }
+    logs.push(
+        "verify",
+        "event",
+        format!("health check passed: {ver_stdout}"),
+    );
+
+    // Preserve previous binary as `<target_bin>.prev` for instant rollback if needed.
+    if target_bin.exists() {
+        let mut prev_os = target_bin.as_os_str().to_os_string();
+        prev_os.push(".prev");
+        let prev_path = PathBuf::from(prev_os);
+        if let Err(e) = fs::copy(&target_bin, &prev_path) {
+            logs.push(
+                "execute",
+                "stderr",
+                format!(
+                    "warning: could not save backup {}: {e}",
+                    prev_path.display()
+                ),
+            );
+        } else {
+            let _ = fs::set_permissions(&prev_path, fs::Permissions::from_mode(0o755));
+            logs.push(
+                "execute",
+                "event",
+                format!("backed up previous binary to {}", prev_path.display()),
+            );
+        }
+    }
+
+    staged_path
+        .persist(&target_bin)
+        .map_err(|e| anyhow!("atomic rename into {}: {}", target_bin.display(), e.error))?;
+    logs.push(
+        "execute",
+        "event",
+        format!(
+            "atomically swapped binary at {}; scheduling seamless execve restart",
+            target_bin.display()
+        ),
+    );
+    Ok((target_bin, ver_stdout, total))
+}
+
+/// Polls `/api/v1/node-ops/agents/:id/next` once. Returns `PollOutcome` so the daemon
+/// knows whether a job ran or a seamless `execve` self-restart is required.
+pub fn poll_and_execute_once(http: &ureq::Agent, cfg: &AgentConfig) -> Result<PollOutcome> {
     let url = format!(
         "{}/api/v1/node-ops/agents/{}/next",
         cfg.server_url.trim_end_matches('/'),
         cfg.agent_id
     );
-    let mut resp = http
+    let bin_sha = current_binary_sha256();
+    let mut req = http
         .get(&url)
         .header("Authorization", &format!("Bearer {}", cfg.agent_token))
-        .call()
-        .context("GET /api/v1/node-ops/agents/:id/next")?;
+        .header("X-Agent-Version", crate::SCANNER_VERSION);
+    if !bin_sha.is_empty() {
+        req = req.header("X-Agent-Binary-Sha256", &bin_sha);
+    }
+    let mut resp = req.call().context("GET /api/v1/node-ops/agents/:id/next")?;
     let status = resp.status().as_u16();
     if status == 204 {
-        return Ok(false);
+        return Ok(PollOutcome::Idle);
     }
     let bytes = resp.body_mut().read_to_vec()?;
     if !(200..300).contains(&status) {
@@ -1450,7 +1713,7 @@ pub fn poll_and_execute_once(http: &ureq::Agent, cfg: &AgentConfig) -> Result<bo
     }
     let val: Value = serde_json::from_slice(&bytes)?;
     let Some(job_obj) = val.get("job").filter(|v| !v.is_null()) else {
-        return Ok(false);
+        return Ok(PollOutcome::Idle);
     };
 
     let job_id = job_obj["job_id"]
@@ -1480,7 +1743,7 @@ pub fn poll_and_execute_once(http: &ureq::Agent, cfg: &AgentConfig) -> Result<bo
                     },
                     &mut logs,
                 );
-                return Ok(true);
+                return Ok(PollOutcome::JobExecuted);
             }
         };
 
@@ -1504,7 +1767,7 @@ pub fn poll_and_execute_once(http: &ureq::Agent, cfg: &AgentConfig) -> Result<bo
                 },
                 &mut logs,
             );
-            return Ok(true);
+            return Ok(PollOutcome::JobExecuted);
         }
     };
 
@@ -1516,8 +1779,11 @@ pub fn poll_and_execute_once(http: &ureq::Agent, cfg: &AgentConfig) -> Result<bo
             plan.plan_id, plan.action_kind
         ),
     );
-    execute_verified_plan(http, cfg, &plan, &replay_path, &mut logs);
-    Ok(true)
+    if let Some(target_bin) = execute_verified_plan(http, cfg, &plan, &replay_path, &mut logs) {
+        Ok(PollOutcome::RestartSelf { target_bin })
+    } else {
+        Ok(PollOutcome::JobExecuted)
+    }
 }
 
 fn execute_verified_plan(
@@ -1526,7 +1792,7 @@ fn execute_verified_plan(
     plan: &ActionPlan,
     replay_path: &Path,
     logs: &mut LogCollector,
-) {
+) -> Option<PathBuf> {
     let stream_http = make_streaming_http_agent();
     let stage_root = cfg.state_dir.join("stage").join(&plan.job_id);
     let stage_repo_dir = stage_root.join("repo");
@@ -1571,7 +1837,7 @@ fn execute_verified_plan(
                     },
                     logs,
                 );
-                return;
+                return None;
             }
         }
     }
@@ -1599,6 +1865,8 @@ fn execute_verified_plan(
     let mut tx_id = String::new();
     let mut final_status = "completed".to_string();
     let mut error_reason = String::new();
+    let mut restart_target: Option<PathBuf> = None;
+    let mut self_update_after: Option<Value> = None;
 
     match plan.action_kind.as_str() {
         "pkg_install" | "pkg_upgrade" | "pkg_downgrade" | "pkg_reinstall" => {
@@ -1791,6 +2059,34 @@ fn execute_verified_plan(
                 }
             }
         }
+        "agent_self_update" => {
+            if let Some(ref au) = plan.agent_update {
+                match perform_agent_self_update(&stream_http, cfg, au, logs) {
+                    Ok((swapped_path, new_ver_line, bytes_dl)) => {
+                        outcome.bytes_streamed = bytes_dl;
+                        outcome.cache_misses = 1;
+                        self_update_after = Some(json!({
+                            "previous_version": crate::SCANNER_VERSION,
+                            "previous_sha256": current_binary_sha256(),
+                            "new_version": new_ver_line,
+                            "new_sha256": au.sha256,
+                            "swapped_path": swapped_path.display().to_string(),
+                            "restart_mode": "execve",
+                        }));
+                        restart_target = Some(swapped_path);
+                    }
+                    Err(e) => {
+                        final_status = "failed".to_string();
+                        error_reason = format!("{e:#}");
+                        logs.push("execute", "stderr", &error_reason);
+                    }
+                }
+            } else {
+                final_status = "failed".to_string();
+                error_reason = "missing agent_update specification".to_string();
+                logs.push("execute", "stderr", &error_reason);
+            }
+        }
         other => {
             final_status = "rejected".to_string();
             error_reason = format!("unsupported action_kind: {other}");
@@ -1800,7 +2096,7 @@ fn execute_verified_plan(
 
     let _ = fs::remove_dir_all(&stage_root);
     let _ = record_replay_journal(replay_path, &plan.plan_id);
-    let after = capture_host_state(cfg);
+    let after = self_update_after.unwrap_or_else(|| capture_host_state(cfg));
     if matches!(
         plan.action_kind.as_str(),
         "pkg_install"
@@ -1845,6 +2141,7 @@ fn execute_verified_plan(
         },
         logs,
     );
+    restart_target
 }
 
 fn run_dnf_command(
@@ -2047,6 +2344,7 @@ mod tests {
             services: vec![],
             service_op: String::new(),
             gpg_keys_pem: vec![],
+            agent_update: None,
         }
     }
 
@@ -2288,5 +2586,83 @@ mod tests {
         assert!(!repo_txt.contains("key-1.asc"));
         let staged_key = fs::read_to_string(stage_repo.join("gpg-keys").join("key-0.asc")).unwrap();
         assert!(staged_key.contains("FAKE-TEMURIN-KEY"));
+    }
+
+    #[test]
+    fn agent_self_update_plan_validation_and_elf_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let keypair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pub_hex = hex::encode(keypair.public_key().as_ref());
+        let cfg = test_cfg(tmp.path(), &pub_hex);
+        let journal = tmp.path().join("executed_plans.json");
+
+        // Missing spec must fail closed.
+        let missing = base_plan("agt-test-1", "agent_self_update");
+        let env_missing = sign_test_plan(&keypair, &missing);
+        let err = verify_envelope_and_plan(&env_missing, &cfg, 1500, &journal)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing_agent_update_spec"), "{err}");
+
+        // Disallowed path traversal must fail closed.
+        let mut bad_path = base_plan("agt-test-1", "agent_self_update");
+        bad_path.agent_update = Some(AgentBinaryUpdatePlan {
+            version: "0.5.0".into(),
+            arch: env::consts::ARCH.into(),
+            filename: "rhel-sec-scanner-linux-x86_64".into(),
+            sha256: "a".repeat(64),
+            size: 1024,
+            download_path: "/downloads/../etc/passwd".into(),
+        });
+        let env_bad_path = sign_test_plan(&keypair, &bad_path);
+        assert!(
+            verify_envelope_and_plan(&env_bad_path, &cfg, 1500, &journal)
+                .unwrap_err()
+                .to_string()
+                .contains("disallowed_agent_update_download_path")
+        );
+
+        // Arch mismatch must fail closed.
+        let mut bad_arch = base_plan("agt-test-1", "agent_self_update");
+        bad_arch.agent_update = Some(AgentBinaryUpdatePlan {
+            version: "0.5.0".into(),
+            arch: "s390x".into(),
+            filename: "rhel-sec-scanner-linux-s390x".into(),
+            sha256: "a".repeat(64),
+            size: 1024,
+            download_path: "/downloads/rhel-sec-scanner-linux-s390x".into(),
+        });
+        let env_bad_arch = sign_test_plan(&keypair, &bad_arch);
+        assert!(
+            verify_envelope_and_plan(&env_bad_arch, &cfg, 1500, &journal)
+                .unwrap_err()
+                .to_string()
+                .contains("agent_update_arch_mismatch")
+        );
+
+        // Valid signed plan passes verification.
+        let mut valid = base_plan("agt-test-1", "agent_self_update");
+        valid.agent_update = Some(AgentBinaryUpdatePlan {
+            version: "0.5.0-agent-self-update".into(),
+            arch: env::consts::ARCH.into(),
+            filename: format!("rhel-sec-scanner-linux-{}", env::consts::ARCH),
+            sha256: "b".repeat(64),
+            size: 2048,
+            download_path: format!("/downloads/rhel-sec-scanner-linux-{}", env::consts::ARCH),
+        });
+        let env_valid = sign_test_plan(&keypair, &valid);
+        let parsed = verify_envelope_and_plan(&env_valid, &cfg, 1500, &journal).unwrap();
+        assert_eq!(parsed.action_kind, "agent_self_update");
+
+        // Non-ELF file must be rejected by verify_elf64_for_host.
+        let fake_elf = tmp.path().join("not-elf");
+        fs::write(&fake_elf, b"#!/bin/sh\necho hi\n").unwrap();
+        assert!(verify_elf64_for_host(&fake_elf).is_err());
+
+        // Current test binary itself is a valid host ELF64 binary.
+        let exe = env::current_exe().unwrap();
+        assert!(verify_elf64_for_host(&exe).is_ok());
     }
 }

@@ -1,19 +1,166 @@
 //! K3s-style 1-line bootstrap installer script and validated agent binary downloads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use rhel_core::json::{obj, JsonValue};
 use rhel_core::storage_path::{safe_join, StorageName};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{send_file, send_json, send_response, AppState};
 
 const ALLOWED_ARCHES: [&str; 2] = ["x86_64", "aarch64"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct AgentArtifactInfo {
+    pub arch: String,
+    pub filename: String,
+    pub path: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub mtime_unix: u64,
+    pub version: String,
+    pub download_path: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedArtifactEntry {
+    mtime_unix: u64,
+    size_bytes: u64,
+    sha256: String,
+    version: String,
+}
+
+fn artifact_cache() -> &'static Mutex<HashMap<PathBuf, CachedArtifactEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedArtifactEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn probe_binary_version(path: &Path, arch: &str) -> String {
+    if arch != env::consts::ARCH {
+        return String::new();
+    }
+    let Ok(out) = Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+    else {
+        return String::new();
+    };
+    if !out.status.success() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    text.strip_prefix("rhel-sec-scanner")
+        .map(str::trim)
+        .unwrap_or(&text)
+        .chars()
+        .take(64)
+        .collect()
+}
+
+pub(super) fn resolve_agent_artifact_for_arch(
+    dirs: &[PathBuf],
+    arch: &str,
+) -> Result<Option<AgentArtifactInfo>, (u16, String)> {
+    let norm_arch = match arch.trim() {
+        "x86_64" | "amd64" => "x86_64",
+        "aarch64" | "arm64" => "aarch64",
+        _ => return Ok(None),
+    };
+    let download_name = format!("rhel-sec-scanner-linux-{norm_arch}");
+    for dir in dirs {
+        if !dir.exists() {
+            continue;
+        }
+        let Ok(manifest) = read_manifest_checksums(dir) else {
+            return Err((500, "invalid agent SHA256SUMS manifest".to_string()));
+        };
+        let mut candidate_names = vec![download_name.as_str()];
+        if host_download_filename() == Some(download_name.as_str()) {
+            candidate_names.push("rhel-sec-scanner");
+        }
+        for name in candidate_names {
+            let Ok(path) = safe_join(dir, [name]) else {
+                continue;
+            };
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let size_bytes = meta.len();
+            let mtime_unix = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+
+            let cached = artifact_cache()
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&path).cloned())
+                .filter(|c| c.mtime_unix == mtime_unix && c.size_bytes == size_bytes);
+
+            let (actual_sha, version) = if let Some(c) = cached {
+                (c.sha256, c.version)
+            } else {
+                let sha = sha256_file(&path).map_err(|e| (500, e))?;
+                let ver = probe_binary_version(&path, norm_arch);
+                if let Ok(mut map) = artifact_cache().lock() {
+                    map.insert(
+                        path.clone(),
+                        CachedArtifactEntry {
+                            mtime_unix,
+                            size_bytes,
+                            sha256: sha.clone(),
+                            version: ver.clone(),
+                        },
+                    );
+                }
+                (sha, ver)
+            };
+
+            if let Some(expected) = manifest.get(&download_name).or_else(|| manifest.get(name)) {
+                if expected != &actual_sha {
+                    return Err((500, format!("SHA256SUMS mismatch for {download_name}")));
+                }
+            }
+            return Ok(Some(AgentArtifactInfo {
+                arch: norm_arch.to_string(),
+                filename: download_name.clone(),
+                path: path.display().to_string(),
+                sha256: actual_sha,
+                size_bytes,
+                mtime_unix,
+                version,
+                download_path: format!("/downloads/{download_name}"),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn list_agent_artifacts(state: &AppState) -> Vec<AgentArtifactInfo> {
+    let dirs = candidate_bin_dirs(state);
+    let mut out = Vec::new();
+    for arch in ALLOWED_ARCHES {
+        if let Ok(Some(info)) = resolve_agent_artifact_for_arch(&dirs, arch) {
+            out.push(info);
+        }
+    }
+    out
+}
 
 pub(super) fn candidate_bin_dirs(state: &AppState) -> Vec<PathBuf> {
     let mut dirs = Vec::new();

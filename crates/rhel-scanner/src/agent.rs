@@ -1421,22 +1421,27 @@ fn run_daemon(config_opt: Option<PathBuf>, once: bool) -> Result<()> {
     );
     let mut next_scan_at = std::time::Instant::now() + Duration::from_secs(initial_delay);
     let job_poll_dur = Duration::from_secs(cfg.job_poll_secs.max(1));
+    let mut restart_self_target: Option<PathBuf> = None;
 
     while !stop_flag.load(Ordering::Relaxed) {
         let _ = flush_spool(&http, &cfg, &spool);
 
         // Poll for signed central node-ops jobs and execute immediately if queued.
         // Note: `poll_and_execute_once` already syncs a fast in-process rpmdb snapshot
-        // BEFORE reporting `completed`; only fall back to full upload if no fast snapshot ran.
+        // BEFORE reporting `completed`; on `RestartSelf` we seamlessly re-exec the new binary.
         match crate::node_ops::poll_and_execute_once(&http, &cfg) {
-            Ok(true) => {
+            Ok(crate::node_ops::PollOutcome::RestartSelf { target_bin }) => {
+                restart_self_target = Some(target_bin);
+                break;
+            }
+            Ok(crate::node_ops::PollOutcome::JobExecuted) => {
                 consecutive_failures = 0;
                 let next_d = cfg
                     .interval_secs
                     .saturating_add(compute_jitter_secs(cfg.jitter_secs));
                 next_scan_at = std::time::Instant::now() + Duration::from_secs(next_d);
             }
-            Ok(false) => {}
+            Ok(crate::node_ops::PollOutcome::Idle) => {}
             Err(e) => {
                 eprintln!("[agent-daemon] job poll failed: {e:#}");
             }
@@ -1483,6 +1488,39 @@ fn run_daemon(config_opt: Option<PathBuf>, once: bool) -> Result<()> {
         if !wait_dur.is_zero() && wait_or_stop(&wake, &stop_flag, wait_dur) {
             break;
         }
+    }
+
+    if let Some(target_bin) = restart_self_target {
+        // Release daemon PID file & advisory lock before seamless in-place execve(2).
+        drop(_pid_guard);
+        drop(lock_file);
+        {
+            use nix::sys::signal::{SigSet, Signal};
+            let mut sigset = SigSet::empty();
+            sigset.add(Signal::SIGTERM);
+            sigset.add(Signal::SIGINT);
+            let _ = sigset.thread_unblock();
+        }
+        eprintln!(
+            "[agent-daemon] self-upgrade complete; re-execing {} (pid={})",
+            target_bin.display(),
+            std::process::id()
+        );
+        let err = Command::new(&target_bin)
+            .args(["agent-daemon", "--config"])
+            .arg(&config_path)
+            .exec();
+        eprintln!(
+            "[agent-daemon] execve({}) failed: {err}; attempting rollback from .prev",
+            target_bin.display()
+        );
+        let mut prev_os = target_bin.as_os_str().to_os_string();
+        prev_os.push(".prev");
+        let prev_path = PathBuf::from(prev_os);
+        if prev_path.exists() {
+            let _ = fs::rename(&prev_path, &target_bin);
+        }
+        return Err(anyhow!("re-exec after self-upgrade failed: {err}"));
     }
 
     eprintln!("[agent-daemon] shutting down cleanly");
