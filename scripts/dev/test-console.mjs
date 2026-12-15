@@ -1576,28 +1576,48 @@ test('Package Ops displays real-time CVE matches, upgrade resolution, and vuln-o
           return {
             packages: [
               { name: 'curl', epoch: '0', version: '7.76.1', release: '20.el9', arch: 'x86_64' },
+              { name: 'vim-minimal', epoch: '2', version: '8.2.2637', release: '20.el9', arch: 'x86_64' },
               { name: 'jq', epoch: '0', version: '1.6', release: '14.el9', arch: 'x86_64' }
             ]
           };
         }
       };
     }
-    if (url === '/api/v1/node-ops/agents/agt-94/installed-vulns') {
+    if (url.startsWith('/api/v1/node-ops/agents/agt-94/installed-vulns')) {
       return {
         ok: true, status: 200,
         async json() {
           return {
             agent_id: 'agt-94',
             os_version: '9.4',
-            vulnerable_packages: 1,
-            total_findings: 1,
+            vulnerable_packages: 2,
+            updatable_packages: 1,
+            checked_repos: ['rhel-9.4-eus-baseos-x86_64'],
+            total_findings: 2,
             by_package: {
               curl: {
                 cve_count: 1,
+                fixable_cve_count: 1,
+                unfixed_cve_count: 0,
                 max_severity: 'Critical',
                 has_kev: true,
                 fixed_evr: '0:7.76.1-29.el9_4',
+                update_available: true,
+                available_evr: '0:7.76.1-29.el9_4',
+                available_repo: 'rhel-9.4-eus-baseos-x86_64',
                 cves: [{ cve_id: 'CVE-2023-38545', severity: 'Critical', has_kev: true, fixed_evr: '0:7.76.1-29.el9_4' }]
+              },
+              'vim-minimal': {
+                cve_count: 1,
+                fixable_cve_count: 0,
+                unfixed_cve_count: 1,
+                max_severity: 'Low',
+                has_kev: false,
+                fixed_evr: '',
+                update_available: false,
+                available_evr: '',
+                available_repo: '',
+                cves: [{ cve_id: 'CVE-2024-22667', severity: 'Low', has_kev: false, fixed_evr: '' }]
               }
             }
           };
@@ -1652,12 +1672,23 @@ test('Package Ops displays real-time CVE matches, upgrade resolution, and vuln-o
   pkgInnerHtmlSets = 0;
   await vm.runInContext('loadPkgOpsInstalled()', context);
   assert.equal(pkgInnerHtmlSets, 0, 'Package Ops installed CVE table must never assign innerHTML');
-  assert.ok(calls.some(c => c.url === '/api/v1/node-ops/agents/agt-94/installed-vulns'));
+  assert.ok(calls.some(c => c.url.startsWith('/api/v1/node-ops/agents/agt-94/installed-vulns')));
   const instText = fields.get('pkgOpsInstalledBody').textContent;
   assert.ok(instText.includes('CVE 1건'));
   assert.ok(instText.includes('KEV'));
+  assert.ok(instText.includes('→ 0:7.76.1-29.el9_4'));
+  assert.ok(instText.includes('미발행 1건 (패치 없음)'));
+  assert.ok(instText.includes('최신 버전'));
   assert.ok(instText.includes('안전'));
-  assert.ok(fields.get('pkgOpsInstalledCount').textContent.includes('CVE 영향 1개'));
+  assert.ok(fields.get('pkgOpsInstalledCount').textContent.includes('업데이트 가능 1개'));
+
+  // Updatable-only checkbox keeps only curl (hides vim-minimal Track B & up-to-date jq).
+  document.getElementById('pkgOpsUpdatableOnly').checked = true;
+  vm.runInContext('renderPkgOpsInstalled()', context);
+  assert.ok(fields.get('pkgOpsInstalledBody').textContent.includes('curl'));
+  assert.ok(!fields.get('pkgOpsInstalledBody').textContent.includes('vim-minimal'));
+  assert.ok(!fields.get('pkgOpsInstalledBody').textContent.includes('jq'));
+  document.getElementById('pkgOpsUpdatableOnly').checked = false;
 
   // Toggle vuln-only checkbox: jq disappears, curl stays.
   document.getElementById('pkgOpsVulnOnly').checked = true;

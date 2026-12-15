@@ -11,7 +11,7 @@ use rhel_control::node_ops::{
     is_valid_action_kind, NewNodeJobLog, NodeJobRecord, NodeJobStatusUpdate,
 };
 use rhel_core::model::{AgentRecord, Finding, HostScan, InstalledPackage, TargetMeta};
-use rhel_core::rpmver::parse_nevra;
+use rhel_core::rpmver::{compare_evr, parse_nevra};
 use rhel_core::sha256::sha256_hex;
 use rhel_core::storage_path::StorageName;
 use rhel_repocache::config::RepoEntryConfig;
@@ -564,6 +564,11 @@ struct PkgCveSummary {
     max_severity: String,
     has_kev: bool,
     fixed_evr: String,
+    fixable_cve_count: usize,
+    unfixed_cve_count: usize,
+    update_available: bool,
+    available_evr: String,
+    available_repo: String,
 }
 
 impl PkgCveSummary {
@@ -577,10 +582,16 @@ impl PkgCveSummary {
         if self.fixed_evr.is_empty() && !f.fixed_evr.is_empty() {
             self.fixed_evr = f.fixed_evr.clone();
         }
+        let is_fixable = !f.fixed_evr.is_empty() || f.track == "A";
         if f.cves.is_empty() {
             let cid = f.advisory_id.clone();
             if !cid.is_empty() && self.cve_set.insert(cid.clone()) {
                 self.cve_ids.push(cid.clone());
+                if is_fixable {
+                    self.fixable_cve_count += 1;
+                } else {
+                    self.unfixed_cve_count += 1;
+                }
                 self.cves.push(json!({
                     "cve_id": cid,
                     "advisory_id": f.advisory_id,
@@ -594,6 +605,11 @@ impl PkgCveSummary {
             for c in &f.cves {
                 if self.cve_set.insert(c.id.clone()) {
                     self.cve_ids.push(c.id.clone());
+                    if is_fixable {
+                        self.fixable_cve_count += 1;
+                    } else {
+                        self.unfixed_cve_count += 1;
+                    }
                     self.cves.push(json!({
                         "cve_id": c.id,
                         "advisory_id": f.advisory_id,
@@ -611,9 +627,14 @@ impl PkgCveSummary {
     fn to_json(&self) -> Value {
         json!({
             "cve_count": self.cve_ids.len(),
+            "fixable_cve_count": self.fixable_cve_count,
+            "unfixed_cve_count": self.unfixed_cve_count,
             "max_severity": self.max_severity,
             "has_kev": self.has_kev,
             "fixed_evr": self.fixed_evr,
+            "update_available": self.update_available,
+            "available_evr": self.available_evr,
+            "available_repo": self.available_repo,
             "cves": self.cves,
         })
     }
@@ -898,7 +919,108 @@ pub(super) fn handle_node_ops_route(
                 return;
             }
             match summarize_agent_installed_vulns(state, agent_id) {
-                Some((os_version, arch, total_findings, by_pkg)) => {
+                Some((os_version, arch, total_findings, mut by_pkg)) => {
+                    let req_repos: Vec<String> = query
+                        .get("repos")
+                        .map(|s| {
+                            s.split(',')
+                                .map(str::trim)
+                                .filter(|r| !r.is_empty())
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let check_repos: Vec<String> = if !req_repos.is_empty() {
+                        req_repos
+                    } else {
+                        let pinned = state.node_ops.get_pinned_repos(agent_id);
+                        if !pinned.is_empty() {
+                            pinned
+                        } else {
+                            default_eus_repos_for_agent(&os_version, &arch, false)
+                        }
+                    };
+                    let external_sources = configured_external_sources(state);
+                    let mut loaded_repos: Vec<(String, crate::stream_delivery::MirrorRepoIndex)> =
+                        Vec::new();
+                    for rid in &check_repos {
+                        if let Ok(idx) = state
+                            .stream_gateway
+                            .load_repo_index_with_sources(rid, &external_sources)
+                        {
+                            loaded_repos.push((rid.clone(), idx));
+                        }
+                    }
+
+                    let mut updatable_packages = 0usize;
+                    if !loaded_repos.is_empty() {
+                        if let Some(installed) =
+                            extract_installed_packages_from_snapshot(state, agent_id)
+                        {
+                            for inst in &installed {
+                                if inst.name == "gpg-pubkey" {
+                                    continue;
+                                }
+                                let mut best: Option<(&str, &crate::stream_delivery::MirrorPkg)> =
+                                    None;
+                                for (rid, idx) in &loaded_repos {
+                                    if let Some(ids) = idx.by_name.get(&inst.name) {
+                                        for &i in ids {
+                                            let cand = &idx.packages[i];
+                                            let arch_ok = if inst.arch.is_empty() {
+                                                cand.arch == arch || cand.arch == "noarch"
+                                            } else {
+                                                cand.arch == inst.arch || cand.arch == "noarch"
+                                            };
+                                            if !arch_ok {
+                                                continue;
+                                            }
+                                            if best.is_none_or(|(_, b)| {
+                                                compare_evr(
+                                                    &cand.epoch,
+                                                    &cand.version,
+                                                    &cand.release,
+                                                    &b.epoch,
+                                                    &b.version,
+                                                    &b.release,
+                                                ) == std::cmp::Ordering::Greater
+                                            }) {
+                                                best = Some((rid.as_str(), cand));
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some((best_repo, cand)) = best {
+                                    if compare_evr(
+                                        &cand.epoch,
+                                        &cand.version,
+                                        &cand.release,
+                                        &inst.epoch,
+                                        &inst.version,
+                                        &inst.release,
+                                    ) == std::cmp::Ordering::Greater
+                                    {
+                                        let entry = by_pkg.entry(inst.name.clone()).or_default();
+                                        if !entry.update_available {
+                                            updatable_packages += 1;
+                                        }
+                                        entry.update_available = true;
+                                        entry.available_evr = cand.evr();
+                                        entry.available_repo = best_repo.to_string();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let vulnerable_packages =
+                        by_pkg.values().filter(|v| !v.cve_ids.is_empty()).count();
+                    let fixable_vuln_packages = by_pkg
+                        .values()
+                        .filter(|v| v.update_available && !v.cve_ids.is_empty())
+                        .count();
+                    let checked_repo_ids: Vec<String> =
+                        loaded_repos.into_iter().map(|(r, _)| r).collect();
                     let map_json: serde_json::Map<String, Value> = by_pkg
                         .iter()
                         .map(|(k, v)| (k.clone(), v.to_json()))
@@ -910,7 +1032,10 @@ pub(super) fn handle_node_ops_route(
                             "agent_id": agent_id,
                             "os_version": os_version,
                             "arch": arch,
-                            "vulnerable_packages": by_pkg.len(),
+                            "vulnerable_packages": vulnerable_packages,
+                            "updatable_packages": updatable_packages,
+                            "fixable_vuln_packages": fixable_vuln_packages,
+                            "checked_repos": checked_repo_ids,
                             "total_findings": total_findings,
                             "by_package": map_json,
                         }),
@@ -922,6 +1047,9 @@ pub(super) fn handle_node_ops_route(
                     &json!({
                         "agent_id": agent_id,
                         "vulnerable_packages": 0,
+                        "updatable_packages": 0,
+                        "fixable_vuln_packages": 0,
+                        "checked_repos": Vec::<String>::new(),
                         "total_findings": 0,
                         "by_package": {},
                     }),

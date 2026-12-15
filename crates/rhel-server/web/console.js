@@ -51,6 +51,7 @@ const state = {
   selectedHostProfile: null,
   pkgOpsInstalled: [],
   pkgOpsInstalledVulns: {},
+  pkgOpsInstalledRepoChecked: false,
   pkgOpsMirrorResults: [],
   pkgOpsBasket: {
     action: 'pkg_install',
@@ -5209,6 +5210,7 @@ function toggleMirrorRepo(scope, repoId, forceState) {
   const hiddenInput = byId(cfg.inputId);
   if (hiddenInput) hiddenInput.value = [...cfg.set].join(', ');
   renderMirrorRepoPicker(scope, false);
+  if (scope === 'pkgOps') schedulePkgOpsVulnsRefresh();
 }
 
 function filterMirrorRepoPicker(scope) {
@@ -5219,12 +5221,14 @@ function applyRepoPickerPreset(scope, preset) {
   const cfg = getRepoPickerConfig(scope);
   if (preset === 'clear') {
     setMirrorRepoSelection(scope, [], true);
+    if (scope === 'pkgOps') schedulePkgOpsVulnsRefresh();
     return;
   }
   if (preset === 'epel') {
     const cur = getSelectedMirrorRepos(scope);
     if (!cur.includes('epel-9-x86_64')) cur.push('epel-9-x86_64');
     setMirrorRepoSelection(scope, cur, true);
+    if (scope === 'pkgOps') schedulePkgOpsVulnsRefresh();
     return;
   }
   if (preset === 'auto') {
@@ -5234,9 +5238,11 @@ function applyRepoPickerPreset(scope, preset) {
     if (scope === 'nodeOps') state.nodeOpsReposUserEdited = false;
     else state.pkgOpsReposUserEdited = false;
     setMirrorRepoSelection(scope, defaults, false);
+    if (scope === 'pkgOps') schedulePkgOpsVulnsRefresh();
     return;
   }
   setMirrorRepoSelection(scope, reposForTargetReleasever(preset), true);
+  if (scope === 'pkgOps') schedulePkgOpsVulnsRefresh();
 }
 
 async function loadMirrorRepos(force = false) {
@@ -5939,8 +5945,14 @@ function formatPkgCveTooltip(pkgName, vulnInfo, resolvesCves = []) {
   return lines.join('\n');
 }
 
-function buildPkgCveCell(pkgName, vulnInfo, resolvesCves = []) {
+function buildPkgCveCell(pkgName, vulnInfo, resolvesCves = [], opts = {}) {
   const cnt = Number(vulnInfo?.cve_count || 0);
+  const fixableCnt = vulnInfo && typeof vulnInfo.fixable_cve_count === 'number'
+    ? Number(vulnInfo.fixable_cve_count)
+    : cnt;
+  const hasUpdate = Boolean(vulnInfo && vulnInfo.update_available);
+  const repoChecked = Boolean(opts && opts.repoChecked);
+  const installedCtx = Boolean(opts && opts.installedContext);
   const sev = String(vulnInfo?.max_severity || '');
   const sevLow = sev.toLowerCase();
   const hasKev = Boolean(vulnInfo?.has_kev);
@@ -5950,12 +5962,24 @@ function buildPkgCveCell(pkgName, vulnInfo, resolvesCves = []) {
 
   const td = domEl('td', { title: tip });
   if (cnt > 0) {
-    const cls = hasKev || sevLow === 'critical' ? 'pill-critical' : (sevLow === 'important' ? 'pill-important' : 'pill-moderate');
-    const txt = `CVE ${cnt}건${sev ? ` · ${sev}` : ''}${hasKev ? ' · KEV' : ''}`;
-    td.appendChild(domEl('span', { className: `pill ${cls} has-tip`, title: tip, text: txt }));
-    if (fixedEvr) {
-      td.appendChild(domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: `수정판 ${fixedEvr}` }));
+    if (installedCtx && repoChecked && !hasUpdate) {
+      const noFixLabel = fixableCnt === 0
+        ? `미발행 ${cnt}건 (패치 없음)`
+        : `CVE ${cnt}건 · 현 리포 패치 없음`;
+      td.appendChild(domEl('span', { className: 'pill pill-muted has-tip', title: tip, text: noFixLabel }));
+      if (fixedEvr) {
+        td.appendChild(domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: `수정판 ${fixedEvr}` }));
+      }
+    } else {
+      const cls = hasKev || sevLow === 'critical' ? 'pill-critical' : (sevLow === 'important' ? 'pill-important' : 'pill-moderate');
+      const txt = `CVE ${cnt}건${sev ? ` · ${sev}` : ''}${hasKev ? ' · KEV' : ''}`;
+      td.appendChild(domEl('span', { className: `pill ${cls} has-tip`, title: tip, text: txt }));
+      if (fixedEvr) {
+        td.appendChild(domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: `수정판 ${fixedEvr}` }));
+      }
     }
+  } else if (installedCtx && repoChecked && hasUpdate) {
+    td.appendChild(domEl('span', { className: 'pill pill-dep', title: tip, text: '안전 · 업데이트 있음' }));
   } else {
     td.appendChild(domEl('span', { className: 'pill pill-safe', title: tip, text: '안전 (CVE 0건)' }));
   }
@@ -5970,12 +5994,51 @@ function buildPkgCveCell(pkgName, vulnInfo, resolvesCves = []) {
   return td;
 }
 
+function schedulePkgOpsVulnsRefresh() {
+  const aid = (byId('pkgOpsAgentSelect')?.value || '').trim();
+  if (!aid || !Array.isArray(state.pkgOpsInstalled) || state.pkgOpsInstalled.length === 0) return;
+  if (typeof clearTimeout === 'function' && state.pkgOpsVulnRefreshTimer) {
+    clearTimeout(state.pkgOpsVulnRefreshTimer);
+  }
+  if (typeof setTimeout === 'function') {
+    state.pkgOpsVulnRefreshTimer = setTimeout(() => {
+      state.pkgOpsVulnRefreshTimer = null;
+      void refreshPkgOpsInstalledVulns();
+    }, 150);
+  }
+}
+
+async function refreshPkgOpsInstalledVulns() {
+  const aid = (byId('pkgOpsAgentSelect')?.value || '').trim();
+  if (!aid || !Array.isArray(state.pkgOpsInstalled) || state.pkgOpsInstalled.length === 0) return;
+  const agt = (state.agents || []).find(a => a.agent_id === aid);
+  const pickedRepos = getSelectedMirrorRepos('pkgOps');
+  const vulnUrl = `/api/v1/node-ops/agents/${encodeURIComponent(aid)}/installed-vulns`
+    + (pickedRepos.length > 0 ? `?repos=${encodeURIComponent(pickedRepos.join(','))}` : '');
+  const vulnRes = await apiFetch(vulnUrl);
+  if (!vulnRes || !vulnRes.ok) return;
+  const vulnData = await vulnRes.json().catch(() => ({}));
+  state.pkgOpsInstalledVulns = (vulnData && vulnData.by_package && typeof vulnData.by_package === 'object')
+    ? vulnData.by_package
+    : {};
+  state.pkgOpsInstalledRepoChecked = Array.isArray(vulnData?.checked_repos) && vulnData.checked_repos.length > 0;
+  const updatableCount = Number(vulnData?.updatable_packages || 0);
+  const vulnPkgCount = Object.values(state.pkgOpsInstalledVulns).filter(v => Number(v?.cve_count || 0) > 0).length;
+  const statusEl = byId('pkgOpsStatus');
+  if (statusEl) {
+    const updText = state.pkgOpsInstalledRepoChecked ? ` · 업데이트 가능 ${updatableCount}개` : '';
+    statusEl.textContent = `${agt?.hostname || aid} (RHEL ${agt?.os_version || '?'}) · 설치 패키지 ${state.pkgOpsInstalled.length}개${updText} · CVE 매칭 ${vulnPkgCount}개`;
+  }
+  renderPkgOpsInstalled();
+}
+
 async function loadPkgOpsInstalled() {
   const aid = (byId('pkgOpsAgentSelect')?.value || '').trim();
   const statusEl = byId('pkgOpsStatus');
   if (!aid) {
     state.pkgOpsInstalled = [];
     state.pkgOpsInstalledVulns = {};
+    state.pkgOpsInstalledRepoChecked = false;
     renderPkgOpsInstalled();
     renderOsUpgradeControls('pkgOps');
     return;
@@ -5987,14 +6050,18 @@ async function loadPkgOpsInstalled() {
     setMirrorRepoSelection('pkgOps', defaults, false);
   }
   renderOsUpgradeControls('pkgOps');
-  if (statusEl) statusEl.textContent = `${agt?.hostname || aid}의 설치 패키지 및 CVE 매칭 정보를 불러오는 중...`;
+  const pickedRepos = getSelectedMirrorRepos('pkgOps');
+  const vulnUrl = `/api/v1/node-ops/agents/${encodeURIComponent(aid)}/installed-vulns`
+    + (pickedRepos.length > 0 ? `?repos=${encodeURIComponent(pickedRepos.join(','))}` : '');
+  if (statusEl) statusEl.textContent = `${agt?.hostname || aid}의 설치 패키지 및 업데이트·CVE 매칭 정보를 불러오는 중...`;
   const [res, vulnRes] = await Promise.all([
     apiFetch(`/api/v1/agents/${encodeURIComponent(aid)}/snapshot`),
-    apiFetch(`/api/v1/node-ops/agents/${encodeURIComponent(aid)}/installed-vulns`)
+    apiFetch(vulnUrl)
   ]);
   if (!res || !res.ok) {
     state.pkgOpsInstalled = [];
     state.pkgOpsInstalledVulns = {};
+    state.pkgOpsInstalledRepoChecked = false;
     if (statusEl) statusEl.textContent = '설치 패키지 목록을 불러오지 못했습니다. 로그인 상태를 확인하세요.';
     renderPkgOpsInstalled();
     return;
@@ -6004,13 +6071,16 @@ async function loadPkgOpsInstalled() {
   state.pkgOpsInstalledVulns = (vulnData && vulnData.by_package && typeof vulnData.by_package === 'object')
     ? vulnData.by_package
     : {};
+  state.pkgOpsInstalledRepoChecked = Array.isArray(vulnData?.checked_repos) && vulnData.checked_repos.length > 0;
   const pkgs = Array.isArray(snap.packages) ? snap.packages : [];
   state.pkgOpsInstalled = pkgs
     .filter(p => p && p.name && p.name !== 'gpg-pubkey')
     .sort((a, b) => nameOrder.compare(String(a.name), String(b.name)));
-  const vulnPkgCount = Object.keys(state.pkgOpsInstalledVulns).length;
+  const updatableCount = Number(vulnData?.updatable_packages || 0);
+  const vulnPkgCount = Object.values(state.pkgOpsInstalledVulns).filter(v => Number(v?.cve_count || 0) > 0).length;
   if (statusEl) {
-    statusEl.textContent = `${agt?.hostname || aid} (RHEL ${snap.os_version || agt?.os_version || '?'}) · 설치 패키지 ${state.pkgOpsInstalled.length}개 · CVE 매칭 패키지 ${vulnPkgCount}개`;
+    const updText = state.pkgOpsInstalledRepoChecked ? ` · 업데이트 가능 ${updatableCount}개` : '';
+    statusEl.textContent = `${agt?.hostname || aid} (RHEL ${snap.os_version || agt?.os_version || '?'}) · 설치 패키지 ${state.pkgOpsInstalled.length}개${updText} · CVE 매칭 ${vulnPkgCount}개`;
   }
   renderPkgOpsInstalled();
 }
@@ -6021,24 +6091,32 @@ function renderPkgOpsInstalled() {
   if (!tbody) return;
   const q = (byId('pkgOpsInstalledFilter')?.value || '').trim().toLowerCase();
   const vulnOnly = Boolean(byId('pkgOpsVulnOnly')?.checked);
+  const updatableOnly = Boolean(byId('pkgOpsUpdatableOnly')?.checked);
   const vulnMap = state.pkgOpsInstalledVulns || {};
+  const repoChecked = Boolean(state.pkgOpsInstalledRepoChecked);
   const list = (state.pkgOpsInstalled || []).filter(p => {
     const v = vulnMap[p.name] || null;
+    if (updatableOnly && !(v && v.update_available)) return false;
     if (vulnOnly && !(v && Number(v.cve_count || 0) > 0)) return false;
     if (!q) return true;
     const evr = `${p.epoch || 0}:${p.version || ''}-${p.release || ''}`;
     const cveText = v && Array.isArray(v.cves) ? v.cves.map(c => c.cve_id || '').join(' ').toLowerCase() : '';
     return String(p.name).toLowerCase().includes(q) || evr.toLowerCase().includes(q) || cveText.includes(q);
   });
+  const updatablePkgCount = (state.pkgOpsInstalled || []).filter(p => Boolean(vulnMap[p.name]?.update_available)).length;
   const vulnPkgCount = (state.pkgOpsInstalled || []).filter(p => Number(vulnMap[p.name]?.cve_count || 0) > 0).length;
   if (countEl) {
-    countEl.textContent = vulnPkgCount > 0
-      ? `${list.length} / ${(state.pkgOpsInstalled || []).length}개 · CVE 영향 ${vulnPkgCount}개`
-      : `${list.length} / ${(state.pkgOpsInstalled || []).length}개`;
+    const parts = [`${list.length} / ${(state.pkgOpsInstalled || []).length}개`];
+    if (repoChecked) parts.push(`업데이트 가능 ${updatablePkgCount}개`);
+    if (vulnPkgCount > 0) parts.push(`CVE 영향 ${vulnPkgCount}개`);
+    countEl.textContent = parts.join(' · ');
   }
   if (list.length === 0) {
     const tr = domEl('tr');
-    const td = domEl('td', { text: vulnOnly ? 'CVE가 매칭된 설치 패키지가 없습니다.' : '표시할 설치 패키지가 없습니다.' });
+    const emptyMsg = updatableOnly
+      ? '선택된 리포지토리에 업데이트 가능한 설치 패키지가 없습니다.'
+      : (vulnOnly ? 'CVE가 매칭된 설치 패키지가 없습니다.' : '표시할 설치 패키지가 없습니다.');
+    const td = domEl('td', { text: emptyMsg });
     td.colSpan = 5;
     tr.appendChild(td);
     tbody.replaceChildren(tr);
@@ -6048,28 +6126,45 @@ function renderPkgOpsInstalled() {
     const tr = domEl('tr');
     const evr = `${p.epoch || 0}:${p.version || ''}-${p.release || ''}`;
     const v = vulnMap[p.name] || null;
+    const hasUpdate = Boolean(v && v.update_available);
+    const canUpgrade = repoChecked ? hasUpdate : true;
     const inBasket = isInPkgOpsBasket(p.name);
     const tdName = domEl('td', {}, domEl('strong', { className: 'mono', text: p.name }));
-    const tdEvr = domEl('td', { className: 'mono', text: evr });
+    const tdEvr = domEl('td', { className: 'mono' }, domEl('div', { text: evr }));
+    if (hasUpdate && v.available_evr) {
+      tdEvr.appendChild(domEl('div', {
+        style: 'font-size:11px;color:var(--safe);font-weight:600;margin-top:2px;',
+        title: v.available_repo ? `제공 리포: ${v.available_repo}` : '',
+        text: `→ ${v.available_evr}`
+      }));
+    }
     const tdArch = domEl('td', { className: 'mono', text: p.arch || 'x86_64' });
-    const tdCve = buildPkgCveCell(p.name, v);
+    const tdCve = buildPkgCveCell(p.name, v, [], { installedContext: true, repoChecked });
     const act = domEl('div', { className: 'toolbar-group' });
-    act.appendChild(domEl('button', {
-      type: 'button',
-      className: inBasket ? 'sm primary' : 'sm',
-      text: inBasket ? '✓ 담김' : '+ 담기',
-      title: inBasket ? '장바구니에서 제거' : '업그레이드 장바구니에 담기',
-      dataset: {
-        click: 'togglePkgOpsBasketItem',
-        args: JSON.stringify(['pkg_upgrade', p.name, evr, '', Number(v?.cve_count || 0)])
-      }
-    }));
-    act.appendChild(domEl('button', {
-      type: 'button',
-      className: (v && Number(v.cve_count || 0) > 0) ? 'sm primary' : 'sm',
-      text: '업그레이드',
-      dataset: { click: 'runPkgOpsRowAction', args: JSON.stringify(['pkg_upgrade', p.name]) }
-    }));
+    if (canUpgrade) {
+      act.appendChild(domEl('button', {
+        type: 'button',
+        className: inBasket ? 'sm primary' : 'sm',
+        text: inBasket ? '✓ 담김' : '+ 담기',
+        title: inBasket ? '장바구니에서 제거' : '업그레이드 장바구니에 담기',
+        dataset: {
+          click: 'togglePkgOpsBasketItem',
+          args: JSON.stringify(['pkg_upgrade', p.name, v?.available_evr || evr, v?.available_repo || '', Number(v?.cve_count || 0)])
+        }
+      }));
+      act.appendChild(domEl('button', {
+        type: 'button',
+        className: (v && Number(v.cve_count || 0) > 0) ? 'sm primary' : 'sm',
+        text: '업그레이드',
+        dataset: { click: 'runPkgOpsRowAction', args: JSON.stringify(['pkg_upgrade', p.name]) }
+      }));
+    } else {
+      act.appendChild(domEl('span', {
+        className: 'pill pill-muted has-tip',
+        title: '선택된 리포지토리에 더 높은 버전이 없어 업그레이드할 수 없습니다.',
+        text: '최신 버전'
+      }));
+    }
     if (isProtectedPackageName(p.name)) {
       act.appendChild(domEl('span', { className: 'pill pill-muted', text: '보호 패키지' }));
     } else {
@@ -6431,17 +6526,25 @@ function addInputToPkgOpsBasket() {
 
 function addVulnInstalledToBasket() {
   const vulnMap = state.pkgOpsInstalledVulns || {};
+  const repoChecked = Boolean(state.pkgOpsInstalledRepoChecked);
   const q = (byId('pkgOpsInstalledFilter')?.value || '').trim().toLowerCase();
+  let skippedNoUpdate = 0;
   const candidates = (state.pkgOpsInstalled || []).filter(p => {
     const v = vulnMap[p.name];
     if (!v || Number(v.cve_count || 0) <= 0) return false;
+    if (repoChecked && !v.update_available) {
+      skippedNoUpdate += 1;
+      return false;
+    }
     if (!q) return true;
     const evr = `${p.epoch || 0}:${p.version || ''}-${p.release || ''}`;
     const cveText = Array.isArray(v.cves) ? v.cves.map(c => c.cve_id || '').join(' ').toLowerCase() : '';
     return String(p.name).toLowerCase().includes(q) || evr.toLowerCase().includes(q) || cveText.includes(q);
   });
   if (candidates.length === 0) {
-    notify('담을 수 있는 CVE 취약 설치 패키지가 없습니다.');
+    notify(skippedNoUpdate > 0
+      ? `선택된 리포지토리에 업데이트 가능한 취약 패키지가 없습니다 (패치 버전 없음 ${skippedNoUpdate}개 제외).`
+      : '담을 수 있는 업데이트 가능 취약 패키지가 없습니다.');
     return;
   }
   if (state.pkgOpsBasket.items.length > 0 && state.pkgOpsBasket.action === 'pkg_remove') {
@@ -6457,8 +6560,8 @@ function addVulnInstalledToBasket() {
     const v = vulnMap[p.name];
     state.pkgOpsBasket.items.push({
       name: p.name,
-      evr,
-      repo_name: '',
+      evr: v?.available_evr || evr,
+      repo_name: v?.available_repo || '',
       cve_count: Number(v?.cve_count || 0)
     });
     added += 1;
@@ -6466,7 +6569,8 @@ function addVulnInstalledToBasket() {
   state.pkgOpsBasket.preview = null;
   renderPkgOpsBasket();
   renderPkgOpsInstalled();
-  notify(`CVE 취약 패키지 ${added}개를 업그레이드 장바구니에 담았습니다.`);
+  const skipNote = skippedNoUpdate > 0 ? ` (패치 없음 ${skippedNoUpdate}개 제외)` : '';
+  notify(`업데이트 가능 취약 패키지 ${added}개를 업그레이드 장바구니에 담았습니다.${skipNote}`);
 }
 
 async function previewPkgOpsBasket() {

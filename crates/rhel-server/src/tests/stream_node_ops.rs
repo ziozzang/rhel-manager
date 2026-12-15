@@ -845,19 +845,25 @@ fn repo_packages_and_installed_vulns_match_cve_and_resolution() {
     );
     assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
 
-    // 1. Installed package CVE summary endpoint flags curl with CVE-2023-38545 (KEV) and leaves jq clean.
+    // 1. Installed package CVE & repo update availability endpoint flags curl with CVE-2023-38545 (KEV) + available update, and leaves jq clean.
     let (code, _, body) = http_req(
         &state,
         "GET",
-        &format!("/api/v1/node-ops/agents/{agent_id}/installed-vulns"),
+        &format!("/api/v1/node-ops/agents/{agent_id}/installed-vulns?repos=cve-test-repo"),
         ADMIN,
         b"",
     );
     assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
     let inst_v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(inst_v["vulnerable_packages"], 1);
+    assert_eq!(inst_v["updatable_packages"], 1);
     assert_eq!(inst_v["by_package"]["curl"]["cve_count"], 1);
     assert_eq!(inst_v["by_package"]["curl"]["has_kev"], true);
+    assert_eq!(inst_v["by_package"]["curl"]["update_available"], true);
+    assert_eq!(
+        inst_v["by_package"]["curl"]["available_evr"],
+        "0:7.76.1-29.el9_4"
+    );
     assert_eq!(
         inst_v["by_package"]["curl"]["cves"][0]["cve_id"],
         "CVE-2023-38545"

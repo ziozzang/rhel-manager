@@ -1393,10 +1393,14 @@
         <div class="form-row" style="gap:8px;margin-bottom:8px;flex-wrap:wrap;">
           <input type="search" id="pkgOpsInstalledFilter" aria-label="설치된 패키지 검색" placeholder="설치된 패키지 이름/버전/CVE 필터 (예: jq, curl, CVE-2024)" style="flex:1;min-width:180px;" data-input="renderPkgOpsInstalled" />
           <label style="display:inline-flex;align-items:center;gap:5px;white-space:nowrap;cursor:pointer;">
+            <input type="checkbox" id="pkgOpsUpdatableOnly" data-change="renderPkgOpsInstalled" />
+            <span>업데이트 가능만</span>
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:5px;white-space:nowrap;cursor:pointer;">
             <input type="checkbox" id="pkgOpsVulnOnly" data-change="renderPkgOpsInstalled" />
             <span>CVE 있는 패키지만</span>
           </label>
-          <button type="button" class="sm primary" data-click="addVulnInstalledToBasket">CVE 취약 패키지 모두 담기</button>
+          <button type="button" class="sm primary" data-click="addVulnInstalledToBasket">업데이트 가능 취약 패키지 담기</button>
         </div>
         <div class="table-scroll" style="max-height:500px;" tabindex="0"><table>
           <thead>
