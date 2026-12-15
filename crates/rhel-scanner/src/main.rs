@@ -1,7 +1,9 @@
+mod agent;
 mod artifact;
 mod deep;
 mod inventory;
 mod node;
+mod spool;
 
 use std::collections::BTreeSet;
 use std::env;
@@ -23,6 +25,17 @@ const SCANNER_VERSION: &str = "0.4.0-agent-patch-exec";
 const DEFAULT_RPMDB_SQLITE: &str = "/var/lib/rpm/rpmdb.sqlite";
 
 fn main() {
+    if let Some(sub) = env::args_os()
+        .nth(1)
+        .and_then(|s| s.into_string().ok())
+        .filter(|s| matches!(s.as_str(), "bootstrap" | "agent-daemon" | "uninstall"))
+    {
+        if let Err(e) = agent::run_subcommand(&sub) {
+            eprintln!("[{sub}] {e:#}");
+            process::exit(1);
+        }
+        return;
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("node")) {
         if let Err(e) = node::run() {
             eprintln!("[node] {e:#}");
@@ -621,6 +634,9 @@ fn collect_current_host_scan(
 }
 
 fn print_usage() {
+    println!("rhel-sec-scanner bootstrap --help  (enroll node, run initial scan, and register service/daemon)");
+    println!("rhel-sec-scanner agent-daemon --help  (periodic jittered host snapshot daemon)");
+    println!("rhel-sec-scanner uninstall --help  (stop agent service/daemon and remove state)");
     println!("rhel-sec-scanner node --help  (enrollment, inventory and signed plan delivery)");
     println!("rhel-sec-scanner inventory --help  (host, running container and image package inventories)");
     println!(

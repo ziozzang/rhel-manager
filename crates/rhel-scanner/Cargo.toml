@@ -29,9 +29,17 @@ rhel-rpmdb = { path = "../rhel-rpmdb" }
 rhel-artifact = { path = "../rhel-artifact" }
 serde.workspace = true
 serde_json.workspace = true
+base64 = "0.22"
+flate2.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+nix = { version = "0.29", features = ["signal"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [lints]
 workspace = true

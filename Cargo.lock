@@ -2379,8 +2379,13 @@ name = "rhel-scanner"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
+ "flate2",
+ "getrandom 0.2.17",
+ "hex",
  "jiff",
+ "nix 0.29.0",
  "rhel-agent-exec",
  "rhel-artifact",
  "rhel-container",
@@ -2396,8 +2401,11 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
+ "ureq",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -2469,7 +2477,9 @@ name = "rhel-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "flate2",
+ "jiff",
  "reqwest",
  "rhel-agent-exec",
  "rhel-bundler",
@@ -2490,6 +2500,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tar",
  "tempfile",
  "zeroize",
