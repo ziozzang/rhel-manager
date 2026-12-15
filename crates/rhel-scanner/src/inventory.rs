@@ -1,16 +1,18 @@
 //! Deep inventory runs only on explicit request. The legacy fast scan stays lean.
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use rhel_container::{scan_image_inventory, ArchiveFormat, Limits};
-use rhel_inventory_container::{Asset, EngineKind, Inventory as Containers};
+use rhel_inventory_container::{Asset, EngineKind, Inventory as Containers, Rootfs};
 use rhel_inventory_host::Ownership;
 use rhel_rpmdb::{ReadSeek, Snapshot};
-use rhel_sbom::{Format, Inventory, Options, Rpm, Runtime, Target};
+use rhel_sbom::{
+    encode_syft_spdx, rpm_syft_purl, Format, Inventory, Options, Rpm, Runtime, SyftOptions, Target,
+};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
 };
@@ -27,8 +29,27 @@ enum Mode {
     Host {
         #[arg(long)]
         rpmdb: PathBuf,
+        #[arg(long)]
+        os_release: Option<PathBuf>,
         #[arg(long, value_enum)]
         sbom: Option<Format>,
+        #[command(flatten)]
+        options: Options,
+    },
+    /// Scan an unpacked container rootfs or /proc/<pid>/root directory safely using openat2.
+    Rootfs {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long, value_enum, default_value_t = Format::SyftSpdxJson)]
+        sbom: Format,
+        /// Also scan non-RPM language packages (Python, Node, Java) and ELF artifacts (Go, Rust).
+        #[arg(long)]
+        deep: bool,
+        /// Include RPM-owned language packages with ownership-by-file-overlap edges (Syft style).
+        #[arg(long)]
+        include_rpm_owned: bool,
+        #[arg(long)]
+        name: Option<String>,
         #[command(flatten)]
         options: Options,
     },
@@ -36,6 +57,19 @@ enum Mode {
     Containers {
         #[arg(long, default_value = "/var/run/docker.sock")]
         docker_socket: PathBuf,
+        /// Target a specific container ID prefix or name and emit a standalone SBOM when --sbom is set.
+        #[arg(long)]
+        container: Option<String>,
+        #[arg(long, value_enum)]
+        sbom: Option<Format>,
+        /// Also scan non-RPM language packages and ELF artifacts inside the container rootfs.
+        #[arg(long)]
+        deep: bool,
+        /// Include RPM-owned language packages with ownership-by-file-overlap edges (Syft style).
+        #[arg(long)]
+        include_rpm_owned: bool,
+        #[command(flatten)]
+        options: Options,
     },
     /// Read immutable OCI or Docker-save archives, grouping by verified digest.
     Images {
@@ -45,6 +79,9 @@ enum Mode {
         /// Include a standards-format software bill of materials for each distinct image.
         #[arg(long, value_enum)]
         sbom: Option<Format>,
+        /// Emit the standalone SBOM JSON directly (for single-archive CLI piping).
+        #[arg(long)]
+        raw_sbom: bool,
         #[command(flatten)]
         options: Options,
         #[arg(required = true)]
@@ -109,10 +146,249 @@ fn running(root: &rhel_inventory_container::Rootfs) -> Result<Value> {
     rows["both_backends_present"] = json!(both);
     Ok(rows)
 }
+fn read_rootfs_os_release(root: &Rootfs) -> String {
+    for rel in ["etc/os-release", "usr/lib/os-release"] {
+        if let Ok(mut f) = root.open_regular(Path::new(rel), 64 * 1024) {
+            let mut buf = String::new();
+            if f.read_to_string(&mut buf).is_ok() && !buf.is_empty() {
+                return buf;
+            }
+        }
+    }
+    String::new()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_rootfs_sbom(
+    root: &Rootfs,
+    target: Target,
+    doc_name: Option<String>,
+    root_is_directory: bool,
+    root_oci_purl: Option<String>,
+    format: Format,
+    deep_opts: crate::deep::DeepOptions,
+    options: Options,
+) -> Result<Vec<u8>> {
+    let open = |p: &Path| root.open_regular(p, Limits::default().database_bytes);
+    let selected = select_db(|p| match open(p) {
+        Ok(f) => Ok(Some(f.metadata()?.modified()?)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    })?;
+    let mut gaps = BTreeMap::new();
+    let (snapshot, rpmdb_rel) = match selected {
+        Some((db, both)) => {
+            if both {
+                gaps.insert(
+                    "rpmdb_backends".into(),
+                    "both sqlite and bdb present".into(),
+                );
+            }
+            (live(&db, open)?, Some(db))
+        }
+        None => {
+            gaps.insert("rpmdb".into(), "no supported RPM database".into());
+            (
+                Snapshot {
+                    backend: rhel_rpmdb::Backend::Sqlite,
+                    packages: Vec::new(),
+                    bad_blobs: 0,
+                },
+                None,
+            )
+        }
+    };
+    if snapshot.bad_blobs != 0 {
+        gaps.insert(
+            "rpmdb".into(),
+            format!("{} damaged headers", snapshot.bad_blobs),
+        );
+    }
+
+    let mut owners = BTreeMap::new();
+    for (idx, p) in snapshot.packages.iter().enumerate() {
+        for file in p.files.iter().filter(|f| f.is_installed()) {
+            record_owner(
+                &mut owners,
+                PathBuf::from(std::ffi::OsString::from_vec(file.path())),
+                idx,
+            );
+        }
+    }
+
+    let release = read_rootfs_os_release(root);
+    if release.is_empty() {
+        gaps.insert("os-release".into(), "absent from target".into());
+    }
+    let at = jiff::Timestamp::now();
+    let inv = Inventory {
+        target,
+        distro: release_tag(&release, "ID="),
+        distro_version: release_tag(&release, "VERSION_ID="),
+        rpmdb_path: rpmdb_rel
+            .as_ref()
+            .map(|p| format!("/{}", p.display()))
+            .unwrap_or_default(),
+        packages: snapshot
+            .packages
+            .into_iter()
+            .map(|p| bill_rpm(p, None))
+            .collect(),
+        artifacts: vec![],
+        coverage_gaps: gaps,
+        captured_at: at,
+    };
+
+    let rpm_purls: Vec<String> = if deep_opts.include_rpm_owned {
+        inv.packages
+            .iter()
+            .map(|r| rpm_syft_purl(&inv, r).unwrap_or_default())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let deep_res =
+        crate::deep::scan_rootfs(root, &owners, &rpm_purls, rpmdb_rel.as_deref(), deep_opts);
+
+    if format == Format::SyftSpdxJson {
+        let syft_opts = SyftOptions {
+            doc_name_override: doc_name,
+            root_is_directory,
+            root_oci_purl,
+            ..SyftOptions::default()
+        };
+        Ok(encode_syft_spdx(
+            &inv,
+            &deep_res.extras,
+            &deep_res.files,
+            options,
+            &syft_opts,
+            at,
+            uuid::Uuid::new_v4(),
+        )?)
+    } else {
+        Ok(rhel_sbom::encode(
+            &inv,
+            format,
+            options,
+            at,
+            uuid::Uuid::new_v4(),
+        )?)
+    }
+}
+
+fn rootfs_cmd(
+    path: &Path,
+    format: Format,
+    deep_opts: crate::deep::DeepOptions,
+    name: Option<String>,
+    options: Options,
+) -> Result<Vec<u8>> {
+    let dir = File::open(path).with_context(|| format!("open rootfs {}", path.display()))?;
+    let root = Rootfs::from_dir(dir);
+    let label = name.unwrap_or_else(|| path.display().to_string());
+    scan_rootfs_sbom(
+        &root,
+        Target::Host(label.clone()),
+        Some(label),
+        true,
+        None,
+        format,
+        deep_opts,
+        options,
+    )
+}
+
+fn containers_cmd(
+    socket: &Path,
+    container_filter: Option<&str>,
+    sbom: Option<Format>,
+    deep_opts: crate::deep::DeepOptions,
+    options: Options,
+) -> Result<Vec<u8>> {
+    if let Some(format) = sbom {
+        let mut inv = Containers::default();
+        rhel_inventory_container::collect_engine(&mut inv, EngineKind::Docker, socket);
+        let mut matched = Vec::new();
+        for row in &inv.records {
+            let Asset::Container(c) = &row.asset else {
+                continue;
+            };
+            let matches = match container_filter {
+                Some(q) => c.container_id.starts_with(q) || c.name.as_deref() == Some(q),
+                None => true,
+            };
+            if matches {
+                matched.push(c);
+            }
+        }
+        if let Some(q) = container_filter {
+            let c = matched
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow!("container not found or not inspected: {q}"))?;
+            let loc = c.rootfs.as_ref().ok_or_else(|| {
+                anyhow!(
+                    "container {} rootfs unavailable (check privileges/PID)",
+                    c.container_id
+                )
+            })?;
+            let target = c
+                .image_digest
+                .as_deref()
+                .and_then(|d| d.rsplit('@').next())
+                .filter(|d| d.starts_with("sha256:") && d.len() == 71)
+                .map(|d| Target::ImageDigest(d.to_owned()))
+                .unwrap_or_else(|| {
+                    Target::Host(c.name.clone().unwrap_or_else(|| c.container_id.clone()))
+                });
+            let doc_name = c.image_ref.clone().or_else(|| c.name.clone());
+            return scan_rootfs_sbom(
+                loc.root(),
+                target,
+                doc_name,
+                false,
+                None,
+                format,
+                deep_opts,
+                options,
+            );
+        }
+        let mut rows = Vec::new();
+        for c in matched {
+            let entry = match c.rootfs.as_ref() {
+                Some(loc) => {
+                    let target =
+                        Target::Host(c.name.clone().unwrap_or_else(|| c.container_id.clone()));
+                    let bytes = scan_rootfs_sbom(
+                        loc.root(),
+                        target,
+                        c.image_ref.clone().or_else(|| c.name.clone()),
+                        false,
+                        None,
+                        format,
+                        deep_opts,
+                        options,
+                    )?;
+                    let val: Value = serde_json::from_slice(&bytes)?;
+                    json!({"container_id": c.container_id, "name": c.name, "image_ref": c.image_ref, "sbom": val})
+                }
+                None => {
+                    json!({"container_id": c.container_id, "name": c.name, "unavailable": "root handle unavailable"})
+                }
+            };
+            rows.push(entry);
+        }
+        return Ok(serde_json::to_vec(&rows)?);
+    }
+    Ok(serde_json::to_vec(&containers(socket)?)?)
+}
+
 fn images(
     paths: Vec<PathBuf>,
     socket: Option<&Path>,
     format: Option<Format>,
+    raw_sbom: bool,
     options: Options,
 ) -> Result<Value> {
     let live = if options.no_runtime {
@@ -166,7 +442,7 @@ fn images(
                         target: Target::ImageDigest(digest.clone()),
                         distro: release_tag(&release, "ID="),
                         distro_version: release_tag(&release, "VERSION_ID="),
-                        rpmdb_path: path.display().to_string(),
+                        rpmdb_path: format!("/{}", path.display()),
                         packages: snapshot
                             .packages
                             .into_iter()
@@ -220,6 +496,14 @@ fn images(
             row["sbom"] = sbom;
         }
         rows.push(row);
+    }
+    if raw_sbom {
+        if let Some(first) = rows.into_iter().next() {
+            if let Some(sbom) = first.get("sbom").cloned() {
+                return Ok(sbom);
+            }
+        }
+        return Err(anyhow!("no SBOM generated from archive"));
     }
     if let Some(live) = live {
         Ok(json!({"images":rows,"runtime":live}))
@@ -282,17 +566,46 @@ fn release_tag(release: &str, key: &str) -> String {
         .to_owned()
 }
 // Multiple installed RPMs can own the same path, particularly on multilib hosts.
-fn record_owner<'a>(
-    owners: &mut BTreeMap<PathBuf, Option<&'a str>>,
+fn record_owner<T: Copy + Eq>(
+    owners: &mut BTreeMap<PathBuf, Option<T>>,
     path: PathBuf,
-    package_id: &'a str,
+    package_id: T,
 ) {
     let entry = owners.entry(path).or_insert(Some(package_id));
     if *entry != Some(package_id) {
         *entry = None;
     }
 }
-fn host(db: &Path, format: Option<Format>, options: Options) -> Result<Vec<u8>> {
+fn infer_os_release_for_rpmdb(db: &Path, explicit: Option<&Path>) -> Result<String> {
+    if let Some(path) = explicit {
+        return Ok(std::fs::read_to_string(path)?);
+    }
+    // If `--rpmdb` lives under `<rootfs>/var/lib/rpm/...` or `<rootfs>/usr/lib/sysimage/rpm/...`,
+    // prefer the target rootfs's own os-release instead of reading the host's `/etc/os-release`.
+    for ancestor in db.ancestors().skip(1) {
+        if ancestor == Path::new("/") {
+            break;
+        }
+        for rel in ["etc/os-release", "usr/lib/os-release"] {
+            let cand = ancestor.join(rel);
+            if cand.is_file() {
+                if let Ok(s) = std::fs::read_to_string(&cand) {
+                    if !s.is_empty() {
+                        return Ok(s);
+                    }
+                }
+            }
+        }
+    }
+    Ok(std::fs::read_to_string("/etc/os-release")?)
+}
+
+fn host(
+    db: &Path,
+    os_release: Option<&Path>,
+    format: Option<Format>,
+    options: Options,
+) -> Result<Vec<u8>> {
     let mut snapshot = live(db, rhel_rpmdb::open_regular)?;
     let mut gaps = BTreeMap::new();
     if format.is_some()
@@ -350,7 +663,7 @@ fn host(db: &Path, format: Option<Format>, options: Options) -> Result<Vec<u8>> 
                     {
                         None
                     } else {
-                        owners.get(path).copied().flatten()
+                        owners.get(path).copied().flatten().map(String::as_str)
                     }
                 });
                 if proc.coverage.partial() {
@@ -408,7 +721,7 @@ fn host(db: &Path, format: Option<Format>, options: Options) -> Result<Vec<u8>> 
             bill_rpm(p, observed)
         })
         .collect();
-    let release = std::fs::read_to_string("/etc/os-release")?;
+    let release = infer_os_release_for_rpmdb(db, os_release)?;
     let at = jiff::Timestamp::now();
     let inventory = Inventory {
         target: Target::Host(super::resolve_hostname("")),
@@ -433,16 +746,59 @@ pub fn run() -> Result<()> {
     let bytes = match args.target {
         Mode::Host {
             rpmdb,
+            os_release,
             sbom,
             options,
-        } => host(&rpmdb, sbom, options).context("host inventory")?,
-        Mode::Containers { docker_socket } => serde_json::to_vec(&containers(&docker_socket)?)?,
+        } => host(&rpmdb, os_release.as_deref(), sbom, options).context("host inventory")?,
+        Mode::Rootfs {
+            path,
+            sbom,
+            deep,
+            include_rpm_owned,
+            name,
+            options,
+        } => rootfs_cmd(
+            &path,
+            sbom,
+            crate::deep::DeepOptions {
+                deep,
+                include_rpm_owned,
+            },
+            name,
+            options,
+        )
+        .context("rootfs inventory")?,
+        Mode::Containers {
+            docker_socket,
+            container,
+            sbom,
+            deep,
+            include_rpm_owned,
+            options,
+        } => containers_cmd(
+            &docker_socket,
+            container.as_deref(),
+            sbom,
+            crate::deep::DeepOptions {
+                deep,
+                include_rpm_owned,
+            },
+            options,
+        )
+        .context("container inventory")?,
         Mode::Images {
             archives,
             docker_socket,
             sbom,
+            raw_sbom,
             options,
-        } => serde_json::to_vec(&images(archives, docker_socket.as_deref(), sbom, options)?)?,
+        } => serde_json::to_vec(&images(
+            archives,
+            docker_socket.as_deref(),
+            sbom,
+            raw_sbom,
+            options,
+        )?)?,
     };
     let mut out = io::stdout().lock();
     out.write_all(&bytes)?;
@@ -505,6 +861,61 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
+        }
+    }
+
+    #[test]
+    fn host_rpmdb_prefers_target_rootfs_os_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::create_dir_all(root.join("var/lib/rpm")).unwrap();
+        std::fs::write(root.join("etc/os-release"), "ID=rhel\nVERSION_ID=\"9.9\"\n").unwrap();
+        let db = root.join("var/lib/rpm/rpmdb.sqlite");
+        std::fs::write(&db, b"").unwrap();
+        let rel = infer_os_release_for_rpmdb(&db, None).unwrap();
+        assert!(rel.contains("ID=rhel"));
+        assert!(rel.contains("VERSION_ID=\"9.9\""));
+    }
+
+    #[test]
+    fn rootfs_cli_defaults_to_dedup_and_supports_include_rpm_owned() {
+        match Cli::try_parse_from(["inventory", "rootfs", "--path", "/tmp/x"])
+            .unwrap()
+            .target
+        {
+            Mode::Rootfs {
+                deep,
+                include_rpm_owned,
+                sbom,
+                ..
+            } => {
+                assert!(!deep);
+                assert!(!include_rpm_owned);
+                assert_eq!(sbom, Format::SyftSpdxJson);
+            }
+            _ => unreachable!(),
+        }
+        match Cli::try_parse_from([
+            "inventory",
+            "rootfs",
+            "--path",
+            "/tmp/x",
+            "--deep",
+            "--include-rpm-owned",
+        ])
+        .unwrap()
+        .target
+        {
+            Mode::Rootfs {
+                deep,
+                include_rpm_owned,
+                ..
+            } => {
+                assert!(deep);
+                assert!(include_rpm_owned);
+            }
+            _ => unreachable!(),
         }
     }
 }
