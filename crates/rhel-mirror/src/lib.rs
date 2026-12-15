@@ -16,6 +16,7 @@
 //!
 //! Nothing becomes visible to clients until all chosen packages are verified.
 
+pub mod feeds;
 pub mod fetch;
 pub mod metadata;
 pub mod redhat;
@@ -71,7 +72,11 @@ pub struct MirrorConfig {
     /// Red Hat subscription settings for repositories with `"auth": "redhat"`.
     #[serde(default)]
     pub redhat: Option<redhat::RedHatAuth>,
+    #[serde(default)]
     pub repos: Vec<RepoConfig>,
+    /// Offline vulnerability / security feeds to mirror under `<dest>/security-feeds/`.
+    #[serde(default)]
+    pub feeds: Vec<feeds::FeedConfig>,
 }
 
 fn default_jobs() -> usize {
@@ -335,6 +340,23 @@ pub fn run(cfg: &MirrorConfig, opts: &RunOptions) -> Result<Vec<RepoReport>> {
                 .join(format!("{}.report.json", repo.id));
             write_atomic(&path, serde_json::to_string_pretty(&rep)?.as_bytes())?;
         }
+        reports.push(rep);
+    }
+    for feed in &cfg.feeds {
+        if !opts.only.is_empty() && !opts.only.iter().any(|o| o == &feed.id) {
+            continue;
+        }
+        if opts.only.is_empty() && !feed.enabled {
+            continue;
+        }
+        let rep =
+            feeds::mirror_feed(&cfg.dest, feed, &client, opts).unwrap_or_else(|e| RepoReport {
+                id: feed.id.clone(),
+                selection: "security-feed".into(),
+                failed: vec![format!("{e:#}")],
+                finished_at: now_rfc3339(),
+                ..Default::default()
+            });
         reports.push(rep);
     }
     let pruned_any = opts.prune

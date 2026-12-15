@@ -1,6 +1,6 @@
 # rhel-mirror: 공개 및 구독 RPM 저장소 사본 만들기
 
-인터넷이 막힌 RHEL 9 서버와 rhel-manager 분석이 패키지를 내부 저장소에서 받을 수 있게, RPM 저장소를 로컬 디스크나 NAS에 복사하는 명령입니다. 공개 저장소(Docker CE, NVIDIA CUDA, Temurin JDK, NodeSource Node.js)와 Red Hat 구독 저장소(RHEL BaseOS·AppStream·CodeReady Builder, 9.x 각 버전, EUS)를 다룹니다.
+인터넷이 막힌 RHEL 9 서버와 rhel-manager 분석이 패키지와 보안 자료를 내부 저장소에서 받을 수 있게, RPM 저장소와 취약점 피드를 로컬 디스크나 NAS에 복사하는 명령입니다. 대상은 공개 RPM 저장소(Docker CE, NVIDIA CUDA, NVIDIA DOCA-OFED, NVIDIA Container Toolkit, EPEL 9, Kubernetes, PostgreSQL, Temurin JDK, NodeSource Node.js), Red Hat 구독 저장소(RHEL 9 짝수 버전·최신판·EUS), 그리고 오프라인 취약점 분석용 보안 피드(Red Hat CSAF·VEX·OVAL, CISA KEV, EPSS, Google OSV, Go VulnDB, GitHub GHSA)입니다.
 
 ## 하는 일
 
@@ -45,6 +45,7 @@ cargo build --release -p rhel-mirror
 # 실제로 받기 (다시 실행하면 바뀐 것만 받음)
 ./target/release/rhel-mirror -c data/config/mirror-rhel9-public.json
 ./target/release/rhel-mirror -c data/config/mirror-rhel9-subscription.json
+./target/release/rhel-mirror -c data/config/mirror-rhel9-security-feeds.json
 # 특정 저장소만, 바뀌지 않았어도 다시 확인
 ./target/release/rhel-mirror -c data/config/mirror-rhel9-public.json --repo docker-ce-el9-x86_64 --force
 ```
@@ -55,6 +56,7 @@ cargo build --release -p rhel-mirror
 
 ```
 <dest>/repos/<id>/                # dnf baseurl (RPM과 repodata/)
+<dest>/security-feeds/<id>/       # 오프라인 보안 피드 원본과 SHA256SUMS
 <dest>/pool/sha256/xx/<hash>.rpm  # 같은 패키지를 한 번만 저장
 <dest>/client/<id>.repo           # 클라이언트용 저장소 정의 예시
 <dest>/keys/<id>.gpg              # 공급사 GPG 공개키

@@ -105,6 +105,132 @@
       },
       "gpg_key_url": "https://rpm.nodesource.com/gpgkey/ns-operations-public.key",
       "prune": true
+    },
+    {
+      "id": "epel-9-x86_64",
+      "name": "EPEL 9 Everything (x86_64) - mirror",
+      "url": "https://dl.fedoraproject.org/pub/epel/9/Everything/x86_64",
+      "select": {
+        "kind": "latest",
+        "count": 1
+      },
+      "arches": [
+        "x86_64",
+        "noarch"
+      ],
+      "gpg_key_url": "https://dl.fedoraproject.org/pub/epel/RPM-GPG-KEY-EPEL-9",
+      "prune": true
+    },
+    {
+      "id": "k8s-1.36-el9-x86_64",
+      "name": "Kubernetes v1.36 (x86_64) - mirror",
+      "url": "https://pkgs.k8s.io/core:/stable:/v1.36/rpm",
+      "select": {
+        "kind": "latest",
+        "count": 2
+      },
+      "arches": [
+        "x86_64",
+        "noarch"
+      ],
+      "gpg_key_url": "https://pkgs.k8s.io/core:/stable:/v1.36/rpm/repodata/repomd.xml.key",
+      "prune": true
+    },
+    {
+      "id": "k8s-1.37-el9-x86_64",
+      "name": "Kubernetes v1.37 (x86_64) - mirror",
+      "url": "https://pkgs.k8s.io/core:/stable:/v1.37/rpm",
+      "select": {
+        "kind": "latest",
+        "count": 2
+      },
+      "arches": [
+        "x86_64",
+        "noarch"
+      ],
+      "gpg_key_url": "https://pkgs.k8s.io/core:/stable:/v1.37/rpm/repodata/repomd.xml.key",
+      "prune": true
+    },
+    {
+      "id": "nvidia-container-toolkit-el9-x86_64",
+      "name": "NVIDIA Container Toolkit (RHEL 9, x86_64) - mirror",
+      "url": "https://nvidia.github.io/libnvidia-container/stable/rpm/x86_64",
+      "select": {
+        "kind": "latest",
+        "count": 3
+      },
+      "arches": [
+        "x86_64",
+        "noarch"
+      ],
+      "gpg_key_url": "https://nvidia.github.io/libnvidia-container/gpgkey",
+      "prune": true
+    },
+    {
+      "id": "pgdg-17-el9-x86_64",
+      "name": "PostgreSQL 17 PGDG (RHEL 9, x86_64) - mirror",
+      "url": "https://download.postgresql.org/pub/repos/yum/17/redhat/rhel-9-x86_64",
+      "select": {
+        "kind": "latest",
+        "count": 1
+      },
+      "arches": [
+        "x86_64",
+        "noarch"
+      ],
+      "gpg_key_url": "https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-RHEL",
+      "prune": true
+    },
+    {
+      "id": "pgdg-18-el9-x86_64",
+      "name": "PostgreSQL 18 PGDG (RHEL 9, x86_64) - mirror",
+      "url": "https://download.postgresql.org/pub/repos/yum/18/redhat/rhel-9-x86_64",
+      "select": {
+        "kind": "latest",
+        "count": 1
+      },
+      "arches": [
+        "x86_64",
+        "noarch"
+      ],
+      "gpg_key_url": "https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-RHEL",
+      "prune": true
+    },
+    {
+      "id": "doca-3.6-lts-rhel9-x86_64",
+      "name": "NVIDIA DOCA-OFED 3.6 LTS / latest (RHEL 9, x86_64, DKMS) - mirror",
+      "url": "https://linux.mellanox.com/public/repo/doca/latest/rhel9/x86_64",
+      "select": {
+        "kind": "all"
+      },
+      "gpg_key_url": "https://linux.mellanox.com/public/repo/doca/latest/rhel9/x86_64/RPM-GPG-KEY-doca"
+    },
+    {
+      "id": "doca-3.2-lts-rhel9-x86_64",
+      "name": "NVIDIA DOCA-OFED 3.2 LTS (RHEL 9, x86_64, DKMS) - mirror",
+      "url": "https://linux.mellanox.com/public/repo/doca/latest-3.2-LTS/rhel9/x86_64",
+      "select": {
+        "kind": "all"
+      },
+      "gpg_key_url": "https://linux.mellanox.com/public/repo/doca/GPG-KEY-Mellanox.pub"
+    },
+    {
+      "id": "doca-2.9-lts-rhel9.4-x86_64",
+      "name": "NVIDIA DOCA-OFED 2.9 LTS (RHEL 9.4, x86_64, precompiled kmod) - mirror",
+      "url": "https://linux.mellanox.com/public/repo/doca/latest-2.9-LTS/rhel9.4/x86_64",
+      "select": {
+        "kind": "all"
+      },
+      "gpg_key_url": "https://linux.mellanox.com/public/repo/doca/GPG-KEY-Mellanox.pub"
+    },
+    {
+      "id": "doca-2.9-lts-rhel9.6-x86_64",
+      "name": "NVIDIA DOCA-OFED 2.9 LTS (RHEL 9.6, x86_64, precompiled kmod) - mirror",
+      "url": "https://linux.mellanox.com/public/repo/doca/latest-2.9-LTS/rhel9.6/x86_64",
+      "select": {
+        "kind": "all"
+      },
+      "gpg_key_url": "https://linux.mellanox.com/public/repo/doca/GPG-KEY-Mellanox.pub"
     }
   ]
 }

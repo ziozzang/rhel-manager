@@ -19,7 +19,7 @@ pub const MAX_METADATA_BYTES: u64 = 1 << 30;
 #[derive(Debug, Clone)]
 pub struct HttpSettings {
     pub connect_timeout_secs: u64,
-    /// Whole-request timeout; large RPMs need a generous value.
+    /// Per-attempt request timeout; Range resume continues large RPMs on retry.
     pub request_timeout_secs: u64,
     pub proxy_url: Option<String>,
     pub user_agent: String,
@@ -34,7 +34,7 @@ impl Default for HttpSettings {
     fn default() -> Self {
         Self {
             connect_timeout_secs: 30,
-            request_timeout_secs: 4 * 3600,
+            request_timeout_secs: 900,
             proxy_url: None,
             user_agent: format!("rhel-mirror/{}", env!("CARGO_PKG_VERSION")),
             retries: 4,
@@ -47,6 +47,7 @@ impl Default for HttpSettings {
 pub fn build_client(s: &HttpSettings) -> Result<Client> {
     let mut b = Client::builder()
         .connect_timeout(Duration::from_secs(s.connect_timeout_secs))
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .timeout(Duration::from_secs(s.request_timeout_secs))
         .user_agent(&s.user_agent);
     if let Some(p) = s.proxy_url.as_deref().filter(|p| !p.trim().is_empty()) {

@@ -1,0 +1,119 @@
+{
+  "dest": "/mnt/smb_storage/rhel-mirror",
+  "jobs": 4,
+  "feeds": [
+    {
+      "id": "redhat-csaf-advisories",
+      "name": "Red Hat CSAF v2 Security Advisories (RHSA/RHBA/RHEA)",
+      "kind": "redhat-csaf",
+      "url": "https://security.access.redhat.com/data/csaf/v2/advisories",
+      "prune": true,
+      "keep": 2
+    },
+    {
+      "id": "redhat-csaf-vex",
+      "name": "Red Hat CSAF v2 VEX (CVE status per RHEL product)",
+      "kind": "redhat-csaf",
+      "url": "https://security.access.redhat.com/data/csaf/v2/vex",
+      "prune": true,
+      "keep": 2
+    },
+    {
+      "id": "redhat-oval-rhel9",
+      "name": "Red Hat OVAL v2 RHEL 9 (rolling + even EUS)",
+      "kind": "http-files",
+      "url": "https://security.access.redhat.com/data/oval/v2/RHEL9",
+      "files": [
+        "rhel-9.oval.xml.bz2",
+        "rhel-9-including-unpatched.oval.xml.bz2",
+        "rhel-9.2-eus.oval.xml.bz2",
+        "rhel-9.4-eus.oval.xml.bz2",
+        "rhel-9.6-eus.oval.xml.bz2",
+        "rhel-9.8-eus.oval.xml.bz2"
+      ]
+    },
+    {
+      "id": "cisa-kev",
+      "name": "CISA Known Exploited Vulnerabilities (KEV)",
+      "kind": "single-file",
+      "url": "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json",
+      "filename": "known_exploited_vulnerabilities.json",
+      "format": "json"
+    },
+    {
+      "id": "epss-scores",
+      "name": "FIRST / Empirical EPSS daily scores",
+      "kind": "single-file",
+      "url": "https://epss.empiricalsecurity.com/epss_scores-current.csv.gz",
+      "filename": "epss_scores-current.csv.gz",
+      "format": "gzip",
+      "save_redirected_name": true,
+      "prune": true,
+      "keep": 7
+    },
+    {
+      "id": "google-osv-redhat",
+      "name": "Google OSV (Red Hat)",
+      "kind": "single-file",
+      "url": "https://osv-vulnerabilities.storage.googleapis.com/Red%20Hat/all.zip",
+      "filename": "all.zip",
+      "format": "zip"
+    },
+    {
+      "id": "google-osv-pypi",
+      "name": "Google OSV (PyPI)",
+      "kind": "single-file",
+      "url": "https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip",
+      "filename": "all.zip",
+      "format": "zip"
+    },
+    {
+      "id": "google-osv-npm",
+      "name": "Google OSV (npm)",
+      "kind": "single-file",
+      "url": "https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip",
+      "filename": "all.zip",
+      "format": "zip"
+    },
+    {
+      "id": "google-osv-go",
+      "name": "Google OSV (Go)",
+      "kind": "single-file",
+      "url": "https://osv-vulnerabilities.storage.googleapis.com/Go/all.zip",
+      "filename": "all.zip",
+      "format": "zip"
+    },
+    {
+      "id": "google-osv-crates",
+      "name": "Google OSV (crates.io / RustSec)",
+      "kind": "single-file",
+      "url": "https://osv-vulnerabilities.storage.googleapis.com/crates.io/all.zip",
+      "filename": "all.zip",
+      "format": "zip"
+    },
+    {
+      "id": "google-osv-maven",
+      "name": "Google OSV (Maven / Java)",
+      "kind": "single-file",
+      "url": "https://osv-vulnerabilities.storage.googleapis.com/Maven/all.zip",
+      "filename": "all.zip",
+      "format": "zip"
+    },
+    {
+      "id": "go-vulndb",
+      "name": "Go Official Vulnerability Database (vuln.go.dev)",
+      "kind": "single-file",
+      "url": "https://vuln.go.dev/vulndb.zip",
+      "filename": "vulndb.zip",
+      "format": "zip"
+    },
+    {
+      "id": "github-advisory-database",
+      "name": "GitHub Advisory Database (GHSA archive)",
+      "kind": "single-file",
+      "url": "https://github.com/github/advisory-database/archive/refs/heads/main.zip",
+      "filename": "advisory-database-main.zip",
+      "format": "zip"
+    }
+  ]
+}
