@@ -1983,6 +1983,35 @@ test('Fleet CVE basket groups multi-CVE fixes per server into one atomic transac
   await vm.runInContext('remediateFleetCveAll("CVE-2024-2398")', context);
   const afterRowAll = calls.filter(c => c.url === '/api/v1/vulns/remediate').length;
   assert.equal(afterRowAll - beforeRowAll, 2, 'row patch button must dispatch to all affected hosts');
+
+  // Immediate patchable bulk-add skips minor-upgrade-only targets while keeping immediately patchable targets.
+  vm.runInContext(`
+    clearFleetBasket();
+    state.fleetCves = {
+      total_cves: 2, active_cves: 2, excepted_cves: 0, kev_cves: 1, track_a_cves: 2, track_b_cves: 0, affected_hosts_total: 1,
+      items: [
+        {
+          cve_id: 'CVE-2024-2398', advisory_id: 'RHSA-2024:5529', severity: 'Important', max_cvss: 8.6, max_epss: 0.4, has_kev: true,
+          track: 'A', packages: ['curl-minimal'], affected_hosts_count: 1,
+          affected_hosts: [
+            { agent_id: 'agt-1', hostname: 'ubi92', os_version: '9.2', package_name: 'curl-minimal', track: 'A', excepted: false }
+          ]
+        },
+        {
+          cve_id: 'CVE-2025-9999', advisory_id: 'RHSA-2025:9999', severity: 'Moderate', max_cvss: 5.5, max_epss: 0.1, has_kev: false,
+          track: 'A', packages: ['kernel'], affected_hosts_count: 1,
+          affected_hosts: [
+            { agent_id: 'agt-1', hostname: 'ubi92', os_version: '9.2', package_name: 'kernel', track: 'A', excepted: false, upgrade_minor: '9.6' }
+          ]
+        }
+      ]
+    };
+  `, context);
+  await vm.runInContext('addPatchableFleetCvesToBasket("immediate")', context);
+  assert.ok(!fields.get('fleetBasketBody').textContent.includes('kernel'), 'immediate mode must skip minor-upgrade-only targets');
+  assert.ok(fields.get('fleetBasketStatus').textContent.includes('판올림 필요 1건 제외'));
+  await vm.runInContext('addPatchableFleetCvesToBasket("all")', context);
+  assert.ok(fields.get('fleetBasketBody').textContent.includes('kernel'), 'all mode includes minor-upgrade targets');
 });
 
 test('Package Ops multi-server basket dispatches parallel batch-jobs and canary-first rollout cleanly', async () => {

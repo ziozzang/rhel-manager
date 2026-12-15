@@ -658,6 +658,7 @@
         <input type="text" id="searchInput" aria-label="패키지명 / CVE / RHSA 검색..." placeholder="패키지명 / CVE / RHSA 검색..." data-input="renderFindings" />
       </div>
       <div class="toolbar-group">
+        <button data-click="selectByCriteria" data-args="[&quot;patchable&quot;]">패치 가능 일괄 선택</button>
         <button data-click="selectByCriteria" data-args="[&quot;kev&quot;]">KEV 선택</button>
         <button data-click="selectByCriteria" data-args="[&quot;high&quot;]">Critical+Important 선택</button>
         <button data-click="clearSelection">선택 해제</button>
@@ -712,8 +713,10 @@
         <input type="text" id="fleetSearchInput" aria-label="CVE / Advisory / 패키지 / 호스트 검색" placeholder="CVE / Advisory / 패키지 / 호스트 검색" data-input="renderFleetCves" data-enter="loadFleetCves" style="width:260px;" />
       </div>
       <div class="toolbar-group">
-        <button type="button" data-click="addFilteredFleetCvesToBasket">필터된 수정 대상 모두 담기</button>
-        <button class="primary" data-click="loadFleetCves">전체 보안버그 조회</button>
+        <button type="button" class="primary" data-click="addPatchableFleetCvesToBasket" data-args='["immediate"]' title="현재 OS 버전에서 판올림 없이 바로 패치 가능한 Track A 수정 대상을 서버별 장바구니에 일괄 담기">패치 가능 일괄 담기 (즉시)</button>
+        <button type="button" data-click="addPatchableFleetCvesToBasket" data-args='["priority"]' title="CISA KEV 및 Critical 등급 중 패치 가능한 대상을 장바구니에 일괄 담기">KEV · Critical 담기</button>
+        <button type="button" data-click="addPatchableFleetCvesToBasket" data-args='["all"]' title="판올림 필요 항목을 포함한 현재 필터 조건의 모든 Track A 수정 대상 담기">전체 담기 (판올림 포함)</button>
+        <button data-click="loadFleetCves">전체 보안버그 조회</button>
       </div>
     </div>
 

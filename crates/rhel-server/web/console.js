@@ -761,6 +761,7 @@ function togglePkg(pkgName) {
 function selectByCriteria(mode) {
   if (!state.summary) return;
   (state.summary.findings || []).forEach(f => {
+    if (mode === 'patchable' && f.fixed_evr) state.selectedPkgs.add(f.package_name);
     if (mode === 'kev' && f.has_kev) state.selectedPkgs.add(f.package_name);
     if (mode === 'high' && (f.severity === 'Critical' || f.severity === 'Important' || f.has_kev)) {
       state.selectedPkgs.add(f.package_name);
@@ -4593,10 +4594,13 @@ function addSelectedFleetCveToBasket() {
   toggleFleetCveBasket(state.selectedFleetCveId);
 }
 
-function addFilteredFleetCvesToBasket() {
+async function addPatchableFleetCvesToBasket(mode = 'immediate') {
+  if (!state.fleetCves || !Array.isArray(state.fleetCves.items)) {
+    await loadFleetCves();
+  }
   const data = state.fleetCves;
   if (!data || !Array.isArray(data.items) || data.items.length === 0) {
-    notify('먼저 전체 보안버그를 조회하세요.');
+    notify('조회된 보안버그가 없습니다. 먼저 전체 보안버그를 조회하세요.');
     return;
   }
   const q = (byId('fleetSearchInput')?.value || '').trim().toLowerCase();
@@ -4607,19 +4611,47 @@ function addFilteredFleetCvesToBasket() {
     return hay.includes(q);
   });
   let addedTargets = 0;
+  let skippedMinorUpgrade = 0;
   for (const item of visible) {
     if (item.track !== 'A') continue;
+    if (mode === 'priority') {
+      const sev = String(item.severity || '').toLowerCase();
+      if (!item.has_kev && sev !== 'critical') continue;
+    }
     for (const h of (item.affected_hosts || [])) {
+      if (!h || !h.agent_id || h.track !== 'A' || h.excepted || !h.package_name) continue;
+      if (mode === 'immediate' && h.upgrade_minor) {
+        skippedMinorUpgrade += 1;
+        continue;
+      }
       if (upsertFleetBasketTarget(item, h)) addedTargets += 1;
     }
   }
   if (addedTargets === 0) {
-    notify('현재 필터 조건에 담을 수 있는 Track A 수정 대상이 없습니다.');
+    const hint = mode === 'immediate' && skippedMinorUpgrade > 0
+      ? `즉시 패치 가능한 항목은 없고 판올림 필요 항목 ${skippedMinorUpgrade}건만 있습니다. '전체 담기 (판올림 포함)'을 사용하세요.`
+      : '현재 조건에 담을 수 있는 패치 가능(Track A) 수정 대상이 없습니다.';
+    notify(hint);
     return;
   }
   renderFleetCves();
   const groups = groupFleetBasketByAgent();
-  notify(`보안 패치 장바구니에 서버 ${groups.length}대 · 패키지 ${state.fleetBasket.entries.length}개를 담았습니다.`);
+  const allCves = new Set();
+  groups.forEach(g => g.cves.forEach(c => allCves.add(c)));
+  const modeLabel = mode === 'immediate'
+    ? '즉시 패치 가능 대상'
+    : (mode === 'priority' ? 'KEV · Critical 패치 가능 대상' : '전체 패치 가능 대상');
+  const skipNote = mode === 'immediate' && skippedMinorUpgrade > 0
+    ? ` (판올림 필요 ${skippedMinorUpgrade}건 제외)`
+    : '';
+  const msg = `${modeLabel} 일괄 담기 완료: 서버 ${groups.length}대 · 패키지 ${state.fleetBasket.entries.length}개 · CVE ${allCves.size}건${skipNote}`;
+  const st = byId('fleetBasketStatus');
+  if (st) st.textContent = msg;
+  notify(msg);
+}
+
+function addFilteredFleetCvesToBasket() {
+  return addPatchableFleetCvesToBasket('all');
 }
 
 function removeFleetBasketPkg(agentId, pkgName) {
@@ -7629,6 +7661,7 @@ const consoleActions = new Map(Object.entries({
   toggleFleetCveBasket,
   toggleFleetHostBasket,
   addSelectedFleetCveToBasket,
+  addPatchableFleetCvesToBasket,
   addFilteredFleetCvesToBasket,
   removeFleetBasketPkg,
   removeFleetBasketAgent,
