@@ -70,6 +70,7 @@ pub(super) fn handle_list_agents(stream: &mut TcpStream, state: &AppState) {
     let agents = state.auth.list_agents();
     let hw_summaries = state.host_meta.list_hardware_summaries();
     let op_metas = state.host_meta.list_operator_meta();
+    let pinned_map = state.node_ops.list_all_pinned_repos();
 
     let mut out = Vec::with_capacity(agents.len());
     for agt in agents {
@@ -80,6 +81,7 @@ pub(super) fn handle_list_agents(stream: &mut TcpStream, state: &AppState) {
             .get(&agt.agent_id)
             .cloned()
             .unwrap_or_else(|| HostOperatorMeta::empty_for(&agt.agent_id));
+        let pinned_repos = pinned_map.get(&agt.agent_id).cloned().unwrap_or_default();
         if let Some(map) = obj.as_object_mut() {
             map.insert(
                 "hardware_summary".to_string(),
@@ -88,6 +90,10 @@ pub(super) fn handle_list_agents(stream: &mut TcpStream, state: &AppState) {
             map.insert(
                 "operator_meta".to_string(),
                 serde_json::to_value(&op_meta).unwrap_or_else(|_| json!({})),
+            );
+            map.insert(
+                "pinned_repos".to_string(),
+                serde_json::to_value(&pinned_repos).unwrap_or_else(|_| json!([])),
             );
         }
         out.push(obj);

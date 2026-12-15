@@ -1068,6 +1068,41 @@ fn plan_preview_resolves_batch_dependencies_cve_and_protected_guard() {
     let repos1 = bv["results"][1]["repos"].as_array().unwrap();
     assert!(repos1.iter().any(|r| r == "rhel-9.2-eus-baseos-x86_64"));
     assert!(repos1.iter().any(|r| r == "docker-batch-test"));
+
+    // 4. Pinned host repos persist automatically from executed jobs & are exposed on /api/v1/agents + /repos.
+    let (code, _, body) = http_req(
+        &state,
+        "GET",
+        &format!("/api/v1/node-ops/agents/{agent2_id}/repos"),
+        ADMIN,
+        b"",
+    );
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    let pinned_v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let pinned_arr = pinned_v["pinned_repos"].as_array().unwrap();
+    assert!(pinned_arr.iter().any(|r| r == "rhel-9.2-eus-baseos-x86_64"));
+    assert!(pinned_arr.iter().any(|r| r == "docker-batch-test"));
+
+    // Subsequent plan-preview with empty repos automatically inherits the host's pinned repos!
+    let empty_repo_pv = serde_json::json!({
+        "action_kind": "pkg_install",
+        "repos": [],
+        "packages": ["docker-ce"]
+    });
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/node-ops/agents/{agent2_id}/plan-preview"),
+        ADMIN,
+        empty_repo_pv.to_string().as_bytes(),
+    );
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    let epv: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(epv["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r == "docker-batch-test"));
 }
 
 #[test]

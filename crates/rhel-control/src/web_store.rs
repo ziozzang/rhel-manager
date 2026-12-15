@@ -264,6 +264,13 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             updated_at INTEGER NOT NULL DEFAULT 0
         );
 
+        CREATE TABLE IF NOT EXISTS web_agent_pinned_repos (
+            agent_id TEXT PRIMARY KEY,
+            repos_json TEXT NOT NULL DEFAULT '[]',
+            updated_by TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL DEFAULT 0
+        );
+
         CREATE TABLE IF NOT EXISTS web_patch_policies (
             scope_key TEXT PRIMARY KEY,
             auto_patch_enabled INTEGER NOT NULL DEFAULT 0,

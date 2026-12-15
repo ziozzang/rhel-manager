@@ -156,6 +156,141 @@ impl NodeOpsStore {
         Ok(Self { db })
     }
 
+    pub fn get_pinned_repos(&self, agent_id: &str) -> Vec<String> {
+        let Ok(conn) = self.db.lock() else {
+            return Vec::new();
+        };
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT repos_json FROM web_agent_pinned_repos WHERE agent_id = ?1",
+                params![agent_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        raw.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn list_all_pinned_repos(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut out = std::collections::BTreeMap::new();
+        let Ok(conn) = self.db.lock() else {
+            return out;
+        };
+        let Ok(mut stmt) = conn.prepare("SELECT agent_id, repos_json FROM web_agent_pinned_repos")
+        else {
+            return out;
+        };
+        let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        else {
+            return out;
+        };
+        for row in rows.flatten() {
+            if let Ok(repos) = serde_json::from_str::<Vec<String>>(&row.1) {
+                if !repos.is_empty() {
+                    out.insert(row.0, repos);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn set_pinned_repos(
+        &self,
+        agent_id: &str,
+        repos: &[String],
+        actor: &str,
+    ) -> Result<Vec<String>, String> {
+        let mut clean = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for r in repos {
+            let trimmed = r.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                clean.push(trimmed.to_string());
+            }
+        }
+        let now = unix_now();
+        let conn = self.db.lock().map_err(|_| "lock poisoned".to_string())?;
+        if clean.is_empty() {
+            conn.execute(
+                "DELETE FROM web_agent_pinned_repos WHERE agent_id = ?1",
+                params![agent_id],
+            )
+            .map_err(|e| format!("delete pinned repos: {e}"))?;
+            return Ok(Vec::new());
+        }
+        let json_str =
+            serde_json::to_string(&clean).map_err(|e| format!("serialize pinned repos: {e}"))?;
+        conn.execute(
+            "INSERT INTO web_agent_pinned_repos (agent_id, repos_json, updated_by, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(agent_id) DO UPDATE SET
+               repos_json = excluded.repos_json,
+               updated_by = excluded.updated_by,
+               updated_at = excluded.updated_at",
+            params![agent_id, json_str, actor, now as i64],
+        )
+        .map_err(|e| format!("persist pinned repos: {e}"))?;
+        Ok(clean)
+    }
+
+    /// Merges newly used repos into a host's pinned repo set.
+    /// When `replace_rhel_minor` is true (e.g. during OS minor upgrade 9.4 -> 9.6),
+    /// existing `rhel-9.X-eus-{baseos,appstream,codeready-builder}-*` entries are swapped
+    /// for the new RHEL minor repos while preserving third-party/custom repos (docker, epel, temurin, corp).
+    pub fn merge_pinned_repos(
+        &self,
+        agent_id: &str,
+        used_repos: &[String],
+        replace_rhel_minor: bool,
+        actor: &str,
+    ) -> Result<Vec<String>, String> {
+        let clean_used: Vec<String> = used_repos
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if clean_used.is_empty() {
+            return Ok(self.get_pinned_repos(agent_id));
+        }
+        let existing = self.get_pinned_repos(agent_id);
+        let is_rhel_base = |r: &str| {
+            let low = r.to_ascii_lowercase();
+            low.starts_with("rhel-9")
+                && (low.contains("-baseos-")
+                    || low.contains("-appstream-")
+                    || low.contains("-codeready-builder-"))
+        };
+        let used_has_rhel_base = clean_used.iter().any(|r| is_rhel_base(r));
+        let mut merged = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if replace_rhel_minor && used_has_rhel_base {
+            for r in &clean_used {
+                if is_rhel_base(r) && seen.insert(r.clone()) {
+                    merged.push(r.clone());
+                }
+            }
+            for r in &existing {
+                if !is_rhel_base(r) && seen.insert(r.clone()) {
+                    merged.push(r.clone());
+                }
+            }
+            for r in &clean_used {
+                if seen.insert(r.clone()) {
+                    merged.push(r.clone());
+                }
+            }
+        } else {
+            for r in existing.iter().chain(clean_used.iter()) {
+                if seen.insert(r.clone()) {
+                    merged.push(r.clone());
+                }
+            }
+        }
+        self.set_pinned_repos(agent_id, &merged, actor)
+    }
+
     /// Allocates the next sequential `njob-XXXXXX` identifier without creating a row yet.
     pub fn allocate_job_id(&self) -> Result<String, String> {
         let mut conn = self

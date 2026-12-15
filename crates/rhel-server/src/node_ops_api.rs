@@ -1056,6 +1056,66 @@ pub(super) fn handle_node_ops_route(
         ("POST", ["batch-jobs"]) => {
             handle_create_batch_node_jobs(stream, body, admin_actor, state);
         }
+        ("GET", ["agents", agent_id, "repos"]) => {
+            if StorageName::new(agent_id).is_err() {
+                send_error(stream, 400, "invalid agent_id");
+                return;
+            }
+            let pinned_repos = state.node_ops.get_pinned_repos(agent_id);
+            send_serde_json(
+                stream,
+                200,
+                &json!({
+                    "agent_id": agent_id,
+                    "pinned_repos": pinned_repos,
+                }),
+            );
+        }
+        ("PUT" | "POST", ["agents", agent_id, "repos"]) => {
+            if StorageName::new(agent_id).is_err() {
+                send_error(stream, 400, "invalid agent_id");
+                return;
+            }
+            if state.auth.get_agent(agent_id).is_none() {
+                send_error(stream, 404, "agent not found");
+                return;
+            }
+            #[derive(Deserialize)]
+            struct PinnedReposPayload {
+                #[serde(default)]
+                repos: Vec<String>,
+            }
+            let req: PinnedReposPayload = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => {
+                    send_error(stream, 400, &format!("invalid repos json: {e}"));
+                    return;
+                }
+            };
+            match state
+                .node_ops
+                .set_pinned_repos(agent_id, &req.repos, admin_actor)
+            {
+                Ok(pinned) => {
+                    state.audit.record(
+                        admin_actor,
+                        "node_ops.pinned_repos.set",
+                        agent_id,
+                        "ok",
+                        &format!("count={} repos={}", pinned.len(), pinned.join(",")),
+                    );
+                    send_serde_json(
+                        stream,
+                        200,
+                        &json!({
+                            "agent_id": agent_id,
+                            "pinned_repos": pinned,
+                        }),
+                    );
+                }
+                Err(e) => send_error(stream, 500, &e),
+            }
+        }
         ("POST", ["agents", agent_id, "jobs"]) => {
             handle_create_node_job(stream, agent_id, body, admin_actor, state);
         }
@@ -1244,6 +1304,18 @@ fn create_signed_node_job(
             400,
             format!("unsupported action_kind: {}", req.action_kind),
         ));
+    }
+
+    let mut req = req;
+    if matches!(
+        req.action_kind.as_str(),
+        "pkg_install" | "pkg_upgrade" | "pkg_downgrade" | "pkg_reinstall"
+    ) && req.repos.is_empty()
+    {
+        let pinned = state.node_ops.get_pinned_repos(&agent.agent_id);
+        if !pinned.is_empty() {
+            req.repos = pinned;
+        }
     }
 
     let installed_snapshot = extract_installed_packages_from_snapshot(state, agent_id);
@@ -1475,14 +1547,14 @@ fn create_signed_node_job(
         "service_op": plan.service_op,
     });
 
-    state
+    let created = state
         .node_ops
         .create_job(
             &state.audit,
             rhel_control::node_ops::CreateNodeJobRequest {
                 job_id: Some(job_id),
-                agent_id: agent.agent_id,
-                action_kind: req.action_kind,
+                agent_id: agent.agent_id.clone(),
+                action_kind: req.action_kind.clone(),
                 actor: admin_actor.to_string(),
                 reason: req.reason,
                 spec_json,
@@ -1493,7 +1565,23 @@ fn create_signed_node_job(
                 cache_misses: 0,
             },
         )
-        .map_err(|e| CreateNodeJobError::Http(500, e))
+        .map_err(|e| CreateNodeJobError::Http(500, e))?;
+
+    // Remember repositories used on this host so subsequent installs/upgrades stay consistent!
+    if matches!(
+        req.action_kind.as_str(),
+        "pkg_install" | "pkg_upgrade" | "pkg_downgrade" | "pkg_reinstall" | "os_minor_upgrade"
+    ) && !req.repos.is_empty()
+    {
+        let replace_rhel_minor = req.action_kind == "os_minor_upgrade";
+        let _ = state.node_ops.merge_pinned_repos(
+            &agent.agent_id,
+            &req.repos,
+            replace_rhel_minor,
+            admin_actor,
+        );
+    }
+    Ok(created)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1644,7 +1732,12 @@ fn handle_create_batch_node_jobs(
             target.action_kind.as_str(),
             "pkg_install" | "pkg_upgrade" | "pkg_downgrade" | "pkg_reinstall"
         ) {
-            adapt_repos_for_agent_os(&target.repos, &os_ver, &arch, req.auto_match_os_repos)
+            let base_repos = if target.repos.is_empty() {
+                state.node_ops.get_pinned_repos(&target.agent_id)
+            } else {
+                target.repos.clone()
+            };
+            adapt_repos_for_agent_os(&base_repos, &os_ver, &arch, req.auto_match_os_repos)
         } else {
             target.repos.clone()
         };
@@ -1757,6 +1850,18 @@ fn handle_plan_preview(stream: &mut TcpStream, agent_id: &str, body: &[u8], stat
         return;
     }
 
+    let mut req = req;
+    if matches!(
+        req.action_kind.as_str(),
+        "pkg_install" | "pkg_upgrade" | "pkg_downgrade" | "pkg_reinstall"
+    ) && req.repos.is_empty()
+    {
+        let pinned = state.node_ops.get_pinned_repos(&agent.agent_id);
+        if !pinned.is_empty() {
+            req.repos = pinned;
+        }
+    }
+
     let installed_snapshot = extract_installed_packages_from_snapshot(state, agent_id);
     let installed_slice = installed_snapshot.as_deref().unwrap_or(&[]);
     let mut installed_by_name: BTreeMap<String, &InstalledPackage> = BTreeMap::new();
@@ -1850,8 +1955,13 @@ fn handle_plan_preview(stream: &mut TcpStream, agent_id: &str, body: &[u8], stat
             );
         }
         "pkg_install" | "pkg_upgrade" | "pkg_downgrade" | "pkg_reinstall" => {
+            let base_repos = if req.repos.is_empty() {
+                state.node_ops.get_pinned_repos(&agent.agent_id)
+            } else {
+                req.repos.clone()
+            };
             let effective_repos = adapt_repos_for_agent_os(
-                &req.repos,
+                &base_repos,
                 &os_version,
                 &target_arch,
                 req.auto_match_os_repos,

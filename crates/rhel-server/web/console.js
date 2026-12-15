@@ -5390,6 +5390,9 @@ function formatHostInfoTooltip(agentOrId) {
     }
     const pendingSvcs = Array.isArray(agt.pending_services) ? agt.pending_services : [];
     lines.push(`재부팅 필요: ${agt.reboot_required ? '예' : '아니오'} · 재시작 대기 서비스: ${pendingSvcs.length > 0 ? pendingSvcs.join(', ') : '없음'}`);
+    if (Array.isArray(agt.pinned_repos) && agt.pinned_repos.length > 0) {
+      lines.push(`고정 기본 리포 (${agt.pinned_repos.length}개): ${agt.pinned_repos.join(', ')}`);
+    }
   }
   const fleetItems = (state.fleetCves && Array.isArray(state.fleetCves.items)) ? state.fleetCves.items : [];
   if (fleetItems.length > 0 && (aid || host)) {
@@ -5421,6 +5424,45 @@ function buildHostInfoIcon(agentOrId) {
     text: 'i',
     'aria-label': '호스트 상세 및 보안·rpmdb 정보'
   });
+}
+
+function defaultReposForAgent(agt) {
+  if (agt && Array.isArray(agt.pinned_repos) && agt.pinned_repos.length > 0) {
+    return agt.pinned_repos.filter(Boolean);
+  }
+  return defaultReposForOsVersion(agt?.os_version).split(/[\s,]+/).filter(Boolean);
+}
+
+async function savePkgOpsPinnedRepos() {
+  const aid = (byId('pkgOpsAgentSelect')?.value || '').trim();
+  const statusEl = byId('pkgOpsStatus');
+  if (!aid) {
+    notify('대상 서버를 먼저 선택하세요.');
+    return;
+  }
+  const repos = getSelectedMirrorRepos('pkgOps');
+  const res = await maintenanceFetch('superadmin', `/api/v1/node-ops/agents/${encodeURIComponent(aid)}/repos`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repos })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    notify(out.error || '기본 리포 저장에 실패했습니다.');
+    return;
+  }
+  const saved = Array.isArray(out.pinned_repos) ? out.pinned_repos : repos;
+  const agt = (state.agents || []).find(a => a.agent_id === aid);
+  if (agt) agt.pinned_repos = saved;
+  state.pkgOpsReposUserEdited = false;
+  renderOsUpgradeControls('pkgOps');
+  if (statusEl) {
+    statusEl.textContent = saved.length > 0
+      ? `${agt?.hostname || aid}의 기본 리포지토리를 ${saved.length}개로 고정 저장했습니다: ${saved.join(', ')}`
+      : `${agt?.hostname || aid}의 고정 리포 설정을 초기화했습니다 (OS 기본 EUS 리포 사용).`;
+  }
+  notify(saved.length > 0 ? `기본 리포 ${saved.length}개 고정 저장 완료` : '고정 리포 초기화 완료');
 }
 
 function renderOsUpgradeControls(scope) {
@@ -5517,7 +5559,7 @@ async function dispatchSameOsFullUpdate(scope) {
       auto_match_os_repos: true,
       targets: targetIds.map(aid => {
         const agt = (state.agents || []).find(a => a.agent_id === aid);
-        const repos = defaultReposForOsVersion(agt?.os_version).split(/[\s,]+/).filter(Boolean);
+        const repos = defaultReposForAgent(agt);
         return {
           agent_id: aid,
           action_kind: 'pkg_upgrade',
@@ -5560,7 +5602,7 @@ async function dispatchSameOsFullUpdate(scope) {
   const aid = targetIds[0];
   const agt = (state.agents || []).find(a => a.agent_id === aid);
   const osVer = agt?.os_version || '?';
-  const repos = defaultReposForOsVersion(osVer).split(/[\s,]+/).filter(Boolean);
+  const repos = defaultReposForAgent(agt);
   if (statusEl) statusEl.textContent = `${agt?.hostname || aid} (RHEL ${osVer}) 현 판 전체 업데이트(보안 · 버그픽스) 서명 작업 등록 중...`;
   const res = await maintenanceFetch('superadmin', `/api/v1/node-ops/agents/${encodeURIComponent(aid)}/jobs`, {
     method: 'POST',
@@ -5661,7 +5703,7 @@ function syncPkgOpsAgentSelect() {
   }
   if (!state.pkgOpsReposInitialized) {
     const agt = active.find(a => a.agent_id === sel.value);
-    const defaults = defaultReposForOsVersion(agt?.os_version).split(/[\s,]+/).filter(Boolean);
+    const defaults = defaultReposForAgent(agt);
     state.pkgOpsReposInitialized = true;
     setMirrorRepoSelection('pkgOps', defaults, false);
   } else {
@@ -5689,41 +5731,132 @@ function getSelectedPkgOpsTargetAgents() {
   return cur ? [cur] : [];
 }
 
-function renderPkgOpsMultiAgentList() {
+function renderPkgOpsMultiAgentList(rebuildChecklist = true) {
   const box = byId('pkgOpsMultiAgentList');
+  const chipsEl = byId('pkgOpsMultiAgentChips');
+  const summaryEl = byId('pkgOpsServerSummary');
   const badge = byId('pkgOpsTargetServersBadge');
   const active = (state.agents || []).filter(a => !a.revoked);
-  const selected = new Set(getSelectedPkgOpsTargetAgents());
+  const selectedIds = getSelectedPkgOpsTargetAgents();
+  const selected = new Set(selectedIds);
+
   if (badge) {
     badge.textContent = `${selected.size}대 선택`;
     badge.className = selected.size > 1 ? 'pill pill-safe' : 'pill pill-dep';
   }
+  if (summaryEl) {
+    const selectedAgents = selectedIds
+      .map(id => active.find(a => a.agent_id === id))
+      .filter(Boolean);
+    if (selectedAgents.length === 0) {
+      summaryEl.textContent = '대상 서버를 선택하세요';
+    } else if (selectedAgents.length === 1) {
+      const a = selectedAgents[0];
+      summaryEl.textContent = `1대 선택됨 · ${a.hostname || a.agent_id} (RHEL ${a.os_version || '?'})`;
+    } else {
+      const preview = selectedAgents.slice(0, 2).map(a => a.hostname || a.agent_id).join(', ');
+      const extra = selectedAgents.length > 2 ? ` 외 ${selectedAgents.length - 2}대` : '';
+      summaryEl.textContent = `${selectedAgents.length}대 선택됨 · ${preview}${extra}`;
+    }
+  }
+  if (chipsEl) {
+    const chipNodes = selectedIds.map(id => {
+      const a = active.find(x => x.agent_id === id);
+      const label = a ? `${a.hostname || a.agent_id} (${a.os_version || '?'})` : id;
+      const chip = domEl('span', { className: 'chip chip-removable', title: formatHostInfoTooltip(a || id) });
+      chip.appendChild(domEl('span', { className: 'mono', text: label }));
+      chip.appendChild(buildHostInfoIcon(a || id));
+      if (selectedIds.length > 1) {
+        chip.appendChild(domEl('button', {
+          type: 'button',
+          className: 'chip-remove-btn',
+          title: `${label} 제외`,
+          text: '×',
+          dataset: { click: 'togglePkgOpsTargetAgent', args: JSON.stringify([id, false]) }
+        }));
+      }
+      return chip;
+    });
+    chipsEl.replaceChildren(...chipNodes);
+  }
   if (!box) return;
+  if (!rebuildChecklist && typeof box.querySelectorAll === 'function') {
+    const cbs = box.querySelectorAll('input[type="checkbox"][data-agent-id]');
+    if (cbs && cbs.length > 0) {
+      cbs.forEach(cb => {
+        const aid = cb.dataset.agentId || '';
+        cb.checked = selected.has(aid);
+      });
+      return;
+    }
+  }
   if (active.length === 0) {
-    box.replaceChildren(domEl('span', { style: 'font-size:12px;color:var(--muted);', text: '활성 에이전트가 없습니다.' }));
+    box.replaceChildren(domEl('div', { style: 'padding:10px;font-size:12px;color:var(--muted);text-align:center;', text: '활성 에이전트가 없습니다.' }));
     return;
   }
-  const nodes = active.map(a => {
-    const checked = selected.has(a.agent_id);
-    return domEl('button', {
-      type: 'button',
-      className: checked ? 'sm primary' : 'sm',
-      title: `${a.hostname || a.agent_id} (RHEL ${a.os_version || '?'} · ${a.agent_id})`,
-      text: `${checked ? '✓ ' : ''}${a.hostname || a.agent_id} (${a.os_version || '?'})`,
-      dataset: { click: 'togglePkgOpsTargetAgent', args: JSON.stringify([a.agent_id]) }
-    });
+  const q = (byId('pkgOpsServerSearch')?.value || '').trim().toLowerCase();
+  const filtered = active.filter(a => {
+    if (!q) return true;
+    const hay = [
+      a.hostname || '',
+      a.agent_id || '',
+      a.os_version || '',
+      a.ip || '',
+      a.owner || '',
+      ...(Array.isArray(a.tags) ? a.tags : [])
+    ].join(' ').toLowerCase();
+    return hay.includes(q);
   });
+  if (filtered.length === 0) {
+    box.replaceChildren(domEl('div', { style: 'padding:10px;font-size:12px;color:var(--muted);text-align:center;', text: '일치하는 서버가 없습니다.' }));
+    return;
+  }
+  const byOs = new Map();
+  for (const a of filtered) {
+    const key = `RHEL ${a.os_version || '?'}`;
+    if (!byOs.has(key)) byOs.set(key, []);
+    byOs.get(key).push(a);
+  }
+  const nodes = [];
+  for (const [osGroup, hosts] of Array.from(byOs.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
+    nodes.push(domEl('div', { className: 'repo-picker-group-title', text: `${osGroup} (${hosts.length}대)` }));
+    for (const a of hosts) {
+      const checked = selected.has(a.agent_id);
+      const cb = domEl('input', {
+        type: 'checkbox',
+        checked,
+        dataset: { change: 'togglePkgOpsTargetAgent', agentId: a.agent_id, args: JSON.stringify([a.agent_id]) }
+      });
+      const left = domEl('span', { className: 'repo-picker-item-left' },
+        cb,
+        domEl('span', { className: 'mono', text: a.hostname || a.agent_id }),
+        buildHostInfoIcon(a)
+      );
+      const meta = domEl('span', { className: 'repo-picker-item-meta' });
+      meta.appendChild(domEl('span', { className: 'pill pill-dep', text: a.os_version || '?' }));
+      if (Array.isArray(a.pinned_repos) && a.pinned_repos.length > 0) {
+        meta.appendChild(domEl('span', { className: 'pill pill-safe', text: `고정 리포 ${a.pinned_repos.length}` }));
+      }
+      if (a.owner) meta.appendChild(domEl('span', { text: a.owner }));
+      nodes.push(domEl('label', { className: 'repo-picker-item', title: formatHostInfoTooltip(a) }, left, meta));
+    }
+  }
   box.replaceChildren(...nodes);
 }
 
-function togglePkgOpsTargetAgent(agentId) {
+function filterPkgOpsServerPicker() {
+  renderPkgOpsMultiAgentList(true);
+}
+
+function togglePkgOpsTargetAgent(agentId, forceState) {
   const id = String(agentId || '').trim();
   if (!id) return;
   state.pkgOpsMultiAgentsUserEdited = true;
-  if (state.pkgOpsTargetAgents.has(id)) {
-    state.pkgOpsTargetAgents.delete(id);
-  } else {
+  const shouldEnable = typeof forceState === 'boolean' ? forceState : !state.pkgOpsTargetAgents.has(id);
+  if (shouldEnable) {
     state.pkgOpsTargetAgents.add(id);
+  } else {
+    state.pkgOpsTargetAgents.delete(id);
   }
   if (state.pkgOpsTargetAgents.size === 0) {
     const cur = (byId('pkgOpsAgentSelect')?.value || '').trim();
@@ -5731,7 +5864,7 @@ function togglePkgOpsTargetAgent(agentId) {
   }
   state.pkgOpsBasket.preview = null;
   state.pkgOpsBasket.multiPreviews = [];
-  renderPkgOpsMultiAgentList();
+  renderPkgOpsMultiAgentList(false);
   renderPkgOpsBasket();
   renderOsUpgradeControls('pkgOps');
 }
@@ -5766,9 +5899,10 @@ function setPkgOpsRepoPreset(preset) {
 async function onPkgOpsAgentChange() {
   const aid = (byId('pkgOpsAgentSelect')?.value || '').trim();
   const agt = (state.agents || []).find(a => a.agent_id === aid);
-  if (agt && !state.pkgOpsReposUserEdited) {
-    const defaults = defaultReposForOsVersion(agt.os_version).split(/[\s,]+/).filter(Boolean);
+  if (agt) {
+    const defaults = defaultReposForAgent(agt);
     state.pkgOpsReposInitialized = true;
+    state.pkgOpsReposUserEdited = false;
     setMirrorRepoSelection('pkgOps', defaults, false);
   }
   if (aid && !state.pkgOpsMultiAgentsUserEdited) {
@@ -5848,7 +5982,7 @@ async function loadPkgOpsInstalled() {
   }
   const agt = (state.agents || []).find(a => a.agent_id === aid);
   if (agt && !state.pkgOpsReposInitialized) {
-    const defaults = defaultReposForOsVersion(agt.os_version).split(/[\s,]+/).filter(Boolean);
+    const defaults = defaultReposForAgent(agt);
     state.pkgOpsReposInitialized = true;
     setMirrorRepoSelection('pkgOps', defaults, false);
   }
@@ -6668,6 +6802,11 @@ function onNodeOpsAgentChange() {
   if (action === 'os_minor_upgrade' || action === 'pkg_remove' || action === 'config_apply') return;
   const aid = byId('nodeOpsAgentSelect')?.value || '';
   const agt = (state.agents || []).find(a => a.agent_id === aid);
+  if (agt && Array.isArray(agt.pinned_repos) && agt.pinned_repos.length > 0) {
+    state.nodeOpsReposUserEdited = false;
+    setMirrorRepoSelection('nodeOps', agt.pinned_repos, false);
+    return;
+  }
   if (agt && state.nodeOpsSelectedRepos.size === 0 && !(byId('nodeOpsRepos')?.value || '').trim()) {
     const summaryEl = byId('nodeOpsRepoSummary');
     if (summaryEl) {
@@ -7886,6 +8025,7 @@ const consoleActions = new Map(Object.entries({
   executePkgOpsBasket,
   togglePkgOpsTargetAgent,
   selectPkgOpsTargetAgents,
+  filterPkgOpsServerPicker,
   setPkgOpsRepoPreset,
   toggleMirrorRepo,
   filterMirrorRepoPicker,
@@ -7893,6 +8033,7 @@ const consoleActions = new Map(Object.entries({
   addCustomMirrorRepo,
   dispatchOsMinorUpgrade,
   dispatchSameOsFullUpdate,
+  savePkgOpsPinnedRepos,
   onPkgOpsAgentChange,
   loadPkgOpsInstalled,
   renderPkgOpsInstalled,
@@ -7992,6 +8133,7 @@ for (const event of ['click', 'change', 'input', 'keydown']) {
     if (name === 'assignHostAdmin') args.push(el.value);
     if (name === 'toggleRepoSource') args.push(el);
     if (name === 'toggleMirrorRepo' && el.type === 'checkbox') args.push(Boolean(el.checked));
+    if (name === 'togglePkgOpsTargetAgent' && el.type === 'checkbox') args.push(Boolean(el.checked));
     const button = el.tagName === 'BUTTON' && event === 'click';
     if (button && el.hasAttribute('aria-busy')) return;
     try {
