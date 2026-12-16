@@ -8354,12 +8354,15 @@ function renderPkgOpsMirrorRows() {
   if (!tbody) return;
   const items = state.pkgOpsMirrorResults || [];
   if (items.length === 0) return;
+  const installedSet = new Set((state.pkgOpsInstalled || []).map(x => x.name).filter(Boolean));
+  const hasInstalledList = installedSet.size > 0;
   const rows = items.map(p => {
     const tr = domEl('tr');
     const name = p.name || '';
     const evr = p.evr || `${p.epoch || 0}:${p.version || ''}-${p.release || ''}`;
     const repoName = p.repo_name || p.repo || '';
     const inBasket = isInPkgOpsBasket(name);
+    const isInstalled = installedSet.has(name);
     const tdCve = buildPkgCveCell(name, p, p.resolves_cves || []);
     const act = domEl('div', { className: 'toolbar-group' });
     act.appendChild(domEl('button', {
@@ -8373,26 +8376,40 @@ function renderPkgOpsMirrorRows() {
       type: 'button',
       className: inBasket ? 'sm primary' : 'sm',
       text: inBasket ? '✓ 담김' : '+ 담기',
-      title: inBasket ? '장바구니에서 제거' : '설치 장바구니에 담기',
+      title: inBasket ? '장바구니에서 제거' : (isInstalled ? '업그레이드 장바구니에 담기' : '설치 장바구니에 담기'),
       dataset: {
         click: 'togglePkgOpsBasketItem',
-        args: JSON.stringify(['pkg_install', name, evr, repoName, Number(p.cve_count || 0)])
+        args: JSON.stringify([isInstalled ? 'pkg_upgrade' : 'pkg_install', name, evr, repoName, Number(p.cve_count || 0)])
       }
     }));
-    act.appendChild(domEl('button', {
-      type: 'button',
-      className: 'sm primary',
-      text: '설치',
-      dataset: { click: 'runPkgOpsRowAction', args: JSON.stringify(['pkg_install', name]) }
-    }));
-    act.appendChild(domEl('button', {
-      type: 'button',
-      className: 'sm',
-      text: '업그레이드',
-      dataset: { click: 'runPkgOpsRowAction', args: JSON.stringify(['pkg_upgrade', name]) }
-    }));
+    if (!hasInstalledList || !isInstalled) {
+      act.appendChild(domEl('button', {
+        type: 'button',
+        className: 'sm primary',
+        text: '설치',
+        dataset: { click: 'runPkgOpsRowAction', args: JSON.stringify(['pkg_install', name]) }
+      }));
+    }
+    if (!hasInstalledList || isInstalled) {
+      act.appendChild(domEl('button', {
+        type: 'button',
+        className: isInstalled ? 'sm primary' : 'sm',
+        text: '업그레이드',
+        dataset: { click: 'runPkgOpsRowAction', args: JSON.stringify(['pkg_upgrade', name]) }
+      }));
+    }
+    const nameCell = domEl('td', {},
+      buildPkgLink(name, byId('pkgOpsAgentSelect')?.value || ''),
+      hasInstalledList
+        ? domEl('span', {
+            className: isInstalled ? 'pill pill-safe' : 'pill pill-muted',
+            style: 'margin-left:6px;font-size:10px;',
+            text: isInstalled ? '설치됨' : '미설치'
+          })
+        : null
+    );
     tr.append(
-      domEl('td', {}, buildPkgLink(name, byId('pkgOpsAgentSelect')?.value || '')),
+      nameCell,
       domEl('td', { className: 'mono', text: evr }),
       domEl('td', { className: 'mono', text: repoName || '-' }),
       tdCve,

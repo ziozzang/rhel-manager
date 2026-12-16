@@ -85,6 +85,42 @@ pub fn is_protected_package(spec: &str) -> bool {
         || name.starts_with("rhel-manager")
 }
 
+pub fn find_uninstalled_packages(
+    specs: &[String],
+    installed: &[InstalledPackage],
+) -> Vec<String> {
+    let installed_names: HashSet<&str> = installed
+        .iter()
+        .filter(|p| p.name != "gpg-pubkey")
+        .map(|p| p.name.as_str())
+        .collect();
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in specs {
+        let name = extract_package_name(raw);
+        if name.is_empty() {
+            continue;
+        }
+        if !installed_names.contains(name.as_str()) && seen.insert(name.clone()) {
+            missing.push(name);
+        }
+    }
+    missing
+}
+
+fn format_not_installed_error(action_kind: &str, missing: &[String]) -> String {
+    let list = missing.join(", ");
+    if action_kind == "pkg_remove" {
+        format!(
+            "미설치 패키지 차단(not_installed_package): [{list}] 패키지는 이 호스트에 설치되어 있지 않아 삭제할 수 없습니다."
+        )
+    } else {
+        format!(
+            "미설치 패키지 차단(not_installed_package): [{list}] 패키지는 이 호스트에 설치되어 있지 않아 {action_kind} 작업을 실행할 수 없습니다. 신규 설치가 필요하면 pkg_install을 사용하세요."
+        )
+    }
+}
+
 pub fn validate_config_path(raw: &str) -> Result<String, String> {
     if raw.is_empty()
         || raw.len() > 512
@@ -1444,12 +1480,25 @@ fn handle_create_node_job(
                 }),
             );
         }
+        Err(CreateNodeJobError::NotInstalled { action, packages }) => {
+            send_serde_json(
+                stream,
+                400,
+                &json!({
+                    "error": format_not_installed_error(&action, &packages),
+                    "code": "not_installed_package",
+                    "action_kind": action,
+                    "packages": packages,
+                }),
+            );
+        }
         Err(CreateNodeJobError::Http(code, msg)) => send_error(stream, code, &msg),
     }
 }
 
 pub(super) enum CreateNodeJobError {
     Protected(Vec<String>),
+    NotInstalled { action: String, packages: Vec<String> },
     Http(u16, String),
 }
 
@@ -1485,6 +1534,9 @@ pub(super) fn create_signed_package_job(
             400,
             format!("protected_package: removal of {:?} is blocked", blocked),
         ),
+        CreateNodeJobError::NotInstalled { action, packages } => {
+            (400, format_not_installed_error(&action, &packages))
+        }
         CreateNodeJobError::Http(code, msg) => (code, msg),
     })
 }
@@ -1546,6 +1598,26 @@ fn create_signed_node_job(
 
     match req.action_kind.as_str() {
         "pkg_install" | "pkg_upgrade" | "pkg_downgrade" | "pkg_reinstall" => {
+            if matches!(
+                req.action_kind.as_str(),
+                "pkg_upgrade" | "pkg_downgrade" | "pkg_reinstall"
+            ) && installed_snapshot.is_some()
+            {
+                let missing = find_uninstalled_packages(&req.packages, installed_slice);
+                if !missing.is_empty() {
+                    state.audit.record(
+                        admin_actor,
+                        &format!("node_ops.{}.create", req.action_kind),
+                        agent_id,
+                        "denied",
+                        &format!("not_installed_package blocked={missing:?}"),
+                    );
+                    return Err(CreateNodeJobError::NotInstalled {
+                        action: req.action_kind.clone(),
+                        packages: missing,
+                    });
+                }
+            }
             match resolve_package_action_with_sources(
                 &state.stream_gateway,
                 &req.repos,
@@ -1585,6 +1657,22 @@ fn create_signed_node_job(
                     &format!("protected_package blocked={blocked:?}"),
                 );
                 return Err(CreateNodeJobError::Protected(blocked));
+            }
+            if installed_snapshot.is_some() {
+                let missing = find_uninstalled_packages(&req.packages, installed_slice);
+                if !missing.is_empty() {
+                    state.audit.record(
+                        admin_actor,
+                        "node_ops.pkg_remove.create",
+                        agent_id,
+                        "denied",
+                        &format!("not_installed_package blocked={missing:?}"),
+                    );
+                    return Err(CreateNodeJobError::NotInstalled {
+                        action: "pkg_remove".to_string(),
+                        packages: missing,
+                    });
+                }
             }
         }
         "os_minor_upgrade" => {
@@ -2069,6 +2157,9 @@ fn handle_create_batch_node_jobs(
                     CreateNodeJobError::Protected(blocked) => {
                         format!("protected_package: removal of {:?} is blocked", blocked)
                     }
+                    CreateNodeJobError::NotInstalled { action, packages } => {
+                        format_not_installed_error(&action, &packages)
+                    }
                     CreateNodeJobError::Http(_, m) => m,
                 };
                 results.push(json!({
@@ -2150,6 +2241,28 @@ fn handle_plan_preview(stream: &mut TcpStream, agent_id: &str, body: &[u8], stat
 
     let installed_snapshot = extract_installed_packages_from_snapshot(state, agent_id);
     let installed_slice = installed_snapshot.as_deref().unwrap_or(&[]);
+    let not_installed_list = if installed_snapshot.is_some() {
+        find_uninstalled_packages(&req.packages, installed_slice)
+    } else {
+        Vec::new()
+    };
+    if matches!(
+        req.action_kind.as_str(),
+        "pkg_upgrade" | "pkg_downgrade" | "pkg_reinstall"
+    ) && !not_installed_list.is_empty()
+    {
+        send_serde_json(
+            stream,
+            400,
+            &json!({
+                "error": format_not_installed_error(&req.action_kind, &not_installed_list),
+                "code": "not_installed_package",
+                "action_kind": req.action_kind,
+                "packages": not_installed_list,
+            }),
+        );
+        return;
+    }
     let mut installed_by_name: BTreeMap<String, &InstalledPackage> = BTreeMap::new();
     for p in installed_slice {
         if p.name != "gpg-pubkey" {
@@ -2225,8 +2338,9 @@ fn handle_plan_preview(stream: &mut TcpStream, agent_id: &str, body: &[u8], stat
                     "hostname": agent.hostname,
                     "os_version": os_version,
                     "action_kind": req.action_kind,
-                    "ready": blocked.is_empty(),
+                    "ready": blocked.is_empty() && not_installed_list.is_empty(),
                     "blocked_protected": blocked,
+                    "not_installed_packages": not_installed_list,
                     "gpg_ok": true,
                     "gpg_key_count": 0usize,
                     "gpg_error": "",
@@ -2794,6 +2908,9 @@ fn handle_deploy_agent_binary(
             Err(CreateNodeJobError::Protected(p)) => {
                 errors.push(json!({ "agent_id": aid, "error": format!("protected: {p:?}") }));
             }
+            Err(CreateNodeJobError::NotInstalled { action, packages }) => {
+                errors.push(json!({ "agent_id": aid, "error": format_not_installed_error(&action, &packages) }));
+            }
         }
     }
 
@@ -3260,6 +3377,9 @@ fn handle_retry_failed_batch(
             Err(CreateNodeJobError::Protected(p)) => {
                 errors
                     .push(json!({ "agent_id": fj.agent_id, "error": format!("protected: {p:?}") }));
+            }
+            Err(CreateNodeJobError::NotInstalled { action, packages }) => {
+                errors.push(json!({ "agent_id": fj.agent_id, "error": format_not_installed_error(&action, &packages) }));
             }
         }
     }
