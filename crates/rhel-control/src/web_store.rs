@@ -171,8 +171,23 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_web_agent_snapshots_agent
             ON web_agent_snapshots(agent_id, scanned_at DESC, created_at DESC);
 
+        CREATE TABLE IF NOT EXISTS web_node_batches (
+            batch_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            scenario TEXT NOT NULL DEFAULT 'manual',
+            rollout_mode TEXT NOT NULL DEFAULT 'parallel',
+            actor TEXT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            target_count INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_web_node_batches_created
+            ON web_node_batches(created_at DESC);
+
         CREATE TABLE IF NOT EXISTS web_node_jobs (
             job_id TEXT PRIMARY KEY,
+            batch_id TEXT NOT NULL DEFAULT '',
             agent_id TEXT NOT NULL,
             action_kind TEXT NOT NULL,
             status TEXT NOT NULL,
@@ -385,6 +400,16 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         "rejection_reason",
         "TEXT NOT NULL DEFAULT ''",
     )?;
+    ensure_column(
+        conn,
+        "web_node_jobs",
+        "batch_id",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_web_node_jobs_batch ON web_node_jobs(batch_id, created_at DESC);",
+    )
+    .map_err(|e| format!("create idx_web_node_jobs_batch: {e}"))?;
     Ok(())
 }
 

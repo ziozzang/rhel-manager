@@ -65,8 +65,33 @@ fn unix_now() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeBatchRecord {
+    pub batch_id: String,
+    pub title: String,
+    pub scenario: String,
+    pub rollout_mode: String,
+    pub actor: String,
+    pub reason: String,
+    pub target_count: usize,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateNodeBatchRequest {
+    pub batch_id: Option<String>,
+    pub title: String,
+    pub scenario: String,
+    pub rollout_mode: String,
+    pub actor: String,
+    pub reason: String,
+    pub target_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeJobRecord {
     pub job_id: String,
+    #[serde(default)]
+    pub batch_id: String,
     pub agent_id: String,
     pub action_kind: String,
     pub status: String,
@@ -114,6 +139,7 @@ pub struct NewNodeJobLog {
 #[derive(Debug, Clone)]
 pub struct CreateNodeJobRequest {
     pub job_id: Option<String>,
+    pub batch_id: Option<String>,
     pub agent_id: String,
     pub action_kind: String,
     pub actor: String,
@@ -540,20 +566,22 @@ impl NodeOpsStore {
                     format!("njob-{seq:06}")
                 }
             };
+            let batch_id = req.batch_id.as_deref().unwrap_or("").trim().to_string();
             tx.execute(
                 "INSERT INTO web_node_jobs (
-                    job_id, agent_id, action_kind, status, actor, reason,
+                    job_id, batch_id, agent_id, action_kind, status, actor, reason,
                     spec_json, signed_envelope_json, plan_sha256, signature_hex,
                     created_at, updated_at, before_json, after_json,
                     tx_id, bytes_streamed, cache_hits, cache_misses, error_reason
                 ) VALUES (
-                    ?1, ?2, ?3, 'queued', ?4, ?5,
-                    ?6, ?7, ?8, ?9,
-                    ?10, ?10, '{}', '{}',
-                    '', 0, ?11, ?12, ''
+                    ?1, ?2, ?3, ?4, 'queued', ?5, ?6,
+                    ?7, ?8, ?9, ?10,
+                    ?11, ?11, '{}', '{}',
+                    '', 0, ?12, ?13, ''
                 )",
                 params![
                     job_id,
+                    batch_id,
                     req.agent_id,
                     req.action_kind,
                     req.actor,
@@ -573,14 +601,20 @@ impl NodeOpsStore {
             job_id
         };
 
+        let batch_note = req
+            .batch_id
+            .as_deref()
+            .filter(|b| !b.trim().is_empty())
+            .map(|b| format!(", batch_id={}", b.trim()))
+            .unwrap_or_default();
         audit.record(
             &req.actor,
             &format!("node_ops.{}.create", req.action_kind),
             &req.agent_id,
             "ok",
             &format!(
-                "job_id={}, plan_sha256={}, reason={}",
-                job_id, req.plan_sha256, req.reason
+                "job_id={}{}, plan_sha256={}, reason={}",
+                job_id, batch_note, req.plan_sha256, req.reason
             ),
         );
 
@@ -795,6 +829,145 @@ impl NodeOpsStore {
         Ok(count)
     }
 
+    pub fn create_batch(
+        &self,
+        audit: &AuditLog,
+        req: CreateNodeBatchRequest,
+    ) -> Result<NodeBatchRecord, String> {
+        let now = unix_now();
+        let batch_id = {
+            let mut conn = self
+                .db
+                .lock()
+                .map_err(|_| "node_ops db poisoned".to_string())?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| format!("begin create batch tx: {e}"))?;
+            let batch_id = match req.batch_id.filter(|s| !s.trim().is_empty()) {
+                Some(id) => id.trim().to_string(),
+                None => {
+                    let seq = next_named_seq_tx(&tx, "node_batch_seq")?;
+                    format!("nbatch-{seq:06}")
+                }
+            };
+            tx.execute(
+                "INSERT INTO web_node_batches (
+                    batch_id, title, scenario, rollout_mode, actor, reason, target_count, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                ON CONFLICT(batch_id) DO UPDATE SET
+                    title = excluded.title,
+                    target_count = excluded.target_count",
+                params![
+                    batch_id,
+                    req.title,
+                    req.scenario,
+                    req.rollout_mode,
+                    req.actor,
+                    req.reason,
+                    req.target_count as i64,
+                    now as i64,
+                ],
+            )
+            .map_err(|e| format!("insert web_node_batches: {e}"))?;
+            tx.commit()
+                .map_err(|e| format!("commit create batch tx: {e}"))?;
+            batch_id
+        };
+        audit.record(
+            &req.actor,
+            "node_ops.batch.create",
+            &batch_id,
+            "ok",
+            &format!(
+                "scenario={}, mode={}, targets={}, title={}, reason={}",
+                req.scenario, req.rollout_mode, req.target_count, req.title, req.reason
+            ),
+        );
+        self.get_batch(&batch_id)?
+            .ok_or_else(|| format!("created batch missing: {batch_id}"))
+    }
+
+    pub fn get_batch(&self, batch_id: &str) -> Result<Option<NodeBatchRecord>, String> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "node_ops db poisoned".to_string())?;
+        conn.query_row(
+            "SELECT batch_id, title, scenario, rollout_mode, actor, reason, target_count, created_at
+             FROM web_node_batches WHERE batch_id = ?1",
+            [batch_id],
+            |r| {
+                Ok(NodeBatchRecord {
+                    batch_id: r.get(0)?,
+                    title: r.get(1)?,
+                    scenario: r.get(2)?,
+                    rollout_mode: r.get(3)?,
+                    actor: r.get(4)?,
+                    reason: r.get(5)?,
+                    target_count: r.get::<_, i64>(6)?.max(0) as usize,
+                    created_at: r.get::<_, i64>(7)?.max(0) as u64,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| format!("query get batch: {e}"))
+    }
+
+    pub fn list_batches(&self, limit: usize) -> Result<Vec<NodeBatchRecord>, String> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "node_ops db poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT batch_id, title, scenario, rollout_mode, actor, reason, target_count, created_at
+                 FROM web_node_batches
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("prepare list batches: {e}"))?;
+        let rows = stmt
+            .query_map([limit.clamp(1, 500) as i64], |r| {
+                Ok(NodeBatchRecord {
+                    batch_id: r.get(0)?,
+                    title: r.get(1)?,
+                    scenario: r.get(2)?,
+                    rollout_mode: r.get(3)?,
+                    actor: r.get(4)?,
+                    reason: r.get(5)?,
+                    target_count: r.get::<_, i64>(6)?.max(0) as usize,
+                    created_at: r.get::<_, i64>(7)?.max(0) as u64,
+                })
+            })
+            .map_err(|e| format!("query list batches: {e}"))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("collect batches: {e}"))
+    }
+
+    pub fn list_jobs_by_batch(&self, batch_id: &str) -> Result<Vec<NodeJobRecord>, String> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| "node_ops db poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT job_id, agent_id, action_kind, status, actor, reason,
+                        spec_json, signed_envelope_json, plan_sha256, signature_hex,
+                        created_at, updated_at, started_at, finished_at,
+                        before_json, after_json, tx_id,
+                        bytes_streamed, cache_hits, cache_misses, error_reason, batch_id
+                 FROM web_node_jobs
+                 WHERE batch_id = ?1
+                 ORDER BY created_at ASC, rowid ASC",
+            )
+            .map_err(|e| format!("prepare list batch jobs: {e}"))?;
+        let rows = stmt
+            .query_map([batch_id], decode_job_row)
+            .map_err(|e| format!("query list batch jobs: {e}"))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("collect batch jobs: {e}"))
+    }
+
     pub fn list_jobs(&self, agent_id: Option<&str>) -> Result<Vec<NodeJobRecord>, String> {
         let conn = self
             .db
@@ -809,7 +982,7 @@ impl NodeOpsStore {
                                 spec_json, signed_envelope_json, plan_sha256, signature_hex,
                                 created_at, updated_at, started_at, finished_at,
                                 before_json, after_json, tx_id,
-                                bytes_streamed, cache_hits, cache_misses, error_reason
+                                bytes_streamed, cache_hits, cache_misses, error_reason, batch_id
                          FROM web_node_jobs
                          WHERE agent_id = ?1
                          ORDER BY created_at DESC, rowid DESC",
@@ -829,7 +1002,7 @@ impl NodeOpsStore {
                                 spec_json, signed_envelope_json, plan_sha256, signature_hex,
                                 created_at, updated_at, started_at, finished_at,
                                 before_json, after_json, tx_id,
-                                bytes_streamed, cache_hits, cache_misses, error_reason
+                                bytes_streamed, cache_hits, cache_misses, error_reason, batch_id
                          FROM web_node_jobs
                          ORDER BY created_at DESC, rowid DESC",
                     )
@@ -856,7 +1029,7 @@ impl NodeOpsStore {
                         spec_json, signed_envelope_json, plan_sha256, signature_hex,
                         created_at, updated_at, started_at, finished_at,
                         before_json, after_json, tx_id,
-                        bytes_streamed, cache_hits, cache_misses, error_reason
+                        bytes_streamed, cache_hits, cache_misses, error_reason, batch_id
                  FROM web_node_jobs WHERE job_id = ?1",
             )
             .map_err(|e| format!("prepare get job: {e}"))?;
@@ -897,23 +1070,27 @@ impl NodeOpsStore {
     }
 }
 
-fn next_seq_tx(tx: &rusqlite::Transaction<'_>) -> Result<u64, String> {
+fn next_named_seq_tx(tx: &rusqlite::Transaction<'_>, seq_name: &str) -> Result<u64, String> {
     let cur: Option<i64> = tx
         .query_row(
-            "SELECT val FROM web_sequences WHERE name = 'node_job_seq'",
-            [],
+            "SELECT val FROM web_sequences WHERE name = ?1",
+            [seq_name],
             |r| r.get(0),
         )
         .optional()
-        .map_err(|e| format!("query node_job_seq: {e}"))?;
+        .map_err(|e| format!("query {seq_name}: {e}"))?;
     let seq = cur.unwrap_or(0).max(0) as u64 + 1;
     tx.execute(
-        "INSERT INTO web_sequences(name, val) VALUES('node_job_seq', ?1)
+        "INSERT INTO web_sequences(name, val) VALUES(?1, ?2)
          ON CONFLICT(name) DO UPDATE SET val = excluded.val",
-        params![seq as i64],
+        params![seq_name, seq as i64],
     )
-    .map_err(|e| format!("update node_job_seq: {e}"))?;
+    .map_err(|e| format!("update {seq_name}: {e}"))?;
     Ok(seq)
+}
+
+fn next_seq_tx(tx: &rusqlite::Transaction<'_>) -> Result<u64, String> {
+    next_named_seq_tx(tx, "node_job_seq")
 }
 
 fn append_logs_tx(
@@ -961,6 +1138,7 @@ fn decode_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NodeJobRecord> {
 
     Ok(NodeJobRecord {
         job_id: row.get(0)?,
+        batch_id: row.get::<_, String>(21).unwrap_or_default(),
         agent_id: row.get(1)?,
         action_kind: row.get(2)?,
         status: row.get(3)?,
@@ -1000,6 +1178,7 @@ mod tests {
                 &audit,
                 CreateNodeJobRequest {
                     job_id: None,
+                    batch_id: None,
                     agent_id: "agt-node-1".into(),
                     action_kind: "pkg_install".into(),
                     actor: "admin:ops".into(),

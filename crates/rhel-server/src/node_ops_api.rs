@@ -8,7 +8,7 @@ use std::path::Path;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use rhel_control::node_ops::{
-    is_valid_action_kind, NewNodeJobLog, NodeJobRecord, NodeJobStatusUpdate,
+    is_valid_action_kind, CreateNodeBatchRequest, NewNodeJobLog, NodeJobRecord, NodeJobStatusUpdate,
 };
 use rhel_core::model::{AgentRecord, Finding, HostScan, InstalledPackage, TargetMeta};
 use rhel_core::rpmver::{compare_evr, parse_nevra};
@@ -202,6 +202,8 @@ fn default_validator() -> String {
 #[derive(Deserialize)]
 struct CreateNodeJobPayload {
     action_kind: String,
+    #[serde(default)]
+    batch_id: Option<String>,
     #[serde(default)]
     reason: String,
     #[serde(default)]
@@ -701,6 +703,21 @@ pub(super) fn handle_node_ops_route(
         }
         ("POST", ["agent-binary", "deploy"]) => {
             handle_deploy_agent_binary(stream, body, admin_actor, state);
+        }
+        ("GET", ["batches"]) => {
+            handle_list_batches(stream, query, state);
+        }
+        ("GET", ["batches", batch_id, "evidence"]) => {
+            handle_batch_evidence(stream, batch_id, query, state);
+        }
+        ("POST", ["batches", batch_id, "retry-failed"]) => {
+            handle_retry_failed_batch(stream, batch_id, admin_actor, state);
+        }
+        ("GET", ["jobs", job_id, "evidence"]) => {
+            handle_job_evidence(stream, job_id, query, state);
+        }
+        ("GET", ["fleet-updates"]) => {
+            handle_fleet_updates(stream, state);
         }
         ("GET", ["mirror-repos"]) => {
             let mirror_root = state.stream_gateway.mirror_root();
@@ -1431,6 +1448,7 @@ pub(super) fn create_signed_package_job(
 ) -> Result<NodeJobRecord, (u16, String)> {
     let req = CreateNodeJobPayload {
         action_kind: spec.action_kind.to_string(),
+        batch_id: None,
         reason: spec.reason,
         repos: spec.repos,
         packages: spec.packages,
@@ -1754,6 +1772,7 @@ fn create_signed_node_job(
             &state.audit,
             rhel_control::node_ops::CreateNodeJobRequest {
                 job_id: Some(job_id),
+                batch_id: req.batch_id.clone(),
                 agent_id: agent.agent_id.clone(),
                 action_kind: req.action_kind.clone(),
                 actor: admin_actor.to_string(),
@@ -1799,7 +1818,13 @@ struct PlanPreviewPayload {
 #[derive(Debug, Deserialize)]
 struct BatchNodeJobsPayload {
     #[serde(default)]
+    batch_title: String,
+    #[serde(default)]
     batch_reason: String,
+    #[serde(default)]
+    scenario: String,
+    #[serde(default)]
+    rollout_mode: String,
     #[serde(default)]
     auto_match_os_repos: bool,
     #[serde(default)]
@@ -1917,7 +1942,46 @@ fn handle_create_batch_node_jobs(
         return;
     }
 
-    let batch_id = format!("nbatch-{}-{}", unix_now(), req.targets.len());
+    let scenario = if req.scenario.trim().is_empty() {
+        "batch_ops".to_string()
+    } else {
+        req.scenario.trim().to_string()
+    };
+    let rollout_mode = if req.rollout_mode.trim().is_empty() {
+        if req.targets.len() == 1 {
+            "single".to_string()
+        } else {
+            "parallel".to_string()
+        }
+    } else {
+        req.rollout_mode.trim().to_string()
+    };
+    let batch_title = if !req.batch_title.trim().is_empty() {
+        req.batch_title.trim().to_string()
+    } else if !req.batch_reason.trim().is_empty() {
+        req.batch_reason.trim().to_string()
+    } else {
+        format!("일괄 패치 배치 ({}대)", req.targets.len())
+    };
+    let batch_rec = match state.node_ops.create_batch(
+        &state.audit,
+        CreateNodeBatchRequest {
+            batch_id: None,
+            title: batch_title,
+            scenario,
+            rollout_mode,
+            actor: admin_actor.to_string(),
+            reason: req.batch_reason.trim().to_string(),
+            target_count: req.targets.len(),
+        },
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 500, &e);
+            return;
+        }
+    };
+    let batch_id = batch_rec.batch_id.clone();
     let mut results: Vec<Value> = Vec::with_capacity(req.targets.len());
     let mut succeeded = 0usize;
     let mut failed = 0usize;
@@ -1950,11 +2014,11 @@ fn handle_create_batch_node_jobs(
         } else {
             format!("batch:{}:{}", target.action_kind, target.packages.join(","))
         };
-        let tagged_reason = format!("[{batch_id}] {base_reason}");
 
         let job_req = CreateNodeJobPayload {
             action_kind: target.action_kind.clone(),
-            reason: tagged_reason,
+            batch_id: Some(batch_id.clone()),
+            reason: base_reason,
             repos: effective_repos.clone(),
             packages: target.packages.clone(),
             allow_erasing: target.allow_erasing,
@@ -2442,6 +2506,7 @@ fn maybe_schedule_auto_agent_self_update(
 
     let req = CreateNodeJobPayload {
         action_kind: "agent_self_update".to_string(),
+        batch_id: None,
         reason: format!(
             "자동 에이전트 바이너리 최신화 ({} -> {})",
             &reported_sha[..reported_sha.len().min(12)],
@@ -2659,11 +2724,37 @@ fn handle_deploy_agent_binary(
         req.reason.trim().to_string()
     };
 
+    let batch_id_opt = if !dispatch_ids.is_empty() {
+        state
+            .node_ops
+            .create_batch(
+                &state.audit,
+                CreateNodeBatchRequest {
+                    batch_id: None,
+                    title: reason.clone(),
+                    scenario: "agent_update".to_string(),
+                    rollout_mode: if canary {
+                        "canary".to_string()
+                    } else {
+                        "parallel".to_string()
+                    },
+                    actor: admin_actor.to_string(),
+                    reason: reason.clone(),
+                    target_count: dispatch_ids.len(),
+                },
+            )
+            .ok()
+            .map(|b| b.batch_id)
+    } else {
+        None
+    };
+
     let mut jobs = Vec::new();
     let mut errors = Vec::new();
     for aid in &dispatch_ids {
         let payload = CreateNodeJobPayload {
             action_kind: "agent_self_update".to_string(),
+            batch_id: batch_id_opt.clone(),
             reason: reason.clone(),
             repos: Vec::new(),
             packages: Vec::new(),
@@ -2702,11 +2793,608 @@ fn handle_deploy_agent_binary(
         stream,
         200,
         &json!({
+            "batch_id": batch_id_opt.unwrap_or_default(),
             "mode": if canary { "canary" } else { "parallel" },
             "dispatched": jobs.len(),
             "jobs": jobs,
             "remaining_agent_ids": remaining_ids,
             "errors": errors,
+        }),
+    );
+}
+
+fn csv_escape_cell(raw: &str) -> String {
+    if raw.contains(',') || raw.contains('"') || raw.contains('\n') || raw.contains('\r') {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    } else {
+        raw.to_string()
+    }
+}
+
+fn build_job_evidence_json(state: &AppState, job: &NodeJobRecord, include_logs: bool) -> Value {
+    let agt = state.auth.get_agent(&job.agent_id);
+    let logs = if include_logs {
+        state.node_ops.get_job_logs(&job.job_id).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let duration_secs = match (job.started_at.or(Some(job.created_at)), job.finished_at) {
+        (Some(s), Some(f)) if f >= s => Some(f - s),
+        _ => None,
+    };
+    json!({
+        "job_id": job.job_id,
+        "batch_id": job.batch_id,
+        "agent_id": job.agent_id,
+        "hostname": agt.as_ref().map(|a| a.hostname.as_str()).unwrap_or(&job.agent_id),
+        "os_version": agt.as_ref().map(|a| a.os_version.as_str()).unwrap_or(""),
+        "arch": agt.as_ref().map(|a| a.arch.as_str()).unwrap_or(""),
+        "action_kind": job.action_kind,
+        "status": job.status,
+        "actor": job.actor,
+        "reason": job.reason,
+        "created_at": job.created_at,
+        "started_at": job.started_at,
+        "finished_at": job.finished_at,
+        "duration_secs": duration_secs,
+        "tx_id": job.tx_id,
+        "bytes_streamed": job.bytes_streamed,
+        "plan_sha256": job.plan_sha256,
+        "signature_hex": job.signature_hex,
+        "spec": job.spec_json,
+        "before": job.before_json,
+        "after": job.after_json,
+        "error_reason": job.error_reason,
+        "logs": logs,
+    })
+}
+
+fn render_evidence_csv(
+    jobs: &[Value],
+    batch_meta: Option<&Value>,
+    chain_valid: bool,
+    chain_len: usize,
+) -> Vec<u8> {
+    let mut out = String::from("\u{FEFF}");
+    out.push_str("batch_id,batch_title,job_id,hostname,agent_id,os_version,action_kind,status,actor,reason,created_at,started_at,finished_at,duration_secs,tx_id,bytes_streamed,packages,plan_sha256,error_reason,audit_chain_valid,audit_chain_entries\n");
+    let b_id = batch_meta
+        .and_then(|b| b.get("batch_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let b_title = batch_meta
+        .and_then(|b| b.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    for j in jobs {
+        let pkgs = j["spec"]["packages"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(";")
+            })
+            .unwrap_or_default();
+        let cols = [
+            j["batch_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(b_id)
+                .to_string(),
+            b_title.to_string(),
+            j["job_id"].as_str().unwrap_or("").to_string(),
+            j["hostname"].as_str().unwrap_or("").to_string(),
+            j["agent_id"].as_str().unwrap_or("").to_string(),
+            j["os_version"].as_str().unwrap_or("").to_string(),
+            j["action_kind"].as_str().unwrap_or("").to_string(),
+            j["status"].as_str().unwrap_or("").to_string(),
+            j["actor"].as_str().unwrap_or("").to_string(),
+            j["reason"].as_str().unwrap_or("").to_string(),
+            j["created_at"]
+                .as_u64()
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            j["started_at"]
+                .as_u64()
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            j["finished_at"]
+                .as_u64()
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            j["duration_secs"]
+                .as_u64()
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            j["tx_id"].as_str().unwrap_or("").to_string(),
+            j["bytes_streamed"]
+                .as_u64()
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            pkgs,
+            j["plan_sha256"].as_str().unwrap_or("").to_string(),
+            j["error_reason"].as_str().unwrap_or("").to_string(),
+            if chain_valid { "true" } else { "false" }.to_string(),
+            chain_len.to_string(),
+        ];
+        out.push_str(
+            &cols
+                .iter()
+                .map(|c| csv_escape_cell(c))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+fn handle_list_batches(stream: &mut TcpStream, query: &BTreeMap<String, String>, state: &AppState) {
+    let limit = query
+        .get("limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(100)
+        .clamp(1, 500);
+    let batches = match state.node_ops.list_batches(limit) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 500, &e);
+            return;
+        }
+    };
+    let all_jobs = state.node_ops.list_jobs(None).unwrap_or_default();
+    let mut by_batch: BTreeMap<String, Vec<&NodeJobRecord>> = BTreeMap::new();
+    for j in &all_jobs {
+        if !j.batch_id.is_empty() {
+            by_batch.entry(j.batch_id.clone()).or_default().push(j);
+        }
+    }
+
+    let mut out = Vec::with_capacity(batches.len());
+    for b in batches {
+        let jobs = by_batch.remove(&b.batch_id).unwrap_or_default();
+        let total = jobs.len().max(b.target_count);
+        let mut completed = 0usize;
+        let mut failed = 0usize;
+        let mut running = 0usize;
+        let mut bytes_streamed = 0u64;
+        let mut started_at: Option<u64> = None;
+        let mut finished_at: Option<u64> = None;
+        let mut all_terminal = !jobs.is_empty();
+        for j in &jobs {
+            bytes_streamed = bytes_streamed.saturating_add(j.bytes_streamed);
+            if let Some(st) = j.started_at {
+                started_at = Some(started_at.map_or(st, |cur| cur.min(st)));
+            }
+            if let Some(ft) = j.finished_at {
+                finished_at = Some(finished_at.map_or(ft, |cur| cur.max(ft)));
+            }
+            match j.status.as_str() {
+                "completed" => completed += 1,
+                "failed" | "rejected" | "rolled_back" => failed += 1,
+                _ => {
+                    running += 1;
+                    all_terminal = false;
+                }
+            }
+        }
+        let status = if running > 0 {
+            "running"
+        } else if failed > 0 && completed > 0 {
+            "partial"
+        } else if failed > 0 {
+            "failed"
+        } else if completed > 0 {
+            "completed"
+        } else {
+            "queued"
+        };
+        let duration_secs = if all_terminal {
+            match (started_at.or(Some(b.created_at)), finished_at) {
+                (Some(s), Some(f)) if f >= s => Some(f - s),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        out.push(json!({
+            "batch_id": b.batch_id,
+            "title": b.title,
+            "scenario": b.scenario,
+            "rollout_mode": b.rollout_mode,
+            "actor": b.actor,
+            "reason": b.reason,
+            "created_at": b.created_at,
+            "started_at": started_at,
+            "finished_at": if all_terminal { finished_at } else { None },
+            "duration_secs": duration_secs,
+            "status": status,
+            "total": total,
+            "completed": completed,
+            "running": running,
+            "failed": failed,
+            "bytes_streamed": bytes_streamed,
+            "job_ids": jobs.iter().map(|j| j.job_id.as_str()).collect::<Vec<_>>(),
+        }));
+    }
+    send_serde_json(stream, 200, &json!({ "batches": out }));
+}
+
+fn handle_batch_evidence(
+    stream: &mut TcpStream,
+    batch_id: &str,
+    query: &BTreeMap<String, String>,
+    state: &AppState,
+) {
+    if StorageName::new(batch_id).is_err() {
+        send_error(stream, 400, "invalid batch_id");
+        return;
+    }
+    let Some(batch) = state.node_ops.get_batch(batch_id).ok().flatten() else {
+        send_error(stream, 404, "batch not found");
+        return;
+    };
+    let jobs = state
+        .node_ops
+        .list_jobs_by_batch(batch_id)
+        .unwrap_or_default();
+    let (chain_valid, chain_entries) = state.audit.verify_chain();
+    let job_evidences: Vec<Value> = jobs
+        .iter()
+        .map(|j| build_job_evidence_json(state, j, true))
+        .collect();
+    let batch_json = serde_json::to_value(&batch).unwrap_or_else(|_| json!({}));
+
+    if query
+        .get("format")
+        .is_some_and(|f| f.eq_ignore_ascii_case("csv"))
+    {
+        let csv_bytes = render_evidence_csv(
+            &job_evidences,
+            Some(&batch_json),
+            chain_valid,
+            chain_entries,
+        );
+        let disp = format!("attachment; filename=\"audit-evidence-{batch_id}.csv\"");
+        send_response(
+            stream,
+            200,
+            "text/csv; charset=utf-8",
+            &csv_bytes,
+            Some(&disp),
+        );
+        return;
+    }
+
+    let report = json!({
+        "evidence_schema": "rhel-manager-audit-evidence/v1",
+        "generated_at": unix_now(),
+        "audit_chain_valid": chain_valid,
+        "audit_chain_entries": chain_entries,
+        "batch": batch_json,
+        "jobs": job_evidences,
+    });
+    let disp = format!("attachment; filename=\"audit-evidence-{batch_id}.json\"");
+    let bytes = serde_json::to_vec_pretty(&report).unwrap_or_else(|_| b"{}".to_vec());
+    send_response(
+        stream,
+        200,
+        "application/json; charset=utf-8",
+        &bytes,
+        Some(&disp),
+    );
+}
+
+fn handle_job_evidence(
+    stream: &mut TcpStream,
+    job_id: &str,
+    query: &BTreeMap<String, String>,
+    state: &AppState,
+) {
+    if StorageName::new(job_id).is_err() {
+        send_error(stream, 400, "invalid job_id");
+        return;
+    }
+    let Some(job) = state.node_ops.get_job(job_id).ok().flatten() else {
+        send_error(stream, 404, "job not found");
+        return;
+    };
+    let (chain_valid, chain_entries) = state.audit.verify_chain();
+    let job_ev = build_job_evidence_json(state, &job, true);
+    let batch_opt = if !job.batch_id.is_empty() {
+        state
+            .node_ops
+            .get_batch(&job.batch_id)
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::to_value(b).ok())
+    } else {
+        None
+    };
+
+    if query
+        .get("format")
+        .is_some_and(|f| f.eq_ignore_ascii_case("csv"))
+    {
+        let csv_bytes =
+            render_evidence_csv(&[job_ev], batch_opt.as_ref(), chain_valid, chain_entries);
+        let disp = format!("attachment; filename=\"audit-evidence-{job_id}.csv\"");
+        send_response(
+            stream,
+            200,
+            "text/csv; charset=utf-8",
+            &csv_bytes,
+            Some(&disp),
+        );
+        return;
+    }
+
+    let report = json!({
+        "evidence_schema": "rhel-manager-audit-evidence/v1",
+        "generated_at": unix_now(),
+        "audit_chain_valid": chain_valid,
+        "audit_chain_entries": chain_entries,
+        "batch": batch_opt,
+        "job": job_ev,
+    });
+    let disp = format!("attachment; filename=\"audit-evidence-{job_id}.json\"");
+    let bytes = serde_json::to_vec_pretty(&report).unwrap_or_else(|_| b"{}".to_vec());
+    send_response(
+        stream,
+        200,
+        "application/json; charset=utf-8",
+        &bytes,
+        Some(&disp),
+    );
+}
+
+fn handle_retry_failed_batch(
+    stream: &mut TcpStream,
+    batch_id: &str,
+    admin_actor: &str,
+    state: &AppState,
+) {
+    if StorageName::new(batch_id).is_err() {
+        send_error(stream, 400, "invalid batch_id");
+        return;
+    }
+    let Some(orig_batch) = state.node_ops.get_batch(batch_id).ok().flatten() else {
+        send_error(stream, 404, "batch not found");
+        return;
+    };
+    let jobs = state
+        .node_ops
+        .list_jobs_by_batch(batch_id)
+        .unwrap_or_default();
+    let failed_jobs: Vec<&NodeJobRecord> = jobs
+        .iter()
+        .filter(|j| matches!(j.status.as_str(), "failed" | "rejected" | "rolled_back"))
+        .collect();
+    if failed_jobs.is_empty() {
+        send_error(stream, 400, "no failed jobs to retry in this batch");
+        return;
+    }
+
+    let retry_batch = match state.node_ops.create_batch(
+        &state.audit,
+        CreateNodeBatchRequest {
+            batch_id: None,
+            title: format!("재시도: {} ({}대)", orig_batch.title, failed_jobs.len()),
+            scenario: format!("retry:{}", orig_batch.scenario),
+            rollout_mode: "parallel".to_string(),
+            actor: admin_actor.to_string(),
+            reason: format!("retry failed targets from {batch_id}"),
+            target_count: failed_jobs.len(),
+        },
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            send_error(stream, 500, &e);
+            return;
+        }
+    };
+
+    let mut retried = Vec::new();
+    let mut errors = Vec::new();
+    for fj in failed_jobs {
+        let repos: Vec<String> = fj.spec_json["repos"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let packages: Vec<String> = fj.spec_json["packages"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let req = CreateNodeJobPayload {
+            action_kind: fj.action_kind.clone(),
+            batch_id: Some(retry_batch.batch_id.clone()),
+            reason: format!("retry {batch_id}/{}: {}", fj.job_id, fj.reason),
+            repos,
+            packages,
+            allow_erasing: fj.spec_json["allow_erasing"].as_bool().unwrap_or(false),
+            target_releasever: fj.spec_json["target_releasever"]
+                .as_str()
+                .unwrap_or("")
+                .to_string(),
+            config_files: Vec::new(),
+            services: Vec::new(),
+            service_op: String::new(),
+            expires_in_secs: Some(3600),
+        };
+        match create_signed_node_job(state, &fj.agent_id, admin_actor, req) {
+            Ok(nj) => retried.push(nj),
+            Err(CreateNodeJobError::Http(_, m)) => {
+                errors.push(json!({ "agent_id": fj.agent_id, "error": m }));
+            }
+            Err(CreateNodeJobError::Protected(p)) => {
+                errors
+                    .push(json!({ "agent_id": fj.agent_id, "error": format!("protected: {p:?}") }));
+            }
+        }
+    }
+    send_serde_json(
+        stream,
+        201,
+        &json!({
+            "source_batch_id": batch_id,
+            "batch_id": retry_batch.batch_id,
+            "retried": retried.len(),
+            "jobs": retried,
+            "errors": errors,
+        }),
+    );
+}
+
+fn handle_fleet_updates(stream: &mut TcpStream, state: &AppState) {
+    let agents = state.auth.list_agents();
+    let pinned_map = state.node_ops.list_all_pinned_repos();
+    let external_sources = configured_external_sources(state);
+    let mut repo_cache: std::collections::HashMap<
+        String,
+        Option<crate::stream_delivery::MirrorRepoIndex>,
+    > = std::collections::HashMap::new();
+
+    let mut hosts_out = Vec::new();
+    let mut total_updatable_packages = 0usize;
+    let mut total_security_updatable = 0usize;
+    let mut hosts_with_updates = 0usize;
+
+    for agt in agents {
+        if agt.revoked {
+            continue;
+        }
+        let Some(installed) = extract_installed_packages_from_snapshot(state, &agt.agent_id) else {
+            continue;
+        };
+        let vuln_map = summarize_agent_installed_vulns(state, &agt.agent_id)
+            .map(|(_, _, _, m)| m)
+            .unwrap_or_default();
+        let check_repos: Vec<String> = match pinned_map.get(&agt.agent_id) {
+            Some(p) if !p.is_empty() => p.clone(),
+            _ => default_eus_repos_for_agent(&agt.os_version, &agt.arch, false),
+        };
+        for rid in &check_repos {
+            repo_cache.entry(rid.clone()).or_insert_with(|| {
+                state
+                    .stream_gateway
+                    .load_repo_index_with_sources(rid, &external_sources)
+                    .ok()
+            });
+        }
+        let mut updatable_list = Vec::new();
+        let mut sec_cnt = 0usize;
+        let mut checked_repos = Vec::new();
+        for rid in &check_repos {
+            if repo_cache.get(rid).and_then(Option::as_ref).is_some() {
+                checked_repos.push(rid.clone());
+            }
+        }
+        for inst in &installed {
+            if inst.name == "gpg-pubkey" {
+                continue;
+            }
+            let mut best: Option<(&str, &crate::stream_delivery::MirrorPkg)> = None;
+            for rid in &checked_repos {
+                let Some(idx) = repo_cache.get(rid).and_then(Option::as_ref) else {
+                    continue;
+                };
+                if let Some(ids) = idx.by_name.get(&inst.name) {
+                    for &i in ids {
+                        let cand = &idx.packages[i];
+                        let arch_ok = if inst.arch.is_empty() {
+                            cand.arch == agt.arch || cand.arch == "noarch"
+                        } else {
+                            cand.arch == inst.arch || cand.arch == "noarch"
+                        };
+                        if !arch_ok {
+                            continue;
+                        }
+                        if best.is_none_or(|(_, b)| {
+                            compare_evr(
+                                &cand.epoch,
+                                &cand.version,
+                                &cand.release,
+                                &b.epoch,
+                                &b.version,
+                                &b.release,
+                            ) == std::cmp::Ordering::Greater
+                        }) {
+                            best = Some((rid.as_str(), cand));
+                        }
+                    }
+                }
+            }
+            if let Some((repo_id, cand)) = best {
+                if compare_evr(
+                    &cand.epoch,
+                    &cand.version,
+                    &cand.release,
+                    &inst.epoch,
+                    &inst.version,
+                    &inst.release,
+                ) == std::cmp::Ordering::Greater
+                {
+                    let v = vuln_map.get(&inst.name);
+                    let cve_cnt = v.map(|x| x.cve_ids.len()).unwrap_or(0);
+                    let has_kev = v.is_some_and(|x| x.has_kev);
+                    if cve_cnt > 0 {
+                        sec_cnt += 1;
+                    }
+                    updatable_list.push(json!({
+                        "name": inst.name,
+                        "installed_evr": format!("{}:{}-{}", inst.epoch, inst.version, inst.release),
+                        "available_evr": cand.evr(),
+                        "repo": repo_id,
+                        "cve_count": cve_cnt,
+                        "has_kev": has_kev,
+                    }));
+                }
+            }
+        }
+        updatable_list.sort_by(|a, b| {
+            b["has_kev"]
+                .as_bool()
+                .cmp(&a["has_kev"].as_bool())
+                .then_with(|| b["cve_count"].as_u64().cmp(&a["cve_count"].as_u64()))
+                .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
+        });
+        if !updatable_list.is_empty() {
+            hosts_with_updates += 1;
+            total_updatable_packages += updatable_list.len();
+            total_security_updatable += sec_cnt;
+        }
+        hosts_out.push(json!({
+            "agent_id": agt.agent_id,
+            "hostname": agt.hostname,
+            "os_version": agt.os_version,
+            "arch": agt.arch,
+            "checked_repos": checked_repos,
+            "updatable_count": updatable_list.len(),
+            "security_updatable_count": sec_cnt,
+            "bugfix_updatable_count": updatable_list.len().saturating_sub(sec_cnt),
+            "packages": updatable_list,
+        }));
+    }
+
+    send_serde_json(
+        stream,
+        200,
+        &json!({
+            "hosts_total": hosts_out.len(),
+            "hosts_with_updates": hosts_with_updates,
+            "total_updatable_packages": total_updatable_packages,
+            "total_security_updatable": total_security_updatable,
+            "hosts": hosts_out,
         }),
     );
 }

@@ -1405,3 +1405,121 @@ fn agent_binary_auto_update_policy_and_canary_deploy() {
     assert_eq!(dep["dispatched"], 1);
     assert_eq!(dep["remaining_agent_ids"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn batch_persistence_split_retry_and_audit_evidence_json_csv() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(configured_with_mirror(dir.path()));
+    let mirror = state.stream_gateway.mirror_root().to_path_buf();
+
+    let rpm_bytes = b"fake-curl-upgrade-rpm";
+    let sha = put_pool_blob(&mirror, rpm_bytes);
+    let xml = format!(
+        r#"<package type="rpm"><name>curl-minimal</name><arch>x86_64</arch><version epoch="0" ver="7.76.1" rel="29.el9_4"/><checksum type="sha256" pkgid="YES">{sha}</checksum><size package="{}"/><location href="Packages/curl-minimal.rpm"/><format><rpm:provides><rpm:entry name="curl-minimal" flags="EQ" epoch="0" ver="7.76.1" rel="29.el9_4"/></rpm:provides><rpm:requires/></format></package>"#,
+        rpm_bytes.len()
+    );
+    write_synthetic_mirror_repo(&mirror, "rhel-9.2-eus-baseos-x86_64", &xml);
+    write_synthetic_mirror_repo(&mirror, "rhel-9.2-eus-appstream-x86_64", &xml);
+
+    let (agt1, tok1, _) = enroll_test_agent(&state, "batch-srv-1");
+    let (agt2, tok2, _) = enroll_test_agent(&state, "batch-srv-2");
+
+    // 1. Create a 2-server batch via /api/v1/node-ops/batch-jobs.
+    let req = serde_json::json!({
+        "batch_title": "12월 curl 보안 일괄 패치",
+        "batch_reason": "CVE-2024-2398 대응",
+        "scenario": "fleet_cve",
+        "rollout_mode": "parallel",
+        "auto_match_os_repos": true,
+        "targets": [
+            { "agent_id": agt1, "action_kind": "pkg_upgrade", "repos": ["rhel-9.2-eus-baseos-x86_64"], "packages": ["curl-minimal"] },
+            { "agent_id": agt2, "action_kind": "pkg_upgrade", "repos": ["rhel-9.2-eus-baseos-x86_64"], "packages": ["curl-minimal"] }
+        ]
+    });
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        "/api/v1/node-ops/batch-jobs",
+        ADMIN,
+        req.to_string().as_bytes(),
+    );
+    assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+    let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let batch_id = created["batch_id"].as_str().unwrap().to_string();
+    assert!(batch_id.starts_with("nbatch-"), "{batch_id}");
+    let job1 = created["results"][0]["job_id"].as_str().unwrap();
+    let job2 = created["results"][1]["job_id"].as_str().unwrap();
+
+    // Mark job1 completed and job2 failed to test partial status + retry-failed!
+    let (c1, _, _) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/node-ops/agents/{agt1}/jobs/{job1}/status"),
+        &format!("Authorization: Bearer {tok1}\r\n"),
+        br#"{"status":"completed","tx_id":"12","bytes_streamed":21}"#,
+    );
+    assert_eq!(c1, 200);
+    let (c2, _, _) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/node-ops/agents/{agt2}/jobs/{job2}/status"),
+        &format!("Authorization: Bearer {tok2}\r\n"),
+        br#"{"status":"failed","error_reason":"transient dnf lock"}"#,
+    );
+    assert_eq!(c2, 200);
+
+    // 2. GET /api/v1/node-ops/batches shows aggregated partial batch (1 completed, 1 failed).
+    let (code, _, body) = http_req(&state, "GET", "/api/v1/node-ops/batches", ADMIN, b"");
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    let batches: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let b = batches["batches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["batch_id"] == batch_id)
+        .unwrap();
+    assert_eq!(b["status"], "partial");
+    assert_eq!(b["completed"], 1);
+    assert_eq!(b["failed"], 1);
+    assert_eq!(b["title"], "12월 curl 보안 일괄 패치");
+
+    // 3. Batch audit evidence JSON & CSV both work and include audit_chain_valid=true.
+    let (code, _, body) = http_req(
+        &state,
+        "GET",
+        &format!("/api/v1/node-ops/batches/{batch_id}/evidence"),
+        ADMIN,
+        b"",
+    );
+    assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+    let ev: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(ev["evidence_schema"], "rhel-manager-audit-evidence/v1");
+    assert_eq!(ev["audit_chain_valid"], true);
+    assert_eq!(ev["jobs"].as_array().unwrap().len(), 2);
+
+    let (code, head, csv_body) = http_req(
+        &state,
+        "GET",
+        &format!("/api/v1/node-ops/batches/{batch_id}/evidence?format=csv"),
+        ADMIN,
+        b"",
+    );
+    assert_eq!(code, 200);
+    assert!(head.contains("text/csv"));
+    let csv_str = String::from_utf8_lossy(&csv_body);
+    assert!(csv_str.contains(&batch_id));
+    assert!(csv_str.contains("curl-minimal"));
+
+    // 4. Retry failed targets creates a new linked batch with ONLY agt2 (1 job).
+    let (code, _, body) = http_req(
+        &state,
+        "POST",
+        &format!("/api/v1/node-ops/batches/{batch_id}/retry-failed"),
+        ADMIN,
+        b"",
+    );
+    assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+    let ret: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(ret["retried"], 1);
+    assert_eq!(ret["jobs"][0]["agent_id"], agt2);
+}

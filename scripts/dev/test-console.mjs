@@ -1954,8 +1954,20 @@ test('Fleet CVE basket groups multi-CVE fixes per server into one atomic transac
         }
       };
     }
-    if (url === '/api/v1/vulns/remediate' && options.method === 'POST') {
-      return { ok: true, status: 201, async json() { return { ok: true, job_id: 'njob-000301' }; } };
+    if (url === '/api/v1/node-ops/batch-jobs' && options.method === 'POST') {
+      const req = JSON.parse(options.body || '{}');
+      const results = (req.targets || []).map((t, i) => ({
+        agent_id: t.agent_id,
+        hostname: t.agent_id,
+        ok: true,
+        job_id: `njob-00030${i + 1}`,
+        error: ''
+      }));
+      return {
+        ok: true,
+        status: 201,
+        async json() { return { batch_id: 'nbatch-000010', total: results.length, succeeded: results.length, failed: 0, results }; }
+      };
     }
     return { ok: true, status: 200, async json() { return { jobs: [] }; } };
   };
@@ -2015,19 +2027,22 @@ test('Fleet CVE basket groups multi-CVE fixes per server into one atomic transac
   assert.ok(fields.get('fleetBasketBody').textContent.includes('예상 CVE 2건 해소'));
 
   await vm.runInContext('executeFleetBasket()', context);
-  const remCalls = calls.filter(c => c.url === '/api/v1/vulns/remediate' && c.method === 'POST');
-  assert.equal(remCalls.length, 2, 'must dispatch exactly 1 atomic job per server, not 1 per CVE');
-  const agt1Call = remCalls.map(c => JSON.parse(c.body)).find(b => b.agent_id === 'agt-1');
-  assert.deepEqual(agt1Call.packages, ['curl-minimal', 'openssl-libs']);
+  const batchCalls = calls.filter(c => c.url === '/api/v1/node-ops/batch-jobs' && c.method === 'POST');
+  assert.equal(batchCalls.length, 1, 'must dispatch 1 unified batch-jobs request with a real batch_id');
+  const batchBody = JSON.parse(batchCalls[0].body);
+  assert.equal(batchBody.scenario, 'fleet_cve');
+  assert.equal(batchBody.targets.length, 2, 'must dispatch exactly 1 atomic job per server, not 1 per CVE');
+  const agt1Target = batchBody.targets.find(t => t.agent_id === 'agt-1');
+  assert.deepEqual(agt1Target.packages, ['curl-minimal', 'openssl-libs']);
   assert.ok(fields.get('fleetBasketBadge').textContent.includes('비어 있음'));
 
   // Canary mode in Fleet CVE basket dispatches only the 1st server and leaves the 2nd waiting.
   vm.runInContext('addFilteredFleetCvesToBasket()', context);
   document.getElementById('fleetBasketRolloutMode').value = 'canary';
-  const beforeCanary = calls.filter(c => c.url === '/api/v1/vulns/remediate').length;
   await vm.runInContext('executeFleetBasket()', context);
-  const afterCanary = calls.filter(c => c.url === '/api/v1/vulns/remediate').length;
-  assert.equal(afterCanary - beforeCanary, 1, 'canary mode must dispatch 1st server only');
+  const canaryBatch = JSON.parse(calls.filter(c => c.url === '/api/v1/node-ops/batch-jobs').at(-1).body);
+  assert.equal(canaryBatch.rollout_mode, 'canary');
+  assert.equal(canaryBatch.targets.length, 1, 'canary mode must dispatch 1st server only');
   assert.ok(fields.get('fleetBasketBadge').textContent.includes('서버 1대'), '2nd server must remain in basket');
 
   // Row-level multi-host patch button ("N대 전체 패치") dispatches to ALL affected servers for that CVE, not just the 1st!
