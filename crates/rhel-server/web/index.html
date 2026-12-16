@@ -25,7 +25,7 @@
     }
   }
   *, *::before, *::after { box-sizing: border-box; }
-  body { margin: 0; display: grid; grid-template-columns: 214px minmax(0,1fr); color: var(--text); background: var(--bg); }
+  body { margin: 0; display: grid; grid-template-columns: 256px minmax(0,1fr); color: var(--text); background: var(--bg); }
   button, select, input, summary { font: inherit; font-variant-numeric: inherit; }
   button, select, input:not([type=checkbox]), .credentials summary, .upload {
     min-height: 36px; max-width: 100%; border: 1px solid var(--border); border-radius: 6px;
@@ -45,18 +45,30 @@
   .skip { position: absolute; top: -80px; left: 12px; z-index: 10; background: var(--panel); color: var(--text); padding: 12px; }
   .skip:focus { top: 8px; }
   [hidden] { display: none !important; }
-  .rail { position: sticky; top: 0; height: 100vh; height: 100dvh; overflow: auto; display: flex; flex-direction: column; padding: 24px 14px; background: var(--rail); border-right: 1px solid var(--border); }
-  .brand { display: flex; align-items: center; gap: 10px; padding: 0 10px; font-size: 19px; font-weight: 700; letter-spacing: -.055em; }
-  .brand-mark { width: 28px; height: 28px; display: grid; align-content: center; gap: 3px; padding: 6px; background: var(--text); border-radius: 7px; }
+  .rail { position: sticky; top: 0; height: 100vh; height: 100dvh; overflow: auto; display: flex; flex-direction: column; padding: 20px 12px 16px; background: var(--rail); border-right: 1px solid var(--border); }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 2px 10px 14px; border-bottom: 1px solid var(--border); }
+  .brand-title { font-size: 17px; font-weight: 750; letter-spacing: -.04em; line-height: 1.15; }
+  .brand-sub { font-size: 11px; color: var(--muted); font-weight: 500; letter-spacing: .01em; margin-top: 2px; }
+  .brand-mark { width: 30px; height: 30px; flex: none; display: grid; align-content: center; gap: 3px; padding: 6px; background: var(--text); border-radius: 7px; }
   .brand-mark i { height: 2px; background: var(--panel); }
   .brand-mark i:nth-child(2) { width: 74%; }
-  .nav-label { margin: 38px 12px 8px; font-weight: 600; font-size: 12px; color: var(--muted); }
-  .nav-group { display: grid; gap: 3px; }
-  .nav-item { display: flex; gap: 12px; align-items: center; min-height: 40px; text-align: left; padding: 8px 12px; background: transparent; border-color: transparent; font-size: 14px; }
-  .nav-item[aria-current=page] { background: var(--active); font-weight: 650; }
+  .nav-section { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+  .nav-section:first-child { margin-top: 14px; padding-top: 0; border-top: 0; }
+  .nav-label { display: flex; align-items: center; justify-content: space-between; margin: 0 10px 6px; font-weight: 700; font-size: 11px; letter-spacing: .03em; color: var(--muted); }
+  .nav-group { display: grid; gap: 2px; }
+  .nav-item { position: relative; display: flex; gap: 10px; align-items: center; width: 100%; min-height: 36px; text-align: left; padding: 7px 10px 7px 12px; background: transparent; border: 1px solid transparent; border-radius: 7px; font-size: 13.5px; color: var(--text); transition: background .12s ease, border-color .12s ease; }
+  .nav-item:hover { background: var(--panel-alt); }
+  .nav-item[aria-current=page] { background: var(--active); border-color: var(--border); font-weight: 650; }
+  .nav-item[aria-current=page]::before { content: ''; position: absolute; left: -1px; top: 7px; bottom: 7px; width: 3px; border-radius: 0 3px 3px 0; background: var(--text); }
+  .nav-icon { width: 16px; height: 16px; flex: none; color: var(--muted); display: inline-flex; align-items: center; justify-content: center; }
+  .nav-item[aria-current=page] .nav-icon { color: var(--text); }
+  .nav-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nav-badge { flex: none; min-width: 20px; padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 650; text-align: center; background: var(--panel-alt); color: var(--muted); border: 1px solid var(--border); line-height: 1.45; }
+  .nav-badge.badge-crit { background: var(--danger-bg); color: var(--crit); border-color: transparent; }
+  .nav-badge.badge-warn { background: var(--warn-bg); color: var(--imp); border-color: transparent; }
+  .nav-badge.badge-safe { background: var(--safe-bg); color: var(--safe); border-color: transparent; }
   .nav-num, #pageLocation { font-size: 12px; color: var(--muted); font-weight: 600; }
-  .nav-item[data-tab=graph] { padding-left: 42px; font-size: 13px; }
-  .rail-foot { display: flex; justify-content: space-between; align-items: center; margin: auto 10px 0; padding-top: 20px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+  .rail-foot { display: flex; justify-content: space-between; align-items: center; margin: auto 6px 0; padding-top: 14px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
   main { width: 100%; min-width: 0; max-width: 1660px; margin-inline: auto; padding: 0 var(--space) 64px; }
   .topbar, .toolbar, .card-title, .host-context, .check-step {
     display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
@@ -258,10 +270,12 @@
     .rail { position: static; height: auto; padding: 12px 16px; border: 0; border-bottom: 1px solid var(--border); }
     .brand { padding: 0; }
     .credential-fields { position: fixed; left: 16px; right: 16px; width: auto; }
-    .rail nav { display: flex; overflow: auto; gap: 12px; margin-top: 10px; padding: 3px; }
-    .nav-group { display: flex; flex: none; }
-    .nav-label, .rail-foot, .nav-num { display: none; }
-    .nav-item, .nav-item[data-tab=graph] { padding: 6px 10px; min-height: 36px; }
+    .rail nav { display: flex; overflow: auto; gap: 10px; margin-top: 10px; padding: 3px; }
+    .nav-section { display: flex; flex: none; margin: 0; padding: 0; border: 0; }
+    .nav-group { display: flex; flex: none; gap: 4px; }
+    .nav-label, .rail-foot, .nav-num, .brand-sub { display: none; }
+    .nav-item { padding: 6px 10px; min-height: 36px; width: auto; }
+    .nav-item[aria-current=page]::before { display: none; }
     table { min-width: 680px; }
     .topbar { min-height: 56px; padding-block: 8px; }
     .page-head { margin-top: 22px; }
@@ -279,24 +293,83 @@
 
 <a href="#workspace" class="skip">본문으로 이동</a>
 <aside class="rail">
-  <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>RHEL Manager</div>
-  <nav aria-label="콘솔 탐색">
-    <div class="nav-label">운영 절차</div>
-    <div class="nav-group">
-      <button type="button" class="nav-item" data-tab="repo" aria-controls="tab-repo" aria-current="page"><span class="nav-num">01</span><span>저장소 동기화</span></button>
-      <button type="button" class="nav-item" data-tab="secdb" aria-controls="tab-secdb"><span class="nav-num">02</span><span>보안 자료 준비</span></button>
-      <button type="button" class="nav-item" data-tab="vuln" aria-controls="tab-vuln"><span class="nav-num">03</span><span>취약점 판정</span></button>
-      <button type="button" class="nav-item" data-tab="fleet-cve" aria-controls="tab-fleet-cve"><span>전체 보안버그(Fleet CVE)</span></button>
-      <button type="button" class="nav-item" data-tab="graph" aria-controls="tab-graph"><span>의존성 분석</span></button>
-      <button type="button" class="nav-item" data-tab="rollout" aria-controls="tab-rollout"><span class="nav-num">04</span><span>패치 배포</span></button>
-      <button type="button" class="nav-item" data-tab="pkg-ops" aria-controls="tab-pkg-ops"><span>패키지 · 배포판 관리</span></button>
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+    <div>
+      <div class="brand-title">RHEL Manager</div>
+      <div class="brand-sub">Enterprise Patch &amp; Security</div>
     </div>
-    <div class="nav-label">관리</div>
-    <div class="nav-group">
-      <button type="button" class="nav-item" data-tab="hosts" aria-controls="tab-hosts"><span>호스트와 관리자</span></button>
-      <button type="button" class="nav-item" data-tab="trust" aria-controls="tab-trust"><span>키 · 서명 관리</span></button>
-      <button type="button" class="nav-item" data-tab="audit" aria-controls="tab-audit"><span>감사 기록</span></button>
-      <button type="button" class="nav-item" data-tab="system" aria-controls="tab-system"><span>서버와 릴리스</span></button>
+  </div>
+  <nav aria-label="콘솔 탐색">
+    <div class="nav-section">
+      <div class="nav-label"><span>보안 · 취약점 대응</span></div>
+      <div class="nav-group">
+        <button type="button" class="nav-item" data-tab="fleet-cve" aria-controls="tab-fleet-cve" aria-current="page">
+          <span class="nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 1.5 13.5 3.6V7.8c0 3.2-2.2 5.4-5.5 6.7C4.7 13.2 2.5 11 2.5 7.8V3.6L8 1.5Z"/><path d="M8 5.2v3.3M8 10.8h.01"/></svg></span>
+          <span class="nav-text">전체 보안 현황</span>
+          <span class="nav-badge" id="navBadgeFleetCve" hidden></span>
+        </button>
+        <button type="button" class="nav-item" data-tab="vuln" aria-controls="tab-vuln">
+          <span class="nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3 3M5.3 7l1.2 1.2L8.9 5.8"/></svg></span>
+          <span class="nav-text">호스트별 취약점 판정</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="graph" aria-controls="tab-graph">
+          <span class="nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="3.5" cy="8" r="2"/><circle cx="12.5" cy="3.8" r="2"/><circle cx="12.5" cy="12.2" r="2"/><path d="M5.4 7.1 10.6 4.7M5.4 8.9l5.2 2.4"/></svg></span>
+          <span class="nav-text">패키지 의존성 · 영향도</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="nav-section">
+      <div class="nav-label"><span>패키지 · 패치 실행</span></div>
+      <div class="nav-group">
+        <button type="button" class="nav-item" data-tab="pkg-ops" aria-controls="tab-pkg-ops">
+          <span class="nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 1.8 13.5 4.8v6.4L8 14.2 2.5 11.2V4.8L8 1.8Z"/><path d="M2.5 4.8 8 7.8l5.5-3M8 7.8v6.4"/></svg></span>
+          <span class="nav-text">패키지 · 배포판 관리</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="rollout" aria-controls="tab-rollout">
+          <span class="nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 8h8.5M8.5 4.5 12 8l-3.5 3.5M13.5 3v10"/></svg></span>
+          <span class="nav-text">패치 배포 · 승인 · 이력</span>
+          <span class="nav-badge" id="navBadgeRollout" hidden></span>
+        </button>
+      </div>
+    </div>
+
+    <div class="nav-section">
+      <div class="nav-label"><span>자산 · 호스트</span></div>
+      <div class="nav-group">
+        <button type="button" class="nav-item" data-tab="hosts" aria-controls="tab-hosts">
+          <span class="nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="4.5" rx="1"/><rect x="2" y="9" width="12" height="4.5" rx="1"/><path d="M4.5 4.8h.01M4.5 11.3h.01"/></svg></span>
+          <span class="nav-text">호스트 인벤토리 · 에이전트</span>
+          <span class="nav-badge" id="navBadgeHosts" hidden></span>
+        </button>
+      </div>
+    </div>
+
+    <div class="nav-section">
+      <div class="nav-label"><span>기반 데이터 · 거버넌스</span></div>
+      <div class="nav-group">
+        <button type="button" class="nav-item" data-tab="repo" aria-controls="tab-repo">
+          <span class="nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M13 5.5A5.3 5.3 0 0 0 3.2 6.2M3 10.5A5.3 5.3 0 0 0 12.8 9.8"/><path d="M13 2.5v3h-3M3 13.5v-3h3"/></svg></span>
+          <span class="nav-text">저장소 · 미러 동기화</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="secdb" aria-controls="tab-secdb">
+          <span class="nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><ellipse cx="8" cy="3.8" rx="5.5" ry="2"/><path d="M2.5 3.8v8.4c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2V3.8M2.5 8c0 1.1 2.5 2 5.5 2s5.5-.9 5.5-2"/></svg></span>
+          <span class="nav-text">보안 DB (Sec-DB)</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="trust" aria-controls="tab-trust">
+          <span class="nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="5.5" cy="8" r="3"/><path d="M8.5 8H14M12 8v2.2M14 8v1.6"/></svg></span>
+          <span class="nav-text">신뢰 체인 · 서명 키</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="audit" aria-controls="tab-audit">
+          <span class="nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3" y="2" width="10" height="12" rx="1.2"/><path d="M5.5 5.5h5M5.5 8.2h5M5.5 10.9h3.2"/></svg></span>
+          <span class="nav-text">감사 로그</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="system" aria-controls="tab-system">
+          <span class="nav-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.6M8 12.4V14M2 8h1.6M12.4 8H14M3.8 3.8l1.1 1.1M11.1 11.1l1.1 1.1M12.2 3.8l-1.1 1.1M4.9 11.1l-1.1 1.1"/></svg></span>
+          <span class="nav-text">시스템 · 릴리스</span>
+        </button>
+      </div>
     </div>
   </nav>
   <div class="rail-foot"><span>서버 버전</span> <button id="daemonBadge" data-click="switchTab" data-args='["system"]'>확인 중</button></div>
@@ -323,22 +396,22 @@
     </div>
   </header>
   <div class="page-head">
-    <div id="pageLocation">운영 절차 · 1 / 4</div>
-    <h1 id="pageTitle" tabindex="-1">저장소 동기화</h1>
-    <p id="pageDescription">패키지를 받아올 저장소를 확인하고 목록을 최신 상태로 맞춥니다.</p>
+    <div id="pageLocation">패치 운영 워크플로우 · 1 / 4</div>
+    <h1 id="pageTitle" tabindex="-1">전체 보안 현황</h1>
+    <p id="pageDescription">전사 서버의 보안 취약점(CVE·KEV·EPSS)을 우선순위로 파악하고 예외 승인 또는 일괄 패치를 실행합니다.</p>
   </div>
-  <ol class="stepper" aria-label="운영 단계" id="workflowSteps">
-        <li><button data-step="1" data-click="switchTab" data-args='["repo"]' aria-current="step"><span>01</span> 동기화</button></li>
-        <li><button data-step="2" data-click="switchTab" data-args='["secdb"]'><span>02</span> 자료 준비</button></li>
-        <li><button data-step="3" data-click="switchTab" data-args='["vuln"]'><span>03</span> 판정</button></li>
-        <li><button data-step="4" data-click="switchTab" data-args='["rollout"]'><span>04</span> 배포</button></li>
+  <ol class="stepper" aria-label="패치 운영 단계" id="workflowSteps">
+        <li><button data-step="1" data-click="switchTab" data-args='["fleet-cve"]' aria-current="step"><span>01</span> 전체 보안 현황</button></li>
+        <li><button data-step="2" data-click="switchTab" data-args='["vuln"]'><span>02</span> 호스트 정밀 판정</button></li>
+        <li><button data-step="3" data-click="switchTab" data-args='["pkg-ops"]'><span>03</span> 패키지 · OS 작업</button></li>
+        <li><button data-step="4" data-click="switchTab" data-args='["rollout"]'><span>04</span> 배포 · 승인 · 이력</button></li>
   </ol>
 
   <div class="host-context" id="hostContext" hidden>
     <label>분석 대상 <select id="hostSelect"><option>등록된 스캔 없음</option></select></label>
     <label class="upload">스캔 / SPDX / rpmdb 열기 <input type="file" id="scanFileInput" accept=".json,.sqlite"></label>
   </div>
-  <section id="tab-repo" class="tab-panel" data-description="패키지를 받아올 저장소를 확인하고 목록을 최신 상태로 맞춥니다." data-stage="1">
+  <section id="tab-repo" class="tab-panel" data-section="기반 데이터 · 거버넌스" data-description="패키지를 받아올 미러 저장소를 확인하고 목록을 최신 상태로 동기화합니다." hidden>
     <div class="metric-strip">
       <div><span>활성 저장소</span><strong id="repoCount">—</strong></div>
       <div><span>저장소 패키지</span><strong id="repoPackages">—</strong></div>
@@ -457,7 +530,7 @@
     </div>
   </section>
 
-  <section id="tab-secdb" class="tab-panel" data-description="공개 공지로 자료를 만들고, 망을 옮겨 사용할 자료는 서명을 검증한 뒤 반영합니다." data-stage="2" hidden>
+  <section id="tab-secdb" class="tab-panel" data-section="기반 데이터 · 거버넌스" data-description="공개 보안 공지(OVAL·CSAF·KEV·EPSS)로 보안 DB를 구성하고, 폐쇄망 자료는 서명을 검증해 반영합니다." hidden>
     <!-- Sec-DB 만들기 · 증분 갱신 · 내보내기(수집) · 받아오기: 작업 큐로 동작 -->
     <div class="card card-pad">
       <div class="card-title">
@@ -622,7 +695,7 @@
     </div>
   </section>
 
-  <section id="tab-vuln" class="tab-panel" data-description="호스트의 설치 버전과 보안 공지를 대조하고 패치할 패키지를 선택합니다." data-stage="3" hidden>
+  <section id="tab-vuln" class="tab-panel" data-section="보안 · 취약점 대응" data-description="선택한 호스트의 설치 패키지 버전과 보안 공지를 대조하고 패치 대상을 선별합니다." data-stage="2" hidden>
   <div class="kpi-grid">
     <div class="kpi">
       <div class="kpi-label">현재 호스트 패키지</div>
@@ -695,7 +768,7 @@
     </div>
   </section>
 
-  <section id="tab-fleet-cve" class="tab-panel" data-description="전체 호스트의 보안버그(CVE) 현황을 KEV·EPSS·Track 기준으로 검토하고 예외 승인 및 스트림 패치를 실행합니다." data-stage="3" hidden>
+  <section id="tab-fleet-cve" class="tab-panel" data-section="보안 · 취약점 대응" data-description="전사 서버의 보안 취약점(CVE·KEV·EPSS)을 우선순위로 파악하고 예외 승인 또는 일괄 패치를 실행합니다." data-stage="1">
     <div class="metric-strip">
       <div><span>활성 CVE (예외 제외)</span><strong id="fleetActiveCves">—</strong><span id="fleetActiveSub">전체 — · 예외 —</span></div>
       <div><span>CISA KEV 악용 CVE</span><strong id="fleetKevCves" style="color:var(--kev);">—</strong><span id="fleetIntelSub">KEV 피드 — · EPSS —</span></div>
@@ -849,7 +922,7 @@
     </div>
   </section>
 
-  <section id="tab-graph" class="tab-panel" data-description="호스트 스캔 또는 스캔 없이도 특정 패키지의 빌드·의존성 범위와 역방향 영향도를 확인합니다." data-stage="3" hidden>
+  <section id="tab-graph" class="tab-panel" data-section="보안 · 취약점 대응" data-description="호스트 스캔 또는 미러 기준으로 패키지의 의존성 구조와 패치·제거 시 역방향 영향도를 분석합니다." data-stage="2" hidden>
     <div class="card card-pad" style="margin-bottom:12px;">
       <div class="card-title">
         <span>독립 패키지 빌드·영향도 분석 (스캔 무관 · 퍼지 검색)</span>
@@ -944,7 +1017,7 @@
     </div>
   </section>
 
-  <section id="tab-rollout" class="tab-panel" data-description="등록된 노드에 Ed25519 서명 기반 스트림 패치·설치·삭제·설정·OS 마이너 업그레이드를 실행하고 실시간 로그와 오프라인 번들을 관리합니다." data-stage="4" hidden>
+  <section id="tab-rollout" class="tab-panel" data-section="패키지 · 패치 실행" data-description="자동 패치 승인 대기열을 검토하고, Ed25519 서명 기반 스트림 배포 로그와 오프라인 번들을 관리합니다." data-stage="4" hidden>
     <div class="card card-pad" id="plannerApprovalCard">
       <div class="card-title">
         <span>자동 패치 vs 승인 대기열 (서버 모의 계산)</span>
@@ -1203,7 +1276,7 @@
     </div>
   </section>
 
-  <section id="tab-pkg-ops" class="tab-panel" data-description="선택한 서버의 RHEL 배포판 판올림(마이너 업그레이드)과 특정 패키지 신규 설치·강제 업그레이드·안전 제거를 실행합니다." data-stage="4" hidden>
+  <section id="tab-pkg-ops" class="tab-panel" data-section="패키지 · 패치 실행" data-description="단일 또는 다중 서버의 RHEL 판올림, 신규 패키지 설치, 업그레이드 및 안전 제거 작업을 구성·실행합니다." data-stage="3" hidden>
     <div class="card card-pad">
       <div class="card-title">
         <span>대상 서버 및 패키지 리포지토리 선택</span>
@@ -1420,7 +1493,7 @@
     </div>
   </section>
 
-  <section id="tab-hosts" class="tab-panel" data-description="호스트를 등록하고 관리자를 지정합니다." hidden>
+  <section id="tab-hosts" class="tab-panel" data-section="자산 · 호스트" data-description="관리 대상 서버를 1줄 명령으로 등록하고 하드웨어·담당자 메타데이터 및 에이전트 버전을 관리합니다." hidden>
     <div class="grid-2">
       <div class="card card-pad">
         <div class="card-title">호스트 직접 등록 & 에이전트 토큰 발급</div>
@@ -1612,7 +1685,7 @@
     </div>
   </section>
 
-  <section id="tab-audit" class="tab-panel" data-description="누가 무엇을 변경했는지 찾고 기록의 무결성을 확인합니다." hidden>
+  <section id="tab-audit" class="tab-panel" data-section="기반 데이터 · 거버넌스" data-description="누가 무엇을 변경했는지 검색하고 해시 체인 감사 기록의 무결성을 검증합니다." hidden>
     <span id="auditBadge" class="pill">확인 전</span>
 
     <div class="toolbar">
@@ -1644,7 +1717,7 @@
     </div>
   </section>
 
-  <section id="tab-trust" class="tab-panel" data-description="Root→서버 Ed25519 신뢰 체인(교체·폐기), 서명 고정 GPG 키링, 사내 커스텀 RPM 서명 키를 통합 관리합니다." hidden>
+  <section id="tab-trust" class="tab-panel" data-section="기반 데이터 · 거버넌스" data-description="Root→서버 Ed25519 신뢰 체인, 서명 고정 GPG 키링, 사내 커스텀 RPM 서명 키를 통합 관리합니다." hidden>
     <div class="metric-strip">
       <div><span>Root 신뢰 앵커 (Ed25519)</span><strong id="trustRootShort" class="mono">—</strong><span id="trustPolicyMeta">정책 세대 —</span></div>
       <div><span>승인된 GPG 신뢰 키</span><strong id="trustGpgApproved">—</strong><span id="trustGpgMeta">Root 서명 검증 대기</span></div>
@@ -1756,7 +1829,7 @@
     </div>
   </section>
 
-  <section id="tab-system" class="tab-panel" data-description="서버의 실행 상태와 릴리스 확인 설정을 살펴봅니다." hidden>
+  <section id="tab-system" class="tab-panel" data-section="기반 데이터 · 거버넌스" data-description="서버의 실행 상태, 성능 지표 및 릴리스 업데이트 설정을 확인합니다." hidden>
     <div data-token-box>
       <label title="상단 접근 토큰의 최고 관리자 값과 같은 값입니다. 한 번 입력하면 브라우저 세션 동안 유지됩니다.">릴리스 관리 토큰 (최고 관리자) <input type="password" id="updateCredential" data-token-role="superadmin" autocomplete="off" /></label>
       <button class="sm" data-token-clear="superadmin" title="저장된 최고 관리자 토큰을 지웁니다.">지우기</button>

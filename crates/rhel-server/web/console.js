@@ -75,7 +75,7 @@ const state = {
 };
 
 const byId = id => document.getElementById(id);
-let currentView = 'repo';
+let currentView = 'fleet-cve';
 let jobsRequest = 0;
 let importRequest = 0;
 let pollTimer;
@@ -480,6 +480,66 @@ async function maintenanceFetch(role, path, options = {}) {
   return res;
 }
 
+function updateSidebarBadges() {
+  const setBadge = (id, count, cls, title) => {
+    const el = byId(id);
+    if (!el) return;
+    if (!count || count <= 0) {
+      el.hidden = true;
+      el.textContent = '';
+      return;
+    }
+    el.hidden = false;
+    el.textContent = count > 999 ? '999+' : String(count);
+    if (el.classList && typeof el.classList.remove === 'function') {
+      el.classList.remove('badge-crit', 'badge-warn', 'badge-safe');
+      if (cls) el.classList.add(cls);
+    }
+    if (title) el.title = title;
+  };
+
+  // 1. Fleet CVE badge: prioritize KEV count, else Track A patchable CVE count
+  const fleet = state.fleetCves;
+  if (fleet && Array.isArray(fleet.items)) {
+    const kevCnt = fleet.items.filter(i => i.has_kev && !i.excepted).length;
+    const patchableCnt = fleet.items.filter(i => i.track === 'A' && !i.excepted).length;
+    if (kevCnt > 0) {
+      setBadge('navBadgeFleetCve', kevCnt, 'badge-crit', `긴급 KEV 취약점 ${kevCnt}건`);
+    } else if (patchableCnt > 0) {
+      setBadge('navBadgeFleetCve', patchableCnt, 'badge-warn', `패치 가능한 CVE ${patchableCnt}건`);
+    } else {
+      setBadge('navBadgeFleetCve', 0, '', '');
+    }
+  }
+
+  // 2. Rollout badge: active running jobs + pending approval proposals
+  const activeJobs = (state.nodeOpsJobs || []).filter(
+    j => !['completed', 'failed', 'rejected', 'rolled_back'].includes(String(j.status || ''))
+  ).length;
+  const pendingProps = (state.plannerProposals || []).filter(
+    p => String(p.status || '') === 'pending_approval'
+  ).length;
+  const rolloutTotal = activeJobs + pendingProps;
+  setBadge(
+    'navBadgeRollout',
+    rolloutTotal,
+    activeJobs > 0 ? 'badge-warn' : (pendingProps > 0 ? 'badge-crit' : ''),
+    `진행 중 작업 ${activeJobs}건 · 승인 대기 ${pendingProps}건`
+  );
+
+  // 3. Hosts badge: active enrolled hosts (warn if any agent binary is outdated)
+  const activeAgents = (state.agents || []).filter(a => !a.revoked);
+  const outdatedAgents = activeAgents.filter(a => a.agent_binary_state === 'outdated').length;
+  setBadge(
+    'navBadgeHosts',
+    activeAgents.length,
+    outdatedAgents > 0 ? 'badge-warn' : 'badge-safe',
+    outdatedAgents > 0
+      ? `연결 호스트 ${activeAgents.length}대 (에이전트 업데이트 필요 ${outdatedAgents}대)`
+      : `연결 호스트 ${activeAgents.length}대`
+  );
+}
+
 async function switchTab(name) {
   const panel = byId('tab-' + name);
   if (!panel) return;
@@ -488,7 +548,8 @@ async function switchTab(name) {
   document.querySelectorAll('[data-tab]').forEach(link => {
     if (link.dataset.tab === name) {
       link.setAttribute('aria-current', 'page');
-      byId('pageTitle').textContent = link.lastElementChild.textContent;
+      const labelEl = typeof link.querySelector === 'function' ? link.querySelector('.nav-text') : null;
+      byId('pageTitle').textContent = (labelEl ? labelEl.textContent : link.lastElementChild?.textContent) || '';
     } else link.removeAttribute('aria-current');
   });
   document.querySelectorAll('.tab-panel').forEach(p => { p.hidden = p !== panel; });
@@ -497,7 +558,9 @@ async function switchTab(name) {
     else step.removeAttribute('aria-current');
   });
   byId('workflowSteps').hidden = !stage;
-  byId('pageLocation').textContent = stage ? '운영 절차 · ' + stage + ' / 4' : '관리';
+  byId('pageLocation').textContent = stage
+    ? ('패치 운영 워크플로우 · ' + stage + ' / 4')
+    : (panel.dataset?.section || '관리');
   byId('pageDescription').textContent = panel.dataset.description;
   byId('hostContext').hidden = !['vuln', 'graph', 'rollout', 'hosts'].includes(name);
   byId('pageTitle').focus({ preventScroll: true });
@@ -2818,6 +2881,7 @@ function formatHardwareSummaryLine(hw) {
 }
 
 function renderAgentsTable() {
+  updateSidebarBadges();
   const tbody = document.getElementById('agentsBody');
   if (state.agents.length === 0) {
     tbody.innerHTML = emptyRow(6, state.agentsAvailable ? '등록된 호스트 에이전트가 없습니다.' : '호스트 목록 조회 권한을 확인하세요.');
@@ -4037,7 +4101,11 @@ async function loadFleetCves() {
     }
     return;
   }
-  state.fleetCves = await fleetRes.json();
+  const fleetPayload = await fleetRes.json();
+  if (fleetPayload && Array.isArray(fleetPayload.items)) {
+    state.fleetCves = fleetPayload;
+    updateSidebarBadges();
+  }
   if (excRes.ok) {
     const excData = await excRes.json();
     state.fleetExceptions = Array.isArray(excData.items) ? excData.items : [];
@@ -7137,6 +7205,7 @@ async function loadNodeOpsJobs() {
   }
   const data = await jobsRes.json().catch(() => ({}));
   state.nodeOpsJobs = Array.isArray(data.jobs) ? data.jobs : (Array.isArray(data) ? data : []);
+  updateSidebarBadges();
   renderNodeOpsJobs();
 
   const activeStatuses = new Set(['queued', 'dispatched', 'streaming', 'applying', 'configuring', 'verifying']);
@@ -7490,6 +7559,7 @@ async function loadPatchPlanner() {
 
   const data = await propRes.json().catch(() => ({}));
   state.plannerProposals = Array.isArray(data.proposals) ? data.proposals : [];
+  updateSidebarBadges();
   state.plannerMirrorSig = data.mirror_signature || '';
   const badge = byId('plannerMirrorBadge');
   if (badge) {
@@ -8379,5 +8449,9 @@ setupTableHeaderSorting();
 updateSecDbCollectForm();
 checkSession().then(() => {
   refreshAll().catch(reportRequestError);
+  if (hasAccess('superadmin')) {
+    if (!state.fleetCves) loadFleetCves().catch(reportRequestError);
+    loadNodeOpsJobs().catch(reportRequestError);
+  }
   if (hasAccess('reload')) loadRepoSources().catch(reportRequestError);
 });
