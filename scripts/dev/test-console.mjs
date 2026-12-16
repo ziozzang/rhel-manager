@@ -404,7 +404,7 @@ test('Node Ops deployment panel submits signed streaming jobs and renders logs w
   const calls = [];
   const fetch = async (url, options = {}) => {
     calls.push({ url, method: options.method || 'GET', body: options.body || '' });
-    if (url === '/api/v1/agents') {
+    if (url === '/api/v1/agents' || url.startsWith('/api/v1/agents?')) {
       return {
         ok: true, status: 200,
         async json() {
@@ -637,7 +637,7 @@ test('Host detail hardware/DNF viewer, operator metadata editor, and CSV control
         json: async () => ({ ok: true, operator_meta: { ...profilePayload.operator_meta, criticality: 'stage' } })
       };
     }
-    if (url === '/api/v1/agents') {
+    if (url === '/api/v1/agents' || url.startsWith('/api/v1/agents?')) {
       return {
         ok: true,
         status: 200,
@@ -904,7 +904,7 @@ test('Patch planner approval queue renders safely without innerHTML and triggers
       return { ok: true, status: 200, async json() { return { ok: true }; } };
     }
     if (url.startsWith('/api/v1/node-ops/')) {
-      if (url === '/api/v1/agents') {
+      if (url === '/api/v1/agents' || url.startsWith('/api/v1/agents?')) {
       return {
         ok: true, status: 200,
         async json() {
@@ -1152,7 +1152,7 @@ test('hostSelect deduplicates repeated scans per hostname and pkg-ops safely man
         }
       };
     }
-    if (url === '/api/v1/agents') {
+    if (url === '/api/v1/agents' || url.startsWith('/api/v1/agents?')) {
       return {
         ok: true, status: 200,
         async json() {
@@ -1268,7 +1268,7 @@ test('checkbox repo picker and 1-click OS minor upgrade controls work safely wit
   let customAdded = false;
   const fetch = async (url, options = {}) => {
     calls.push({ url, method: options.method || 'GET', body: options.body || null });
-    if (url === '/api/v1/agents') {
+    if (url === '/api/v1/agents' || url.startsWith('/api/v1/agents?')) {
       return {
         ok: true, status: 200,
         async json() {
@@ -1314,7 +1314,7 @@ test('checkbox repo picker and 1-click OS minor upgrade controls work safely wit
     if (url === '/api/v1/node-ops/agents/agt-94/jobs' && options.method === 'POST') {
       return { ok: true, status: 201, async json() { return { job_id: 'njob-000105' }; } };
     }
-    if (url === '/api/v1/agents') {
+    if (url === '/api/v1/agents' || url.startsWith('/api/v1/agents?')) {
       return {
         ok: true, status: 200,
         async json() {
@@ -1809,7 +1809,7 @@ test('Package Ops basket collects multi-package batches, previews dependencies &
     if (url === '/api/v1/node-ops/agents/agt-94/jobs' && options.method === 'POST') {
       return { ok: true, status: 201, async json() { return { job_id: 'njob-000201' }; } };
     }
-    if (url === '/api/v1/agents') {
+    if (url === '/api/v1/agents' || url.startsWith('/api/v1/agents?')) {
       return {
         ok: true, status: 200,
         async json() {
@@ -2166,7 +2166,7 @@ test('Package Ops multi-server basket dispatches parallel batch-jobs and canary-
         }
       };
     }
-    if (url === '/api/v1/agents') {
+    if (url === '/api/v1/agents' || url.startsWith('/api/v1/agents?')) {
       return {
         ok: true, status: 200,
         async json() {
@@ -2320,13 +2320,19 @@ test('Agent binary auto-update controls load status, toggle policy, and dispatch
 
   const context = vm.createContext({
     document,
-    window: { scrollTo() {}, addEventListener() {} },
+    window: { scrollTo() {}, addEventListener() {}, devicePixelRatio: 1, matchMedia: () => ({ addEventListener() {} }) },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    matchMedia: () => ({ addEventListener() {} }),
+    devicePixelRatio: 1,
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: fn => fn(0),
     localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
     sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
     fetch,
     Intl,
     URL,
     URLSearchParams,
+    Option: class { constructor(text = '', value = '') { this.text = text; this.value = value; this.textContent = text; } },
     Blob: class {},
     FormData: class {},
     setTimeout() {},
@@ -2354,4 +2360,216 @@ test('Agent binary auto-update controls load status, toggle policy, and dispatch
   assert.equal(JSON.parse(depCall.body).mode, 'canary');
   assert.ok(fields.get('agentBinaryActionStatus').textContent.includes('1대 배포됨'));
   assert.ok(fields.get('agentBinaryActionStatus').textContent.includes('카나리 대기 1대'));
+});
+
+test('Entity cross-links open CVE detail modal, host profile page, package analysis, and safe errata links without innerHTML', async () => {
+  let cveModalInnerHtmlSets = 0;
+  function makeNode(tag, trackInner = false) {
+    const children = [];
+    let text = '';
+    const attrs = new Map();
+    const classSet = new Set();
+    return {
+      tagName: tag.toUpperCase(),
+      id: '',
+      value: '',
+      className: '',
+      hidden: false,
+      disabled: false,
+      title: '',
+      href: '',
+      target: '',
+      rel: '',
+      style: {},
+      dataset: {},
+      children,
+      childNodes: children,
+      options: [],
+      add(o) { this.options.push(o); },
+      classList: {
+        add(c) { classSet.add(c); },
+        remove(c) { classSet.delete(c); },
+        toggle(c, f) { if (f === undefined ? !classSet.has(c) : f) classSet.add(c); else classSet.delete(c); },
+        contains(c) { return classSet.has(c); }
+      },
+      get textContent() { return text + children.map(c => c.textContent || '').join(''); },
+      set textContent(v) { text = String(v); children.length = 0; },
+      get innerHTML() { return ''; },
+      set innerHTML(_v) { if (trackInner) cveModalInnerHtmlSets += 1; },
+      appendChild(c) { children.push(c); return c; },
+      append(...xs) { xs.forEach(x => { if (x) children.push(x); }); },
+      replaceChildren(...xs) { text = ''; children.length = 0; xs.forEach(x => { if (x) children.push(x); }); },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === 'href') this.href = String(v); if (k === 'target') this.target = String(v); if (k === 'rel') this.rel = String(v); },
+      getAttribute(k) { return attrs.get(k) || null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener() {},
+      focus() {},
+      scrollIntoView() {},
+      getBoundingClientRect() { return { width: 800, height: 600, left: 0, top: 0 }; },
+      getContext() {
+        return {
+          save() {}, restore() {}, clearRect() {}, translate() {}, scale() {},
+          beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, fill() {},
+          arc() {}, fillText() {}, measureText() { return { width: 40 }; },
+          setTransform() {}, roundRect() {}, fillRect() {}, strokeRect() {}
+        };
+      },
+      querySelector(sel) {
+        if (sel === 'canvas') return makeNode('canvas', false);
+        return makeNode('div', false);
+      },
+      querySelectorAll() { return []; }
+    };
+  }
+
+  const fields = new Map();
+  const trackIds = new Set(['cveDetailModal', 'cveDetailModalTitle', 'cveDetailModalBadge', 'cveDetailModalActions', 'cveDetailModalBody']);
+  const document = {
+    getElementById(id) {
+      if (!fields.has(id)) {
+        const n = makeNode('div', trackIds.has(id));
+        n.id = id;
+        fields.set(id, n);
+      }
+      return fields.get(id);
+    },
+    createElement(tag) { return makeNode(tag, true); },
+    createTextNode(t) { return { textContent: String(t) }; },
+    querySelectorAll() { return []; },
+    addEventListener() {}
+  };
+
+  const calls = [];
+  const fetch = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', body: opts.body || null });
+    if (url === '/api/v1/auth/me') {
+      return { ok: true, status: 200, async json() { return { authenticated: true, username: 'admin', role: 'super_admin' }; } };
+    }
+    if (url === '/api/v1/agents' || url.startsWith('/api/v1/agents?')) {
+      return {
+        ok: true, status: 200,
+        async json() { return [{ agent_id: 'agt-web1', hostname: 'web-node-1', os_version: '9.6', arch: 'x86_64' }]; }
+      };
+    }
+    if (url === '/api/v1/agents/agt-web1/profile') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            agent_id: 'agt-web1',
+            hostname: 'web-node-1',
+            os_version: '9.6',
+            arch: 'x86_64',
+            hardware: {},
+            operator_meta: { owners: ['ops'] }
+          };
+        }
+      };
+    }
+    if (url.startsWith('/api/v1/node-ops/jobs')) {
+      return { ok: true, status: 200, async json() { return { jobs: [] }; } };
+    }
+    if (url === '/api/v1/repocache/analyze' && opts.method === 'POST') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            not_found_targets: [],
+            suggestions: {},
+            graph: { nodes: [{ id: 'openssl', name: 'openssl', role: 'target', evr: '1:3.2.2' }], edges: [] },
+            impact: { target_packages: ['openssl'], impacted_packages: [] }
+          };
+        }
+      };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  const context = vm.createContext({
+    document,
+    window: { scrollTo() {}, addEventListener() {}, devicePixelRatio: 1, matchMedia: () => ({ addEventListener() {} }) },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    matchMedia: () => ({ addEventListener() {} }),
+    devicePixelRatio: 1,
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: fn => fn(0),
+    localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    fetch,
+    Intl,
+    URL,
+    URLSearchParams,
+    Option: class { constructor(text = '', value = '') { this.text = text; this.value = value; this.textContent = text; } },
+    Blob: class {},
+    FormData: class {},
+    setTimeout() {},
+    clearTimeout() {},
+    confirm: () => true,
+    console
+  });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+  vm.runInContext(`
+    state.session = { authenticated: true, role: 'super_admin' };
+    state.agents = [{ agent_id: 'agt-web1', hostname: 'web-node-1', os_version: '9.6', arch: 'x86_64' }];
+    state.fleetCves = {
+      items: [{
+        cve_id: 'CVE-2026-9999',
+        advisory_id: 'RHSA-2026:1234',
+        severity: 'Critical',
+        max_cvss: 9.8,
+        max_epss: 0.42,
+        has_kev: true,
+        has_track_a: true,
+        packages: ['openssl', 'openssl-libs'],
+        distros: ['RHEL 9.6'],
+        impact: { reboot_hosts_count: 0, service_restart_hosts_count: 1, affected_services: ['sshd.service'] },
+        affected_hosts: [{
+          agent_id: 'agt-web1',
+          hostname: 'web-node-1',
+          os_distro: 'RHEL 9.6',
+          os_version: '9.6',
+          package_name: 'openssl',
+          installed_evr: '1:3.2.2-6.el9_5.1',
+          fixed_evr: '1:3.5.9-1.el9_8.1',
+          track: 'A',
+          excepted: false
+        }]
+      }]
+    };
+  `, context);
+
+  // 1. Safe advisory external URL validation
+  const safeErrata = vm.runInContext("buildAdvisoryLink('RHSA-2026:1234')", context);
+  assert.equal(safeErrata.tagName, 'A');
+  assert.equal(safeErrata.href, 'https://access.redhat.com/errata/RHSA-2026%3A1234');
+  assert.equal(safeErrata.target, '_blank');
+  assert.equal(safeErrata.rel, 'noopener noreferrer');
+
+  const unsafeErrata = vm.runInContext("buildAdvisoryLink('javascript:alert(1)')", context);
+  assert.equal(unsafeErrata.tagName, 'SPAN');
+  assert.equal(unsafeErrata.href, '');
+
+  // 2. CVE detail modal opens with zero innerHTML and contains host/package links
+  await vm.runInContext("openCveDetail('CVE-2026-9999')", context);
+  assert.equal(fields.get('cveDetailModal').hidden, false);
+  assert.equal(fields.get('cveDetailModalTitle').textContent, 'CVE-2026-9999');
+  assert.ok(fields.get('cveDetailModalBadge').textContent.includes('CISA KEV'));
+  assert.ok(fields.get('cveDetailModalBody').textContent.includes('web-node-1'));
+  assert.ok(fields.get('cveDetailModalBody').textContent.includes('openssl'));
+  assert.equal(cveModalInnerHtmlSets, 0, 'CVE detail modal must never assign innerHTML');
+
+  // 3. Clicking host link closes modal, switches to hosts tab, and loads profile + history
+  await vm.runInContext("openHostDetailPage('agt-web1')", context);
+  assert.equal(fields.get('cveDetailModal').hidden, true);
+  assert.equal(vm.runInContext('currentView', context), 'hosts');
+  assert.ok(calls.some(c => c.url === '/api/v1/agents/agt-web1/profile'));
+  assert.ok(calls.some(c => c.url.includes('/api/v1/node-ops/jobs?agent_id=agt-web1')));
+
+  // 4. Clicking package link jumps to graph tab and analyzes the package
+  await vm.runInContext("openPackageEntity('openssl', 'agt-web1')", context);
+  assert.equal(vm.runInContext('currentView', context), 'graph');
+  assert.equal(fields.get('standalonePkgInput').value, 'openssl');
+  assert.equal(fields.get('standaloneOsVer').value, '9.6');
+  assert.ok(calls.some(c => c.url === '/api/v1/repocache/analyze' && c.method === 'POST'));
 });

@@ -12,6 +12,7 @@
     --accent: var(--text); --blast: var(--edge); --active: #e2e2e4;
     --safe: #226344; --safe-bg: #eaf4ed; --imp: #845410; --warn-bg: #fbf2df;
     --crit: #a33131; --kev: #912d32; --danger-bg: #faecec; --mod: var(--imp);
+    --link: #0b5cab;
     --space: clamp(14px, 1.8vw, 28px);
     font: 13.5px/1.48 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
     font-variant-numeric: tabular-nums;
@@ -22,6 +23,7 @@
       --border: #404044; --edge: #88888e; --text: #f1f1f2; --muted: #b6b6bb; --active: #37373b;
       --safe: #96d6ad; --safe-bg: #23362b; --imp: #eac182; --warn-bg: #3b3022;
       --crit: #ffa9a6; --kev: #ff9fa6; --danger-bg: #41282b;
+      --link: #72b6ff;
     }
   }
   *, *::before, *::after { box-sizing: border-box; }
@@ -276,6 +278,13 @@
   .expand-sub-title { font-size: 12px; font-weight: 700; color: var(--text); margin: 10px 0 5px; }
   .expand-sub-title:first-of-type { margin-top: 4px; }
   .has-tip { text-decoration: underline dotted var(--edge); text-underline-offset: 3px; cursor: help; }
+  .entity-link {
+    display: inline; padding: 0; margin: 0; min-height: 0; border: 0;
+    background: transparent; color: var(--link); font: inherit; font-weight: 600;
+    text-align: left; text-decoration: none; cursor: pointer; vertical-align: baseline;
+  }
+  .entity-link:hover { background: transparent; text-decoration: underline; text-underline-offset: 2px; }
+  a.entity-link { color: var(--link); }
   .graph-matches { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px; border-top: 1px solid var(--border); align-items: center; font-size: 12px; color: var(--muted); }
   .login-overlay { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; padding: 16px; background: rgba(0,0,0,.48); }
   .log-modal-overlay {
@@ -2148,6 +2157,21 @@ make stop      # 실행 중 서버 안전 종료</div>
         <tr><td colspan="6" style="text-align:center;color:var(--muted);padding:18px;">버킷이 비어 있습니다.</td></tr>
       </tbody>
     </table></div>
+  </div>
+</div>
+
+<div id="cveDetailModal" class="log-modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="cveDetailModalTitle" data-click="onCveDetailBackdrop">
+  <div class="log-modal-card">
+    <div class="card-title" style="margin:0;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span id="cveDetailModalTitle" class="mono">CVE 상세</span>
+        <span id="cveDetailModalBadge" class="pill pill-muted">—</span>
+      </div>
+      <div class="toolbar-group" id="cveDetailModalActions">
+        <button type="button" class="sm" data-click="closeCveDetailModal">닫기 ✕</button>
+      </div>
+    </div>
+    <div id="cveDetailModalBody" style="overflow:auto;max-height:70vh;text-align:left;font-size:12.5px;"></div>
   </div>
 </div>
 <script src="/console.js"></script>

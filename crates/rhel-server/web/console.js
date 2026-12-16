@@ -895,14 +895,14 @@ function renderFindings() {
       ? `<span class="pill pill-kev">CISA KEV</span><div style="font-size:11px;color:var(--crit);margin-top:2px;">EPSS ${escapeHtml((f.max_epss*100).toFixed(1))}%</div>`
       : `<span style="font-size:11.5px;color:var(--muted);">EPSS ${escapeHtml((f.max_epss*100).toFixed(1))}%</span>`;
     const cveHtml = (f.cves || []).slice(0, 3).map(c =>
-      `<div style="margin-bottom:3px;"><span class="mono" style="color:var(--accent);">${escapeHtml(c.id)}</span> (${escapeHtml(c.cvss_score)})</div>`
+      `<div style="margin-bottom:3px;"><button type="button" class="entity-link mono" data-click="openCveDetail" data-args="${escapeHtml(JSON.stringify([c.id]))}">${escapeHtml(c.id)}</button> (${escapeHtml(c.cvss_score)})</div>`
     ).join('') || `<span style="color:var(--muted);font-size:11.5px;">${escapeHtml(f.title)}</span>`;
 
     return `<tr>
       <td><input type="checkbox" aria-label="${escapeHtml(f.package_name)} 선택" ${escapeHtml(checked)} data-change="togglePkg" data-args="${escapeHtml(JSON.stringify([f.package_name]))}" /></td>
-      <td><strong>${escapeHtml(f.package_name)}</strong><div style="font-size:11px;color:var(--muted);">Risk ${escapeHtml(f.risk_score)}</div></td>
+      <td><button type="button" class="entity-link mono" data-click="openPackageEntity" data-args="${escapeHtml(JSON.stringify([f.package_name]))}">${escapeHtml(f.package_name)}</button><div style="font-size:11px;color:var(--muted);">Risk ${escapeHtml(f.risk_score)}</div></td>
       <td class="mono">${escapeHtml(f.installed_evr)}<br/>${f.fixed_evr ? `<span style="color:var(--safe);">→ ${escapeHtml(f.fixed_evr)}</span>` : `<span style="color:var(--muted);">수정 버전 미발행 (Track B)</span>`}</td>
-      <td><span class="mono">${escapeHtml(f.advisory_id)}</span></td>
+      <td>${buildAdvisoryHtml(f.advisory_id)}</td>
       <td><span class="pill ${escapeHtml(sevClass)}">${escapeHtml(f.severity)}</span> <span class="mono">${escapeHtml(f.max_cvss.toFixed(1))}</span></td>
       <td>${kevHtml}</td>
       <td>${cveHtml}</td>
@@ -2988,7 +2988,7 @@ function renderAgentsTable() {
 
     return `<tr>
       <td><input type="checkbox" aria-label="${escapeHtml(agt.hostname)} 선택" data-change="toggleHostClusterSelect" data-args="${agtArgs}" ${checkedAttr} /></td>
-      <td data-click="selectHostProfile" data-args="${agtArgs}" style="cursor:pointer;"><strong>${escapeHtml(agt.hostname)}</strong>${hostInfoIcon}${critPill}${groupPill}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.agent_id)}</div>${ownerTagsLine}</td>
+      <td data-click="selectHostProfile" data-args="${agtArgs}" style="cursor:pointer;"><button type="button" class="entity-link" data-click="selectHostProfile" data-args="${agtArgs}">${escapeHtml(agt.hostname)}</button>${hostInfoIcon}${critPill}${groupPill}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.agent_id)}</div>${ownerTagsLine}</td>
       <td>${escapeHtml(agt.os_name || '')} ${escapeHtml(agt.os_version || '')}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.arch || '')}</div>${kernelLine}${hwLine}</td>
       <td>${statusBadge} ${rootBadge}${modeLabel}${binBadge}</td>
       <td>${rebootBadge}${pendingSvcs}</td>
@@ -3347,8 +3347,8 @@ function renderHostPatchHistoryTable(tbodyId, badgeId, jobs, statusFilter = '') 
     const stCls = st === 'completed' ? 'pill-safe' : (st === 'failed' || st === 'rejected' ? 'pill-critical' : (st === 'rolled_back' ? 'pill-important' : 'pill-moderate'));
     const tr = domEl('tr', {},
       domEl('td', {},
-        domEl('strong', { className: 'mono', text: j.job_id || '' }),
-        j.batch_id ? domEl('div', {}, domEl('span', { className: 'pill pill-muted mono', style: 'font-size:10px;margin-top:2px;', text: j.batch_id })) : null
+        buildJobLink(j.job_id || ''),
+        j.batch_id ? domEl('div', { style: 'margin-top:2px;' }, buildBatchLink(j.batch_id)) : null
       ),
       domEl('td', { title: target.tooltip },
         domEl('div', { style: 'font-weight:600;', text: target.headline }),
@@ -3760,12 +3760,17 @@ function renderAudit() {
       batchMatch ? `<button type="button" class="sm" style="margin-left:6px;" data-click="jumpToBatchFromAudit" data-args="${escapeHtml(JSON.stringify([batchMatch[1]]))}">배치 보기</button><button type="button" class="sm" style="margin-left:4px;" data-click="downloadBatchEvidence" data-args="${escapeHtml(JSON.stringify([batchMatch[1], 'csv']))}">증적 CSV</button>` : '',
       jobMatch ? `<button type="button" class="sm" style="margin-left:6px;" data-click="jumpToJobFromAudit" data-args="${escapeHtml(JSON.stringify([jobMatch[1]]))}">로그 보기</button>` : ''
     ].filter(Boolean).join('');
+    const targetHtml = /^agt-/.test(String(e.target || ''))
+      ? `<button type="button" class="entity-link mono" data-click="openHostDetailPage" data-args="${escapeHtml(JSON.stringify([e.target]))}">${escapeHtml(e.target)}</button>`
+      : (/^nbatch-/.test(String(e.target || ''))
+        ? `<button type="button" class="entity-link mono" data-click="jumpToBatchFromAudit" data-args="${escapeHtml(JSON.stringify([e.target]))}">${escapeHtml(e.target)}</button>`
+        : escapeHtml(e.target));
     return `<tr>
       <td class="mono">#${escapeHtml(e.seq)}</td>
       <td class="mono">${escapeHtml(dt)}</td>
       <td class="mono"><strong>${escapeHtml(e.actor)}</strong></td>
       <td class="mono" style="color:var(--accent);">${escapeHtml(e.action)}</td>
-      <td class="mono">${escapeHtml(e.target)}</td>
+      <td class="mono">${targetHtml}</td>
       <td><span class="pill ${escapeHtml(cls)}">${escapeHtml(e.status)}</span></td>
       <td style="font-size:11.5px;">${escapeHtml(e.detail)}${traceBtns}</td>
       <td class="mono" style="color:var(--muted);">${escapeHtml((e.prev_hash||'').slice(0,10))}… → <span style="color:var(--text);">${escapeHtml((e.entry_hash||'').slice(0,12))}…</span></td>
@@ -4283,6 +4288,21 @@ function domEl(tag, opts = {}, ...children) {
   if (opts.style) node.style.cssText = opts.style;
   if (opts.type) node.type = opts.type;
   if (opts.title) node.title = opts.title;
+  if (opts.href) {
+    if (typeof node.setAttribute === 'function') node.setAttribute('href', String(opts.href));
+    else node.href = String(opts.href);
+  }
+  if (opts.target) {
+    if (typeof node.setAttribute === 'function') node.setAttribute('target', String(opts.target));
+    else node.target = String(opts.target);
+  }
+  if (opts.rel) {
+    if (typeof node.setAttribute === 'function') node.setAttribute('rel', String(opts.rel));
+    else node.rel = String(opts.rel);
+  }
+  if (opts['aria-label'] && typeof node.setAttribute === 'function') {
+    node.setAttribute('aria-label', String(opts['aria-label']));
+  }
   if (opts.disabled !== undefined) node.disabled = Boolean(opts.disabled);
   if (opts.checked !== undefined) node.checked = Boolean(opts.checked);
   if (opts.value !== undefined) node.value = String(opts.value);
@@ -4398,8 +4418,8 @@ function renderFleetCves() {
     const tr = domEl('tr');
 
     const tdCve = domEl('td', {},
-      domEl('strong', { className: 'mono', text: item.cve_id || '' }),
-      domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: item.advisory_id || '-' })
+      buildCveLink(item.cve_id || ''),
+      domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);' }, buildAdvisoryLink(item.advisory_id || ''))
     );
 
     const tdSev = domEl('td', {},
@@ -4429,7 +4449,19 @@ function renderFleetCves() {
         : null
     );
 
-    const tdPkgs = domEl('td', { className: 'mono', text: (item.packages || []).join(', ') || '-' });
+    const tdPkgs = domEl('td', { className: 'mono' });
+    const pkgList = Array.isArray(item.packages) ? item.packages : [];
+    if (pkgList.length === 0) {
+      tdPkgs.textContent = '-';
+    } else {
+      const pkgWrap = domEl('div', { style: 'display:flex;flex-wrap:wrap;gap:4px;' });
+      pkgList.slice(0, 5).forEach((p, idx) => {
+        pkgWrap.appendChild(buildPkgLink(p));
+        if (idx < Math.min(pkgList.length, 5) - 1) pkgWrap.appendChild(domEl('span', { text: ',' }));
+      });
+      if (pkgList.length > 5) pkgWrap.appendChild(domEl('span', { style: 'color:var(--muted);', text: `외 ${pkgList.length - 5}개` }));
+      tdPkgs.appendChild(pkgWrap);
+    }
 
     const hostsList = item.affected_hosts || [];
     const distros = item.distros || [...new Set(hostsList.map(h => h.os_distro || h.os_version || '').filter(Boolean))];
@@ -4780,7 +4812,7 @@ function buildFleetPkgExpandRow(grp) {
       actBtns.appendChild(domEl('span', { className: 'pill pill-muted', text: h.excepted ? '예외 승인됨' : (h.track !== 'A' ? 'Track B' : '미등록') }));
     }
     tr.append(
-      domEl('td', {}, domEl('strong', { text: h.hostname || h.agent_id }), buildHostInfoIcon(h.agent_id || h.hostname)),
+      domEl('td', {}, buildHostLink(h.agent_id, h.hostname || h.agent_id), buildHostInfoIcon(h.agent_id || h.hostname)),
       domEl('td', {}, domEl('span', { className: 'pill pill-dep', text: h.os_distro || h.os_version || '-' })),
       domEl('td', { className: 'mono', style: 'color:' + (h.fixed_evr ? 'var(--safe)' : 'var(--muted)') + ';', text: verArrow }),
       domEl('td', {}, domEl('span', { className: h.kevCount > 0 ? 'pill pill-kev' : 'pill pill-safe', text: `CVE ${h.cveList.length}건 해소${h.kevCount > 0 ? ` (KEV ${h.kevCount})` : ''}` })),
@@ -4807,8 +4839,8 @@ function buildFleetPkgExpandRow(grp) {
     const sLow = String(c.severity || 'Moderate').toLowerCase();
     const sCls = sLow === 'critical' ? 'pill-critical' : (sLow === 'important' ? 'pill-important' : 'pill-moderate');
     cveBody.appendChild(domEl('tr', {},
-      domEl('td', { className: 'mono', text: c.cve_id || '' }),
-      domEl('td', { className: 'mono', text: c.advisory_id || '-' }),
+      domEl('td', {}, buildCveLink(c.cve_id || '')),
+      domEl('td', { className: 'mono' }, buildAdvisoryLink(c.advisory_id || '')),
       domEl('td', {}, domEl('span', { className: `pill ${sCls}`, text: `${c.severity || ''} (${Number(c.max_cvss || 0).toFixed(1)})` })),
       domEl('td', {},
         c.has_kev ? domEl('span', { className: 'pill pill-kev', text: 'KEV' }) : domEl('span', { className: 'pill pill-muted', text: `EPSS ${(Number(c.max_epss || 0) * 100).toFixed(1)}%` })
@@ -4909,12 +4941,15 @@ function renderFleetPkgGrouped(filteredItems) {
 
     const tr = domEl('tr', {},
       domEl('td', {},
-        domEl('strong', { className: 'mono', text: g.package_name }),
-        domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: g.advisoryList.slice(0, 2).join(', ') || '-' })
+        buildPkgLink(g.package_name),
+        domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);' }, buildAdvisoryLink(g.advisoryList[0] || ''))
       ),
       domEl('td', {},
         domEl('span', { className: g.kevCount > 0 ? 'pill pill-kev' : 'pill pill-dep', text: `CVE ${g.cves.length}건${g.kevCount > 0 ? ` · KEV ${g.kevCount}` : ''}` }),
-        domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: cvePreview })
+        domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;display:flex;gap:4px;flex-wrap:wrap;' },
+          ...g.cves.slice(0, 2).map(c => buildCveLink(c.cve_id || '')),
+          g.cves.length > 2 ? domEl('span', { text: `외 ${g.cves.length - 2}건` }) : null
+        )
       ),
       domEl('td', {},
         domEl('span', { className: `pill ${sevCls}`, text: g.maxSeverity }),
@@ -5074,7 +5109,7 @@ function buildFleetImpactExpandRow(allItems, selected) {
       const clearInfo = perHostClear[idx];
       const groupMeta = [h.host_group, h.criticality].filter(Boolean).join(' · ') || '미분류';
       const tdHost = domEl('td', {},
-        domEl('strong', { text: h.hostname || h.agent_id || '-' }),
+        buildHostLink(h.agent_id, h.hostname || h.agent_id || '-'),
         buildHostInfoIcon(h.agent_id || h.hostname),
         domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `${h.agent_id || '단건스캔'} (${groupMeta})` })
       );
@@ -5085,7 +5120,7 @@ function buildFleetImpactExpandRow(allItems, selected) {
       const tdOwners = domEl('td', { text: (h.owners && h.owners.length) ? h.owners.join(', ') : '-' });
       const verArrow = h.fixed_evr ? `${h.installed_evr || ''} → ${h.fixed_evr}` : `${h.installed_evr || ''} (수정판 미발행)`;
       const tdPkg = domEl('td', {},
-        domEl('strong', { className: 'mono', text: h.package_name || '' }),
+        buildPkgLink(h.package_name || '', h.agent_id || ''),
         domEl('div', { className: 'mono', style: 'font-size:11px;color:' + (h.fixed_evr ? 'var(--safe)' : 'var(--muted)') + ';', text: verArrow }),
         h.fix_strategy_label
           ? domEl('div', { style: 'font-size:11px;color:var(--accent);margin-top:2px;', text: h.fix_strategy_label })
@@ -5512,7 +5547,7 @@ function renderFleetBasket() {
   const rows = groups.map(g => {
     const tr = domEl('tr');
     const tdHost = domEl('td', {},
-      domEl('strong', { text: g.hostname }),
+      buildHostLink(g.agent_id, g.hostname),
       buildHostInfoIcon(g.agent_id || g.hostname),
       domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `${g.os_distro || g.os_version || 'RHEL'} · ${g.agent_id}` })
     );
@@ -5736,8 +5771,12 @@ function renderFleetExceptions() {
     const statusCls = e.active ? 'pill-safe' : 'pill-muted';
 
     const tdId = domEl('td', { className: 'mono', text: e.exception_id || '' });
-    const tdCve = domEl('td', { className: 'mono', text: e.cve_id || '' });
-    const tdScope = domEl('td', { className: 'mono', text: scopeText });
+    const tdCve = domEl('td', {}, buildCveLink(e.cve_id || ''));
+    const tdScope = domEl('td', { className: 'mono' },
+      e.agent_id ? buildHostLink(e.agent_id, e.agent_id) : domEl('span', { text: '전체 호스트(Fleet)' }),
+      e.package_name ? domEl('span', { style: 'color:var(--muted);', text: ' · ' }) : null,
+      e.package_name ? buildPkgLink(e.package_name, e.agent_id || '') : null
+    );
     const tdDec = domEl('td', {},
       domEl('span', { className: 'pill pill-dep', text: e.decision || '' }),
       domEl('div', { style: 'font-size:11.5px;margin-top:2px;', text: e.reason || '' })
@@ -6206,6 +6245,398 @@ function buildHostInfoIcon(agentOrId) {
     text: 'i',
     'aria-label': '호스트 상세 및 보안·rpmdb 정보'
   });
+}
+
+// --- 교차 뷰 엔티티 링크 빌더 & 네비게이터 ---
+function buildAdvisoryUrl(advisoryId) {
+  const id = String(advisoryId || '').trim();
+  if (/^RH[SBE]A-\d{4}:\d+$/i.test(id)) {
+    return `https://access.redhat.com/errata/${encodeURIComponent(id.toUpperCase())}`;
+  }
+  return '';
+}
+
+function buildCveExternalUrl(cveId) {
+  const id = String(cveId || '').trim();
+  if (/^CVE-\d{4}-\d{4,}$/i.test(id)) {
+    return `https://access.redhat.com/security/cve/${encodeURIComponent(id.toUpperCase())}`;
+  }
+  return '';
+}
+
+function buildAdvisoryLink(advisoryId) {
+  const id = String(advisoryId || '').trim();
+  if (!id || id === '-') return domEl('span', { className: 'mono', text: '-' });
+  const url = buildAdvisoryUrl(id);
+  if (!url) return domEl('span', { className: 'mono', text: id });
+  return domEl('a', {
+    className: 'entity-link mono',
+    href: url,
+    target: '_blank',
+    rel: 'noopener noreferrer',
+    title: `Red Hat Errata (${id}) 새 창에서 열기`,
+    text: id
+  });
+}
+
+function buildAdvisoryHtml(advisoryId) {
+  const id = String(advisoryId || '').trim();
+  if (!id || id === '-') return '<span class="mono">-</span>';
+  const url = buildAdvisoryUrl(id);
+  if (!url) return `<span class="mono">${escapeHtml(id)}</span>`;
+  return `<a class="entity-link mono" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" title="Red Hat Errata (${escapeHtml(id)}) 새 창에서 열기">${escapeHtml(id)}</a>`;
+}
+
+function buildCveLink(cveId) {
+  const id = String(cveId || '').trim();
+  if (!id) return domEl('span', { className: 'mono', text: '-' });
+  return domEl('button', {
+    type: 'button',
+    className: 'entity-link mono',
+    title: `${id} 상세 및 영향 서버 보기`,
+    text: id,
+    dataset: { click: 'openCveDetail', args: JSON.stringify([id]) }
+  });
+}
+
+function buildPkgLink(pkgName, agentId = '') {
+  const name = String(pkgName || '').trim();
+  if (!name) return domEl('span', { className: 'mono', text: '-' });
+  return domEl('button', {
+    type: 'button',
+    className: 'entity-link mono',
+    title: `${name} 패키지 의존성 · 영향도 분석으로 이동`,
+    text: name,
+    dataset: { click: 'openPackageEntity', args: JSON.stringify([name, String(agentId || '')]) }
+  });
+}
+
+function buildHostLink(agentId, label = '') {
+  const aid = String(agentId || '').trim();
+  const txt = String(label || aid || '-').trim() || '-';
+  if (!aid) return domEl('strong', { text: txt });
+  return domEl('button', {
+    type: 'button',
+    className: 'entity-link',
+    title: `${txt} 호스트 상세 프로필 · 패치 이력으로 이동`,
+    text: txt,
+    dataset: { click: 'openHostDetailPage', args: JSON.stringify([aid]) }
+  });
+}
+
+function buildBatchLink(batchId) {
+  const bid = String(batchId || '').trim();
+  if (!bid) return domEl('span', { className: 'mono', text: '-' });
+  return domEl('button', {
+    type: 'button',
+    className: 'entity-link mono',
+    style: 'font-size:11px;',
+    title: `배치 ${bid} 분할 작업 · 증적 화면으로 이동`,
+    text: bid,
+    dataset: { click: 'jumpToBatchFromAudit', args: JSON.stringify([bid]) }
+  });
+}
+
+function buildJobLink(jobId) {
+  const jid = String(jobId || '').trim();
+  if (!jid) return domEl('span', { className: 'mono', text: '-' });
+  return domEl('button', {
+    type: 'button',
+    className: 'entity-link mono',
+    title: `작업 ${jid} 실행 로그 · 서명 검증 모달 열기`,
+    text: jid,
+    dataset: { click: 'openNodeOpsLogModal', args: JSON.stringify([jid]) }
+  });
+}
+
+function closeAllEntityModals() {
+  closeCveDetailModal();
+  if (state.nodeOpsModalJobId) closeNodeOpsLogModal();
+  const bucketModal = byId('patchBucketModal');
+  if (bucketModal && !bucketModal.hidden) closePatchBucketModal();
+}
+
+async function openHostDetailPage(agentId) {
+  const aid = String(agentId || '').trim();
+  if (!aid) return;
+  closeAllEntityModals();
+  await switchTab('hosts');
+  await selectHostProfile(aid);
+  byId('hostDetailCard')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+}
+
+async function openPackageEntity(pkgName, agentId = '') {
+  const name = String(pkgName || '').trim();
+  if (!name) return;
+  closeAllEntityModals();
+  const aid = String(agentId || '').trim();
+  const agt = aid ? (state.agents || []).find(a => a.agent_id === aid) : null;
+  if (aid) {
+    const matchScan = (state.scans || []).find(s => s.agent_id === aid || (agt?.hostname && s.hostname === agt.hostname));
+    if (matchScan && matchScan.scan_id && matchScan.scan_id !== state.scanId) {
+      const sel = byId('hostSelect');
+      if (sel) sel.value = matchScan.scan_id;
+      await loadScan(matchScan.scan_id);
+    }
+  }
+  const hasInGraph = Boolean(state.scanId && Array.isArray(state.graph?.nodes) && state.graph.nodes.some(n => n.id === name));
+  if (hasInGraph) {
+    await inspectSingleInGraph(name);
+    return;
+  }
+  await switchTab('graph');
+  if (state.standaloneTargets instanceof Set) {
+    state.standaloneTargets.clear();
+    state.standaloneTargets.add(name);
+  }
+  const inp = byId('standalonePkgInput');
+  if (inp) inp.value = name;
+  const osInp = byId('standaloneOsVer');
+  if (osInp && agt?.os_version) osInp.value = agt.os_version;
+  if (typeof renderStandaloneSelectedChips === 'function') renderStandaloneSelectedChips();
+  await analyzeStandalonePackage();
+}
+
+function closeCveDetailModal() {
+  state.cveDetailModalId = '';
+  const modal = byId('cveDetailModal');
+  if (modal) modal.hidden = true;
+}
+
+function onCveDetailBackdrop(e) {
+  if (e && e.target && e.target.id === 'cveDetailModal') {
+    closeCveDetailModal();
+  }
+}
+
+async function jumpToFleetCve(cveId) {
+  const id = String(cveId || '').trim();
+  closeCveDetailModal();
+  state.fleetCveGroupMode = 'cve';
+  state.selectedFleetCveId = id;
+  const search = byId('fleetCveSearch');
+  if (search) search.value = id;
+  await switchTab('fleet-cve');
+  if (!state.fleetCves) await loadFleetCves();
+  else renderFleetCves();
+}
+
+async function jumpToFleetCveException(cveId, pkgName = '') {
+  const id = String(cveId || '').trim();
+  closeCveDetailModal();
+  await switchTab('fleet-cve');
+  prefillFleetException(id, pkgName || '');
+}
+
+function renderCveDetailModalContent(cveId, item, fallbackFindings = []) {
+  const titleEl = byId('cveDetailModalTitle');
+  const badgeEl = byId('cveDetailModalBadge');
+  const actionsEl = byId('cveDetailModalActions');
+  const bodyEl = byId('cveDetailModalBody');
+  if (!bodyEl) return;
+
+  if (titleEl) titleEl.textContent = cveId;
+  const sev = item?.severity || fallbackFindings[0]?.severity || 'Unknown';
+  const sevLow = String(sev).toLowerCase();
+  const sevCls = sevLow === 'critical' ? 'pill-critical' : (sevLow === 'important' ? 'pill-important' : (sevLow === 'moderate' ? 'pill-moderate' : 'pill-muted'));
+  const cvss = Number(item?.max_cvss ?? fallbackFindings[0]?.max_cvss ?? 0);
+  const hasKev = Boolean(item?.has_kev || fallbackFindings.some(f => f.has_kev));
+
+  if (badgeEl) {
+    badgeEl.className = `pill ${hasKev ? 'pill-kev' : sevCls}`;
+    badgeEl.textContent = `${sev} · CVSS ${cvss.toFixed(1)}${hasKev ? ' · CISA KEV' : ''}`;
+  }
+
+  const hosts = Array.isArray(item?.affected_hosts) ? item.affected_hosts : [];
+  const patchableAgents = [...new Set(hosts.filter(h => h.agent_id && h.track === 'A' && !h.excepted).map(h => h.agent_id))];
+  const packages = item?.packages?.length
+    ? item.packages
+    : [...new Set(fallbackFindings.map(f => f.package_name).filter(Boolean))];
+  const advisoryId = item?.advisory_id || fallbackFindings[0]?.advisory_id || '';
+  const firstPkg = packages[0] || '';
+
+  if (actionsEl) {
+    actionsEl.textContent = '';
+    actionsEl.appendChild(domEl('button', {
+      type: 'button',
+      className: 'sm',
+      text: '전체 보안 현황에서 보기',
+      dataset: { click: 'jumpToFleetCve', args: JSON.stringify([cveId]) }
+    }));
+    actionsEl.appendChild(domEl('button', {
+      type: 'button',
+      className: 'sm',
+      text: '예외 등록',
+      dataset: { click: 'jumpToFleetCveException', args: JSON.stringify([cveId, firstPkg]) }
+    }));
+    if (patchableAgents.length > 0) {
+      actionsEl.appendChild(domEl('button', {
+        type: 'button',
+        className: 'sm primary',
+        text: `영향 서버 ${patchableAgents.length}대 전체 패치`,
+        dataset: { click: 'remediateFleetCveAll', args: JSON.stringify([cveId]) }
+      }));
+    }
+    actionsEl.appendChild(domEl('button', {
+      type: 'button',
+      className: 'sm',
+      text: '닫기 ✕',
+      dataset: { click: 'closeCveDetailModal' }
+    }));
+  }
+
+  bodyEl.textContent = '';
+  const epssPct = (Number(item?.max_epss ?? fallbackFindings[0]?.max_epss ?? 0) * 100).toFixed(2) + '%';
+  const distros = (item?.distros || []).join(', ') || (state.summary?.os_version ? `RHEL ${state.summary.os_version}` : '-');
+  const imp = item?.impact || {};
+  const svcsText = (imp.affected_services || []).length > 0 ? imp.affected_services.join(', ') : '없음';
+  const rhUrl = buildCveExternalUrl(cveId);
+  const nvdUrl = /^CVE-\d{4}-\d{4,}$/i.test(cveId) ? `https://nvd.nist.gov/vuln/detail/${encodeURIComponent(cveId.toUpperCase())}` : '';
+
+  const extLinks = domEl('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;' });
+  if (rhUrl) {
+    extLinks.appendChild(domEl('a', {
+      className: 'entity-link',
+      href: rhUrl,
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      text: 'Red Hat CVE 페이지 ↗'
+    }));
+  }
+  if (nvdUrl) {
+    extLinks.appendChild(domEl('a', {
+      className: 'entity-link',
+      href: nvdUrl,
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      text: 'NVD 상세 ↗'
+    }));
+  }
+  if (advisoryId) {
+    extLinks.appendChild(domEl('span', { style: 'color:var(--muted);', text: '·' }));
+    extLinks.appendChild(buildAdvisoryLink(advisoryId));
+  }
+
+  const metaBox = domEl('div', {
+    style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:8px;padding:10px 12px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);margin-bottom:12px;'
+  },
+    domEl('div', {}, domEl('div', { style: 'font-size:11px;color:var(--muted);', text: '위험도 · EPSS' }), domEl('div', { style: 'font-weight:600;', text: `${sev} · CVSS ${cvss.toFixed(1)} · EPSS ${epssPct}` })),
+    domEl('div', {}, domEl('div', { style: 'font-size:11px;color:var(--muted);', text: '패치 가능 상태' }), domEl('div', { style: 'font-weight:600;', text: item ? (item.has_track_a ? `Track A 패치 가능 (${patchableAgents.length}/${hosts.length}대)` : 'Track B (수정판 미발행)') : (fallbackFindings.length ? '단건 스캔 기준 탐지됨' : '전사 영향 서버 없음') })),
+    domEl('div', {}, domEl('div', { style: 'font-size:11px;color:var(--muted);', text: '배포판 / 영향 서버' }), domEl('div', { style: 'font-weight:600;', text: `${distros} · ${hosts.length || fallbackFindings.length}대` })),
+    domEl('div', {}, domEl('div', { style: 'font-size:11px;color:var(--muted);', text: '재부팅 · 서비스 영향' }), domEl('div', { style: 'font-weight:600;', text: `재부팅 ${imp.reboot_hosts_count || 0}대 · 재시작 ${imp.service_restart_hosts_count || 0}대 (${svcsText})` }))
+  );
+  bodyEl.appendChild(metaBox);
+
+  if (extLinks.childNodes.length > 0) {
+    bodyEl.appendChild(domEl('div', { style: 'margin-bottom:12px;font-size:12px;' }, extLinks));
+  }
+
+  if (packages.length > 0) {
+    const pkgWrap = domEl('div', { style: 'margin-bottom:12px;' },
+      domEl('div', { className: 'expand-sub-title', text: `영향 패키지 (${packages.length}개 · 클릭 시 의존성 분석 이동)` }),
+      domEl('div', { className: 'chip-list' }, ...packages.map(p => domEl('span', { className: 'chip' }, buildPkgLink(p))))
+    );
+    bodyEl.appendChild(pkgWrap);
+  }
+
+  if (hosts.length > 0) {
+    bodyEl.appendChild(domEl('div', { className: 'expand-sub-title', text: `영향받는 서버 (${hosts.length}대 · 서버/패키지 클릭 이동)` }));
+    const tbody = domEl('tbody');
+    hosts.forEach(h => {
+      const verArrow = h.fixed_evr ? `${h.installed_evr || ''} → ${h.fixed_evr}` : `${h.installed_evr || ''} (수정판 미발행)`;
+      const act = domEl('div', { className: 'toolbar-group' });
+      if (h.agent_id && h.track === 'A' && !h.excepted) {
+        const inB = isInFleetBasket(h.agent_id, h.package_name || '');
+        act.appendChild(domEl('button', {
+          type: 'button',
+          className: inB ? 'sm primary' : 'sm',
+          text: inB ? '✓ 담김' : '+ 담기',
+          dataset: { click: 'toggleFleetHostBasket', args: JSON.stringify([cveId, h.agent_id, h.package_name || '']) }
+        }));
+        if (h.upgrade_minor) {
+          act.appendChild(domEl('button', {
+            type: 'button',
+            className: 'sm primary',
+            text: `RHEL ${h.upgrade_minor} 판올림`,
+            dataset: { click: 'upgradeHostMinorFromFleet', args: JSON.stringify([h.agent_id, h.upgrade_minor, cveId]) }
+          }));
+        } else {
+          act.appendChild(domEl('button', {
+            type: 'button',
+            className: 'sm primary',
+            text: '이 서버 패치',
+            dataset: { click: 'remediateFleetCve', args: JSON.stringify([h.agent_id, cveId, advisoryId, [h.package_name || '']]) }
+          }));
+        }
+      } else if (h.agent_id) {
+        act.appendChild(domEl('button', {
+          type: 'button',
+          className: 'sm',
+          text: '호스트 상세',
+          dataset: { click: 'openHostDetailPage', args: JSON.stringify([h.agent_id]) }
+        }));
+      }
+      tbody.appendChild(domEl('tr', {},
+        domEl('td', {}, buildHostLink(h.agent_id, h.hostname || h.agent_id || '-'), buildHostInfoIcon(h.agent_id || h.hostname)),
+        domEl('td', {}, domEl('span', { className: 'pill pill-dep', text: h.os_distro || h.os_version || '-' })),
+        domEl('td', {},
+          buildPkgLink(h.package_name || '', h.agent_id || ''),
+          domEl('div', { className: 'mono', style: 'font-size:11px;color:' + (h.fixed_evr ? 'var(--safe)' : 'var(--muted)') + ';', text: verArrow })
+        ),
+        domEl('td', {}, domEl('span', { className: 'pill ' + (h.track === 'A' ? 'pill-safe' : 'pill-muted'), text: h.excepted ? '예외 승인' : (h.track === 'A' ? '패치 가능' : 'Track B') })),
+        domEl('td', {}, act)
+      ));
+    });
+    const tbl = domEl('table', {},
+      domEl('thead', {}, domEl('tr', {},
+        domEl('th', { text: '서버' }),
+        domEl('th', { text: '배포판' }),
+        domEl('th', { text: '패키지 (현재 → 수정판)' }),
+        domEl('th', { text: '상태' }),
+        domEl('th', { text: '작업' })
+      )),
+      tbody
+    );
+    bodyEl.appendChild(domEl('div', { className: 'table-scroll' }, tbl));
+  } else if (fallbackFindings.length > 0) {
+    bodyEl.appendChild(domEl('div', { className: 'expand-sub-title', text: '현재 선택 호스트 스캔에서 탐지된 항목' }));
+    const tbody = domEl('tbody');
+    fallbackFindings.forEach(f => {
+      tbody.appendChild(domEl('tr', {},
+        domEl('td', {}, buildPkgLink(f.package_name || '')),
+        domEl('td', { className: 'mono', text: f.fixed_evr ? `${f.installed_evr} → ${f.fixed_evr}` : (f.installed_evr || '-') }),
+        domEl('td', {}, buildAdvisoryLink(f.advisory_id || ''))
+      ));
+    });
+    bodyEl.appendChild(domEl('div', { className: 'table-scroll' }, domEl('table', {},
+      domEl('thead', {}, domEl('tr', {}, domEl('th', { text: '패키지' }), domEl('th', { text: '버전' }), domEl('th', { text: 'Advisory' }))),
+      tbody
+    )));
+  } else {
+    bodyEl.appendChild(domEl('div', { style: 'padding:12px;color:var(--muted);', text: '현재 활성 호스트에서 이 CVE에 영향받는 항목이 확인되지 않았습니다. 위 외부 링크(Red Hat / NVD)에서 공식 권고 정보를 확인할 수 있습니다.' }));
+  }
+}
+
+async function openCveDetail(cveId) {
+  const id = String(cveId || '').trim();
+  if (!id) return;
+  state.cveDetailModalId = id;
+  const modal = byId('cveDetailModal');
+  const titleEl = byId('cveDetailModalTitle');
+  const bodyEl = byId('cveDetailModalBody');
+  if (titleEl) titleEl.textContent = id;
+  if (modal) modal.hidden = false;
+  if (!state.fleetCves && hasAccess('superadmin')) {
+    if (bodyEl) {
+      bodyEl.textContent = '';
+      bodyEl.appendChild(domEl('div', { style: 'padding:14px;color:var(--muted);', text: '전사 취약점 상세 데이터를 불러오는 중…' }));
+    }
+    await loadFleetCves();
+  }
+  const idUp = id.toUpperCase();
+  const item = (state.fleetCves?.items || []).find(it => String(it.cve_id || '').toUpperCase() === idUp) || null;
+  const fallbackFindings = (state.findings || []).filter(f => (f.cves || []).some(c => String(c.id || '').toUpperCase() === idUp));
+  renderCveDetailModalContent(id, item, fallbackFindings);
 }
 
 function defaultReposForAgent(agt) {
@@ -6767,6 +7198,22 @@ function buildPkgCveCell(pkgName, vulnInfo, resolvesCves = [], opts = {}) {
       text: `업그레이드 시 CVE ${resCnt}건 해소`
     }));
   }
+  const cveIds = [];
+  const seenCve = new Set();
+  const pushCve = raw => {
+    const id = String(raw || '').trim();
+    if (!id || !/^CVE-/i.test(id) || seenCve.has(id)) return;
+    seenCve.add(id);
+    cveIds.push(id);
+  };
+  if (vulnInfo && Array.isArray(vulnInfo.cves)) vulnInfo.cves.forEach(c => pushCve(c?.cve_id || c?.id));
+  if (Array.isArray(resolvesCves)) resolvesCves.forEach(pushCve);
+  if (cveIds.length > 0) {
+    const linkRow = domEl('div', { className: 'mono', style: 'font-size:11px;margin-top:2px;display:flex;gap:5px;flex-wrap:wrap;align-items:center;' });
+    cveIds.slice(0, 2).forEach(id => linkRow.appendChild(buildCveLink(id)));
+    if (cveIds.length > 2) linkRow.appendChild(domEl('span', { style: 'color:var(--muted);', text: `외 ${cveIds.length - 2}건` }));
+    td.appendChild(linkRow);
+  }
   return td;
 }
 
@@ -6906,7 +7353,7 @@ function renderPkgOpsInstalled() {
     const hasUpdate = Boolean(v && v.update_available);
     const canUpgrade = repoChecked ? hasUpdate : true;
     const inBasket = isInPkgOpsBasket(p.name);
-    const tdName = domEl('td', {}, domEl('strong', { className: 'mono', text: p.name }));
+    const tdName = domEl('td', {}, buildPkgLink(p.name, byId('pkgOpsAgentSelect')?.value || ''));
     const tdEvr = domEl('td', { className: 'mono' }, domEl('div', { text: evr }));
     if (hasUpdate && v.available_evr) {
       tdEvr.appendChild(domEl('div', {
@@ -6994,7 +7441,7 @@ function renderPkgOpsMirrorRows() {
       dataset: { click: 'runPkgOpsRowAction', args: JSON.stringify(['pkg_upgrade', name]) }
     }));
     tr.append(
-      domEl('td', {}, domEl('strong', { className: 'mono', text: name })),
+      domEl('td', {}, buildPkgLink(name, byId('pkgOpsAgentSelect')?.value || '')),
       domEl('td', { className: 'mono', text: evr }),
       domEl('td', { className: 'mono', text: repoName || '-' }),
       tdCve,
@@ -8240,15 +8687,15 @@ function renderNodeOpsJobs() {
       .join('\n');
     tdId.title = hostTip;
     const idRow = domEl('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' },
-      domEl('strong', { className: 'mono', text: j.job_id || '' }),
-      j.batch_id ? domEl('span', { className: 'pill pill-muted mono', style: 'font-size:10px;padding:1px 5px;', text: j.batch_id }) : null
+      buildJobLink(j.job_id || ''),
+      j.batch_id ? buildBatchLink(j.batch_id) : null
     );
     const srvLine = document.createElement('div');
     srvLine.className = 'has-tip';
     srvLine.style.fontSize = '12px';
     srvLine.style.fontWeight = '600';
     srvLine.title = hostTip;
-    srvLine.append(domEl('span', { text: srv.displayName }), buildHostInfoIcon(j.agent_id));
+    srvLine.append(buildHostLink(j.agent_id, srv.displayName), buildHostInfoIcon(j.agent_id));
     const sub = document.createElement('div');
     sub.className = 'mono';
     sub.style.fontSize = '11px';
@@ -8664,7 +9111,7 @@ function renderPatchBucketModal() {
   const rows = groups.map(g => {
     const tr = domEl('tr');
     const tdHost = domEl('td', {},
-      domEl('strong', { text: g.hostname }),
+      buildHostLink(g.agent_id, g.hostname),
       buildHostInfoIcon(g.agent_id),
       domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `RHEL ${g.os_version || '?'} · ${g.agent_id}` })
     );
@@ -8674,7 +9121,7 @@ function renderPatchBucketModal() {
     const chips = domEl('div', { className: 'chip-list' });
     g.packages.forEach(pkg => {
       const chip = domEl('span', { className: 'chip chip-removable' },
-        domEl('span', { className: 'mono', text: pkg }),
+        buildPkgLink(pkg, g.agent_id),
         domEl('button', {
           type: 'button',
           className: 'chip-remove-btn',
@@ -8841,7 +9288,7 @@ function renderFleetUpdates() {
     const tr = domEl('tr');
     tr.append(
       domEl('td', {},
-        domEl('strong', { text: h.hostname || h.agent_id }),
+        buildHostLink(h.agent_id, h.hostname || h.agent_id),
         buildHostInfoIcon(h.agent_id),
         domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `RHEL ${h.os_version || '?'} (${h.arch || 'x86_64'})` })
       ),
@@ -8876,7 +9323,7 @@ function renderFleetUpdates() {
       const subBody = domEl('tbody');
       h.packages.slice(0, 80).forEach(p => {
         subBody.appendChild(domEl('tr', {},
-          domEl('td', { className: 'mono', text: p.name }),
+          domEl('td', {}, buildPkgLink(p.name, h.agent_id)),
           domEl('td', { className: 'mono', text: `${p.installed_evr} → ${p.available_evr}` }),
           domEl('td', { className: 'mono', text: p.repo || '' }),
           domEl('td', {},
@@ -9008,7 +9455,13 @@ function renderNodeOpsBatches() {
     const durText = b.duration_secs != null ? `소요 ${formatDurationSecs(b.duration_secs)}` : (b.running > 0 ? '진행 중' : '');
     const tr = domEl('tr', {},
       domEl('td', {},
-        domEl('strong', { className: 'mono', text: b.batch_id }),
+        domEl('button', {
+          type: 'button',
+          className: 'entity-link mono',
+          title: '이 배치의 분할 작업 펼치기/접기',
+          text: b.batch_id,
+          dataset: { click: 'toggleBatchSplitView', args: JSON.stringify([b.batch_id]) }
+        }),
         domEl('span', { className: 'pill pill-muted', style: 'margin-left:6px;font-size:10.5px;', text: SCENARIO_LABELS[b.scenario] || b.scenario || '배치' }),
         domEl('div', { style: 'font-size:12.5px;font-weight:600;margin-top:2px;', text: b.title || b.reason || '-' })
       ),
@@ -9070,7 +9523,7 @@ function renderNodeOpsBatches() {
           const timing = formatNodeJobTiming(j);
           const jCls = j.status === 'completed' ? 'pill-safe' : (j.status === 'failed' || j.status === 'rejected' ? 'pill-critical' : 'pill-moderate');
           subBody.appendChild(domEl('tr', {},
-            domEl('td', {}, domEl('strong', { className: 'mono', text: j.job_id }), domEl('div', { style: 'font-size:11.5px;', text: srv.displayName })),
+            domEl('td', {}, buildJobLink(j.job_id), domEl('div', { style: 'font-size:11.5px;margin-top:2px;' }, buildHostLink(j.agent_id, srv.displayName))),
             domEl('td', {}, domEl('div', { style: 'font-weight:600;', text: target.headline }), domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: target.preview || j.action_kind })),
             domEl('td', { className: 'mono', style: 'font-size:11px;', text: `${timing.mainTime} (${timing.subText || '-'})` }),
             domEl('td', {}, domEl('span', { className: `pill ${jCls}`, text: j.status, title: j.error_reason || '' })),
@@ -9353,7 +9806,10 @@ function renderPlannerProposals() {
 
     const tdId = domEl('td', { title: hostTip },
       domEl('strong', { className: 'mono', text: p.proposal_id || '' }),
-      domEl('div', { className: 'has-tip', style: 'font-size:12px;font-weight:600;', title: hostTip, text: srv.displayName }),
+      domEl('div', { className: 'has-tip', style: 'font-size:12px;font-weight:600;', title: hostTip },
+        buildHostLink(p.agent_id, srv.displayName),
+        buildHostInfoIcon(p.agent_id)
+      ),
       domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `${p.agent_id || ''} · 스캔 경과 ${p.scan_age_secs || 0}초` })
     );
 
@@ -9403,8 +9859,14 @@ function renderPlannerProposals() {
     const pkgTip = pkgTipLines.join('\n');
     const tdPkgs = domEl('td', { title: pkgTip },
       domEl('div', { className: 'mono has-tip', title: pkgTip, text: `${pkgs.length}개 · ${formatPlannerBytes(p.estimated_bytes)}` }),
-      pkgPreview ? domEl('div', { className: 'mono has-tip', style: 'font-size:11px;color:var(--muted);', title: pkgTip, text: pkgPreview }) : null,
-      cvePreview ? domEl('div', { className: 'mono has-tip', style: 'font-size:11px;color:var(--muted);', title: pkgTip, text: cvePreview }) : null
+      pkgs.length > 0 ? domEl('div', { className: 'mono has-tip', style: 'font-size:11px;color:var(--muted);display:flex;gap:5px;flex-wrap:wrap;', title: pkgTip },
+        ...pkgs.slice(0, 3).map(pkg => buildPkgLink(pkg, p.agent_id)),
+        pkgs.length > 3 ? domEl('span', { text: `외 ${pkgs.length - 3}개` }) : null
+      ) : null,
+      cves.length > 0 ? domEl('div', { className: 'mono has-tip', style: 'font-size:11px;color:var(--muted);display:flex;gap:5px;flex-wrap:wrap;', title: pkgTip },
+        ...cves.slice(0, 3).map(cid => buildCveLink(cid)),
+        cves.length > 3 ? domEl('span', { text: `외 ${cves.length - 3}건` }) : null
+      ) : null
     );
 
     const st = String(p.status || 'unknown');
@@ -9431,8 +9893,8 @@ function renderPlannerProposals() {
       actGroup.appendChild(domEl('button', {
         type: 'button',
         className: 'sm',
-        text: '로그 보기',
-        dataset: { click: 'inspectNodeOpsJob', args: JSON.stringify([p.dispatched_job_id]) }
+        text: '로그 모달',
+        dataset: { click: 'openNodeOpsLogModal', args: JSON.stringify([p.dispatched_job_id]) }
       }));
     }
 
@@ -10037,6 +10499,13 @@ const consoleActions = new Map(Object.entries({
   downloadJobEvidence,
   jumpToBatchFromAudit,
   jumpToJobFromAudit,
+  openHostDetailPage,
+  openPackageEntity,
+  openCveDetail,
+  closeCveDetailModal,
+  onCveDetailBackdrop,
+  jumpToFleetCve,
+  jumpToFleetCveException,
   loadPatchPlanner,
   savePlannerPolicy,
   evaluatePatchPlanner,
@@ -10120,7 +10589,7 @@ for (const event of ['click', 'change', 'input', 'keydown']) {
     const action = consoleActions.get(name);
     if (!action) return;
     const args = JSON.parse(el.dataset.args || '[]');
-    if (name === 'onNodeOpsLogModalBackdrop' || name === 'onPatchBucketBackdrop') args.push(e);
+    if (name === 'onNodeOpsLogModalBackdrop' || name === 'onPatchBucketBackdrop' || name === 'onCveDetailBackdrop') args.push(e);
     if (name === 'assignHostAdmin') args.push(el.value);
     if (name === 'toggleRepoSource') args.push(el);
     if (name === 'toggleMirrorRepo' && el.type === 'checkbox') args.push(Boolean(el.checked));
@@ -10142,6 +10611,7 @@ for (const event of ['click', 'change', 'input', 'keydown']) {
 
 document.addEventListener('keydown', e => {
   if (e && e.key === 'Escape') {
+    if (state.cveDetailModalId) closeCveDetailModal();
     if (state.nodeOpsModalJobId) closeNodeOpsLogModal();
     const bucketModal = byId('patchBucketModal');
     if (bucketModal && !bucketModal.hidden) closePatchBucketModal();
