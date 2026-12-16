@@ -343,14 +343,26 @@ impl RepoCacheStore {
         materialize_rpms: bool,
         settings: &RepoConnectionSettings,
     ) -> Result<BundlePlan, String> {
+        self.plan_host_bundle_with_mirror(scan, target_pkgs, materialize_rpms, settings, None)
+    }
+
+    pub fn plan_host_bundle_with_mirror(
+        &self,
+        scan: &HostScan,
+        target_pkgs: &[String],
+        materialize_rpms: bool,
+        settings: &RepoConnectionSettings,
+        mirror_root: Option<&Path>,
+    ) -> Result<BundlePlan, String> {
         let guard = self.conn.lock().unwrap();
-        query::plan_host_bundle(
+        query::plan_host_bundle_with_mirror(
             &guard,
             &self.cache_dir,
             scan,
             target_pkgs,
             materialize_rpms,
             settings,
+            mirror_root,
         )
         .map_err(|e| format!("{:#}", e))
     }

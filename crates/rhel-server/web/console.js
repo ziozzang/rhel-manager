@@ -1840,6 +1840,7 @@ function formatPkgSizeCompact(bytes) {
 }
 
 function renderPackageDetail(el, d, containerId, osVer) {
+  state.lastInspectedPkg = d?.name || state.lastInspectedPkg || '';
   const href = safeHttpUrl(d.url);
   const sizeStr = formatPkgSizeCompact(d.size_bytes);
   const relBadge = d.release_match === 'exact' && osVer
@@ -1997,7 +1998,7 @@ function renderPackageDetail(el, d, containerId, osVer) {
 
   const analyzeBtn = containerId === 'repoPkgDetailCard'
     ? `<button class="sm primary" data-click="openStandaloneFromRepo" data-args="${escapeHtml(JSON.stringify([d.nevra || d.name, d.arch === 'noarch' ? 'x86_64' : d.arch]))}">의존성 그래프 분석</button>`
-    : `<button class="sm primary" data-click="pickAndAnalyzeStandalone" data-args="${escapeHtml(JSON.stringify([d.name]))}">이 패키지로 새 분석</button>`;
+    : `<button class="sm" data-click="addGraphSelectedToBucket" data-args="${escapeHtml(JSON.stringify([d.name]))}">+ 버킷 담기</button><button class="sm primary" data-click="goToPatchFromGraph" data-args="${escapeHtml(JSON.stringify([d.name]))}">이 패키지 패치 배포 →</button><button class="sm" data-click="pickAndAnalyzeStandalone" data-args="${escapeHtml(JSON.stringify([d.name]))}">새 분석</button>`;
 
   el.innerHTML = `
     <div class="card-title">
@@ -8958,6 +8959,78 @@ function updateNodeOpsForm() {
   else onNodeOpsAgentChange();
 }
 
+function collectGraphTargetPackages(explicitPkg = '') {
+  const single = String(explicitPkg || '').trim();
+  if (single) return [single];
+  const sel = [...(state.selectedPkgs || [])].filter(Boolean);
+  if (sel.length > 0) return sel;
+  if (state.lastInspectedPkg) return [state.lastInspectedPkg];
+  const standalone = [...(state.standaloneTargets || [])].filter(Boolean);
+  return standalone;
+}
+
+function addGraphSelectedToBucket(explicitPkg = '') {
+  const pkgs = collectGraphTargetPackages(explicitPkg);
+  if (pkgs.length === 0) {
+    notify('그래프에서 패치할 패키지를 먼저 클릭해 선택하세요.');
+    return;
+  }
+  const agt = findCurrentAgentForScan();
+  if (!agt) {
+    notify('현재 스캔과 일치하는 등록 에이전트가 없습니다. 호스트 인벤토리에서 서버를 확인하세요.');
+    return;
+  }
+  const items = pkgs.map(pkg => ({
+    agent_id: agt.agent_id,
+    hostname: agt.hostname || agt.agent_id,
+    os_version: agt.os_version || state.summary?.os_version || '',
+    action_kind: 'pkg_upgrade',
+    package_name: pkg,
+    repos: defaultReposForAgent(agt),
+    cves: (state.findings || []).filter(f => f.package_name === pkg).flatMap(f => (f.cves || []).map(c => c.id)).filter(Boolean),
+    source: '의존성 그래프'
+  }));
+  addItemsToPatchBucket(items, true);
+  notify(`${agt.hostname || agt.agent_id}의 ${pkgs.join(', ')} (${pkgs.length}개)를 통합 배치 버킷에 담았습니다.`);
+}
+
+async function goToPatchFromGraph(explicitPkg = '') {
+  const pkgs = collectGraphTargetPackages(explicitPkg);
+  const agt = findCurrentAgentForScan();
+  if (pkgs.length > 0) {
+    pkgs.forEach(p => state.selectedPkgs.add(p));
+    updateSelectedKPI();
+  }
+  await switchTab('rollout');
+  if (agt && byId('nodeOpsAgentSelect')) {
+    byId('nodeOpsAgentSelect').value = agt.agent_id;
+    onNodeOpsAgentChange();
+  }
+  if (byId('nodeOpsActionSelect')) {
+    byId('nodeOpsActionSelect').value = 'pkg_upgrade';
+    updateNodeOpsForm();
+  }
+  if (pkgs.length > 0) {
+    const pkgInput = byId('nodeOpsPackages');
+    if (pkgInput) pkgInput.value = pkgs.join(', ');
+    const reasonInput = byId('nodeOpsReason');
+    if (reasonInput) {
+      const preview = pkgs.slice(0, 4).join(', ') + (pkgs.length > 4 ? ` 외 ${pkgs.length - 4}개` : '');
+      reasonInput.value = `의존성 그래프 패치: ${preview}${agt ? ` (${agt.hostname || agt.agent_id})` : ''}`;
+    }
+    const statusEl = byId('nodeOpsSubmitStatus');
+    if (statusEl) {
+      statusEl.textContent = agt
+        ? `${agt.hostname || agt.agent_id} 서버에 ${pkgs.join(', ')} 패치가 준비되었습니다. [서명 스트림 배포 실행]을 누르면 즉시 적용됩니다.`
+        : `${pkgs.join(', ')} 패키지가 채워졌습니다. 대상 서버를 선택한 뒤 실행하세요.`;
+    }
+    notify(agt
+      ? `${agt.hostname || agt.agent_id} · ${pkgs.join(', ')} 패치 실행 준비 완료`
+      : `${pkgs.join(', ')} 패치 배포 화면으로 이동했습니다.`);
+  }
+  byId('nodeOpsAgentSelect')?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+}
+
 function fillNodeOpsFromSelected() {
   const pkgs = [...state.selectedPkgs];
   if (pkgs.length === 0) {
@@ -11329,6 +11402,8 @@ const consoleActions = new Map(Object.entries({
   onNodeOpsAgentChange,
   onNodeOpsReleaseverChange,
   fillNodeOpsFromSelected,
+  goToPatchFromGraph,
+  addGraphSelectedToBucket,
   dispatchSingleStreamPatch,
   dispatchSelectedStreamPatch,
   submitNodeOpsJob,

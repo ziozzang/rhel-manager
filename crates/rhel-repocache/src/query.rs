@@ -21,7 +21,7 @@ use rhel_secdb_core::rpmver::check_evr_match;
 use rusqlite::{params, Connection};
 
 use crate::config::RepoConnectionSettings;
-use crate::sync::{arch_ok, build_http_client};
+use crate::sync::{arch_ok, build_payload_http_client};
 
 #[derive(Debug, Clone)]
 pub struct RepoCatalogStats {
@@ -1019,6 +1019,26 @@ pub fn plan_host_bundle(
     materialize_rpms: bool,
     settings: &RepoConnectionSettings,
 ) -> Result<BundlePlan> {
+    plan_host_bundle_with_mirror(
+        conn,
+        cache_dir,
+        scan,
+        target_pkgs,
+        materialize_rpms,
+        settings,
+        None,
+    )
+}
+
+pub fn plan_host_bundle_with_mirror(
+    conn: &Connection,
+    cache_dir: &Path,
+    scan: &HostScan,
+    target_pkgs: &[String],
+    materialize_rpms: bool,
+    settings: &RepoConnectionSettings,
+    mirror_root: Option<&Path>,
+) -> Result<BundlePlan> {
     let host_arch = if scan.arch.trim().is_empty() {
         "x86_64"
     } else {
@@ -1145,10 +1165,17 @@ pub fn plan_host_bundle(
     }
 
     let mut items: Vec<BundlePackageItem> = Vec::with_capacity(selected.len());
+    let mut payload_client: Option<reqwest::blocking::Client> = None;
     for (_, (cand, mut item)) in selected {
         if materialize_rpms {
-            let (local_file, sha, sz) =
-                ensure_cached_rpm_payload(cache_dir, &cand, &item.filename, settings)?;
+            let (local_file, sha, sz) = ensure_cached_rpm_payload(
+                cache_dir,
+                &cand,
+                &item.filename,
+                settings,
+                mirror_root,
+                &mut payload_client,
+            )?;
             item.full_path = local_file.to_string_lossy().to_string();
             if !sha.is_empty() {
                 item.sha256 = sha;
@@ -1191,18 +1218,45 @@ pub fn plan_host_bundle(
     })
 }
 
+fn find_mirror_cas_rpm(mirror_root: Option<&Path>, expected_sha: &str) -> Option<PathBuf> {
+    let root = mirror_root?;
+    let sha = expected_sha.trim().to_ascii_lowercase();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let p = root
+        .join("pool")
+        .join("sha256")
+        .join(&sha[..2])
+        .join(format!("{sha}.rpm"));
+    if p.is_file() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
 fn ensure_cached_rpm_payload(
     cache_dir: &Path,
     cand: &SqlitePkgCandidate,
     filename: &str,
     settings: &RepoConnectionSettings,
+    mirror_root: Option<&Path>,
+    payload_client: &mut Option<reqwest::blocking::Client>,
 ) -> Result<(PathBuf, String, u64)> {
     if cand.kind == "local" {
         let clean = cand
             .source_url
             .strip_prefix("file://")
             .unwrap_or(&cand.source_url);
-        let p = Path::new(clean).join(&cand.location_href);
+        let direct = Path::new(clean).join(&cand.location_href);
+        let p = if direct.is_file() {
+            direct
+        } else if let Some(cas) = find_mirror_cas_rpm(mirror_root, &cand.pkg_sha256) {
+            cas
+        } else {
+            direct
+        };
         let bytes = fs::read(&p)
             .with_context(|| format!("local RPM payload missing at {}", p.display()))?;
         let sha = sha256_hex(&bytes);
@@ -1229,15 +1283,57 @@ fn ensure_cached_rpm_payload(
         }
     }
 
+    // Air-gap / local NAS mirror fast-path: match exact SHA-256 in `<mirror_root>/pool/sha256/`
+    // before touching the network.
+    if let Some(cas_path) = find_mirror_cas_rpm(mirror_root, &cand.pkg_sha256) {
+        if let Ok(bytes) = fs::read(&cas_path) {
+            let sha = sha256_hex(&bytes);
+            if sha.eq_ignore_ascii_case(&cand.pkg_sha256) {
+                return Ok((cas_path, sha, bytes.len() as u64));
+            }
+        }
+    }
+
     let url = join_download_url(&cand.source_url, &cand.location_href);
-    let client = build_http_client(settings)?;
-    let bytes = client
-        .get(&url)
-        .send()
-        .with_context(|| format!("download RPM {url}"))?
-        .error_for_status()
-        .with_context(|| format!("HTTP error fetching RPM {url}"))?
-        .bytes()?;
+    if payload_client.is_none() {
+        *payload_client = Some(build_payload_http_client(settings)?);
+    }
+    let client = payload_client.as_ref().unwrap();
+    let mut last_err: Option<anyhow::Error> = None;
+    let mut downloaded: Option<Vec<u8>> = None;
+    for attempt in 1..=3 {
+        let res = client
+            .get(&url)
+            .send()
+            .with_context(|| format!("download RPM {filename} ({url}) [attempt {attempt}/3]"))
+            .and_then(|resp| {
+                resp.error_for_status()
+                    .with_context(|| format!("HTTP error fetching RPM {filename} ({url})"))
+            })
+            .and_then(|resp| {
+                resp.bytes()
+                    .map(|b| b.to_vec())
+                    .with_context(|| format!("reading RPM body for {filename} ({url})"))
+            });
+        match res {
+            Ok(bytes) => {
+                downloaded = Some(bytes);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(800 * attempt as u64));
+                }
+            }
+        }
+    }
+    let bytes = match downloaded {
+        Some(b) => b,
+        None => {
+            return Err(last_err.unwrap_or_else(|| anyhow!("failed to download RPM {url}")));
+        }
+    };
 
     let sha = sha256_hex(&bytes);
     if !cand.pkg_sha256.is_empty() && !sha.eq_ignore_ascii_case(&cand.pkg_sha256) {

@@ -455,9 +455,14 @@ impl AppState {
         })?;
 
         let settings = self.repo_config.read().unwrap().settings.clone();
-        let plan = self
-            .repocache
-            .plan_host_bundle(&scan, &job.packages, true, &settings)?;
+        let mirror_root = self.stream_gateway.mirror_root();
+        let plan = self.repocache.plan_host_bundle_with_mirror(
+            &scan,
+            &job.packages,
+            true,
+            &settings,
+            Some(mirror_root),
+        )?;
         let rpm_count = plan.resolved_items.len();
         let bytes = build_tar_gz_from_plan(&plan)?;
         Ok((job, bytes, rpm_count))
@@ -5312,10 +5317,13 @@ fn handle_scan_action(
         ("POST", "bundle/plan") => {
             let pkgs = parse_packages_array(body_str);
             let settings = state.repo_config.read().unwrap().settings.clone();
-            match state
-                .repocache
-                .plan_host_bundle(&scan, &pkgs, false, &settings)
-            {
+            match state.repocache.plan_host_bundle_with_mirror(
+                &scan,
+                &pkgs,
+                false,
+                &settings,
+                Some(state.stream_gateway.mirror_root()),
+            ) {
                 Ok(plan) => send_json(stream, 200, &plan.to_json()),
                 Err(e) => send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))])),
             }
@@ -5323,10 +5331,13 @@ fn handle_scan_action(
         ("POST", "bundle/download") => {
             let pkgs = parse_packages_array(body_str);
             let settings = state.repo_config.read().unwrap().settings.clone();
-            let plan = match state
-                .repocache
-                .plan_host_bundle(&scan, &pkgs, true, &settings)
-            {
+            let plan = match state.repocache.plan_host_bundle_with_mirror(
+                &scan,
+                &pkgs,
+                true,
+                &settings,
+                Some(state.stream_gateway.mirror_root()),
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     send_json(stream, 400, &obj(vec![("error", JsonValue::String(e))]));

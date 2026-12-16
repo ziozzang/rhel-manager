@@ -193,6 +193,28 @@ pub fn build_http_client(settings: &RepoConnectionSettings) -> Result<reqwest::b
     Ok(builder.build()?)
 }
 
+/// Builds an HTTP client tuned for large RPM payload downloads (offline bundle assembly):
+/// separates connect timeout from full-body read timeout so multi-megabyte RPMs do not fail
+/// mid-stream under the short metadata probe timeout.
+pub fn build_payload_http_client(
+    settings: &RepoConnectionSettings,
+) -> Result<reqwest::blocking::Client> {
+    let connect_secs = settings.timeout_secs.max(15);
+    let total_secs = (settings.timeout_secs.saturating_mul(6)).max(300);
+    let mut builder = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(connect_secs))
+        .timeout(Duration::from_secs(total_secs))
+        .danger_accept_invalid_certs(!settings.verify_tls)
+        .user_agent(&settings.user_agent);
+
+    if !settings.proxy_url.trim().is_empty() {
+        let proxy = reqwest::Proxy::all(settings.proxy_url.trim())
+            .with_context(|| format!("invalid proxy_url '{}'", settings.proxy_url))?;
+        builder = builder.proxy(proxy);
+    }
+    Ok(builder.build()?)
+}
+
 /// Live-queries `<resolved_url>/repodata/repomd.xml` (external HTTP/HTTPS or local directory)
 /// without downloading the full `primary.xml.gz` payload, returning upstream metadata health & checksums.
 /// Compression of a repodata metadata file, decided by its leading bytes so a
