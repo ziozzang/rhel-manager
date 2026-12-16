@@ -254,9 +254,45 @@
   }
   .host-info-icon:hover { background: var(--accent); color: #fff; border-color: var(--accent); }
   .os-upgrade-strip { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .expand-detail-row > td { padding: 0 !important; background: var(--bg); border-top: 0 !important; }
+  .expand-detail-panel {
+    margin: 0 10px 12px 10px; padding: 12px 14px;
+    border: 1px solid var(--border); border-left: 3px solid var(--text);
+    border-radius: 6px; background: var(--panel);
+  }
+  .expand-detail-head {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap; margin-bottom: 8px;
+  }
+  .expand-detail-panel table { font-size: 12.5px; }
+  .expand-detail-panel th { font-size: 11.5px; padding: 7px 10px; }
+  .expand-detail-panel td { padding: 7px 10px; }
   .has-tip { text-decoration: underline dotted var(--edge); text-underline-offset: 3px; cursor: help; }
   .graph-matches { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px; border-top: 1px solid var(--border); align-items: center; font-size: 12px; color: var(--muted); }
   .login-overlay { position: fixed; inset: 0; z-index: 20; display: grid; place-items: center; padding: 16px; background: rgba(0,0,0,.48); }
+  .log-modal-overlay {
+    position: fixed; inset: 0; z-index: 60;
+    display: grid; place-items: center; padding: 20px;
+    background: rgba(0,0,0,.58);
+  }
+  .log-modal-card {
+    width: min(1080px, 96vw); max-height: 88vh;
+    display: flex; flex-direction: column; gap: 10px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 18px 20px;
+    box-shadow: 0 18px 48px rgba(0,0,0,.35);
+  }
+  .log-modal-pre {
+    flex: 1 1 auto; min-height: 240px; max-height: 62vh; overflow: auto;
+    margin: 0; padding: 12px 14px; border-radius: 7px;
+    background: #11161d; color: #e6edf3; font-size: 12px; line-height: 1.5;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .job-log-pre {
+    max-height: 300px; overflow: auto; margin: 0; padding: 10px 12px;
+    border-radius: 6px; background: #11161d; color: #e6edf3;
+    font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word;
+  }
   .login-card { width: min(380px, 100%); background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 24px; box-shadow: 0 12px 32px rgba(0,0,0,.22); }
   .login-card h2 { margin: 0 0 6px; font-size: 20px; }
   .login-card p { margin: 0 0 16px; font-size: 13px; color: var(--muted); }
@@ -855,37 +891,6 @@
       </table></div>
     </div>
 
-    <div class="card card-pad" id="fleetImpactCard">
-      <div class="card-title">
-        <span>선택 CVE 배포 임팩트 상세 (서버별 영향 분석)</span>
-        <div class="toolbar-group">
-          <span class="pill" id="fleetImpactBadge">CVE를 선택하세요</span>
-          <button type="button" id="fleetImpactBasketBtn" class="sm" data-click="addSelectedFleetCveToBasket" disabled>+ 이 CVE 모두 담기</button>
-          <button id="fleetImpactBatchBtn" class="sm primary" data-click="remediateFleetCveAll" disabled>영향 서버 전체 패치 실행</button>
-        </div>
-      </div>
-      <div id="fleetImpactSummary" style="font-size:12.5px;color:var(--muted);margin-bottom:10px;">
-        위 표에서 CVE의 <strong>임팩트 상세</strong>를 누르면 어떤 서버(배포판·그룹·중요도)의 어떤 패키지가 어떤 버전으로 바뀌고, 재부팅·서비스 재시작·메모리 로드 임팩트가 어느 정도인지 한눈에 확인할 수 있습니다.
-      </div>
-      <div class="table-scroll" tabindex="0"><table>
-        <thead>
-          <tr>
-            <th>서버 / 그룹·중요도</th>
-            <th>배포판 (OS / Arch)</th>
-            <th>담당자</th>
-            <th>패키지 (현재 → 패치 버전)</th>
-            <th>패치 시 CVE 해소 효과</th>
-            <th>배포 임팩트</th>
-            <th>영향 서비스</th>
-            <th>작업</th>
-          </tr>
-        </thead>
-        <tbody id="fleetImpactHostsBody">
-          <tr><td colspan="8" style="text-align:center;color:var(--muted);padding:18px;">상단 CVE 표에서 항목을 선택하면 서버별 배포 임팩트와 해소되는 CVE 목록이 표시됩니다.</td></tr>
-        </tbody>
-      </table></div>
-    </div>
-
     <div class="card card-pad" id="fleetExceptionsCard">
       <div class="card-title">
         <span>보안버그 예외 승인 (Risk Acceptance / Deferred)</span>
@@ -1183,33 +1188,44 @@
       <div id="nodeOpsSubmitStatus" style="font-size:12px;color:var(--muted);margin-top:6px;" role="status"></div>
     </div>
 
-    <div class="grid-sidebar" style="margin-bottom:14px;">
-      <div class="card" style="margin-bottom:0;">
-        <div class="card-pad" style="padding-bottom:6px;">
-          <div class="card-title">
-            <span>실시간 스트림 배포 작업</span>
+    <div class="card" style="margin-bottom:14px;">
+      <div class="card-pad" style="padding-bottom:6px;">
+        <div class="card-title">
+          <span>실시간 스트림 배포 작업</span>
+          <div class="toolbar-group">
             <span id="nodeOpsCacheBadge" class="pill" style="font-size:11px;">NVMe 캐시 대기</span>
+            <button type="button" class="sm" data-click="loadNodeOpsJobs">새로고침</button>
           </div>
         </div>
-        <div class="table-scroll" tabindex="0"><table>
-          <thead>
-            <tr>
-              <th>Job ID / 대상 서버</th>
-              <th>작업 / 대상 패키지</th>
-              <th>상태</th>
-              <th>전송량 / TX</th>
-              <th>상세</th>
-            </tr>
-          </thead>
-          <tbody id="nodeOpsJobsBody">
-            <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:18px;">등록된 스트림 배포 작업이 없습니다.</td></tr>
-          </tbody>
-        </table></div>
       </div>
+      <div class="table-scroll" tabindex="0"><table>
+        <thead>
+          <tr>
+            <th>Job ID / 대상 서버</th>
+            <th>작업 / 대상 패키지</th>
+            <th>실행자 / 사유</th>
+            <th>요청 시각 / 소요 시간</th>
+            <th>상태</th>
+            <th>전송량 / TX</th>
+            <th>상세</th>
+          </tr>
+        </thead>
+        <tbody id="nodeOpsJobsBody">
+          <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">등록된 스트림 배포 작업이 없습니다.</td></tr>
+        </tbody>
+      </table></div>
+    </div>
 
-      <div class="card card-pad" id="nodeOpsLogPanel" style="margin-bottom:0;">
-        <div class="card-title">스트림 배포 실행 로그 &amp; 검증</div>
-        <div id="nodeOpsLogDetail" style="font-size:12.5px;color:var(--muted);">왼쪽 작업 목록에서 <strong>로그 보기</strong>를 누르면 Ed25519 서명 해시, 전/후 패키지 버전, <code>dnf</code>/검증기 실행 로그 전문이 표시됩니다.</div>
+    <div id="nodeOpsLogModal" class="log-modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="nodeOpsLogModalTitle" data-click="onNodeOpsLogModalBackdrop">
+      <div class="log-modal-card">
+        <div class="card-title" style="margin:0;">
+          <span id="nodeOpsLogModalTitle">스트림 배포 실행 로그 &amp; 검증</span>
+          <div class="toolbar-group">
+            <button type="button" class="sm" data-click="copyNodeOpsModalLog">로그 복사</button>
+            <button type="button" class="sm" data-click="closeNodeOpsLogModal">닫기 ✕</button>
+          </div>
+        </div>
+        <div id="nodeOpsLogDetail" style="font-size:12.5px;color:var(--muted);display:flex;flex-direction:column;gap:8px;min-height:0;flex:1;"></div>
       </div>
     </div>
 

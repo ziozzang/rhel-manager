@@ -148,24 +148,35 @@ function sortTableBody(tbody, colIdx, dir) {
   if (!tbody || sortingBodies.has(tbody)) return;
   const rows = Array.from(tbody.children || []).filter(tr => tr && tr.tagName === 'TR');
   if (rows.length <= 1) return;
-  const dataRows = rows.filter(tr => {
-    const cells = Array.from(tr.children || []);
-    return cells.length > 1 && !cells.some(td => Number(td.colSpan || 1) > 1);
-  });
-  if (dataRows.length <= 1) return;
 
-  const keyed = dataRows.map((tr, origIdx) => {
-    const cell = (tr.children || [])[colIdx];
-    return { tr, origIdx, text: cell ? cell.textContent : '' };
-  });
-  keyed.sort((x, y) => {
+  // Pair each data row with any immediately following `.expand-detail-row` so inline panels stay attached.
+  const groups = [];
+  for (let i = 0; i < rows.length; i++) {
+    const tr = rows[i];
+    const isExpand = tr.classList && typeof tr.classList.contains === 'function' && tr.classList.contains('expand-detail-row');
+    if (isExpand) {
+      if (groups.length > 0) groups[groups.length - 1].details.push(tr);
+      continue;
+    }
+    const cells = Array.from(tr.children || []);
+    if (cells.length > 1 && !cells.some(td => Number(td.colSpan || 1) > 1)) {
+      const cell = cells[colIdx];
+      groups.push({ tr, details: [], origIdx: groups.length, text: cell ? cell.textContent : '' });
+    }
+  }
+  if (groups.length <= 1) return;
+
+  groups.sort((x, y) => {
     const c = compareTableCells(x.text, y.text, dir);
     return c !== 0 ? c : x.origIdx - y.origIdx;
   });
 
   sortingBodies.add(tbody);
   try {
-    keyed.forEach(({ tr }) => tbody.appendChild(tr));
+    groups.forEach(({ tr, details }) => {
+      tbody.appendChild(tr);
+      details.forEach(d => tbody.appendChild(d));
+    });
   } finally {
     sortingBodies.delete(tbody);
   }
@@ -4235,12 +4246,19 @@ function renderFleetCves() {
     );
 
     const actionWrap = domEl('div', { className: 'toolbar-group' });
+    const isExpanded = state.expandedFleetCveIds instanceof Set
+      ? state.expandedFleetCveIds.has(item.cve_id || '')
+      : false;
     const detailBtn = domEl('button', {
       type: 'button',
-      className: 'sm',
-      text: '임팩트 상세',
+      className: isExpanded ? 'sm primary' : 'sm',
+      text: isExpanded ? '임팩트 접기 ▾' : '임팩트 상세 ▸',
+      title: isExpanded ? '이 CVE의 서버별 영향 상세 접기' : '이 행 바로 아래에서 서버별 영향 상세 펼치기',
       dataset: { click: 'selectFleetCveImpact', args: JSON.stringify([item.cve_id || '']) }
     });
+    if (typeof detailBtn.setAttribute === 'function') {
+      detailBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+    }
     actionWrap.appendChild(detailBtn);
     const excBtn = domEl('button', {
       type: 'button',
@@ -4277,21 +4295,34 @@ function renderFleetCves() {
     const tdActions = domEl('td', {}, actionWrap);
 
     tr.append(tdCve, tdSev, tdIntel, tdTrack, tdPkgs, tdHosts, tdImpact, tdActions);
-    return tr;
-  });
+    const outRows = [tr];
+    if (isExpanded) {
+      outRows.push(buildFleetImpactExpandRow(items, item));
+    }
+    return outRows;
+  }).flat();
 
   tbody.replaceChildren(...rows);
   renderFleetBasket();
-  renderFleetImpactDetail();
 }
 
 function selectFleetCveImpact(cveId) {
-  state.selectedFleetCveId = cveId || null;
-  renderFleetImpactDetail();
-  const card = byId('fleetImpactCard');
-  if (card && typeof card.scrollIntoView === 'function') {
-    card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  const id = String(cveId || '').trim();
+  if (!id) return;
+  if (!(state.expandedFleetCveIds instanceof Set)) {
+    state.expandedFleetCveIds = new Set();
   }
+  if (state.expandedFleetCveIds.has(id)) {
+    state.expandedFleetCveIds.delete(id);
+    if (state.selectedFleetCveId === id) {
+      const rest = [...state.expandedFleetCveIds];
+      state.selectedFleetCveId = rest.length > 0 ? rest[rest.length - 1] : null;
+    }
+  } else {
+    state.expandedFleetCveIds.add(id);
+    state.selectedFleetCveId = id;
+  }
+  renderFleetCves();
 }
 
 function computeHostPatchClearedCves(allItems, selected, hostRow) {
@@ -4337,181 +4368,190 @@ function computeHostPatchClearedCves(allItems, selected, hostRow) {
   return { total: matched.length, bonusCount: bonusIds.length, kevCount, cveLines, bonusIds };
 }
 
-function renderFleetImpactDetail() {
-  const tbody = byId('fleetImpactHostsBody');
-  const badge = byId('fleetImpactBadge');
-  const summary = byId('fleetImpactSummary');
-  const batchBtn = byId('fleetImpactBatchBtn');
-  const basketBtn = byId('fleetImpactBasketBtn');
-  if (!tbody) return;
-  const items = (state.fleetCves && state.fleetCves.items) || [];
-  const selected = items.find(i => i.cve_id === state.selectedFleetCveId) || null;
-  if (!selected) {
-    if (badge) badge.textContent = 'CVE를 선택하세요';
-    if (summary) summary.textContent = '위 표에서 CVE의 임팩트 상세를 누르면 서버별 배포 영향과 패치 시 해소되는 CVE 목록을 확인할 수 있습니다.';
-    if (batchBtn) batchBtn.disabled = true;
-    if (basketBtn) basketBtn.disabled = true;
-    const tr = domEl('tr');
-    const td = domEl('td', { text: '상단 CVE 표에서 항목을 선택하면 서버별 배포 임팩트와 해소되는 CVE 목록이 표시됩니다.' });
-    td.colSpan = 8;
-    tr.appendChild(td);
-    tbody.replaceChildren(tr);
-    return;
-  }
-
+function buildFleetImpactExpandRow(allItems, selected) {
   const hosts = selected.affected_hosts || [];
   const imp = selected.impact || {};
   const distros = (selected.distros || []).join(', ') || '-';
-  const perHostClear = hosts.map(h => computeHostPatchClearedCves(items, selected, h));
+  const perHostClear = hosts.map(h => computeHostPatchClearedCves(allItems, selected, h));
   const allBonusCves = new Set();
   perHostClear.forEach(c => c.bonusIds.forEach(id => allBonusCves.add(id)));
   const fixableHostsCount = hosts.filter(h => h.track === 'A' && !h.excepted).length;
-
-  if (badge) {
-    const clearTag = fixableHostsCount > 0
-      ? `패치 시 해소 (${fixableHostsCount}/${hosts.length}대${allBonusCves.size > 0 ? ` · 연관 CVE +${allBonusCves.size}건 동시 해소` : ''})`
-      : '수정판 미발행 (Track B)';
-    badge.textContent = `${selected.cve_id} · ${selected.severity || ''} · ${clearTag}`;
-  }
-  if (summary) {
-    const epssPct = (Number(selected.max_epss || 0) * 100).toFixed(2) + '%';
-    const svcs = (imp.affected_services || []).length > 0 ? (imp.affected_services || []).join(', ') : '없음';
-    const clearSummary = fixableHostsCount > 0
-      ? `패치 시 ${selected.cve_id} 해소 (${fixableHostsCount}/${hosts.length}대)${allBonusCves.size > 0 ? ` + 동일 패키지 연관 CVE ${allBonusCves.size}건 추가 해소` : ''}`
-      : `현재 수정 버전 미발행 (Track B — 패치로 해소 불가, 예외/완화 검토)`;
-    summary.textContent = `${clearSummary} | Advisory: ${selected.advisory_id || '-'} | 배포판: ${distros} | KEV: ${selected.has_kev ? '예' : '아니오'} (EPSS ${epssPct}) | 재부팅: ${imp.reboot_hosts_count || 0}대 · 서비스 재시작: ${imp.service_restart_hosts_count || 0}대 · 영향 서비스: ${svcs}`;
-  }
-
   const patchableAgents = [...new Set(hosts.filter(h => h.agent_id && h.track === 'A' && !h.excepted).map(h => h.agent_id))];
-  if (batchBtn) {
-    batchBtn.disabled = patchableAgents.length === 0;
-    batchBtn.textContent = patchableAgents.length > 0
-      ? `영향 서버 ${patchableAgents.length}대 전체 패치 실행`
-      : '패치 가능한 에이전트 없음 (Track B)';
+
+  const clearTag = fixableHostsCount > 0
+    ? `패치 시 해소 (${fixableHostsCount}/${hosts.length}대${allBonusCves.size > 0 ? ` · 연관 CVE +${allBonusCves.size}건 동시 해소` : ''})`
+    : '수정판 미발행 (Track B)';
+  const epssPct = (Number(selected.max_epss || 0) * 100).toFixed(2) + '%';
+  const svcsText = (imp.affected_services || []).length > 0 ? (imp.affected_services || []).join(', ') : '없음';
+  const summaryText = `Advisory: ${selected.advisory_id || '-'} | 배포판: ${distros} | KEV: ${selected.has_kev ? '예' : '아니오'} (EPSS ${epssPct}) | 재부팅: ${imp.reboot_hosts_count || 0}대 · 서비스 재시작: ${imp.service_restart_hosts_count || 0}대 · 영향 서비스: ${svcsText}`;
+
+  const headLeft = domEl('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;' },
+    domEl('strong', { text: `${selected.cve_id} 서버별 배포 임팩트` }),
+    domEl('span', { className: 'pill ' + (fixableHostsCount > 0 ? 'pill-safe' : 'pill-muted'), text: clearTag })
+  );
+  const headBtns = domEl('div', { className: 'toolbar-group' });
+  if (patchableAgents.length > 0) {
+    const allIn = isFleetCveFullyInBasket(selected);
+    headBtns.appendChild(domEl('button', {
+      type: 'button',
+      className: allIn ? 'sm primary' : 'sm',
+      text: allIn ? `✓ 이 CVE ${patchableAgents.length}대 담김` : `+ 이 CVE ${patchableAgents.length}대 담기`,
+      dataset: { click: 'addSelectedFleetCveToBasket', args: JSON.stringify([selected.cve_id || '']) }
+    }));
+    headBtns.appendChild(domEl('button', {
+      type: 'button',
+      className: 'sm primary',
+      text: `영향 서버 ${patchableAgents.length}대 전체 패치`,
+      dataset: { click: 'remediateFleetCveAll', args: JSON.stringify([selected.cve_id || '']) }
+    }));
   }
-  if (basketBtn) {
-    basketBtn.disabled = patchableAgents.length === 0;
-    const allIn = patchableAgents.length > 0 && isFleetCveFullyInBasket(selected);
-    basketBtn.textContent = allIn
-      ? `✓ 이 CVE ${patchableAgents.length}대 담김`
-      : `+ 이 CVE ${patchableAgents.length}대 담기`;
-  }
+  headBtns.appendChild(domEl('button', {
+    type: 'button',
+    className: 'sm',
+    text: '접기 ✕',
+    dataset: { click: 'selectFleetCveImpact', args: JSON.stringify([selected.cve_id || '']) }
+  }));
+
+  const subThead = domEl('thead', {}, domEl('tr', {},
+    domEl('th', { text: '서버 / 그룹·중요도' }),
+    domEl('th', { text: '배포판 (OS / Arch)' }),
+    domEl('th', { text: '담당자' }),
+    domEl('th', { text: '패키지 (현재 → 패치 버전)' }),
+    domEl('th', { text: '패치 시 CVE 해소 효과' }),
+    domEl('th', { text: '배포 임팩트' }),
+    domEl('th', { text: '영향 서비스' }),
+    domEl('th', { text: '작업' })
+  ));
+  const subTbody = domEl('tbody');
 
   if (hosts.length === 0) {
-    const tr = domEl('tr');
-    const td = domEl('td', { text: '영향받는 활성 서버가 없습니다.' });
-    td.colSpan = 8;
-    tr.appendChild(td);
-    tbody.replaceChildren(tr);
-    return;
-  }
+    const emptyTr = domEl('tr');
+    const emptyTd = domEl('td', { text: '영향받는 활성 서버가 없습니다.' });
+    emptyTd.colSpan = 8;
+    emptyTr.appendChild(emptyTd);
+    subTbody.appendChild(emptyTr);
+  } else {
+    hosts.forEach((h, idx) => {
+      const tr = domEl('tr');
+      const clearInfo = perHostClear[idx];
+      const groupMeta = [h.host_group, h.criticality].filter(Boolean).join(' · ') || '미분류';
+      const tdHost = domEl('td', {},
+        domEl('strong', { text: h.hostname || h.agent_id || '-' }),
+        buildHostInfoIcon(h.agent_id || h.hostname),
+        domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `${h.agent_id || '단건스캔'} (${groupMeta})` })
+      );
+      const tdDistro = domEl('td', {},
+        domEl('span', { className: 'pill pill-dep', text: h.os_distro || h.os_version || '-' }),
+        domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: h.arch || 'x86_64' })
+      );
+      const tdOwners = domEl('td', { text: (h.owners && h.owners.length) ? h.owners.join(', ') : '-' });
+      const verArrow = h.fixed_evr ? `${h.installed_evr || ''} → ${h.fixed_evr}` : `${h.installed_evr || ''} (수정판 미발행)`;
+      const tdPkg = domEl('td', {},
+        domEl('strong', { className: 'mono', text: h.package_name || '' }),
+        domEl('div', { className: 'mono', style: 'font-size:11px;color:' + (h.fixed_evr ? 'var(--safe)' : 'var(--muted)') + ';', text: verArrow }),
+        h.fix_strategy_label
+          ? domEl('div', { style: 'font-size:11px;color:var(--accent);margin-top:2px;', text: h.fix_strategy_label })
+          : null
+      );
 
-  const rows = hosts.map((h, idx) => {
-    const tr = domEl('tr');
-    const clearInfo = perHostClear[idx];
-    const groupMeta = [h.host_group, h.criticality].filter(Boolean).join(' · ') || '미분류';
-    const tdHost = domEl('td', {},
-      domEl('strong', { text: h.hostname || h.agent_id || '-' }),
-      buildHostInfoIcon(h.agent_id || h.hostname),
-      domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `${h.agent_id || '단건스캔'} (${groupMeta})` })
-    );
-    const tdDistro = domEl('td', {},
-      domEl('span', { className: 'pill pill-dep', text: h.os_distro || h.os_version || '-' }),
-      domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: h.arch || 'x86_64' })
-    );
-    const tdOwners = domEl('td', { text: (h.owners && h.owners.length) ? h.owners.join(', ') : '-' });
-    const verArrow = h.fixed_evr ? `${h.installed_evr || ''} → ${h.fixed_evr}` : `${h.installed_evr || ''} (수정판 미발행)`;
-    const tdPkg = domEl('td', {},
-      domEl('strong', { className: 'mono', text: h.package_name || '' }),
-      domEl('div', { className: 'mono', style: 'font-size:11px;color:' + (h.fixed_evr ? 'var(--safe)' : 'var(--muted)') + ';', text: verArrow }),
-      h.fix_strategy_label
-        ? domEl('div', { style: 'font-size:11px;color:var(--accent);margin-top:2px;', text: h.fix_strategy_label })
-        : null
-    );
-
-    let clearLabel = '미해소 (Track B · 수정판 없음)';
-    let clearCls = 'pill-muted';
-    if (h.track === 'A') {
-      if (h.upgrade_minor) {
-        clearLabel = `RHEL ${h.upgrade_minor} 판올림 시 해소`;
-        clearCls = 'pill-important';
-      } else if (h.reboot_required) {
-        clearLabel = '패치+재부팅 후 해소';
-        clearCls = 'pill-important';
-      } else if ((h.affected_services || []).length > 0 || h.in_memory_loaded) {
-        clearLabel = '패치+서비스 재시작 후 해소';
-        clearCls = 'pill-important';
-      } else {
-        clearLabel = '패치 즉시 CVE 해소';
-        clearCls = 'pill-safe';
+      let clearLabel = '미해소 (Track B · 수정판 없음)';
+      let clearCls = 'pill-muted';
+      if (h.track === 'A') {
+        if (h.upgrade_minor) {
+          clearLabel = `RHEL ${h.upgrade_minor} 판올림 시 해소`;
+          clearCls = 'pill-important';
+        } else if (h.reboot_required) {
+          clearLabel = '패치+재부팅 후 해소';
+          clearCls = 'pill-important';
+        } else if ((h.affected_services || []).length > 0 || h.in_memory_loaded) {
+          clearLabel = '패치+서비스 재시작 후 해소';
+          clearCls = 'pill-important';
+        } else {
+          clearLabel = '패치 즉시 CVE 해소';
+          clearCls = 'pill-safe';
+        }
       }
-    }
-    const clearTip = clearInfo.total > 0
-      ? `이 서버의 ${h.package_name} 패치 시 해소되는 CVE (${clearInfo.total}건):\n`
-        + clearInfo.cveLines.slice(0, 35).join('\n')
-        + (clearInfo.cveLines.length > 35 ? `\n… 외 ${clearInfo.cveLines.length - 35}건` : '')
-      : '현재 활성 리포에 수정 버전이 발행되지 않았습니다.';
-    const bonusText = clearInfo.total > 0
-      ? (clearInfo.bonusCount > 0
-        ? `총 ${clearInfo.total}건 해소 (연관 +${clearInfo.bonusCount}건${clearInfo.kevCount > 0 ? ` · KEV ${clearInfo.kevCount}건` : ''})`
-        : `${selected.cve_id} 1건 해소`)
-      : '예외 승인 또는 완화 검토';
-    const tdClear = domEl('td', { title: clearTip },
-      domEl('span', { className: `pill ${clearCls}`, text: clearLabel }),
-      domEl('div', { className: 'mono has-tip', style: 'font-size:11px;color:var(--muted);margin-top:3px;', title: clearTip, text: bonusText })
-    );
+      const clearTip = clearInfo.total > 0
+        ? `이 서버의 ${h.package_name} 패치 시 해소되는 CVE (${clearInfo.total}건):\n`
+          + clearInfo.cveLines.slice(0, 35).join('\n')
+          + (clearInfo.cveLines.length > 35 ? `\n… 외 ${clearInfo.cveLines.length - 35}건` : '')
+        : '현재 활성 리포에 수정 버전이 발행되지 않았습니다.';
+      const bonusText = clearInfo.total > 0
+        ? (clearInfo.bonusCount > 0
+          ? `총 ${clearInfo.total}건 해소 (연관 +${clearInfo.bonusCount}건${clearInfo.kevCount > 0 ? ` · KEV ${clearInfo.kevCount}건` : ''})`
+          : `${selected.cve_id} 1건 해소`)
+        : '예외 승인 또는 완화 검토';
+      const tdClear = domEl('td', { title: clearTip },
+        domEl('span', { className: `pill ${clearCls}`, text: clearLabel }),
+        domEl('div', { className: 'mono has-tip', style: 'font-size:11px;color:var(--muted);margin-top:3px;', title: clearTip, text: bonusText })
+      );
 
-    const tdImp = domEl('td', {},
-      domEl('span', {
-        className: 'pill ' + (h.reboot_required ? 'pill-critical' : (h.risk_tier === 'high_approval_required' ? 'pill-important' : 'pill-safe')),
-        text: h.impact_summary || '저위험 (자동 패치 가능)'
-      })
-    );
-    const svcs = (h.affected_services || []).join(', ') || (h.in_memory_loaded ? '메모리 적재 프로세스' : '없음');
-    const tdSvc = domEl('td', { className: 'mono', style: 'font-size:11.5px;', text: svcs });
+      const tdImp = domEl('td', {},
+        domEl('span', {
+          className: 'pill ' + (h.reboot_required ? 'pill-critical' : (h.risk_tier === 'high_approval_required' ? 'pill-important' : 'pill-safe')),
+          text: h.impact_summary || '저위험 (자동 패치 가능)'
+        })
+      );
+      const svcs = (h.affected_services || []).join(', ') || (h.in_memory_loaded ? '메모리 적재 프로세스' : '없음');
+      const tdSvc = domEl('td', { className: 'mono', style: 'font-size:11.5px;', text: svcs });
 
-    const tdAct = domEl('td');
-    const actBtns = domEl('div', { className: 'toolbar-group' });
-    if (h.agent_id && h.track === 'A' && !h.excepted) {
-      const hostInBasket = isInFleetBasket(h.agent_id, h.package_name);
-      actBtns.appendChild(domEl('button', {
-        type: 'button',
-        className: hostInBasket ? 'sm primary' : 'sm',
-        text: hostInBasket ? '✓ 담김' : '+ 담기',
-        title: hostInBasket ? '보안 패치 장바구니에서 제외' : '이 서버의 패치 패키지를 장바구니에 담기',
-        dataset: {
-          click: 'toggleFleetHostBasket',
-          args: JSON.stringify([selected.cve_id || '', h.agent_id, h.package_name || ''])
-        }
-      }));
-      actBtns.appendChild(domEl('button', {
-        type: 'button',
-        className: 'sm primary',
-        text: '이 서버 패치',
-        dataset: {
-          click: 'remediateFleetCve',
-          args: JSON.stringify([h.agent_id, selected.cve_id || '', h.advisory_id || selected.advisory_id || '', [h.package_name]])
-        }
-      }));
-      if (h.upgrade_minor) {
+      const tdAct = domEl('td');
+      const actBtns = domEl('div', { className: 'toolbar-group' });
+      if (h.agent_id && h.track === 'A' && !h.excepted) {
+        const hostInBasket = isInFleetBasket(h.agent_id, h.package_name);
         actBtns.appendChild(domEl('button', {
           type: 'button',
-          className: 'sm',
-          text: `${h.upgrade_minor} 판올림`,
+          className: hostInBasket ? 'sm primary' : 'sm',
+          text: hostInBasket ? '✓ 담김' : '+ 담기',
+          title: hostInBasket ? '보안 패치 장바구니에서 제외' : '이 서버의 패치 패키지를 장바구니에 담기',
           dataset: {
-            click: 'upgradeHostMinorFromFleet',
-            args: JSON.stringify([h.agent_id, h.upgrade_minor, selected.cve_id || ''])
+            click: 'toggleFleetHostBasket',
+            args: JSON.stringify([selected.cve_id || '', h.agent_id, h.package_name || ''])
           }
         }));
+        actBtns.appendChild(domEl('button', {
+          type: 'button',
+          className: 'sm primary',
+          text: '이 서버 패치',
+          dataset: {
+            click: 'remediateFleetCve',
+            args: JSON.stringify([h.agent_id, selected.cve_id || '', h.advisory_id || selected.advisory_id || '', [h.package_name]])
+          }
+        }));
+        if (h.upgrade_minor) {
+          actBtns.appendChild(domEl('button', {
+            type: 'button',
+            className: 'sm',
+            text: `${h.upgrade_minor} 판올림`,
+            dataset: {
+              click: 'upgradeHostMinorFromFleet',
+              args: JSON.stringify([h.agent_id, h.upgrade_minor, selected.cve_id || ''])
+            }
+          }));
+        }
+        tdAct.appendChild(actBtns);
+      } else {
+        tdAct.appendChild(domEl('span', { style: 'font-size:11px;color:var(--muted);', text: h.excepted ? '예외 승인됨' : (h.track !== 'A' ? 'Track B' : '에이전트 미등록') }));
       }
-      tdAct.appendChild(actBtns);
-    } else {
-      tdAct.appendChild(domEl('span', { style: 'font-size:11px;color:var(--muted);', text: h.excepted ? '예외 승인됨' : (h.track !== 'A' ? 'Track B' : '에이전트 미등록') }));
-    }
-    tr.append(tdHost, tdDistro, tdOwners, tdPkg, tdClear, tdImp, tdSvc, tdAct);
-    return tr;
-  });
-  tbody.replaceChildren(...rows);
+      tr.append(tdHost, tdDistro, tdOwners, tdPkg, tdClear, tdImp, tdSvc, tdAct);
+      subTbody.appendChild(tr);
+    });
+  }
+
+  const subTable = domEl('table', {}, subThead, subTbody);
+  const panel = domEl('div', { className: 'expand-detail-panel' },
+    domEl('div', { className: 'expand-detail-head' }, headLeft, headBtns),
+    domEl('div', { style: 'font-size:12px;color:var(--muted);margin-bottom:8px;', text: summaryText }),
+    domEl('div', { className: 'table-scroll' }, subTable)
+  );
+  const expandTd = domEl('td', {}, panel);
+  expandTd.colSpan = 8;
+  const expandTr = domEl('tr', { className: 'expand-detail-row' }, expandTd);
+  return expandTr;
+}
+
+function renderFleetImpactDetail() {
+  // Inline accordion rows are now rendered directly inside renderFleetCves().
 }
 
 async function upgradeHostMinorFromFleet(agentId, targetReleasever, cveId) {
@@ -4677,12 +4717,13 @@ function toggleFleetHostBasket(cveId, agentId, pkgName) {
   renderFleetCves();
 }
 
-function addSelectedFleetCveToBasket() {
-  if (!state.selectedFleetCveId) {
+function addSelectedFleetCveToBasket(cveId) {
+  const id = String(cveId || state.selectedFleetCveId || '').trim();
+  if (!id) {
     notify('먼저 CVE를 선택하세요.');
     return;
   }
-  toggleFleetCveBasket(state.selectedFleetCveId);
+  toggleFleetCveBasket(id);
 }
 
 async function addPatchableFleetCvesToBasket(mode = 'immediate') {
@@ -7241,8 +7282,15 @@ async function loadNodeOpsJobs() {
   if (nowActiveIds.size > 0) {
     nodeOpsPollTimer = setTimeout(async () => {
       await loadNodeOpsJobs();
-      if (currentView === 'rollout' && state.selectedNodeOpsJobId) {
-        await inspectNodeOpsJob(state.selectedNodeOpsJobId);
+      if (currentView === 'rollout') {
+        const expanded = state.expandedNodeOpsJobIds instanceof Set ? [...state.expandedNodeOpsJobIds] : [];
+        const modalId = state.nodeOpsModalJobId || '';
+        const toRefresh = [...new Set([...expanded, ...(modalId ? [modalId] : [])])];
+        for (const jid of toRefresh) {
+          await fetchNodeOpsJobDetail(jid);
+        }
+        if (toRefresh.length > 0) renderNodeOpsJobs();
+        if (modalId) renderNodeOpsModalContent(modalId);
       }
     }, 2000);
   }
@@ -7358,6 +7406,137 @@ function buildNodeJobTargetSummary(job) {
   return { headline, preview, tooltip: tipLines.join('\n') };
 }
 
+function formatUnixLocalTime(sec) {
+  const n = Number(sec || 0);
+  if (!n || !Number.isFinite(n)) return '-';
+  const d = new Date(n * 1000);
+  const pad = v => String(v).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function formatDurationSecs(secs) {
+  const s = Math.max(0, Math.round(Number(secs || 0)));
+  if (s < 60) return `${s}초`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m < 60) return r > 0 ? `${m}분 ${r}초` : `${m}분`;
+  const h = Math.floor(m / 60);
+  return `${h}시간 ${m % 60}분`;
+}
+
+function formatNodeJobTiming(job) {
+  const created = Number(job?.created_at || 0);
+  const started = Number(job?.started_at || 0);
+  const finished = Number(job?.finished_at || 0);
+  const status = String(job?.status || '');
+  const terminal = ['completed', 'failed', 'rejected', 'rolled_back'].includes(status);
+  const mainTime = formatUnixLocalTime(created || started || finished);
+  let subText = '';
+  if (finished > 0 && (started > 0 || created > 0)) {
+    const base = started > 0 ? started : created;
+    subText = `소요 ${formatDurationSecs(finished - base)}`;
+  } else if (!terminal && (started > 0 || created > 0)) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const base = started > 0 ? started : created;
+    subText = `진행 중 (${formatDurationSecs(Math.max(0, nowSec - base))})`;
+  } else if (terminal) {
+    subText = '완료';
+  }
+  const tipLines = [];
+  if (created > 0) tipLines.push(`요청 시각: ${formatUnixLocalTime(created)}`);
+  if (started > 0) tipLines.push(`실행 시작: ${formatUnixLocalTime(started)}`);
+  if (finished > 0) tipLines.push(`완료 시각: ${formatUnixLocalTime(finished)}`);
+  return { mainTime, subText, tooltip: tipLines.join('\n') };
+}
+
+function buildNodeJobLogContent(job, logs, opts = {}) {
+  const isModal = Boolean(opts.isModal);
+  const srv = describeAgentServer(job.agent_id);
+  const spec = parseNodeJobSpec(job);
+  const pkgs = Array.isArray(spec.packages) ? spec.packages : [];
+  const nevras = Array.isArray(spec.resolved_nevras) ? spec.resolved_nevras : [];
+  const timing = formatNodeJobTiming(job);
+
+  const summary = document.createElement('div');
+  summary.style.marginBottom = '8px';
+  const lines = [
+    `Job: ${job.job_id || ''} (${NODE_OPS_ACTION_LABELS[job.action_kind] || job.action_kind || ''}) · 상태: ${job.status || ''}`,
+    `대상 서버: ${srv.displayName} (${job.agent_id || ''}) · 실행자: ${job.actor || '-'} · 사유: ${job.reason || '-'}`,
+    `요청: ${formatUnixLocalTime(job.created_at)} · 시작: ${formatUnixLocalTime(job.started_at)} · 완료: ${formatUnixLocalTime(job.finished_at)}${timing.subText ? ` (${timing.subText})` : ''}`,
+    `전송량: ${formatPlannerBytes(job.bytes_streamed || 0)} (${job.bytes_streamed || 0} bytes) · DNF TX: ${job.tx_id || '—'} · Plan SHA-256: ${String(job.plan_sha256 || '').slice(0, 16)}`
+  ];
+  if (pkgs.length > 0) {
+    lines.push(`대상 패키지 (${pkgs.length}개): ${pkgs.slice(0, 15).join(', ')}${pkgs.length > 15 ? ` 외 ${pkgs.length - 15}개` : ''}`);
+  } else if (nevras.length > 0) {
+    lines.push(`적용 RPM (${nevras.length}개): ${nevras.slice(0, 10).join(', ')}${nevras.length > 10 ? ` 외 ${nevras.length - 10}개` : ''}`);
+  }
+  if (job.error_reason) lines.push(`오류/중단 사유: ${job.error_reason}`);
+  lines.forEach(text => {
+    const row = document.createElement('div');
+    row.className = 'mono';
+    row.style.fontSize = '11.5px';
+    row.textContent = text;
+    summary.appendChild(row);
+  });
+
+  const pre = document.createElement('pre');
+  pre.className = isModal ? 'log-modal-pre' : 'job-log-pre';
+  pre.textContent = logs.length > 0
+    ? logs.map(l => `[${l.phase || 'run'}/${l.stream || 'event'}] ${l.message || ''}`).join('\n')
+    : '(아직 수집된 실행 로그가 없습니다. 에이전트 폴링 주기 내 실행이 시작됩니다.)';
+
+  return { summary, pre };
+}
+
+function buildNodeJobExpandRow(job) {
+  const jid = job.job_id || '';
+  const detail = (state.nodeOpsJobDetails && state.nodeOpsJobDetails[jid]) || null;
+  const fullJob = (detail && detail.job) ? detail.job : job;
+  const logs = (detail && Array.isArray(detail.logs)) ? detail.logs : [];
+
+  const headLeft = domEl('div', { style: 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;' },
+    domEl('strong', { className: 'mono', text: `${jid} 실행 로그 · 검증 상세` }),
+    domEl('span', { className: 'pill pill-muted', text: `실행자: ${fullJob.actor || '-'}` }),
+    detail ? null : domEl('span', { className: 'pill pill-moderate', text: '로그 불러오는 중...' })
+  );
+  const headBtns = domEl('div', { className: 'toolbar-group' },
+    domEl('button', {
+      type: 'button',
+      className: 'sm primary',
+      text: '크게 보기 (모달)',
+      dataset: { click: 'openNodeOpsLogModal', args: JSON.stringify([jid]) }
+    }),
+    domEl('button', {
+      type: 'button',
+      className: 'sm',
+      text: '로그 복사',
+      dataset: { click: 'copyNodeOpsJobLog', args: JSON.stringify([jid]) }
+    }),
+    domEl('button', {
+      type: 'button',
+      className: 'sm',
+      text: '새로고침',
+      dataset: { click: 'refreshNodeOpsJobLog', args: JSON.stringify([jid]) }
+    }),
+    domEl('button', {
+      type: 'button',
+      className: 'sm',
+      text: '접기 ✕',
+      dataset: { click: 'inspectNodeOpsJob', args: JSON.stringify([jid]) }
+    })
+  );
+
+  const { summary, pre } = buildNodeJobLogContent(fullJob, logs, { isModal: false });
+  const panel = domEl('div', { className: 'expand-detail-panel' },
+    domEl('div', { className: 'expand-detail-head' }, headLeft, headBtns),
+    summary,
+    pre
+  );
+  const td = domEl('td', {}, panel);
+  td.colSpan = 7;
+  return domEl('tr', { className: 'expand-detail-row' }, td);
+}
+
 function renderNodeOpsJobs() {
   const tbody = byId('nodeOpsJobsBody');
   if (!tbody) return;
@@ -7366,7 +7545,7 @@ function renderNodeOpsJobs() {
   if (items.length === 0) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
-    td.colSpan = 5;
+    td.colSpan = 7;
     td.style.textAlign = 'center';
     td.style.color = 'var(--muted)';
     td.style.padding = '18px';
@@ -7375,10 +7554,13 @@ function renderNodeOpsJobs() {
     tbody.appendChild(tr);
     return;
   }
+  const expandedSet = state.expandedNodeOpsJobIds instanceof Set ? state.expandedNodeOpsJobIds : new Set();
   items.forEach(j => {
     const tr = document.createElement('tr');
     const srv = describeAgentServer(j.agent_id);
     const target = buildNodeJobTargetSummary(j);
+    const timing = formatNodeJobTiming(j);
+    const isExpanded = expandedSet.has(j.job_id || '');
 
     const tdId = document.createElement('td');
     const hostTip = [srv.tooltip, j.actor ? `실행자: ${j.actor}` : '', j.reason ? `사유: ${j.reason}` : '']
@@ -7415,6 +7597,34 @@ function renderNodeOpsJobs() {
     kindCode.textContent = target.preview || (j.action_kind || '');
     tdKind.append(kindMain, kindCode);
 
+    const tdActor = document.createElement('td');
+    const actorMain = document.createElement('div');
+    actorMain.style.fontSize = '12.5px';
+    actorMain.style.fontWeight = '600';
+    actorMain.textContent = j.actor || '-';
+    const reasonSub = document.createElement('div');
+    reasonSub.style.fontSize = '11.5px';
+    reasonSub.style.color = 'var(--muted)';
+    reasonSub.style.maxWidth = '220px';
+    reasonSub.style.overflow = 'hidden';
+    reasonSub.style.textOverflow = 'ellipsis';
+    reasonSub.style.whiteSpace = 'nowrap';
+    reasonSub.title = j.reason || '';
+    reasonSub.textContent = j.reason || '-';
+    tdActor.append(actorMain, reasonSub);
+
+    const tdTime = document.createElement('td');
+    tdTime.title = timing.tooltip;
+    const timeMain = document.createElement('div');
+    timeMain.className = 'mono';
+    timeMain.style.fontSize = '11.5px';
+    timeMain.textContent = timing.mainTime;
+    const timeSub = document.createElement('div');
+    timeSub.style.fontSize = '11px';
+    timeSub.style.color = 'var(--muted)';
+    timeSub.textContent = timing.subText || '';
+    tdTime.append(timeMain, timeSub);
+
     const tdStatus = document.createElement('td');
     const pill = document.createElement('span');
     const st = String(j.status || 'unknown');
@@ -7426,79 +7636,154 @@ function renderNodeOpsJobs() {
     const tdTx = document.createElement('td');
     tdTx.className = 'mono';
     tdTx.style.fontSize = '11.5px';
-    const kb = ((j.bytes_streamed || 0) / 1024).toFixed(1);
-    tdTx.textContent = `${kb} KiB${j.tx_id ? ` · tx#${j.tx_id}` : ''}`;
+    tdTx.textContent = `${formatPlannerBytes(j.bytes_streamed || 0)}${j.tx_id ? ` · tx#${j.tx_id}` : ''}`;
 
     const tdAct = document.createElement('td');
+    const actWrap = domEl('div', { className: 'toolbar-group' });
     const btn = document.createElement('button');
-    btn.className = 'sm';
+    btn.type = 'button';
+    btn.className = isExpanded ? 'sm primary' : 'sm';
     btn.dataset.click = 'inspectNodeOpsJob';
     btn.dataset.args = JSON.stringify([j.job_id]);
-    btn.textContent = '로그 보기';
-    tdAct.appendChild(btn);
+    btn.textContent = isExpanded ? '로그 접기 ▾' : '로그 보기 ▸';
+    const modalBtn = document.createElement('button');
+    modalBtn.type = 'button';
+    modalBtn.className = 'sm';
+    modalBtn.dataset.click = 'openNodeOpsLogModal';
+    modalBtn.dataset.args = JSON.stringify([j.job_id]);
+    modalBtn.title = '큰 모달 창으로 실행 로그 전체 보기';
+    modalBtn.textContent = '모달';
+    actWrap.append(btn, modalBtn);
+    tdAct.appendChild(actWrap);
 
-    tr.append(tdId, tdKind, tdStatus, tdTx, tdAct);
+    tr.append(tdId, tdKind, tdActor, tdTime, tdStatus, tdTx, tdAct);
     tbody.appendChild(tr);
+    if (isExpanded) {
+      tbody.appendChild(buildNodeJobExpandRow(j));
+    }
   });
 }
 
-async function inspectNodeOpsJob(jobId) {
-  if (!jobId) return;
-  state.selectedNodeOpsJobId = jobId;
-  const box = byId('nodeOpsLogDetail');
-  if (!box) return;
+async function fetchNodeOpsJobDetail(jobId) {
+  if (!jobId) return null;
+  if (!state.nodeOpsJobDetails || typeof state.nodeOpsJobDetails !== 'object') {
+    state.nodeOpsJobDetails = {};
+  }
   const [jobRes, logsRes] = await Promise.all([
     apiFetch(`/api/v1/node-ops/jobs/${encodeURIComponent(jobId)}`),
     apiFetch(`/api/v1/node-ops/jobs/${encodeURIComponent(jobId)}/logs`)
   ]);
-  if (!jobRes || !jobRes.ok) {
-    box.textContent = '작업 상세를 불러오지 못했습니다.';
-    return;
-  }
+  if (!jobRes || !jobRes.ok) return null;
   const jobData = await jobRes.json().catch(() => ({}));
   const job = jobData.job || jobData;
   const logsData = (logsRes && logsRes.ok) ? await logsRes.json().catch(() => ({})) : {};
   const logs = Array.isArray(logsData.logs) ? logsData.logs : [];
+  state.nodeOpsJobDetails[jobId] = { job, logs };
+  return state.nodeOpsJobDetails[jobId];
+}
 
-  box.textContent = '';
-  const srv = describeAgentServer(job.agent_id);
-  const spec = parseNodeJobSpec(job);
-  const pkgs = Array.isArray(spec.packages) ? spec.packages : [];
-  const nevras = Array.isArray(spec.resolved_nevras) ? spec.resolved_nevras : [];
-  const summary = document.createElement('div');
-  summary.style.marginBottom = '8px';
-  const lines = [
-    `Job: ${job.job_id || jobId} (${job.action_kind || ''}) · 상태: ${job.status || ''}`,
-    `대상 서버: ${srv.displayName} (${job.agent_id || ''}) · 실행자: ${job.actor || ''} · 사유: ${job.reason || ''}`,
-    `전송량: ${job.bytes_streamed || 0} bytes · DNF TX: ${job.tx_id || '—'} · Plan SHA-256: ${String(job.plan_sha256 || '').slice(0, 16)}`
-  ];
-  if (pkgs.length > 0) {
-    lines.push(`대상 패키지 (${pkgs.length}개): ${pkgs.slice(0, 15).join(', ')}${pkgs.length > 15 ? ` 외 ${pkgs.length - 15}개` : ''}`);
-  } else if (nevras.length > 0) {
-    lines.push(`적용 RPM (${nevras.length}개): ${nevras.slice(0, 10).join(', ')}${nevras.length > 10 ? ` 외 ${nevras.length - 10}개` : ''}`);
+function renderNodeOpsModalContent(jobId) {
+  const box = byId('nodeOpsLogDetail');
+  const titleEl = byId('nodeOpsLogModalTitle');
+  const detail = state.nodeOpsJobDetails && state.nodeOpsJobDetails[jobId];
+  if (!box) return;
+  if (!detail) {
+    box.textContent = '작업 상세를 불러오지 못했습니다.';
+    return;
   }
-  if (job.error_reason) lines.push(`오류/중단 사유: ${job.error_reason}`);
-  lines.forEach(text => {
-    const row = document.createElement('div');
-    row.className = 'mono';
-    row.style.fontSize = '11.5px';
-    row.textContent = text;
-    summary.appendChild(row);
-  });
-  box.appendChild(summary);
+  if (titleEl) {
+    const srv = describeAgentServer(detail.job.agent_id);
+    titleEl.textContent = `${jobId} · ${srv.displayName} 실행 로그 & 검증`;
+  }
+  box.textContent = '';
+  const { summary, pre } = buildNodeJobLogContent(detail.job, detail.logs, { isModal: true });
+  box.append(summary, pre);
+}
 
-  const pre = document.createElement('pre');
-  pre.style.maxHeight = '320px';
-  pre.style.overflow = 'auto';
-  pre.style.padding = '8px';
-  pre.style.borderRadius = '6px';
-  pre.style.background = 'var(--surface-2, #11161d)';
-  pre.style.fontSize = '11.5px';
-  pre.style.whiteSpace = 'pre-wrap';
-  pre.textContent = logs.length > 0
-    ? logs.map(l => `[${l.phase || 'run'}/${l.stream || 'event'}] ${l.message || ''}`).join('\n')
-    : '(아직 수집된 실행 로그가 없습니다. 에이전트 폴링 주기 5초 내 실행이 시작됩니다.)';
-  box.appendChild(pre);
+async function inspectNodeOpsJob(jobId) {
+  if (!jobId) return;
+  if (!(state.expandedNodeOpsJobIds instanceof Set)) {
+    state.expandedNodeOpsJobIds = new Set();
+  }
+  if (state.expandedNodeOpsJobIds.has(jobId)) {
+    state.expandedNodeOpsJobIds.delete(jobId);
+    renderNodeOpsJobs();
+    return;
+  }
+  state.selectedNodeOpsJobId = jobId;
+  state.expandedNodeOpsJobIds.add(jobId);
+  renderNodeOpsJobs();
+  const detail = await fetchNodeOpsJobDetail(jobId);
+  renderNodeOpsJobs();
+  if (detail) {
+    renderNodeOpsModalContent(jobId);
+  }
+}
+
+async function refreshNodeOpsJobLog(jobId) {
+  if (!jobId) return;
+  await fetchNodeOpsJobDetail(jobId);
+  renderNodeOpsJobs();
+  if (state.nodeOpsModalJobId === jobId) {
+    renderNodeOpsModalContent(jobId);
+  }
+}
+
+async function openNodeOpsLogModal(jobId) {
+  if (!jobId) return;
+  state.selectedNodeOpsJobId = jobId;
+  state.nodeOpsModalJobId = jobId;
+  const modal = byId('nodeOpsLogModal');
+  if (modal) modal.hidden = false;
+  const box = byId('nodeOpsLogDetail');
+  if (box && !(state.nodeOpsJobDetails && state.nodeOpsJobDetails[jobId])) {
+    box.textContent = '실행 로그를 불러오는 중...';
+  }
+  await fetchNodeOpsJobDetail(jobId);
+  renderNodeOpsModalContent(jobId);
+  if (state.expandedNodeOpsJobIds instanceof Set && state.expandedNodeOpsJobIds.has(jobId)) {
+    renderNodeOpsJobs();
+  }
+}
+
+function closeNodeOpsLogModal() {
+  state.nodeOpsModalJobId = null;
+  const modal = byId('nodeOpsLogModal');
+  if (modal) modal.hidden = true;
+}
+
+function onNodeOpsLogModalBackdrop(e) {
+  const modal = byId('nodeOpsLogModal');
+  if (modal && e && e.target === modal) {
+    closeNodeOpsLogModal();
+  }
+}
+
+async function copyNodeOpsJobLog(jobId) {
+  const detail = state.nodeOpsJobDetails && state.nodeOpsJobDetails[jobId];
+  if (!detail) {
+    notify('복사할 로그가 없습니다.');
+    return;
+  }
+  const text = (detail.logs || [])
+    .map(l => `[${l.phase || 'run'}/${l.stream || 'event'}] ${l.message || ''}`)
+    .join('\n');
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text || '(로그 없음)');
+      notify(`${jobId} 실행 로그를 클립보드에 복사했습니다.`);
+    } else {
+      notify('브라우저 클립보드 복사가 지원되지 않습니다.');
+    }
+  } catch {
+    notify('로그 복사에 실패했습니다.');
+  }
+}
+
+async function copyNodeOpsModalLog() {
+  if (state.nodeOpsModalJobId) {
+    await copyNodeOpsJobLog(state.nodeOpsModalJobId);
+  }
 }
 
 // --- 자동 패치 정책 & 서버 모의 계산 승인 대기열 (W06+W07) ---
@@ -8331,6 +8616,12 @@ const consoleActions = new Map(Object.entries({
   submitNodeOpsJob,
   loadNodeOpsJobs,
   inspectNodeOpsJob,
+  refreshNodeOpsJobLog,
+  openNodeOpsLogModal,
+  closeNodeOpsLogModal,
+  onNodeOpsLogModalBackdrop,
+  copyNodeOpsJobLog,
+  copyNodeOpsModalLog,
   loadPatchPlanner,
   savePlannerPolicy,
   evaluatePatchPlanner,
@@ -8414,6 +8705,7 @@ for (const event of ['click', 'change', 'input', 'keydown']) {
     const action = consoleActions.get(name);
     if (!action) return;
     const args = JSON.parse(el.dataset.args || '[]');
+    if (name === 'onNodeOpsLogModalBackdrop') args.push(e);
     if (name === 'assignHostAdmin') args.push(el.value);
     if (name === 'toggleRepoSource') args.push(el);
     if (name === 'toggleMirrorRepo' && el.type === 'checkbox') args.push(Boolean(el.checked));
@@ -8431,6 +8723,12 @@ for (const event of ['click', 'change', 'input', 'keydown']) {
     }
   });
 }
+
+document.addEventListener('keydown', e => {
+  if (e && e.key === 'Escape' && state.nodeOpsModalJobId) {
+    closeNodeOpsLogModal();
+  }
+});
 
 document.addEventListener('click', e => {
   if (!e || !e.target || typeof document.querySelectorAll !== 'function') return;

@@ -425,6 +425,10 @@ test('Node Ops deployment panel submits signed streaming jobs and renders logs w
               agent_id: 'agt-ubi92-test-node-1',
               action_kind: 'pkg_upgrade',
               status: 'completed',
+              actor: 'web:admin',
+              created_at: 1797330000,
+              started_at: 1797330002,
+              finished_at: 1797330007,
               reason: 'CVE-2024-2961 security patch',
               spec_json: {
                 packages: ['curl-minimal', 'glibc', 'openssl-libs', 'zlib'],
@@ -503,8 +507,19 @@ test('Node Ops deployment panel submits signed streaming jobs and renders logs w
   assert.ok(String(firstRow.children[0].title || '').includes('10.0.0.92'));
   assert.ok(String(firstRow.children[1].title || '').includes('요청 패키지 (4개): curl-minimal, glibc, openssl-libs, zlib'));
   assert.ok(String(firstRow.children[1].title || '').includes('rhel-9.2-eus-baseos-x86_64'));
+  assert.ok(firstRow.children[2].textContent.includes('web:admin'), 'job row must show actor');
+  assert.ok(firstRow.children[3].textContent.includes('소요 5초'), 'job row must show duration');
+  assert.equal(jobsBody.children.length, 2, 'inspectNodeOpsJob must expand inline log row directly below the job row');
+  assert.ok(jobsBody.children[1].textContent.includes('<script>xss</script>'));
   assert.ok(fields.get('nodeOpsLogDetail').textContent.includes('<script>xss</script>'));
   assert.ok(fields.get('nodeOpsLogDetail').textContent.includes('<img src=x onerror=alert(1)>'));
+  // Clicking inspectNodeOpsJob again collapses the inline row; modal opens/closes cleanly.
+  await vm.runInContext("inspectNodeOpsJob('njob-000042')", context);
+  assert.equal(jobsBody.children.length, 1, 'second click collapses inline log row');
+  await vm.runInContext("openNodeOpsLogModal('njob-000042')", context);
+  assert.equal(fields.get('nodeOpsLogModal').hidden, false);
+  vm.runInContext('closeNodeOpsLogModal()', context);
+  assert.equal(fields.get('nodeOpsLogModal').hidden, true);
 });
 
 test('Host detail hardware/DNF viewer, operator metadata editor, and CSV controls render safely without XSS', async () => {
@@ -1982,6 +1997,13 @@ test('Fleet CVE basket groups multi-CVE fixes per server into one atomic transac
   `, context);
 
   fleetBasketInnerHtml = 0;
+  // Inline accordion expand/collapse right under the CVE row (no scroll-to-bottom jump)
+  vm.runInContext("selectFleetCveImpact('CVE-2024-2398')", context);
+  assert.equal(fields.get('fleetCveBody').children.length, 3, '2 CVE rows + 1 inline expanded detail row');
+  assert.ok(fields.get('fleetCveBody').textContent.includes('CVE-2024-2398 서버별 배포 임팩트'));
+  vm.runInContext("selectFleetCveImpact('CVE-2024-2398')", context);
+  assert.equal(fields.get('fleetCveBody').children.length, 2, 'clicking again collapses inline detail row');
+
   vm.runInContext('addFilteredFleetCvesToBasket()', context);
   assert.equal(fleetBasketInnerHtml, 0, 'Fleet CVE basket must never assign innerHTML');
   assert.ok(fields.get('fleetBasketBadge').textContent.includes('서버 2대'));
