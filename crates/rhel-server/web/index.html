@@ -252,12 +252,12 @@
   .chip-remove-btn:hover { color: var(--crit); background: transparent; }
   .host-info-icon {
     display: inline-flex; align-items: center; justify-content: center;
-    width: 16px; height: 16px; margin-left: 5px; border-radius: 999px;
-    border: 1px solid var(--border); background: var(--panel-alt); color: var(--accent);
+    width: 17px; height: 17px; min-height: 0; padding: 0; margin-left: 5px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--panel-alt); color: var(--link);
     font-size: 11px; font-weight: 700; font-style: normal; line-height: 1;
-    cursor: help; vertical-align: middle; flex-shrink: 0;
+    cursor: pointer; vertical-align: middle; flex-shrink: 0;
   }
-  .host-info-icon:hover { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .host-info-icon:hover { background: var(--link); color: #fff; border-color: var(--link); }
   .os-upgrade-strip { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .expand-detail-row > td {
     padding: 0 !important; background: var(--bg); border-top: 0 !important;
@@ -2238,6 +2238,21 @@ make stop      # 실행 중 서버 안전 종료</div>
       </div>
     </div>
     <div id="cveDetailModalBody" style="overflow:auto;max-height:70vh;text-align:left;font-size:12.5px;"></div>
+  </div>
+</div>
+
+<div id="hostInfoModal" class="log-modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="hostInfoModalTitle" data-click="onHostInfoBackdrop">
+  <div class="log-modal-card" style="max-width:720px;">
+    <div class="card-title" style="margin:0;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span id="hostInfoModalTitle">호스트 요약 정보</span>
+        <span id="hostInfoModalBadge" class="pill pill-muted">—</span>
+      </div>
+      <div class="toolbar-group" id="hostInfoModalActions">
+        <button type="button" class="sm" data-click="closeHostInfoModal">닫기 ✕</button>
+      </div>
+    </div>
+    <div id="hostInfoModalBody" style="overflow:auto;max-height:70vh;text-align:left;font-size:12.5px;"></div>
   </div>
 </div>
 <script src="/console.js"></script>

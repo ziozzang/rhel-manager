@@ -2424,7 +2424,7 @@ test('Entity cross-links open CVE detail modal, host profile page, package analy
   }
 
   const fields = new Map();
-  const trackIds = new Set(['cveDetailModal', 'cveDetailModalTitle', 'cveDetailModalBadge', 'cveDetailModalActions', 'cveDetailModalBody']);
+  const trackIds = new Set(['cveDetailModal', 'cveDetailModalTitle', 'cveDetailModalBadge', 'cveDetailModalActions', 'cveDetailModalBody', 'hostInfoModal', 'hostInfoModalTitle', 'hostInfoModalBadge', 'hostInfoModalActions', 'hostInfoModalBody']);
   const document = {
     getElementById(id) {
       if (!fields.has(id)) {
@@ -2593,9 +2593,17 @@ test('Entity cross-links open CVE detail modal, host profile page, package analy
   assert.ok(fields.get('cveDetailModalBody').textContent.includes('메모리 범위 밖 쓰기'), 'offline CWE Korean explanation must be shown');
   assert.equal(cveModalInnerHtmlSets, 0, 'CVE detail modal must never assign innerHTML');
 
-  // 3. Clicking host link closes modal, switches to hosts tab, and loads profile + history
+  // 3. Clicking (i) button opens host info modal cleanly without innerHTML
+  await vm.runInContext("openHostInfoModal('agt-web1')", context);
+  assert.equal(fields.get('hostInfoModal').hidden, false);
+  assert.ok(fields.get('hostInfoModalTitle').textContent.includes('web-node-1'));
+  assert.ok(fields.get('hostInfoModalBody').textContent.includes('즉시 패치 가능 1건'));
+  assert.equal(cveModalInnerHtmlSets, 0, 'Host info modal must never assign innerHTML');
+
+  // 4. Clicking host link closes modals, switches to hosts tab, and loads profile + history
   await vm.runInContext("openHostDetailPage('agt-web1')", context);
   assert.equal(fields.get('cveDetailModal').hidden, true);
+  assert.equal(fields.get('hostInfoModal').hidden, true);
   assert.equal(vm.runInContext('currentView', context), 'hosts');
   assert.ok(calls.some(c => c.url === '/api/v1/agents/agt-web1/profile'));
   assert.ok(calls.some(c => c.url.includes('/api/v1/node-ops/jobs?agent_id=agt-web1')));
