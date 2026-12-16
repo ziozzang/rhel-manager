@@ -631,6 +631,12 @@ pub fn verify_envelope_and_plan(
             );
         }
     }
+    if plan.action_kind == "force_refresh" {
+        let mode = plan.service_op.trim();
+        if !matches!(mode, "" | "fast" | "full" | "deep") {
+            bail!("unsupported_force_refresh_mode: {mode}");
+        }
+    }
 
     Ok(plan)
 }
@@ -2087,6 +2093,54 @@ fn execute_verified_plan(
                 logs.push("execute", "stderr", &error_reason);
             }
         }
+        "force_refresh" => {
+            let mode = match plan.service_op.trim() {
+                "fast" => "fast",
+                "deep" => "deep",
+                _ => "full",
+            };
+            logs.push(
+                "execute",
+                "event",
+                format!("starting forced host inventory refresh (mode={mode})"),
+            );
+            let res = match mode {
+                "fast" => crate::agent::upload_fast_rpmdb_snapshot_with_trigger(
+                    http,
+                    cfg,
+                    "force_refresh_fast",
+                )
+                .map(|(sid, pkgs, ms)| (sid, pkgs, 0usize, ms)),
+                "deep" => crate::agent::upload_full_snapshot_now(
+                    http,
+                    cfg,
+                    true,
+                    "force_refresh_deep",
+                ),
+                _ => crate::agent::upload_full_snapshot_now(
+                    http,
+                    cfg,
+                    false,
+                    "force_refresh_full",
+                ),
+            };
+            match res {
+                Ok((snap_id, pkg_cnt, non_rpm_cnt, ms)) => {
+                    logs.push(
+                        "execute",
+                        "stdout",
+                        format!(
+                            "refresh complete: snapshot={snap_id} mode={mode} rpms={pkg_cnt} non_rpm={non_rpm_cnt} duration={ms}ms"
+                        ),
+                    );
+                }
+                Err(e) => {
+                    final_status = "failed".to_string();
+                    error_reason = format!("force_refresh failed: {e:#}");
+                    logs.push("execute", "stderr", &error_reason);
+                }
+            }
+        }
         other => {
             final_status = "rejected".to_string();
             error_reason = format!("unsupported action_kind: {other}");
@@ -2194,6 +2248,7 @@ mod tests {
             mac_mode: Default::default(),
             interval_secs: 600,
             jitter_secs: 0,
+            non_rpm_interval_secs: 43_200,
             service_mode: "daemon".into(),
             state_dir: dir.to_path_buf(),
             pid_file: dir.join("rhel-agent.pid"),

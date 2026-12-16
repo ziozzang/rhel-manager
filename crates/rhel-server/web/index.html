@@ -1848,6 +1848,9 @@
             <button type="button" class="sm" data-click="selectAllHostsCluster" data-args='["none"]'>선택 해제</button>
             <button type="button" class="sm primary" id="hostsGoSecurityBtn" data-click="openSelectedHostsInSecurity" disabled>선택 서버 보안 검토 →</button>
             <button type="button" class="sm primary" id="hostsGoPkgOpsBtn" data-click="openSelectedHostsInPkgOps" disabled>선택 서버 패키지 · 배포판 관리 →</button>
+            <button type="button" class="sm" id="hostsForceRefreshBtn" data-click="forceRefreshSelectedHosts" data-args='["full"]' disabled title="선택한 서버에 즉시 인벤토리·상세 정보 갱신을 요청합니다 (약 10초 내 반영)">선택 강제 리프레시</button>
+            <button type="button" class="sm" id="hostsForceDeepBtn" data-click="forceRefreshSelectedHosts" data-args='["deep"]' disabled title="선택한 서버에 Non-RPM 소프트웨어까지 포함한 전체 심층 스캔을 요청합니다">선택 Non-RPM 심층 스캔</button>
+            <button type="button" class="sm" id="hostsForceRefreshAllBtn" data-click="forceRefreshAllHosts" data-args='["full"]' title="모든 활성 서버에 즉시 인벤토리 리프레시를 요청합니다">전체 강제 리프레시</button>
             <button type="button" class="sm" id="exportHostMetaCsvBtn" data-click="exportHostMetadataCsv">CSV 내보내기</button>
             <label class="upload" style="min-height:30px;padding:4px 10px;font-size:12px;" title="CSV 파일 선택 (agent_id,owners,description,tags,host_group,criticality,maintenance_window,location,notes)">CSV 파일 선택<input type="file" id="importHostMetaCsvFile" accept=".csv,text/csv" aria-label="호스트 메타데이터 CSV 파일" /></label>
             <button type="button" class="sm" id="importHostMetaCsvBtn" data-click="importHostMetadataCsv">CSV 일괄 가져오기</button>
@@ -1878,16 +1881,20 @@
     <div class="card card-pad" id="hostDetailCard">
       <div class="card-title">
         <div>
-          <span id="hostDetailTitle">호스트 상세 · 하드웨어(CPU/RAM/GPU/IB) &amp; 운영 메타데이터 편집</span>
-          <div id="hostDetailSubtitle" class="status-banner" style="margin-top:2px;">위 목록에서 호스트를 선택하면 자동 수집 하드웨어/DNF 정보와 운영자 메타데이터 편집 폼이 표시됩니다.</div>
+          <span id="hostDetailTitle">호스트 상세 · 하드웨어 · 스토리지 · 계정 · dmesg · Non-RPM &amp; 운영 메타데이터</span>
+          <div id="hostDetailSubtitle" class="status-banner" style="margin-top:2px;">위 목록에서 호스트를 선택하면 자동 수집 시스템 정보(하드웨어/스토리지/계정/dmesg/Non-RPM/DNF)와 운영자 메타데이터 편집 폼이 표시됩니다.</div>
         </div>
-        <button type="button" class="sm" id="reloadHostProfileBtn" data-click="reloadSelectedHostProfile">프로필 새로고침</button>
+        <div class="toolbar-group">
+          <button type="button" class="sm primary" id="forceRefreshProfileBtn" data-click="forceRefreshSelectedProfile" data-args='["full"]' title="에이전트에 즉시 상세 스냅샷 갱신을 지시합니다">강제 리프레시</button>
+          <button type="button" class="sm" id="forceDeepProfileBtn" data-click="forceRefreshSelectedProfile" data-args='["deep"]' title="에이전트에 Non-RPM 소프트웨어까지 포함한 심층 스캔을 지시합니다">Non-RPM 심층 스캔</button>
+          <button type="button" class="sm" id="reloadHostProfileBtn" data-click="reloadSelectedHostProfile">화면 새로고침</button>
+        </div>
       </div>
       <div class="grid-2">
         <div style="border:1px solid var(--border);border-radius:8px;padding:14px;background:var(--panel-alt);">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;">
-            <strong>자동 수집 하드웨어 · DNF 정보 (읽기 전용)</strong>
-            <span class="pill pill-muted">스냅샷 자동 갱신</span>
+            <strong>자동 수집 호스트 상세 (하드웨어 · 스토리지 · 계정 · dmesg · Non-RPM)</strong>
+            <span class="pill pill-muted">실시간 rpmdb 감시 + 주기 보고</span>
           </div>
           <div id="hostFactsReadonly" style="font-size:13px;color:var(--muted);">선택된 호스트가 없습니다.</div>
         </div>

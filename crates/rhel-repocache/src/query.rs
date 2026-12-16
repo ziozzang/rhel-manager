@@ -1934,7 +1934,7 @@ pub fn query_package_detail(
     };
     let (fwd_total, fwd_depths, fwd_trunc) = bfs_summary(true, &direct_dst_ids)?;
     let (rev_trans_total, rev_depths, rev_trunc) = bfs_summary(false, &direct_src_ids)?;
-    let systemd_units = query_systemd_units_for_packages(conn, &[cand.name.clone()])?
+    let systemd_units = query_systemd_units_for_packages(conn, std::slice::from_ref(&cand.name))?
         .remove(&cand.name)
         .unwrap_or_default();
 

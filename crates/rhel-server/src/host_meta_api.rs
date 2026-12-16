@@ -48,14 +48,52 @@ pub(super) fn persist_facts_from_value(
         .get("dnf_context")
         .or_else(|| req.get("dnf"))
         .filter(|v| v.is_object());
-    if hw_opt.is_none() && dnf_opt.is_none() {
+    let non_rpm_opt = req.get("non_rpm_inventory").filter(|v| v.is_object());
+    let sync_trigger = req
+        .get("sync_trigger")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            req.get("meta")
+                .and_then(|m| m.get("sync_trigger"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if hw_opt.is_none() && dnf_opt.is_none() && non_rpm_opt.is_none() && sync_trigger.is_empty() {
         return;
     }
     let existing = state.host_meta.get_hardware_facts(agent_id);
-    let hw_val = hw_opt
+    let mut hw_val = hw_opt
         .cloned()
         .or_else(|| existing.as_ref().map(|r| r.hardware_facts.clone()))
         .unwrap_or_else(|| json!({}));
+
+    if let Some(obj) = hw_val.as_object_mut() {
+        if let Some(nr) = non_rpm_opt {
+            obj.insert("non_rpm_inventory".to_string(), nr.clone());
+        } else if !obj.contains_key("non_rpm_inventory") {
+            if let Some(prev_nr) = existing
+                .as_ref()
+                .and_then(|r| r.hardware_facts.get("non_rpm_inventory"))
+            {
+                obj.insert("non_rpm_inventory".to_string(), prev_nr.clone());
+            }
+        }
+        if !sync_trigger.is_empty() {
+            obj.insert("last_sync_trigger".to_string(), json!(sync_trigger));
+            obj.insert("last_sync_at".to_string(), json!(collected_at));
+        } else if !obj.contains_key("last_sync_trigger") {
+            if let Some(prev_t) = existing
+                .as_ref()
+                .and_then(|r| r.hardware_facts.get("last_sync_trigger"))
+            {
+                obj.insert("last_sync_trigger".to_string(), prev_t.clone());
+            }
+        }
+    }
+
     let dnf_val = dnf_opt
         .cloned()
         .or_else(|| existing.as_ref().map(|r| r.dnf_context.clone()))
@@ -108,6 +146,37 @@ pub(super) fn handle_list_agents(stream: &mut TcpStream, state: &AppState) {
         } else {
             "outdated"
         };
+        let hw_rec = state.host_meta.get_hardware_facts(&agt.agent_id);
+        let non_rpm_count = hw_rec
+            .as_ref()
+            .and_then(|r| r.hardware_facts.get("non_rpm_inventory"))
+            .and_then(|nr| nr.get("total_count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let non_rpm_scanned_at = hw_rec
+            .as_ref()
+            .and_then(|r| r.hardware_facts.get("non_rpm_inventory"))
+            .and_then(|nr| nr.get("scanned_at"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let dmesg_errors = hw_rec
+            .as_ref()
+            .and_then(|r| r.hardware_facts.get("dmesg"))
+            .and_then(|d| d.get("error_count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let login_accounts_count = hw_rec
+            .as_ref()
+            .and_then(|r| r.hardware_facts.get("accounts"))
+            .and_then(|a| a.get("login_accounts_count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let last_sync_trigger = hw_rec
+            .as_ref()
+            .and_then(|r| r.hardware_facts.get("last_sync_trigger"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         if let Some(map) = obj.as_object_mut() {
             map.insert(
                 "hardware_summary".to_string(),
@@ -130,6 +199,14 @@ pub(super) fn handle_list_agents(stream: &mut TcpStream, state: &AppState) {
                 json!(update_available),
             );
             map.insert("agent_binary_state".to_string(), json!(binary_state));
+            map.insert("non_rpm_count".to_string(), json!(non_rpm_count));
+            map.insert("non_rpm_scanned_at".to_string(), json!(non_rpm_scanned_at));
+            map.insert("dmesg_error_count".to_string(), json!(dmesg_errors));
+            map.insert(
+                "login_accounts_count".to_string(),
+                json!(login_accounts_count),
+            );
+            map.insert("last_sync_trigger".to_string(), json!(last_sync_trigger));
         }
         out.push(obj);
     }
@@ -175,6 +252,33 @@ pub(super) fn handle_get_profile(stream: &mut TcpStream, agent_id: &str, state: 
             (json!({}), Default::default(), json!({}), 0, 0)
         };
 
+    let latest_snap = state.snapshots.latest_for_agent(agent_id);
+    let latest_proc = latest_snap
+        .as_ref()
+        .and_then(|s| s.payload.get("proc"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let non_rpm_inventory = hardware_facts
+        .get("non_rpm_inventory")
+        .cloned()
+        .or_else(|| {
+            latest_snap
+                .as_ref()
+                .and_then(|s| s.payload.get("non_rpm_inventory"))
+                .cloned()
+        })
+        .unwrap_or_else(|| json!({}));
+    let last_sync_trigger = hardware_facts
+        .get("last_sync_trigger")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            latest_snap
+                .as_ref()
+                .and_then(|s| s.payload.get("sync_trigger"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("");
+
     send_serde_json(
         stream,
         200,
@@ -183,6 +287,9 @@ pub(super) fn handle_get_profile(stream: &mut TcpStream, agent_id: &str, state: 
             "hardware_facts": hardware_facts,
             "hardware_summary": hardware_summary,
             "dnf_context": dnf_context,
+            "latest_proc": latest_proc,
+            "non_rpm_inventory": non_rpm_inventory,
+            "last_sync_trigger": last_sync_trigger,
             "facts_collected_at": collected_at,
             "facts_updated_at": updated_at,
             "operator_meta": op_meta,

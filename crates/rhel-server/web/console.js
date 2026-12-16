@@ -3497,6 +3497,18 @@ function renderAgentsTable() {
       ? `<div style="font-size:11px;color:var(--muted);margin-top:2px;">${opOwners ? '담당: ' + escapeHtml(opOwners) : ''}${opOwners && opTagsStr ? ' · ' : ''}${opTagsStr ? '태그: ' + escapeHtml(opTagsStr) : ''}</div>`
       : '';
     const agtArgs = escapeHtml(JSON.stringify([agt.agent_id]));
+    const nonRpmCnt = Number(agt.non_rpm_count || 0);
+    const dmesgErrCnt = Number(agt.dmesg_error_count || 0);
+    const loginAcctCnt = Number(agt.login_accounts_count || 0);
+    const syncTrig = formatSyncTriggerLabel(agt.last_sync_trigger || '');
+    const telemetryChips = [];
+    if (syncTrig) telemetryChips.push(`<span class="pill pill-muted" title="최근 인벤토리 동기화 방식">${escapeHtml(syncTrig)}</span>`);
+    if (nonRpmCnt > 0) telemetryChips.push(`<span class="pill pill-dep" title="비-RPM 소프트웨어(Python/Node/Go/Java/Rust)">Non-RPM ${nonRpmCnt}</span>`);
+    if (loginAcctCnt > 0) telemetryChips.push(`<span class="pill pill-muted" title="대화형 로그인 가능 로컬 계정 수">계정 ${loginAcctCnt}</span>`);
+    if (dmesgErrCnt > 0) telemetryChips.push(`<span class="pill pill-important" title="커널 dmesg 오류 감지 건수">dmesg 오류 ${dmesgErrCnt}</span>`);
+    const telemetryLine = telemetryChips.length
+      ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;">${telemetryChips.join('')}</div>`
+      : '';
 
     const opts = [`<option value="">(미할당)</option>`].concat(
       activeAdmins.map(adm =>
@@ -3510,7 +3522,7 @@ function renderAgentsTable() {
       <td><input type="checkbox" aria-label="${escapeHtml(agt.hostname)} 선택" data-change="toggleHostClusterSelect" data-args="${agtArgs}" ${checkedAttr} /></td>
       <td data-click="selectHostProfile" data-args="${agtArgs}" style="cursor:pointer;"><button type="button" class="entity-link" data-click="selectHostProfile" data-args="${agtArgs}">${escapeHtml(agt.hostname)}</button>${hostInfoIcon}${critPill}${groupPill}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.agent_id)}</div>${ownerTagsLine}</td>
       <td>${escapeHtml(agt.os_name || '')} ${escapeHtml(agt.os_version || '')}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.arch || '')}</div>${kernelLine}${hwLine}</td>
-      <td>${statusBadge} ${rootBadge}${modeLabel}${binBadge}</td>
+      <td>${statusBadge} ${rootBadge}${modeLabel}${binBadge}${telemetryLine}</td>
       <td>${rebootBadge}${pendingSvcs}</td>
       <td>
         <select data-change="assignHostAdmin" data-args="${agtArgs}">${opts}</select>
@@ -3520,6 +3532,7 @@ function renderAgentsTable() {
           <button type="button" class="sm" data-click="jumpHostToSecurity" data-args="${agtArgs}" title="이 서버의 보안 취약점 판정 화면으로 이동">보안</button>
           <button type="button" class="sm" data-click="jumpHostToPkgOps" data-args="${agtArgs}" title="이 서버의 패키지 · 배포판 관리 화면으로 이동">패키지</button>
           <button type="button" class="sm" data-click="selectHostProfile" data-args="${agtArgs}">상세·메타</button>
+          ${!agt.revoked ? `<button type="button" class="sm" data-click="forceRefreshHosts" data-args="${escapeHtml(JSON.stringify([[agt.agent_id], 'full']))}" title="에이전트에 즉시 rpmdb·하드웨어·계정·dmesg 갱신을 요청합니다 (약 10초 내 반영)">강제 리프레시</button>` : ''}
           ${!agt.revoked && binState === 'outdated' ? `<button type="button" class="sm primary" data-click="deployAgentBinary" data-args="${escapeHtml(JSON.stringify(['parallel', agt.agent_id]))}">에이전트 업그레이드</button>` : ''}
           ${!agt.revoked ? `<button class="sm" data-click="revokeAgent" data-args="${agtArgs}">토큰 회수</button>` : ''}
           <button class="sm danger" data-click="removeAgent" data-args="${agtArgs}">영구 제거</button>
@@ -3544,6 +3557,96 @@ function updateHostsClusterBar() {
   if (secBtn) secBtn.disabled = cnt === 0;
   const pkgBtn = byId('hostsGoPkgOpsBtn');
   if (pkgBtn) pkgBtn.disabled = cnt === 0;
+  const refBtn = byId('hostsForceRefreshBtn');
+  if (refBtn) refBtn.disabled = cnt === 0;
+  const deepBtn = byId('hostsForceDeepBtn');
+  if (deepBtn) deepBtn.disabled = cnt === 0;
+}
+
+function formatSyncTriggerLabel(trigger) {
+  switch (String(trigger || '').trim()) {
+    case 'rpmdb_watch': return '실시간 rpmdb 감지';
+    case 'post_patch': return '패치 직후 자동';
+    case 'force_refresh_full': return '강제 리프레시';
+    case 'force_refresh_deep': return '강제 심층(Non-RPM)';
+    case 'force_refresh_fast': return '강제 rpmdb 갱신';
+    case 'non_rpm_periodic': return '정기 Non-RPM 스캔';
+    case 'periodic': return '정기 스캔';
+    default: return trigger ? String(trigger) : '';
+  }
+}
+
+function formatUptimeDuration(secs) {
+  const s = Number(secs || 0);
+  if (!Number.isFinite(s) || s <= 0) return '-';
+  const days = Math.floor(s / 86400);
+  const hrs = Math.floor((s % 86400) / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const parts = [];
+  if (days > 0) parts.push(`${days}일`);
+  if (hrs > 0 || days > 0) parts.push(`${hrs}시간`);
+  parts.push(`${mins}분`);
+  return parts.join(' ');
+}
+
+async function forceRefreshHosts(agentIds, mode = 'full') {
+  const ids = Array.isArray(agentIds) ? agentIds.filter(Boolean) : (agentIds ? [String(agentIds)] : []);
+  const m = ['fast', 'full', 'deep'].includes(String(mode)) ? String(mode) : 'full';
+  const modeLabel = m === 'deep' ? 'Non-RPM 포함 전체 심층 스캔' : (m === 'fast' ? '고속 rpmdb 갱신' : '강제 전체 리프레시');
+  const statusEl = byId('hostMetaCsvStatus');
+  if (statusEl) statusEl.textContent = `${modeLabel} 요청 중...`;
+  const res = await maintenanceFetch('superadmin', '/api/v1/node-ops/refresh', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      agent_ids: ids,
+      mode: m,
+      reason: `UI ${modeLabel}`
+    })
+  });
+  if (!res) return;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = '강제 리프레시 요청 실패: ' + (data.error || res.status);
+    if (statusEl) statusEl.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const cnt = Number(data.dispatched_count || 0);
+  const skip = Number(data.skipped_count || 0);
+  const msg = `${modeLabel} 예약 완료: ${cnt}대 전송${skip > 0 ? ` (${skip}대 제외)` : ''} — 에이전트가 10초 내 자동 실행 후 최신 스냅샷을 반영합니다.`;
+  if (statusEl) statusEl.textContent = msg;
+  notify(msg);
+  // Poll refreshed host state automatically after agent picks up the job
+  setTimeout(() => {
+    refreshAll().catch(() => {});
+    if (state.selectedHostAgentId) selectHostProfile(state.selectedHostAgentId).catch(() => {});
+  }, 5000);
+  setTimeout(() => {
+    refreshAll().catch(() => {});
+    if (state.selectedHostAgentId) selectHostProfile(state.selectedHostAgentId).catch(() => {});
+  }, 13000);
+}
+
+async function forceRefreshSelectedHosts(mode = 'full') {
+  const ids = Array.from(state.selectedHostClusterIds || []);
+  if (!ids.length) {
+    notify('먼저 목록에서 리프레시할 서버를 선택하세요.');
+    return;
+  }
+  await forceRefreshHosts(ids, mode);
+}
+
+async function forceRefreshAllHosts(mode = 'full') {
+  await forceRefreshHosts([], mode);
+}
+
+async function forceRefreshSelectedProfile(mode = 'full') {
+  if (!state.selectedHostAgentId) {
+    notify('먼저 목록에서 호스트를 선택하세요.');
+    return;
+  }
+  await forceRefreshHosts([state.selectedHostAgentId], mode);
 }
 
 function toggleHostClusterSelect(agentId, checked) {
@@ -3721,9 +3824,95 @@ function renderHostFactsReadonly(profile) {
   const diskLines = (Array.isArray(hw.disks) ? hw.disks : []).map(d => {
     const totalGib = Math.round((Number(d.total_bytes || 0) / 1073741824) * 10) / 10;
     const availGib = Math.round((Number(d.avail_bytes ?? d.free_bytes ?? 0) / 1073741824) * 10) / 10;
-    return `${d.mountpoint || '/'}: 여유 ${availGib} / 전체 ${totalGib} GiB (사용 ${d.used_pct ?? 0}%)`;
+    const fsMeta = [d.fstype, d.device].filter(Boolean).join(' · ');
+    const inodePart = Number(d.inodes_total || 0) > 0 ? ` · inode ${d.inode_used_pct ?? 0}%` : '';
+    return `${d.mountpoint || '/'}${fsMeta ? ` [${fsMeta}]` : ''}: 여유 ${availGib} / 전체 ${totalGib} GiB (사용 ${d.used_pct ?? 0}%${inodePart})`;
   });
-  appendFactSection(box, '디스크 마운트', diskLines);
+  appendFactSection(box, '스토리지 · 파일시스템 마운트', diskLines);
+
+  const blkDevs = Array.isArray(hw.block_devices) ? hw.block_devices : [];
+  if (blkDevs.length > 0) {
+    const blkLines = blkDevs.map(b => {
+      const szGib = Math.round((Number(b.size_bytes || 0) / 1073741824) * 10) / 10;
+      const media = b.transport === 'nvme' ? 'NVMe' : (b.rotational ? 'HDD' : 'SSD');
+      const desc = [b.vendor, b.model].filter(Boolean).join(' ').trim();
+      return `/dev/${b.name} (${media} · ${szGib} GiB${b.state ? ` · ${b.state}` : ''})${desc ? ` — ${desc}` : ''}`;
+    });
+    appendFactSection(box, `블록 스토리지 장치 (${blkDevs.length}개)`, blkLines);
+  }
+
+  const posture = hw.system_posture || {};
+  const proc = profile.latest_proc || {};
+  const postureLines = [];
+  if (posture.uptime_secs) {
+    postureLines.push(`업타임: ${formatUptimeDuration(posture.uptime_secs)} · Load Avg: ${(posture.load_avg_1m ?? 0).toFixed(2)}, ${(posture.load_avg_5m ?? 0).toFixed(2)}, ${(posture.load_avg_15m ?? 0).toFixed(2)}`);
+  }
+  if (posture.selinux_mode) {
+    postureLines.push(`SELinux: ${posture.selinux_mode} · FIPS: ${posture.fips_enabled ? '활성' : '비활성'} · 시간대: ${posture.timezone || 'UTC'}`);
+  }
+  if (profile.last_sync_trigger) {
+    postureLines.push(`최근 동기화 방식: ${formatSyncTriggerLabel(profile.last_sync_trigger)}`);
+  }
+  const listeners = Array.isArray(proc.listeners) ? proc.listeners : [];
+  if (listeners.length > 0) {
+    const topL = listeners.slice(0, 12).map(l => `${l.protocol || 'tcp'} ${l.endpoint || '-'}${Array.isArray(l.pids) && l.pids.length ? ` (pid ${l.pids.slice(0, 3).join(',')})` : ''}`);
+    postureLines.push(`리스닝 포트 (${listeners.length}개): ${topL.join(' | ')}${listeners.length > 12 ? ` ... 외 ${listeners.length - 12}개` : ''}`);
+  }
+  if (postureLines.length) {
+    appendFactSection(box, '시스템 보안 · 런타임 상태 & 리스닝 포트', postureLines);
+  }
+
+  const acct = hw.accounts || {};
+  if (acct.total_passwd_accounts !== undefined) {
+    const acctLines = [];
+    acctLines.push(`전체 /etc/passwd 계정: ${acct.total_passwd_accounts}명 · 로그인 가능 셸: ${acct.login_accounts_count ?? 0}명 · sudo/wheel 권한: ${(acct.sudo_members || []).length ? acct.sudo_members.join(', ') : '없음'}`);
+    if (Array.isArray(acct.sudoers_d_files) && acct.sudoers_d_files.length) {
+      acctLines.push(`/etc/sudoers.d 규칙 (${acct.sudoers_d_files.length}건): ${acct.sudoers_d_files.join(', ')}`);
+    }
+    for (const u of (Array.isArray(acct.accounts) ? acct.accounts : []).slice(0, 20)) {
+      const sudoTag = Array.isArray(u.sudo_groups) && u.sudo_groups.length ? ` [권한: ${u.sudo_groups.join(',')}]` : '';
+      const sshTag = Number(u.ssh_authorized_keys_count || 0) > 0 ? ` · SSH키 ${u.ssh_authorized_keys_count}개` : '';
+      acctLines.push(`${u.username} (uid=${u.uid}, shell=${u.shell || '-'}${sshTag})${sudoTag}`);
+    }
+    appendFactSection(box, '로컬 계정 · 권한 현황 (암호 해시 미수집)', acctLines);
+  }
+
+  const dmesg = hw.dmesg || {};
+  if (dmesg.available !== undefined) {
+    const dmesgLines = [];
+    if (!dmesg.available) {
+      dmesgLines.push(`커널 dmesg 조회 제한: ${dmesg.note || '권한 없음 (컨테이너 환경)'}`);
+    } else {
+      dmesgLines.push(`오류 ${dmesg.error_count ?? 0}건 · 경고 ${dmesg.warn_count ?? 0}건 · OOM ${dmesg.oom_events ?? 0} · 디스크 I/O 오류 ${dmesg.disk_io_errors ?? 0} · GPU Xid ${dmesg.gpu_xid_errors ?? 0}`);
+      const rec = Array.isArray(dmesg.recent_lines) ? dmesg.recent_lines : [];
+      if (rec.length === 0) {
+        dmesgLines.push('최근 경고/오류 커널 이벤트 없음');
+      } else {
+        for (const l of rec.slice(-15)) dmesgLines.push(l);
+      }
+    }
+    appendFactSection(box, '커널 진단 로그 (dmesg 경고 · 오류)', dmesgLines);
+  }
+
+  const nonRpm = profile.non_rpm_inventory || hw.non_rpm_inventory || {};
+  const nrPkgs = Array.isArray(nonRpm.packages) ? nonRpm.packages : [];
+  const nrTotal = Number(nonRpm.total_count || nrPkgs.length || 0);
+  const nrLines = [];
+  if (nonRpm.scanned_at) {
+    const ecoEntries = nonRpm.ecosystems && typeof nonRpm.ecosystems === 'object'
+      ? Object.entries(nonRpm.ecosystems).map(([k, v]) => `${k}: ${v}`).join(', ')
+      : '';
+    nrLines.push(`최근 Non-RPM 스캔: ${formatUnixLocalTime(nonRpm.scanned_at)} (${nonRpm.duration_ms ?? 0}ms) · 총 ${nrTotal}개${ecoEntries ? ` (${ecoEntries})` : ''} · RPM 소유 제외 ${nonRpm.skipped_rpm_owned ?? 0}건`);
+    for (const p of nrPkgs.slice(0, 25)) {
+      nrLines.push(`[${p.ecosystem || '-'}] ${p.name || '-'}${p.version ? `==${p.version}` : ''}${p.origin_file ? ` (${p.origin_file})` : ''}`);
+    }
+    if (nrPkgs.length > 25) {
+      nrLines.push(`... 외 ${nrPkgs.length - 25}개 항목 (상단 'Non-RPM 심층 스캔'으로 최신 갱신 가능)`);
+    }
+  } else {
+    nrLines.push('아직 Non-RPM 스캔 이력이 없습니다. (12시간 주기 자동 보고 또는 상단 "Non-RPM 심층 스캔" 버튼으로 즉시 수집)');
+  }
+  appendFactSection(box, `Non-RPM 소프트웨어 인벤토리 (${nrTotal}개)`, nrLines);
 
   const macMode = hw.mac_mode || 'off';
   const netLines = (Array.isArray(hw.network) ? hw.network : []).map(n => {
@@ -6851,6 +7040,14 @@ function renderHostInfoModalContent(agentKey, agt, profile = null) {
         text: '패키지 · 배포판',
         dataset: { click: 'jumpHostToPkgOps', args: JSON.stringify([aid]) }
       }));
+      if (!agt?.revoked) {
+        actionsEl.appendChild(domEl('button', {
+          type: 'button',
+          className: 'sm',
+          text: '강제 리프레시',
+          dataset: { click: 'forceRefreshHosts', args: JSON.stringify([[aid], 'full']) }
+        }));
+      }
     }
     actionsEl.appendChild(domEl('button', {
       type: 'button',
@@ -6917,7 +7114,14 @@ function renderHostInfoModalContent(agentKey, agt, profile = null) {
     domEl('div', {},
       domEl('div', { style: 'font-size:11px;color:var(--muted);', text: '최근 rpmdb 갱신' }),
       domEl('div', { className: 'mono', style: 'font-weight:600;', text: lastSnapStr }),
-      pkgCount != null ? domEl('div', { style: 'font-size:11px;color:var(--muted);', text: `설치 패키지 ${pkgCount}개` }) : null
+      domEl('div', {
+        style: 'font-size:11px;color:var(--muted);',
+        text: [
+          pkgCount != null ? `RPM ${pkgCount}개` : '',
+          agt?.non_rpm_count ? `Non-RPM ${agt.non_rpm_count}개` : '',
+          formatSyncTriggerLabel(profile?.last_sync_trigger || agt?.last_sync_trigger || '')
+        ].filter(Boolean).join(' · ') || '동기화 대기'
+      })
     ),
     domEl('div', {},
       domEl('div', { style: 'font-size:11px;color:var(--muted);', text: '재부팅 · 서비스 상태' }),
@@ -11607,6 +11811,10 @@ const consoleActions = new Map(Object.entries({
   selectAllHostsCluster,
   openSelectedHostsInSecurity,
   openSelectedHostsInPkgOps,
+  forceRefreshHosts,
+  forceRefreshSelectedHosts,
+  forceRefreshAllHosts,
+  forceRefreshSelectedProfile,
   jumpHostToSecurity,
   jumpHostToPkgOps,
   setRolloutViewMode,

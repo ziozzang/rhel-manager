@@ -15,7 +15,40 @@ use serde::{Deserialize, Serialize};
 
 const NVIDIA_VENDOR_ID: &str = "0x10de";
 const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(2);
+const DMESG_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_DISK_MOUNTS: &[&str] = &["/", "/var", "/data"];
+const MAX_ACCOUNT_ROWS: usize = 128;
+const MAX_DMESG_LINES: usize = 50;
+const MAX_DMESG_LINE_CHARS: usize = 240;
+const MAX_DMESG_BYTES: usize = 16 * 1024;
+const SKIP_FSTYPES: &[&str] = &[
+    "proc",
+    "sysfs",
+    "devtmpfs",
+    "devpts",
+    "tmpfs",
+    "cgroup",
+    "cgroup2",
+    "pstore",
+    "efivarfs",
+    "bpf",
+    "tracefs",
+    "debugfs",
+    "securityfs",
+    "configfs",
+    "fusectl",
+    "hugetlbfs",
+    "mqueue",
+    "autofs",
+    "rpc_pipefs",
+    "nsfs",
+    "ramfs",
+    "binfmt_misc",
+    "selinuxfs",
+    "squashfs",
+    "fuse.lxcfs",
+    "fuse.portal",
+];
 
 /// Controls whether network interface MAC addresses are included in collected facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ValueEnum)]
@@ -42,10 +75,82 @@ pub struct MemoryFacts {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct DiskMountFact {
     pub mountpoint: String,
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub fstype: String,
     pub total_bytes: u64,
     pub free_bytes: u64,
     pub avail_bytes: u64,
     pub used_pct: f64,
+    #[serde(default)]
+    pub inodes_total: u64,
+    #[serde(default)]
+    pub inodes_free: u64,
+    #[serde(default)]
+    pub inode_used_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct BlockDeviceFact {
+    pub name: String,
+    pub size_bytes: u64,
+    pub rotational: bool,
+    pub transport: String,
+    pub vendor: String,
+    pub model: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct LocalAccountFact {
+    pub username: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: String,
+    pub shell: String,
+    pub is_login_shell: bool,
+    #[serde(default)]
+    pub sudo_groups: Vec<String>,
+    #[serde(default)]
+    pub ssh_authorized_keys_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct AccountInventory {
+    pub total_passwd_accounts: usize,
+    pub login_accounts_count: usize,
+    #[serde(default)]
+    pub sudo_members: Vec<String>,
+    #[serde(default)]
+    pub sudoers_d_files: Vec<String>,
+    #[serde(default)]
+    pub accounts: Vec<LocalAccountFact>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct DmesgSummary {
+    pub available: bool,
+    #[serde(default)]
+    pub note: String,
+    pub error_count: usize,
+    pub warn_count: usize,
+    pub oom_events: usize,
+    pub disk_io_errors: usize,
+    pub gpu_xid_errors: usize,
+    #[serde(default)]
+    pub recent_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct SystemPosture {
+    pub uptime_secs: u64,
+    pub load_avg_1m: f64,
+    pub load_avg_5m: f64,
+    pub load_avg_15m: f64,
+    pub selinux_mode: String,
+    pub fips_enabled: bool,
+    pub timezone: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -100,10 +205,18 @@ pub struct HardwareFacts {
     pub cpu: CpuFacts,
     pub memory: MemoryFacts,
     pub disks: Vec<DiskMountFact>,
+    #[serde(default)]
+    pub block_devices: Vec<BlockDeviceFact>,
     pub network: Vec<NetworkInterfaceFact>,
     pub mac_mode: MacMode,
     pub gpu: GpuFacts,
     pub infiniband: Vec<InfiniBandHcaFact>,
+    #[serde(default)]
+    pub accounts: AccountInventory,
+    #[serde(default)]
+    pub dmesg: DmesgSummary,
+    #[serde(default)]
+    pub system_posture: SystemPosture,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -142,7 +255,8 @@ pub fn collect_hardware_facts(mac_mode: MacMode) -> HardwareFacts {
     let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     let memory = parse_meminfo(&meminfo);
 
-    let disks = collect_disks(DEFAULT_DISK_MOUNTS);
+    let disks = collect_mounted_disks();
+    let block_devices = scan_block_devices(Path::new("/sys/block"));
 
     let ip_output = Command::new("ip")
         .args(["-o", "addr", "show"])
@@ -171,15 +285,26 @@ pub fn collect_hardware_facts(mac_mode: MacMode) -> HardwareFacts {
     };
 
     let infiniband = scan_infiniband(Path::new("/sys/class/infiniband"));
+    let accounts = collect_accounts_from(
+        Path::new("/etc/passwd"),
+        Path::new("/etc/group"),
+        Path::new("/etc/sudoers.d"),
+    );
+    let dmesg = collect_dmesg_summary(DMESG_TIMEOUT);
+    let system_posture = collect_system_posture();
 
     HardwareFacts {
         cpu,
         memory,
         disks,
+        block_devices,
         network,
         mac_mode,
         gpu,
         infiniband,
+        accounts,
+        dmesg,
+        system_posture,
     }
 }
 
@@ -321,45 +446,521 @@ pub fn parse_meminfo(content: &str) -> MemoryFacts {
     }
 }
 
-pub fn collect_disks(mountpoints: &[&str]) -> Vec<DiskMountFact> {
+fn unescape_proc_mount_field(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+/// Parses `/proc/mounts` into `(mountpoint, device, fstype)` triples, skipping pseudo-filesystems.
+pub fn parse_proc_mounts(content: &str) -> Vec<(String, String, String)> {
+    let mut seen_mounts = BTreeSet::new();
     let mut out = Vec::new();
-    for &mp in mountpoints {
-        let p = Path::new(mp);
-        if !p.exists() {
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(dev) = parts.next() else { continue };
+        let Some(raw_mp) = parts.next() else { continue };
+        let Some(fstype) = parts.next() else { continue };
+        let mp = unescape_proc_mount_field(raw_mp);
+        if mp.is_empty() || seen_mounts.contains(&mp) {
             continue;
         }
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(st) = rustix::fs::statvfs(p) {
-                let frsize = if st.f_frsize > 0 {
-                    st.f_frsize
-                } else {
-                    st.f_bsize
-                };
-                let total_bytes = st.f_blocks.saturating_mul(frsize);
-                let free_bytes = st.f_bfree.saturating_mul(frsize);
-                let avail_bytes = st.f_bavail.saturating_mul(frsize);
-                let used_bytes = total_bytes.saturating_sub(free_bytes);
-                let used_pct = if total_bytes > 0 {
-                    ((used_bytes as f64 / total_bytes as f64) * 1000.0).round() / 10.0
-                } else {
-                    0.0
-                };
-                out.push(DiskMountFact {
-                    mountpoint: mp.to_string(),
-                    total_bytes,
-                    free_bytes,
-                    avail_bytes,
-                    used_pct,
-                });
-            }
+        let is_root = mp == "/";
+        if !is_root && SKIP_FSTYPES.contains(&fstype) {
+            continue;
         }
-        #[cfg(not(target_os = "linux"))]
+        if !is_root
+            && (mp.starts_with("/proc/")
+                || mp.starts_with("/sys/")
+                || mp.starts_with("/dev/")
+                || mp.starts_with("/run/"))
         {
-            let _ = p;
+            continue;
+        }
+        seen_mounts.insert(mp.clone());
+        out.push((mp, dev.to_string(), fstype.to_string()));
+        if out.len() >= 64 {
+            break;
         }
     }
     out
+}
+
+fn stat_mount(mp: &str, device: &str, fstype: &str) -> Option<DiskMountFact> {
+    let p = Path::new(mp);
+    if !p.is_dir() {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(st) = rustix::fs::statvfs(p) {
+            let frsize = if st.f_frsize > 0 {
+                st.f_frsize
+            } else {
+                st.f_bsize
+            };
+            let total_bytes = st.f_blocks.saturating_mul(frsize);
+            let free_bytes = st.f_bfree.saturating_mul(frsize);
+            let avail_bytes = st.f_bavail.saturating_mul(frsize);
+            let used_bytes = total_bytes.saturating_sub(free_bytes);
+            let used_pct = if total_bytes > 0 {
+                ((used_bytes as f64 / total_bytes as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            let inodes_total = st.f_files;
+            let inodes_free = st.f_ffree;
+            let inodes_used = inodes_total.saturating_sub(inodes_free);
+            let inode_used_pct = if inodes_total > 0 {
+                ((inodes_used as f64 / inodes_total as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            return Some(DiskMountFact {
+                mountpoint: mp.to_string(),
+                device: device.to_string(),
+                fstype: fstype.to_string(),
+                total_bytes,
+                free_bytes,
+                avail_bytes,
+                used_pct,
+                inodes_total,
+                inodes_free,
+                inode_used_pct,
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (p, device, fstype);
+    }
+    None
+}
+
+pub fn collect_mounted_disks() -> Vec<DiskMountFact> {
+    if let Ok(mounts_txt) = fs::read_to_string("/proc/mounts") {
+        let parsed = parse_proc_mounts(&mounts_txt);
+        let mut out = Vec::new();
+        for (mp, dev, fstype) in parsed {
+            if let Some(fact) = stat_mount(&mp, &dev, &fstype) {
+                if fact.total_bytes > 0 || mp == "/" {
+                    out.push(fact);
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    collect_disks(DEFAULT_DISK_MOUNTS)
+}
+
+pub fn collect_disks(mountpoints: &[&str]) -> Vec<DiskMountFact> {
+    let mut out = Vec::new();
+    for &mp in mountpoints {
+        if let Some(fact) = stat_mount(mp, "", "") {
+            out.push(fact);
+        }
+    }
+    out
+}
+
+pub fn scan_block_devices(sys_block_dir: &Path) -> Vec<BlockDeviceFact> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(sys_block_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty()
+            || name.starts_with("loop")
+            || name.starts_with("ram")
+            || name.starts_with("zram")
+            || name.starts_with("dm-")
+        {
+            continue;
+        }
+        let dir = entry.path();
+        let sectors = fs::read_to_string(dir.join("size"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if sectors == 0 {
+            continue;
+        }
+        let rotational = fs::read_to_string(dir.join("queue/rotational"))
+            .ok()
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
+        let transport = if name.starts_with("nvme") {
+            "nvme".to_string()
+        } else if name.starts_with("vd") {
+            "virtio".to_string()
+        } else if name.starts_with("xvd") {
+            "xen".to_string()
+        } else if name.starts_with("mmc") {
+            "mmc".to_string()
+        } else {
+            fs::read_to_string(dir.join("device/transport"))
+                .ok()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "scsi/sata".to_string())
+        };
+        let vendor = fs::read_to_string(dir.join("device/vendor"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let model = fs::read_to_string(dir.join("device/model"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let state = fs::read_to_string(dir.join("device/state"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        out.push(BlockDeviceFact {
+            name,
+            size_bytes: sectors.saturating_mul(512),
+            rotational,
+            transport,
+            vendor,
+            model,
+            state,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn is_interactive_shell(shell: &str) -> bool {
+    let s = shell.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    !(lower.ends_with("/nologin")
+        || lower.ends_with("/false")
+        || lower.ends_with("/sync")
+        || lower.ends_with("/halt")
+        || lower.ends_with("/shutdown")
+        || lower == "nologin"
+        || lower == "false")
+}
+
+fn count_authorized_keys(home_dir: &str) -> usize {
+    if home_dir.is_empty() || home_dir == "/" || home_dir == "/nonexistent" {
+        return 0;
+    }
+    let path = Path::new(home_dir).join(".ssh/authorized_keys");
+    let Ok(raw) = fs::read_to_string(path) else {
+        return 0;
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .count()
+}
+
+/// Collects local account and privilege metadata from `/etc/passwd`, `/etc/group`, and `/etc/sudoers.d`.
+/// Security invariant: NEVER reads `/etc/shadow`, `/etc/gshadow`, or SSH private keys.
+pub fn collect_accounts_from(
+    passwd_path: &Path,
+    group_path: &Path,
+    sudoers_dir: &Path,
+) -> AccountInventory {
+    let mut group_members: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut sudo_members_set: BTreeSet<String> = BTreeSet::new();
+    if let Ok(group_txt) = fs::read_to_string(group_path) {
+        for line in group_txt.lines() {
+            let cols: Vec<&str> = line.split(':').collect();
+            if cols.len() < 4 {
+                continue;
+            }
+            let gname = cols[0].trim();
+            if matches!(gname, "wheel" | "sudo" | "admin" | "root") {
+                for m in cols[3].split(',').map(str::trim).filter(|m| !m.is_empty()) {
+                    group_members
+                        .entry(m.to_string())
+                        .or_default()
+                        .push(gname.to_string());
+                    if matches!(gname, "wheel" | "sudo" | "admin") {
+                        sudo_members_set.insert(m.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sudoers_d_files = Vec::new();
+    if let Ok(entries) = fs::read_dir(sudoers_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.is_empty() && !name.starts_with('.') && name != "README" {
+                sudoers_d_files.push(name);
+            }
+        }
+        sudoers_d_files.sort();
+    }
+
+    let mut total_passwd_accounts = 0usize;
+    let mut login_accounts_count = 0usize;
+    let mut accounts = Vec::new();
+
+    if let Ok(passwd_txt) = fs::read_to_string(passwd_path) {
+        for line in passwd_txt.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split(':').collect();
+            if cols.len() < 7 {
+                continue;
+            }
+            total_passwd_accounts += 1;
+            let username = cols[0].trim().to_string();
+            let uid = cols[2].trim().parse::<u32>().unwrap_or(u32::MAX);
+            let gid = cols[3].trim().parse::<u32>().unwrap_or(u32::MAX);
+            let home = cols[5].trim().to_string();
+            let shell = cols[6].trim().to_string();
+            let is_login = is_interactive_shell(&shell);
+            if is_login {
+                login_accounts_count += 1;
+            }
+            let sudo_groups = group_members.get(&username).cloned().unwrap_or_default();
+            let keep = uid == 0
+                || (1000..65534).contains(&uid)
+                || (is_login && uid != 65534)
+                || !sudo_groups.is_empty();
+            if keep && accounts.len() < MAX_ACCOUNT_ROWS {
+                let ssh_authorized_keys_count = count_authorized_keys(&home);
+                accounts.push(LocalAccountFact {
+                    username,
+                    uid,
+                    gid,
+                    home,
+                    shell,
+                    is_login_shell: is_login,
+                    sudo_groups,
+                    ssh_authorized_keys_count,
+                });
+            }
+        }
+    }
+    accounts.sort_by(|a, b| a.uid.cmp(&b.uid).then_with(|| a.username.cmp(&b.username)));
+
+    AccountInventory {
+        total_passwd_accounts,
+        login_accounts_count,
+        sudo_members: sudo_members_set.into_iter().collect(),
+        sudoers_d_files,
+        accounts,
+    }
+}
+
+/// Parses bounded kernel diagnostic lines and classifies OOM, I/O, and GPU Xid anomalies.
+pub fn parse_dmesg_output(raw: &str) -> DmesgSummary {
+    let mut summary = DmesgSummary {
+        available: true,
+        ..Default::default()
+    };
+    let mut kept: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let is_oom = lower.contains("out of memory")
+            || lower.contains("oom-killer")
+            || lower.contains("killed process");
+        let is_disk_io = lower.contains("i/o error")
+            || lower.contains("blk_update_request")
+            || lower.contains("nvme") && (lower.contains("error") || lower.contains("resetting"))
+            || lower.contains("ext4-fs error")
+            || lower.contains("xfs") && lower.contains("error");
+        let is_gpu_xid = lower.contains("nvrm: xid") || lower.contains("xid (pci:");
+        let is_err = is_oom
+            || is_disk_io
+            || is_gpu_xid
+            || lower.contains("error")
+            || lower.contains("crit")
+            || lower.contains("panic")
+            || lower.contains("call trace")
+            || lower.contains("segfault")
+            || lower.contains("bug:")
+            || lower.contains("soft lockup");
+        let is_warn = !is_err
+            && (lower.contains("warn")
+                || lower.contains("throttl")
+                || lower.contains("timeout")
+                || lower.contains("failed"));
+
+        if is_oom {
+            summary.oom_events += 1;
+        }
+        if is_disk_io {
+            summary.disk_io_errors += 1;
+        }
+        if is_gpu_xid {
+            summary.gpu_xid_errors += 1;
+        }
+        if is_err {
+            summary.error_count += 1;
+        } else if is_warn {
+            summary.warn_count += 1;
+        } else {
+            // `dmesg --level=err,crit,alert,emerg,warn` already filtered to warn/err.
+            summary.warn_count += 1;
+        }
+
+        let truncated: String = trimmed.chars().take(MAX_DMESG_LINE_CHARS).collect();
+        kept.push(truncated);
+    }
+
+    let start = kept.len().saturating_sub(MAX_DMESG_LINES);
+    let mut total_bytes = 0usize;
+    let mut bounded = Vec::new();
+    for line in kept.into_iter().skip(start) {
+        if total_bytes.saturating_add(line.len() + 1) > MAX_DMESG_BYTES {
+            break;
+        }
+        total_bytes += line.len() + 1;
+        bounded.push(line);
+    }
+    summary.recent_lines = bounded;
+    summary
+}
+
+pub fn collect_dmesg_summary(timeout: Duration) -> DmesgSummary {
+    let mut child = match Command::new("dmesg")
+        .args(["--level=err,crit,alert,emerg,warn", "--time-format=iso"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return DmesgSummary {
+                available: false,
+                note: format!("dmesg unavailable: {e}"),
+                ..Default::default()
+            };
+        }
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut out_buf = Vec::new();
+                let mut err_buf = Vec::new();
+                if let Some(s) = child.stdout.take() {
+                    let _ = s.take(256 * 1024).read_to_end(&mut out_buf);
+                }
+                if let Some(e) = child.stderr.take() {
+                    let _ = e.take(4096).read_to_end(&mut err_buf);
+                }
+                if !status.success() {
+                    let err_msg = String::from_utf8_lossy(&err_buf).trim().to_string();
+                    return DmesgSummary {
+                        available: false,
+                        note: if err_msg.is_empty() {
+                            format!("dmesg exited with {}", status)
+                        } else {
+                            err_msg
+                        },
+                        ..Default::default()
+                    };
+                }
+                let text = String::from_utf8_lossy(&out_buf);
+                return parse_dmesg_output(&text);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return DmesgSummary {
+                        available: false,
+                        note: "dmesg timed out".to_string(),
+                        ..Default::default()
+                    };
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return DmesgSummary {
+                    available: false,
+                    note: format!("dmesg wait failed: {e}"),
+                    ..Default::default()
+                };
+            }
+        }
+    }
+}
+
+pub fn collect_system_posture() -> SystemPosture {
+    let uptime_secs = fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+        .map(|f| f.max(0.0) as u64)
+        .unwrap_or(0);
+
+    let (load_avg_1m, load_avg_5m, load_avg_15m) = fs::read_to_string("/proc/loadavg")
+        .ok()
+        .map(|s| {
+            let mut it = s.split_whitespace();
+            let a = it.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            let b = it.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            let c = it.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            (a, b, c)
+        })
+        .unwrap_or((0.0, 0.0, 0.0));
+
+    let selinux_mode = if let Ok(enf) = fs::read_to_string("/sys/fs/selinux/enforce") {
+        match enf.trim() {
+            "1" => "Enforcing".to_string(),
+            "0" => "Permissive".to_string(),
+            _ => "Unknown".to_string(),
+        }
+    } else if Path::new("/etc/selinux/config").exists() {
+        "Disabled".to_string()
+    } else {
+        "Unavailable".to_string()
+    };
+
+    let fips_enabled = fs::read_to_string("/proc/sys/crypto/fips_enabled")
+        .ok()
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false);
+
+    let timezone = fs::read_to_string("/etc/timezone")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            fs::read_link("/etc/localtime").ok().map(|p| {
+                let s = p.to_string_lossy();
+                if let Some((_, tz)) = s.rsplit_once("zoneinfo/") {
+                    tz.to_string()
+                } else {
+                    s.into_owned()
+                }
+            })
+        })
+        .unwrap_or_else(|| "UTC".to_string());
+
+    SystemPosture {
+        uptime_secs,
+        load_avg_1m,
+        load_avg_5m,
+        load_avg_15m,
+        selinux_mode,
+        fips_enabled,
+        timezone,
+    }
 }
 
 pub fn collect_network_with(
@@ -1048,5 +1649,84 @@ MemAvailable:   49152000 kB
         assert_eq!(disks[0].mountpoint, dir_str);
         assert!(disks[0].total_bytes > 0);
         assert!((0.0..=100.0).contains(&disks[0].used_pct));
+    }
+
+    #[test]
+    fn proc_mounts_block_devices_accounts_and_dmesg_parsers_work() {
+        let mounts_txt = "\
+overlay / overlay rw 0 0
+proc /proc proc rw 0 0
+tmpfs /run tmpfs rw 0 0
+/dev/nvme0n1p2 /data xfs rw 0 0
+10.0.0.5:/export/nas /mnt/nas nfs4 rw 0 0
+";
+        let mounts = parse_proc_mounts(mounts_txt);
+        assert_eq!(mounts.len(), 3);
+        assert_eq!(mounts[0].0, "/");
+        assert_eq!(mounts[1], ("/data".into(), "/dev/nvme0n1p2".into(), "xfs".into()));
+        assert_eq!(mounts[2].2, "nfs4");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let blk = tmp.path().join("block");
+        fs::create_dir_all(blk.join("nvme0n1/queue")).unwrap();
+        fs::create_dir_all(blk.join("nvme0n1/device")).unwrap();
+        fs::create_dir_all(blk.join("loop0/queue")).unwrap();
+        fs::write(blk.join("nvme0n1/size"), "1953525168\n").unwrap();
+        fs::write(blk.join("nvme0n1/queue/rotational"), "0\n").unwrap();
+        fs::write(blk.join("nvme0n1/device/model"), "Samsung PM9A3\n").unwrap();
+        fs::write(blk.join("loop0/size"), "1024\n").unwrap();
+        let devs = scan_block_devices(&blk);
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].name, "nvme0n1");
+        assert_eq!(devs[0].transport, "nvme");
+        assert!(!devs[0].rotational);
+        assert_eq!(devs[0].model, "Samsung PM9A3");
+
+        let alice_home = tmp.path().join("home/alice");
+        fs::create_dir_all(alice_home.join(".ssh")).unwrap();
+        fs::write(
+            alice_home.join(".ssh/authorized_keys"),
+            "# comment\nssh-ed25519 AAAAC3Nza alice@work\nssh-ed25519 AAAAC3Nzb alice@lab\n",
+        )
+        .unwrap();
+        let passwd = tmp.path().join("passwd");
+        let group = tmp.path().join("group");
+        let sudoers = tmp.path().join("sudoers.d");
+        fs::create_dir_all(&sudoers).unwrap();
+        fs::write(sudoers.join("10-ops"), "%wheel ALL=(ALL) NOPASSWD: ALL\n").unwrap();
+        fs::write(
+            &passwd,
+            format!(
+                "root:x:0:0:root:/root:/bin/bash\n\
+                 daemon:x:2:2:daemon:/sbin:/sbin/nologin\n\
+                 alice:x:1000:1000:Alice:{}:/bin/bash\n",
+                alice_home.display()
+            ),
+        )
+        .unwrap();
+        fs::write(&group, "wheel:x:10:alice\n").unwrap();
+        let acc = collect_accounts_from(&passwd, &group, &sudoers);
+        assert_eq!(acc.total_passwd_accounts, 3);
+        assert_eq!(acc.login_accounts_count, 2);
+        assert_eq!(acc.sudo_members, vec!["alice"]);
+        assert_eq!(acc.sudoers_d_files, vec!["10-ops"]);
+        let alice = acc.accounts.iter().find(|a| a.username == "alice").unwrap();
+        assert_eq!(alice.ssh_authorized_keys_count, 2);
+        assert_eq!(alice.sudo_groups, vec!["wheel"]);
+
+        let dmesg_sample = "\
+2026-12-16T10:00:00,000000+09:00 kernel: Out of memory: Killed process 1234 (python3)
+2026-12-16T10:01:00,000000+09:00 kernel: blk_update_request: I/O error, dev nvme0n1, sector 88
+2026-12-16T10:02:00,000000+09:00 kernel: NVRM: Xid (PCI:0000:17:00): 79, GPU has fallen off the bus
+2026-12-16T10:03:00,000000+09:00 kernel: thermal throttling warning
+";
+        let dmesg = parse_dmesg_output(dmesg_sample);
+        assert!(dmesg.available);
+        assert_eq!(dmesg.oom_events, 1);
+        assert_eq!(dmesg.disk_io_errors, 1);
+        assert_eq!(dmesg.gpu_xid_errors, 1);
+        assert_eq!(dmesg.error_count, 3);
+        assert_eq!(dmesg.warn_count, 1);
+        assert_eq!(dmesg.recent_lines.len(), 4);
     }
 }

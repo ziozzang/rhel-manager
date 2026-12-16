@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -35,6 +36,10 @@ use crate::spool::{ensure_private_dir, SpoolManager};
 const DEFAULT_INTERVAL_SECS: u64 = 21_600;
 const DEFAULT_JITTER_SECS: u64 = 900;
 const DEFAULT_JOB_POLL_SECS: u64 = 10;
+const DEFAULT_NON_RPM_INTERVAL_SECS: u64 = 43_200;
+const RPMDB_WATCH_TICK_SECS: u64 = 1;
+const RPMDB_DEBOUNCE_SECS: u64 = 4;
+const MAX_NON_RPM_PACKAGES: usize = 2000;
 const MAX_BACKOFF_SECS: u64 = 900;
 const MAX_RAW_RPMDB_READ: u64 = 64 << 20;
 const RPMDB_CANDIDATE_DIRS: [&str; 3] = ["/var/lib/rpm", "/usr/lib/sysimage/rpm", "/usr/share/rpm"];
@@ -170,6 +175,10 @@ fn default_job_poll_secs() -> u64 {
     DEFAULT_JOB_POLL_SECS
 }
 
+fn default_non_rpm_interval_secs() -> u64 {
+    DEFAULT_NON_RPM_INTERVAL_SECS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
     pub server_url: String,
@@ -190,6 +199,8 @@ pub struct AgentConfig {
     pub mac_mode: MacMode,
     pub interval_secs: u64,
     pub jitter_secs: u64,
+    #[serde(default = "default_non_rpm_interval_secs")]
+    pub non_rpm_interval_secs: u64,
     pub service_mode: String,
     pub state_dir: PathBuf,
     pub pid_file: PathBuf,
@@ -203,8 +214,107 @@ pub struct AgentConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct LastScanState {
     last_success_unix: Option<u64>,
+    #[serde(default)]
+    last_non_rpm_unix: Option<u64>,
     last_state_hash: String,
     last_scan_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct RpmdbFingerprint {
+    entries: Vec<(PathBuf, u64, i64, i64, u64)>,
+}
+
+/// Captures a lightweight stat-based fingerprint of the active rpmdb files (including SQLite WAL/SHM).
+pub(crate) fn capture_rpmdb_fingerprint(explicit_rpmdb: Option<&Path>) -> RpmdbFingerprint {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Some(p) = explicit_rpmdb {
+        paths.push(p.to_path_buf());
+        let mut wal = p.as_os_str().to_owned();
+        wal.push("-wal");
+        paths.push(PathBuf::from(wal));
+        let mut shm = p.as_os_str().to_owned();
+        shm.push("-shm");
+        paths.push(PathBuf::from(shm));
+    } else if let Some(db) = find_rpmdb_path(None) {
+        paths.push(db.clone());
+        let mut wal = db.as_os_str().to_owned();
+        wal.push("-wal");
+        paths.push(PathBuf::from(wal));
+        let mut shm = db.as_os_str().to_owned();
+        shm.push("-shm");
+        paths.push(PathBuf::from(shm));
+    } else {
+        for dir in RPMDB_CANDIDATE_DIRS {
+            for f in ["rpmdb.sqlite", "rpmdb.sqlite-wal", "Packages"] {
+                paths.push(Path::new(dir).join(f));
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    for p in paths {
+        if let Ok(md) = fs::metadata(&p) {
+            if md.is_file() {
+                entries.push((p, md.len(), md.mtime(), md.mtime_nsec(), md.ino()));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    RpmdbFingerprint { entries }
+}
+
+/// Pure, testable debounce state machine for real-time rpmdb change detection.
+#[derive(Debug, Clone)]
+pub(crate) struct RpmdbWatchState {
+    last_synced: RpmdbFingerprint,
+    pending_fp: Option<RpmdbFingerprint>,
+    pending_since: Option<std::time::Instant>,
+}
+
+impl RpmdbWatchState {
+    pub(crate) fn new(initial: RpmdbFingerprint) -> Self {
+        Self {
+            last_synced: initial,
+            pending_fp: None,
+            pending_since: None,
+        }
+    }
+
+    /// Observes the current rpmdb fingerprint. Returns `true` only after a change from
+    /// `last_synced` has remained stable (unchanged) for at least `debounce`.
+    pub(crate) fn observe(
+        &mut self,
+        now: std::time::Instant,
+        current: RpmdbFingerprint,
+        debounce: Duration,
+    ) -> bool {
+        if current.entries.is_empty() || current == self.last_synced {
+            self.pending_fp = None;
+            self.pending_since = None;
+            return false;
+        }
+        if self.pending_fp.as_ref() != Some(&current) {
+            self.pending_fp = Some(current);
+            self.pending_since = Some(now);
+            return false;
+        }
+        if let Some(since) = self.pending_since {
+            now.saturating_duration_since(since) >= debounce
+        } else {
+            self.pending_since = Some(now);
+            false
+        }
+    }
+
+    pub(crate) fn mark_synced(&mut self, fp: RpmdbFingerprint) {
+        self.last_synced = fp;
+        self.pending_fp = None;
+        self.pending_since = None;
+    }
+
+    pub(crate) fn defer_pending(&mut self, now: std::time::Instant) {
+        self.pending_since = Some(now);
+    }
 }
 
 #[derive(Parser)]
@@ -791,12 +901,123 @@ fn collect_proc_context() -> (Value, Vec<Value>, bool) {
     (proc_json, services_json, reboot_hint)
 }
 
+fn ecosystem_label(eco: rhel_sbom::Ecosystem) -> &'static str {
+    match eco {
+        rhel_sbom::Ecosystem::PyPi => "python",
+        rhel_sbom::Ecosystem::Npm => "npm",
+        rhel_sbom::Ecosystem::Maven => "java",
+        rhel_sbom::Ecosystem::Golang => "golang",
+        rhel_sbom::Ecosystem::Cargo => "rust",
+    }
+}
+
+/// Scans the host rootfs for non-RPM software artifacts (Python, Node.js, Java JAR, Go/Rust binaries)
+/// excluding files already owned by installed RPM packages.
+pub(crate) fn collect_non_rpm_inventory(explicit_rpmdb: Option<&Path>) -> Value {
+    let started = std::time::Instant::now();
+    let ts = unix_now();
+    let mut owners: BTreeMap<PathBuf, Option<usize>> = BTreeMap::new();
+    let mut rpmdb_rel: Option<PathBuf> = None;
+
+    if let Some(db_path) = find_rpmdb_path(explicit_rpmdb) {
+        if let Ok(rel) = db_path.strip_prefix("/") {
+            rpmdb_rel = Some(rel.to_path_buf());
+        }
+        if let Ok(raw_bytes) = read_bounded_regular(&db_path, MAX_RAW_RPMDB_READ) {
+            let wal_path = {
+                let mut os = db_path.as_os_str().to_owned();
+                os.push("-wal");
+                PathBuf::from(os)
+            };
+            let wal_bytes = read_bounded_regular(&wal_path, MAX_RAW_RPMDB_READ)
+                .ok()
+                .filter(|w| !w.is_empty());
+            let mut wal_cur = wal_bytes.as_ref().map(std::io::Cursor::new);
+            if let Ok(snap) = rhel_rpmdb::read_snapshot(
+                std::io::Cursor::new(&raw_bytes),
+                wal_cur.as_mut().map(|c| c as &mut dyn rhel_rpmdb::ReadSeek),
+            ) {
+                for (idx, pkg) in snap.packages.iter().enumerate() {
+                    for file in pkg.files.iter().filter(|f| f.is_installed()) {
+                        let p = PathBuf::from(std::ffi::OsString::from_vec(file.path()));
+                        owners
+                            .entry(p)
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(Some(idx));
+                    }
+                }
+            }
+        }
+    }
+
+    let Ok(root_dir) = fs::File::open("/") else {
+        return json!({
+            "scanned_at": ts,
+            "duration_ms": started.elapsed().as_millis() as u64,
+            "total_count": 0,
+            "truncated": false,
+            "skipped_rpm_owned": 0,
+            "ecosystems": {},
+            "packages": [],
+            "error": "cannot open rootfs /",
+        });
+    };
+    let root = rhel_inventory_container::Rootfs::from_dir(root_dir);
+    let deep_res = crate::deep::scan_rootfs(
+        &root,
+        &owners,
+        &[],
+        rpmdb_rel.as_deref(),
+        crate::deep::DeepOptions {
+            deep: true,
+            include_rpm_owned: false,
+        },
+    );
+
+    let mut eco_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let total_count = deep_res.extras.len();
+    let truncated = total_count > MAX_NON_RPM_PACKAGES;
+    let mut pkgs_json = Vec::with_capacity(total_count.min(MAX_NON_RPM_PACKAGES));
+    for (idx, pkg) in deep_res.extras.into_iter().enumerate() {
+        let eco = ecosystem_label(pkg.ecosystem);
+        *eco_counts.entry(eco).or_insert(0) += 1;
+        if idx < MAX_NON_RPM_PACKAGES {
+            pkgs_json.push(json!({
+                "ecosystem": eco,
+                "name": pkg.name,
+                "version": pkg.version.unwrap_or_default(),
+                "purl": pkg.purl,
+                "origin_file": pkg.origin_file.unwrap_or_default(),
+                "sha256": pkg.sha256.unwrap_or_default(),
+            }));
+        }
+    }
+
+    json!({
+        "scanned_at": ts,
+        "duration_ms": started.elapsed().as_millis() as u64,
+        "total_count": total_count,
+        "truncated": truncated,
+        "skipped_rpm_owned": deep_res.skipped_rpm_owned,
+        "ecosystems": eco_counts,
+        "packages": pkgs_json,
+    })
+}
+
 /// Fast post-patch rpmdb snapshot: reads rpmdb directly in-process via `rhel-rpmdb`
 /// plus `/etc/os-release` and `/proc` runtime context, skipping slow hardware/DNF CLI probes
 /// so the server's rpmdb & CVE verdicts are updated within ~50-100ms right after `dnf` finishes.
 pub(crate) fn upload_fast_rpmdb_snapshot(
     http: &ureq::Agent,
     cfg: &AgentConfig,
+) -> Result<(String, usize, u128)> {
+    upload_fast_rpmdb_snapshot_with_trigger(http, cfg, "post_patch")
+}
+
+pub(crate) fn upload_fast_rpmdb_snapshot_with_trigger(
+    http: &ureq::Agent,
+    cfg: &AgentConfig,
+    sync_trigger: &str,
 ) -> Result<(String, usize, u128)> {
     let started = std::time::Instant::now();
     let ts = unix_now();
@@ -843,6 +1064,7 @@ pub(crate) fn upload_fast_rpmdb_snapshot(
         "scanned_at": ts,
         "scanner_version": super::SCANNER_VERSION,
         "state_hash": state_hash,
+        "sync_trigger": sync_trigger,
         "owner": cfg.owner,
         "tags": cfg.tags,
         "service_mode": cfg.service_mode,
@@ -853,6 +1075,7 @@ pub(crate) fn upload_fast_rpmdb_snapshot(
             "machine_id": machine_id,
             "tags": cfg.tags,
             "rpmdb_bad_blobs": bad_blobs,
+            "sync_trigger": sync_trigger,
         },
         "os_release": os_release,
         "packages": pkgs_json,
@@ -864,8 +1087,10 @@ pub(crate) fn upload_fast_rpmdb_snapshot(
     }
     let bytes = serde_json::to_vec(&body)?;
     let resp = upload_payload_bytes(http, cfg, &bytes)?;
+    let prev = load_last_scan_state(&cfg.state_dir);
     let st = LastScanState {
         last_success_unix: Some(unix_now()),
+        last_non_rpm_unix: prev.last_non_rpm_unix,
         last_state_hash: state_hash,
         last_scan_id: snapshot_id.clone(),
     };
@@ -878,7 +1103,18 @@ pub(crate) fn upload_fast_rpmdb_snapshot(
     Ok((resp_id, pkg_count, started.elapsed().as_millis()))
 }
 
+#[cfg(test)]
 fn build_snapshot_payload(cfg: &AgentConfig) -> Result<(String, String, Vec<u8>)> {
+    let (id, hash, bytes, _pkg_cnt, _non_rpm_cnt) =
+        build_snapshot_payload_with_options(cfg, false, "periodic")?;
+    Ok((id, hash, bytes))
+}
+
+fn build_snapshot_payload_with_options(
+    cfg: &AgentConfig,
+    include_non_rpm: bool,
+    sync_trigger: &str,
+) -> Result<(String, String, Vec<u8>, usize, usize)> {
     let ts = unix_now();
     let seq = SCAN_SEQ.fetch_add(1, Ordering::Relaxed);
     let snapshot_id = format!("{}-snap-{ts}-{seq}", super::sanitize_id(&cfg.hostname));
@@ -894,10 +1130,18 @@ fn build_snapshot_payload(cfg: &AgentConfig) -> Result<(String, String, Vec<u8>)
 
     let (packages, bad_blobs, raw_rpmdb, rpmdb_sha) =
         collect_rpm_and_raw(cfg.rpmdb_path.as_deref());
+    let pkg_count = packages.len();
     let (proc_val, services_val, reboot_required) = collect_proc_context();
     let dnf_ctx = host_facts::collect_dnf_context(&kernel);
     let dnf_val = serde_json::to_value(&dnf_ctx).unwrap_or_else(|_| json!({}));
     let hw_val = serde_json::to_value(&hardware_facts).unwrap_or_else(|_| json!({}));
+    let (non_rpm_opt, non_rpm_count) = if include_non_rpm {
+        let inv = collect_non_rpm_inventory(cfg.rpmdb_path.as_deref());
+        let cnt = inv.get("total_count").and_then(Value::as_u64).unwrap_or(0) as usize;
+        (Some(inv), cnt)
+    } else {
+        (None, 0)
+    };
 
     let state_hash = sha256_hex(format!("{rpmdb_sha}|{kernel}|{os_version}").as_bytes());
     let pkgs_json: Vec<Value> = packages
@@ -928,6 +1172,7 @@ fn build_snapshot_payload(cfg: &AgentConfig) -> Result<(String, String, Vec<u8>)
         "scanned_at": ts,
         "scanner_version": super::SCANNER_VERSION,
         "state_hash": state_hash,
+        "sync_trigger": sync_trigger,
         "owner": cfg.owner,
         "tags": cfg.tags,
         "service_mode": cfg.service_mode,
@@ -939,6 +1184,7 @@ fn build_snapshot_payload(cfg: &AgentConfig) -> Result<(String, String, Vec<u8>)
             "ip_addrs": ip_addrs,
             "tags": cfg.tags,
             "rpmdb_bad_blobs": bad_blobs,
+            "sync_trigger": sync_trigger,
         },
         "os_release": os_release,
         "packages": pkgs_json,
@@ -948,12 +1194,48 @@ fn build_snapshot_payload(cfg: &AgentConfig) -> Result<(String, String, Vec<u8>)
         "dnf_context": dnf_val,
         "hardware_facts": hw_val,
     });
+    if let Some(nr) = non_rpm_opt {
+        body["non_rpm_inventory"] = nr;
+    }
     if let Some(raw) = raw_rpmdb {
         body["raw_rpmdb"] = raw;
     }
 
     let bytes = serde_json::to_vec(&body)?;
-    Ok((snapshot_id, state_hash, bytes))
+    Ok((snapshot_id, state_hash, bytes, pkg_count, non_rpm_count))
+}
+
+/// Immediately uploads a full host snapshot (hardware, accounts, dmesg, storage, DNF, rpmdb,
+/// and optional non-RPM scan) — used by the signed `force_refresh` action.
+pub(crate) fn upload_full_snapshot_now(
+    http: &ureq::Agent,
+    cfg: &AgentConfig,
+    include_non_rpm: bool,
+    sync_trigger: &str,
+) -> Result<(String, usize, usize, u128)> {
+    let started = std::time::Instant::now();
+    let (snapshot_id, state_hash, bytes, pkg_count, non_rpm_count) =
+        build_snapshot_payload_with_options(cfg, include_non_rpm, sync_trigger)?;
+    let resp = upload_payload_bytes(http, cfg, &bytes)?;
+    let now = unix_now();
+    let prev = load_last_scan_state(&cfg.state_dir);
+    let st = LastScanState {
+        last_success_unix: Some(now),
+        last_non_rpm_unix: if include_non_rpm {
+            Some(now)
+        } else {
+            prev.last_non_rpm_unix
+        },
+        last_state_hash: state_hash,
+        last_scan_id: snapshot_id.clone(),
+    };
+    let _ = save_last_scan_state(&cfg.state_dir, &st);
+    let resp_id = resp
+        .get("snapshot_id")
+        .and_then(Value::as_str)
+        .unwrap_or(&snapshot_id)
+        .to_string();
+    Ok((resp_id, pkg_count, non_rpm_count, started.elapsed().as_millis()))
 }
 
 fn load_last_scan_state(state_dir: &Path) -> LastScanState {
@@ -1021,11 +1303,29 @@ fn collect_and_upload_or_spool(
     cfg: &AgentConfig,
     spool: &SpoolManager,
 ) -> Result<Value> {
-    let (snapshot_id, state_hash, bytes) = build_snapshot_payload(cfg)?;
+    collect_and_upload_or_spool_with_options(http, cfg, spool, false, "periodic")
+}
+
+fn collect_and_upload_or_spool_with_options(
+    http: &ureq::Agent,
+    cfg: &AgentConfig,
+    spool: &SpoolManager,
+    include_non_rpm: bool,
+    sync_trigger: &str,
+) -> Result<Value> {
+    let (snapshot_id, state_hash, bytes, _pkg_cnt, _non_rpm_cnt) =
+        build_snapshot_payload_with_options(cfg, include_non_rpm, sync_trigger)?;
     match upload_payload_bytes(http, cfg, &bytes) {
         Ok(resp) => {
+            let now = unix_now();
+            let prev = load_last_scan_state(&cfg.state_dir);
             let st = LastScanState {
-                last_success_unix: Some(unix_now()),
+                last_success_unix: Some(now),
+                last_non_rpm_unix: if include_non_rpm {
+                    Some(now)
+                } else {
+                    prev.last_non_rpm_unix
+                },
                 last_state_hash: state_hash,
                 last_scan_id: snapshot_id,
             };
@@ -1173,6 +1473,7 @@ fn run_bootstrap(opts: BootstrapOpts) -> Result<()> {
         mac_mode: opts.mac_mode,
         interval_secs: opts.interval,
         jitter_secs: opts.jitter,
+        non_rpm_interval_secs: DEFAULT_NON_RPM_INTERVAL_SECS,
         service_mode: reported_mode.clone(),
         state_dir: state_dir.clone(),
         pid_file: pid_file.clone(),
@@ -1413,37 +1714,78 @@ fn run_daemon(config_opt: Option<PathBuf>, once: bool) -> Result<()> {
 
     let mut consecutive_failures: u32 = 0;
     let last_st = load_last_scan_state(&cfg.state_dir);
+    let now_unix = unix_now();
     let initial_delay = next_cycle_delay_secs(
         last_st.last_success_unix,
-        unix_now(),
+        now_unix,
         cfg.interval_secs,
         compute_jitter_secs(cfg.jitter_secs),
     );
-    let mut next_scan_at = std::time::Instant::now() + Duration::from_secs(initial_delay);
+    let non_rpm_interval = cfg.non_rpm_interval_secs.max(300);
+    let initial_non_rpm_delay = next_cycle_delay_secs(
+        last_st.last_non_rpm_unix,
+        now_unix,
+        non_rpm_interval,
+        compute_jitter_secs(cfg.jitter_secs.min(60)),
+    );
+    let boot_inst = std::time::Instant::now();
+    let mut next_scan_at = boot_inst + Duration::from_secs(initial_delay);
+    let mut next_non_rpm_at = boot_inst + Duration::from_secs(initial_non_rpm_delay);
+    let mut next_job_poll_at = boot_inst;
     let job_poll_dur = Duration::from_secs(cfg.job_poll_secs.max(1));
+    let rpmdb_watch_tick = Duration::from_secs(RPMDB_WATCH_TICK_SECS);
+    let rpmdb_debounce = Duration::from_secs(RPMDB_DEBOUNCE_SECS);
+    let mut rpmdb_watch =
+        RpmdbWatchState::new(capture_rpmdb_fingerprint(cfg.rpmdb_path.as_deref()));
     let mut restart_self_target: Option<PathBuf> = None;
 
     while !stop_flag.load(Ordering::Relaxed) {
-        let _ = flush_spool(&http, &cfg, &spool);
+        let now_inst = std::time::Instant::now();
 
-        // Poll for signed central node-ops jobs and execute immediately if queued.
-        // Note: `poll_and_execute_once` already syncs a fast in-process rpmdb snapshot
-        // BEFORE reporting `completed`; on `RestartSelf` we seamlessly re-exec the new binary.
-        match crate::node_ops::poll_and_execute_once(&http, &cfg) {
-            Ok(crate::node_ops::PollOutcome::RestartSelf { target_bin }) => {
-                restart_self_target = Some(target_bin);
-                break;
+        // 1. Poll for signed central node-ops jobs (and flush spooled snapshots) every `job_poll_secs`.
+        if now_inst >= next_job_poll_at {
+            let _ = flush_spool(&http, &cfg, &spool);
+            match crate::node_ops::poll_and_execute_once(&http, &cfg) {
+                Ok(crate::node_ops::PollOutcome::RestartSelf { target_bin }) => {
+                    restart_self_target = Some(target_bin);
+                    break;
+                }
+                Ok(crate::node_ops::PollOutcome::JobExecuted) => {
+                    consecutive_failures = 0;
+                    rpmdb_watch.mark_synced(capture_rpmdb_fingerprint(cfg.rpmdb_path.as_deref()));
+                    let next_d = cfg
+                        .interval_secs
+                        .saturating_add(compute_jitter_secs(cfg.jitter_secs));
+                    next_scan_at = std::time::Instant::now() + Duration::from_secs(next_d);
+                }
+                Ok(crate::node_ops::PollOutcome::Idle) => {}
+                Err(e) => {
+                    eprintln!("[agent-daemon] job poll failed: {e:#}");
+                }
             }
-            Ok(crate::node_ops::PollOutcome::JobExecuted) => {
-                consecutive_failures = 0;
-                let next_d = cfg
-                    .interval_secs
-                    .saturating_add(compute_jitter_secs(cfg.jitter_secs));
-                next_scan_at = std::time::Instant::now() + Duration::from_secs(next_d);
-            }
-            Ok(crate::node_ops::PollOutcome::Idle) => {}
-            Err(e) => {
-                eprintln!("[agent-daemon] job poll failed: {e:#}");
+            next_job_poll_at = std::time::Instant::now() + job_poll_dur;
+        }
+
+        if stop_flag.load(Ordering::Relaxed) {
+            break;
+        }
+
+        // 2. Real-time rpmdb change watcher with stabilization debounce (catches manual `dnf`/`rpm`).
+        let watch_now = std::time::Instant::now();
+        let current_fp = capture_rpmdb_fingerprint(cfg.rpmdb_path.as_deref());
+        if rpmdb_watch.observe(watch_now, current_fp, rpmdb_debounce) {
+            match upload_fast_rpmdb_snapshot_with_trigger(&http, &cfg, "rpmdb_watch") {
+                Ok((snap_id, pkg_count, ms)) => {
+                    consecutive_failures = 0;
+                    rpmdb_watch.mark_synced(capture_rpmdb_fingerprint(cfg.rpmdb_path.as_deref()));
+                    eprintln!(
+                        "[agent-daemon] rpmdb change stabilized -> uploaded {snap_id} (pkgs={pkg_count}, {ms}ms)"
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[agent-daemon] rpmdb_watch upload deferred: {e:#}");
+                    rpmdb_watch.defer_pending(std::time::Instant::now());
+                }
             }
         }
 
@@ -1451,13 +1793,28 @@ fn run_daemon(config_opt: Option<PathBuf>, once: bool) -> Result<()> {
             break;
         }
 
+        // 3. Periodic full host snapshot & slower periodic non-RPM software inventory report.
         let now_inst = std::time::Instant::now();
-        if now_inst >= next_scan_at {
-            match collect_and_upload_or_spool(&http, &cfg, &spool) {
+        let non_rpm_due = now_inst >= next_non_rpm_at;
+        let full_due = now_inst >= next_scan_at;
+        if full_due || non_rpm_due {
+            let trigger = if non_rpm_due {
+                "non_rpm_periodic"
+            } else {
+                "periodic"
+            };
+            match collect_and_upload_or_spool_with_options(
+                &http,
+                &cfg,
+                &spool,
+                non_rpm_due,
+                trigger,
+            ) {
                 Ok(resp) => {
                     consecutive_failures = 0;
+                    rpmdb_watch.mark_synced(capture_rpmdb_fingerprint(cfg.rpmdb_path.as_deref()));
                     eprintln!(
-                        "[agent-daemon] uploaded snapshot {} (pkgs={})",
+                        "[agent-daemon] uploaded snapshot {} (pkgs={}, trigger={trigger})",
                         resp.get("snapshot_id")
                             .and_then(Value::as_str)
                             .unwrap_or("-"),
@@ -1469,6 +1826,12 @@ fn run_daemon(config_opt: Option<PathBuf>, once: bool) -> Result<()> {
                         .interval_secs
                         .saturating_add(compute_jitter_secs(cfg.jitter_secs));
                     next_scan_at = std::time::Instant::now() + Duration::from_secs(delay);
+                    if non_rpm_due {
+                        let nr_delay = non_rpm_interval
+                            .saturating_add(compute_jitter_secs(cfg.jitter_secs));
+                        next_non_rpm_at =
+                            std::time::Instant::now() + Duration::from_secs(nr_delay);
+                    }
                 }
                 Err(e) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
@@ -1477,14 +1840,20 @@ fn run_daemon(config_opt: Option<PathBuf>, once: bool) -> Result<()> {
                         consecutive_failures
                     );
                     let delay = backoff_secs(consecutive_failures, cfg.jitter_secs);
-                    next_scan_at = std::time::Instant::now() + Duration::from_secs(delay);
+                    let retry_at = std::time::Instant::now() + Duration::from_secs(delay);
+                    next_scan_at = retry_at;
+                    if non_rpm_due {
+                        next_non_rpm_at = retry_at;
+                    }
                 }
             }
         }
 
-        let wait_dur = next_scan_at
-            .saturating_duration_since(std::time::Instant::now())
-            .min(job_poll_dur);
+        let now_sleep = std::time::Instant::now();
+        let next_event = next_job_poll_at.min(next_scan_at).min(next_non_rpm_at);
+        let wait_dur = next_event
+            .saturating_duration_since(now_sleep)
+            .min(rpmdb_watch_tick);
         if !wait_dur.is_zero() && wait_or_stop(&wake, &stop_flag, wait_dur) {
             break;
         }
@@ -1710,6 +2079,7 @@ mod tests {
             mac_mode: MacMode::Off,
             interval_secs: 60,
             jitter_secs: 5,
+            non_rpm_interval_secs: DEFAULT_NON_RPM_INTERVAL_SECS,
             service_mode: "daemon".into(),
             state_dir: tmp.path().join("state"),
             pid_file: tmp.path().join("state/rhel-agent.pid"),
@@ -1768,6 +2138,7 @@ mod tests {
             mac_mode: MacMode::Off,
             interval_secs: 60,
             jitter_secs: 0,
+            non_rpm_interval_secs: DEFAULT_NON_RPM_INTERVAL_SECS,
             service_mode: "daemon".into(),
             state_dir: tmp.path().join("state"),
             pid_file: tmp.path().join("state/rhel-agent.pid"),
@@ -1792,5 +2163,42 @@ mod tests {
                 assert!(iface.get("mac").is_none());
             }
         }
+        assert!(val["hardware_facts"]["accounts"].is_object());
+        assert!(val["hardware_facts"]["dmesg"].is_object());
+        assert!(val["hardware_facts"]["system_posture"].is_object());
+    }
+
+    #[test]
+    fn rpmdb_watch_state_debounces_until_stable() {
+        let base = RpmdbFingerprint {
+            entries: vec![(PathBuf::from("/var/lib/rpm/rpmdb.sqlite"), 100, 10, 0, 1)],
+        };
+        let mut st = RpmdbWatchState::new(base.clone());
+        let t0 = std::time::Instant::now();
+        let debounce = Duration::from_secs(4);
+
+        // No change -> false
+        assert!(!st.observe(t0, base.clone(), debounce));
+
+        // First change -> pending, not yet stable
+        let changed1 = RpmdbFingerprint {
+            entries: vec![(PathBuf::from("/var/lib/rpm/rpmdb.sqlite"), 120, 11, 0, 1)],
+        };
+        assert!(!st.observe(t0, changed1.clone(), debounce));
+        assert!(!st.observe(t0 + Duration::from_secs(2), changed1.clone(), debounce));
+
+        // Another mid-transaction write resets debounce timer
+        let changed2 = RpmdbFingerprint {
+            entries: vec![(PathBuf::from("/var/lib/rpm/rpmdb.sqlite"), 140, 13, 0, 1)],
+        };
+        assert!(!st.observe(t0 + Duration::from_secs(3), changed2.clone(), debounce));
+        assert!(!st.observe(t0 + Duration::from_secs(6), changed2.clone(), debounce));
+
+        // Stable for >= 4s -> triggers upload!
+        assert!(st.observe(t0 + Duration::from_secs(7), changed2.clone(), debounce));
+
+        // After mark_synced -> quiet again
+        st.mark_synced(changed2.clone());
+        assert!(!st.observe(t0 + Duration::from_secs(12), changed2, debounce));
     }
 }

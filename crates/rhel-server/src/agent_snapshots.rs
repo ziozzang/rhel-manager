@@ -815,6 +815,15 @@ pub(super) fn handle_agent_snapshot_upload(
         scanned_at,
     );
 
+    let sync_trigger = req
+        .get("sync_trigger")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let non_rpm_val = req
+        .get("non_rpm_inventory")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
     let payload = json!({
         "owner": owner,
         "tags": meta.tags,
@@ -822,6 +831,7 @@ pub(super) fn handle_agent_snapshot_upload(
         "root_capable": root_capable,
         "reboot_required": reboot_required,
         "pending_services": pending_services,
+        "sync_trigger": sync_trigger,
         "os_release": os_release_val,
         "packages": packages_to_json_value(&packages),
         "services": services.iter().map(|s| json!({"unit": s.unit, "state": s.state, "packages": s.packages})).collect::<Vec<_>>(),
@@ -829,6 +839,7 @@ pub(super) fn handle_agent_snapshot_upload(
         "dnf": dnf_val,
         "dnf_context": dnf_val,
         "hardware_facts": hw_val,
+        "non_rpm_inventory": non_rpm_val,
     });
 
     let rec = AgentSnapshotRecord {

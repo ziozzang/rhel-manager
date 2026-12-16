@@ -740,6 +740,9 @@ pub(super) fn handle_node_ops_route(
         ("POST", ["agent-binary", "deploy"]) => {
             handle_deploy_agent_binary(stream, body, admin_actor, state);
         }
+        ("POST", ["refresh"]) => {
+            handle_force_refresh_hosts(stream, body, admin_actor, state);
+        }
         ("GET", ["batches"]) => {
             handle_list_batches(stream, query, state);
         }
@@ -1791,6 +1794,15 @@ fn create_signed_node_job(
                 download_path: artifact.download_path,
             });
         }
+        "force_refresh" => {
+            let mode = req.service_op.trim();
+            if !matches!(mode, "" | "fast" | "full" | "deep") {
+                return Err(CreateNodeJobError::Http(
+                    400,
+                    format!("unsupported force_refresh mode: {mode} (allowed: fast, full, deep)"),
+                ));
+            }
+        }
         _ => {
             return Err(CreateNodeJobError::Http(
                 400,
@@ -2772,6 +2784,140 @@ struct DeployAgentBinaryPayload {
     force: bool,
     #[serde(default)]
     reason: String,
+}
+
+fn handle_force_refresh_hosts(
+    stream: &mut TcpStream,
+    body: &[u8],
+    admin_actor: &str,
+    state: &AppState,
+) {
+    #[derive(Deserialize)]
+    struct RefreshReq {
+        #[serde(default)]
+        agent_ids: Vec<String>,
+        #[serde(default)]
+        mode: String,
+        #[serde(default)]
+        reason: String,
+    }
+    let req: RefreshReq = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            send_error(stream, 400, &format!("invalid refresh request: {e}"));
+            return;
+        }
+    };
+    let mode = match req.mode.trim() {
+        "" | "full" => "full",
+        "fast" => "fast",
+        "deep" => "deep",
+        other => {
+            send_error(
+                stream,
+                400,
+                &format!("unsupported refresh mode: {other} (use fast, full, or deep)"),
+            );
+            return;
+        }
+    };
+    let mut target_ids: Vec<String> = req
+        .agent_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    target_ids.sort();
+    target_ids.dedup();
+    if target_ids.is_empty() {
+        target_ids = state
+            .auth
+            .list_agents()
+            .into_iter()
+            .filter(|a| !a.revoked)
+            .map(|a| a.agent_id)
+            .collect();
+    }
+    if target_ids.is_empty() {
+        send_error(stream, 400, "no active agents to refresh");
+        return;
+    }
+
+    let reason = if req.reason.trim().is_empty() {
+        format!("manual force_refresh ({mode})")
+    } else {
+        req.reason.trim().to_string()
+    };
+
+    let mut dispatched = Vec::new();
+    let mut skipped = Vec::new();
+    for aid in &target_ids {
+        let Some(agent) = state.auth.get_agent(aid) else {
+            skipped.push(json!({"agent_id": aid, "reason": "not_found"}));
+            continue;
+        };
+        if agent.revoked {
+            skipped.push(json!({"agent_id": aid, "hostname": agent.hostname, "reason": "revoked"}));
+            continue;
+        }
+        let payload = CreateNodeJobPayload {
+            action_kind: "force_refresh".to_string(),
+            batch_id: None,
+            reason: reason.clone(),
+            repos: Vec::new(),
+            packages: Vec::new(),
+            allow_erasing: false,
+            target_releasever: String::new(),
+            config_files: Vec::new(),
+            services: Vec::new(),
+            service_op: mode.to_string(),
+            expires_in_secs: Some(600),
+        };
+        match create_signed_node_job(state, aid, admin_actor, payload) {
+            Ok(job) => {
+                dispatched.push(json!({
+                    "job_id": job.job_id,
+                    "agent_id": agent.agent_id,
+                    "hostname": agent.hostname,
+                    "mode": mode,
+                    "status": job.status,
+                }));
+            }
+            Err(CreateNodeJobError::Http(_, msg)) => {
+                skipped.push(json!({
+                    "agent_id": aid,
+                    "hostname": agent.hostname,
+                    "reason": msg,
+                }));
+            }
+            Err(CreateNodeJobError::Protected(p)) => {
+                skipped.push(json!({
+                    "agent_id": aid,
+                    "hostname": agent.hostname,
+                    "reason": format!("protected: {p:?}"),
+                }));
+            }
+            Err(CreateNodeJobError::NotInstalled { action, packages }) => {
+                skipped.push(json!({
+                    "agent_id": aid,
+                    "hostname": agent.hostname,
+                    "reason": format_not_installed_error(&action, &packages),
+                }));
+            }
+        }
+    }
+
+    send_serde_json(
+        stream,
+        200,
+        &json!({
+            "mode": mode,
+            "dispatched_count": dispatched.len(),
+            "skipped_count": skipped.len(),
+            "dispatched": dispatched,
+            "skipped": skipped,
+        }),
+    );
 }
 
 fn handle_deploy_agent_binary(

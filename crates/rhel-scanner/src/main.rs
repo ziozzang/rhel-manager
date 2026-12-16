@@ -23,7 +23,7 @@ use rhel_core::json::{self, obj, str_array, JsonValue};
 use rhel_core::model::{HostScan, InstalledPackage, PackageJob, TargetMeta};
 use rhel_rpmdb::parse_rpmdb_file_report;
 
-pub(crate) const SCANNER_VERSION: &str = "0.5.0-agent-self-update";
+pub(crate) const SCANNER_VERSION: &str = "0.6.0-telemetry-watch";
 const DEFAULT_RPMDB_SQLITE: &str = "/var/lib/rpm/rpmdb.sqlite";
 
 fn main() {

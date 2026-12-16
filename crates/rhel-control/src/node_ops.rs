@@ -20,6 +20,7 @@ pub const VALID_ACTION_KINDS: &[&str] = &[
     "os_minor_upgrade",
     "service_action",
     "agent_self_update",
+    "force_refresh",
 ];
 
 pub const VALID_JOB_STATUSES: &[&str] = &[
