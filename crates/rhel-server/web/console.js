@@ -5658,26 +5658,42 @@ async function remediateFleetCveAll(cveId = '') {
     return;
   }
   const entries = [...byAgent.entries()];
-  const results = await Promise.all(entries.map(async ([agentId, info]) => {
-    const res = await maintenanceFetch('superadmin', '/api/v1/vulns/remediate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        agent_id: agentId,
-        cve_id: selected.cve_id || '',
-        advisory_id: selected.advisory_id || '',
-        packages: [...info.pkgs]
-      })
-    });
-    if (!res) return { hostname: info.hostname, ok: false, error: '인증 취소' };
-    const out = await res.json().catch(() => ({}));
-    return res.ok
-      ? { hostname: info.hostname, ok: true, jobId: out.job_id || '' }
-      : { hostname: info.hostname, ok: false, error: out.error || `HTTP ${res.status}` };
+  const batchTargets = entries.map(([agentId, info]) => ({
+    agent_id: agentId,
+    action_kind: 'pkg_upgrade',
+    repos: [],
+    packages: [...info.pkgs],
+    reason: `CVE remediation: ${selected.cve_id || ''}${selected.advisory_id ? ` (${selected.advisory_id})` : ''}`
+  }));
+  const title = `${selected.cve_id} 보안 패치 (${entries.length}대)`;
+  const batchRes = await maintenanceFetch('superadmin', '/api/v1/node-ops/batch-jobs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      batch_title: title,
+      batch_reason: `${selected.cve_id}${selected.advisory_id ? ` (${selected.advisory_id})` : ''}`,
+      scenario: 'fleet_cve',
+      rollout_mode: entries.length === 1 ? 'single' : 'parallel',
+      auto_match_os_repos: true,
+      targets: batchTargets
+    })
+  });
+  if (!batchRes) return;
+  const batchOut = await batchRes.json().catch(() => ({}));
+  if (!batchRes.ok) {
+    notify(`패치 실행 실패: ${batchOut.error || batchRes.status}`);
+    return;
+  }
+  const results = (batchOut.results || []).map(r => ({
+    hostname: r.hostname || r.agent_id,
+    ok: Boolean(r.ok),
+    jobId: r.job_id || '',
+    error: r.error || ''
   }));
   const okList = results.filter(r => r.ok);
   const failList = results.filter(r => !r.ok);
   const lastJobId = okList.length > 0 ? okList[okList.length - 1].jobId : '';
+  state.rolloutViewMode = 'batches';
   if (okList.length > 0) {
     state.selectedNodeOpsJobId = lastJobId || state.selectedNodeOpsJobId;
     const failNote = failList.length > 0
@@ -9812,11 +9828,9 @@ async function executePatchBucket() {
   updateGlobalBucketBadge();
   renderPatchBucketModal();
   const bid = out.batch_id || '';
-  notify(`배치 ${bid} 등록 완료 (${out.succeeded || 0}/${out.total || 0}대 성공). 패치 배포 · 이력에서 진행 현황과 감사 증적을 확인하세요.`);
+  notify(`배치 ${bid} 등록 완료 (${out.succeeded || 0}/${out.total || 0}대 성공). 패치 배포 · 이력에서 통합 진행 현황을 확인하세요.`);
   if (bucket.entries.length === 0) closePatchBucketModal();
   if (bid) {
-    if (!(state.expandedBatchIds instanceof Set)) state.expandedBatchIds = new Set();
-    state.expandedBatchIds.add(bid);
     state.rolloutViewMode = 'batches';
   }
   await switchTab('rollout');
@@ -10017,7 +10031,7 @@ function renderNodeOpsBatches() {
   if (batches.length === 0) {
     tbody.textContent = '';
     const tr = domEl('tr');
-    const td = domEl('td', { text: '조건에 맞는 배치 작업이 없습니다. 개별 작업 전체 보기에서 단일 작업도 조회할 수 있습니다.' });
+    const td = domEl('td', { text: '등록된 배치 작업이 없습니다. 버킷이나 보안 화면에서 패치를 실행하면 여기에 배치 단위로 기록됩니다.' });
     td.colSpan = 6;
     tr.appendChild(td);
     tbody.appendChild(tr);
@@ -10032,17 +10046,49 @@ function renderNodeOpsBatches() {
     const stCls = b.status === 'completed' ? 'pill-safe'
       : (b.status === 'failed' ? 'pill-critical' : (b.status === 'partial' ? 'pill-important' : 'pill-moderate'));
     const durText = b.duration_secs != null ? `소요 ${formatDurationSecs(b.duration_secs)}` : (b.running > 0 ? '진행 중' : '');
+
+    // Build inline summary of target hosts and packages directly on the batch row
+    const uniqueHosts = [];
+    const seenHosts = new Set();
+    const pkgSet = new Set();
+    childJobs.forEach(j => {
+      if (j.agent_id && !seenHosts.has(j.agent_id)) {
+        seenHosts.add(j.agent_id);
+        uniqueHosts.push({ agent_id: j.agent_id, label: describeAgentServer(j.agent_id).displayName });
+      }
+      const pkgs = Array.isArray(j.spec_json?.packages) ? j.spec_json.packages : [];
+      pkgs.forEach(p => { if (p) pkgSet.add(p); });
+    });
+    const hostSummaryRow = uniqueHosts.length > 0
+      ? domEl('div', { style: 'display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin-top:4px;font-size:11px;' },
+          domEl('span', { style: 'color:var(--muted);', text: `대상(${uniqueHosts.length}대):` }),
+          ...uniqueHosts.slice(0, 5).map(h => domEl('span', { className: 'chip', style: 'padding:0 5px;font-size:10.5px;' }, buildHostLink(h.agent_id, h.label))),
+          uniqueHosts.length > 5 ? domEl('span', { style: 'color:var(--muted);', text: `외 ${uniqueHosts.length - 5}대` }) : null
+        )
+      : null;
+    const pkgList = [...pkgSet];
+    const pkgSummaryLine = pkgList.length > 0
+      ? domEl('div', {
+          className: 'mono',
+          style: 'font-size:11px;color:var(--muted);margin-top:2px;',
+          title: pkgList.join(', '),
+          text: `패키지 ${pkgList.length}종: ${pkgList.slice(0, 5).join(', ')}${pkgList.length > 5 ? ` 외 ${pkgList.length - 5}종` : ''}`
+        })
+      : null;
+
     const tr = domEl('tr', {},
       domEl('td', {},
         domEl('button', {
           type: 'button',
           className: 'entity-link mono',
-          title: '이 배치의 분할 작업 펼치기/접기',
+          title: '이 배치의 서버별 상세 결과 펼치기/접기',
           text: b.batch_id,
           dataset: { click: 'toggleBatchSplitView', args: JSON.stringify([b.batch_id]) }
         }),
         domEl('span', { className: 'pill pill-muted', style: 'margin-left:6px;font-size:10.5px;', text: SCENARIO_LABELS[b.scenario] || b.scenario || '배치' }),
-        domEl('div', { style: 'font-size:12.5px;font-weight:600;margin-top:2px;', text: b.title || b.reason || '-' })
+        domEl('div', { style: 'font-size:12.5px;font-weight:600;margin-top:2px;', text: b.title || b.reason || '-' }),
+        hostSummaryRow,
+        pkgSummaryLine
       ),
       domEl('td', {},
         domEl('div', { style: 'font-size:12.5px;font-weight:600;', text: b.actor || '-' }),
@@ -10059,8 +10105,15 @@ function renderNodeOpsBatches() {
       domEl('td', {}, domEl('div', { className: 'toolbar-group' },
         domEl('button', {
           type: 'button',
+          className: 'sm primary',
+          text: '통합 로그',
+          title: '이 배치에 속한 전체 서버의 실행 로그를 한 화면에서 보기',
+          dataset: { click: 'openBatchCombinedLogModal', args: JSON.stringify([b.batch_id]) }
+        }),
+        domEl('button', {
+          type: 'button',
           className: isExp ? 'sm primary' : 'sm',
-          text: isExp ? '분할 접기 ▾' : `분할 보기 (${childJobs.length || b.total}) ▸`,
+          text: isExp ? '서버별 상세 접기 ▾' : `서버별 상세 (${childJobs.length || b.total}대) ▸`,
           dataset: { click: 'toggleBatchSplitView', args: JSON.stringify([b.batch_id]) }
         }),
         b.failed > 0 ? domEl('button', {
@@ -10091,7 +10144,7 @@ function renderNodeOpsBatches() {
       const subBody = domEl('tbody');
       if (childJobs.length === 0) {
         const etr = domEl('tr');
-        const etd = domEl('td', { text: '이 배치에 속한 개별 작업 기록을 불러오는 중이거나 없습니다.' });
+        const etd = domEl('td', { text: '이 배치에 속한 서버별 실행 기록을 불러오는 중이거나 없습니다.' });
         etd.colSpan = 6;
         etr.appendChild(etd);
         subBody.appendChild(etr);
@@ -10102,13 +10155,13 @@ function renderNodeOpsBatches() {
           const timing = formatNodeJobTiming(j);
           const jCls = j.status === 'completed' ? 'pill-safe' : (j.status === 'failed' || j.status === 'rejected' ? 'pill-critical' : 'pill-moderate');
           subBody.appendChild(domEl('tr', {},
-            domEl('td', {}, buildJobLink(j.job_id), domEl('div', { style: 'font-size:11.5px;margin-top:2px;' }, buildHostLink(j.agent_id, srv.displayName))),
+            domEl('td', {}, buildHostLink(j.agent_id, srv.displayName), domEl('div', { style: 'font-size:11px;margin-top:2px;' }, buildJobLink(j.job_id))),
             domEl('td', {}, domEl('div', { style: 'font-weight:600;', text: target.headline }), domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: target.preview || j.action_kind })),
             domEl('td', { className: 'mono', style: 'font-size:11px;', text: `${timing.mainTime} (${timing.subText || '-'})` }),
             domEl('td', {}, domEl('span', { className: `pill ${jCls}`, text: j.status, title: j.error_reason || '' })),
             domEl('td', { className: 'mono', style: 'font-size:11px;', text: `${formatPlannerBytes(j.bytes_streamed || 0)}${j.tx_id ? ` · tx#${j.tx_id}` : ''}` }),
             domEl('td', {}, domEl('div', { className: 'toolbar-group' },
-              domEl('button', { type: 'button', className: 'sm primary', text: '로그 모달', dataset: { click: 'openNodeOpsLogModal', args: JSON.stringify([j.job_id]) } }),
+              domEl('button', { type: 'button', className: 'sm primary', text: '서버 로그', dataset: { click: 'openNodeOpsLogModal', args: JSON.stringify([j.job_id]) } }),
               domEl('button', { type: 'button', className: 'sm', text: '증적 CSV', dataset: { click: 'downloadJobEvidence', args: JSON.stringify([j.job_id, 'csv']) } })
             ))
           ));
@@ -10116,7 +10169,7 @@ function renderNodeOpsBatches() {
       }
       const subTbl = domEl('table', {},
         domEl('thead', {}, domEl('tr', {},
-          domEl('th', { text: '개별 Job / 서버' }),
+          domEl('th', { text: '대상 서버 / Job ID' }),
           domEl('th', { text: '작업 / 패키지' }),
           domEl('th', { text: '시각 / 소요' }),
           domEl('th', { text: '상태' }),
@@ -10132,6 +10185,43 @@ function renderNodeOpsBatches() {
   });
   tbody.textContent = '';
   rows.forEach(r => tbody.appendChild(r));
+}
+
+async function openBatchCombinedLogModal(batchId) {
+  const modal = byId('nodeOpsLogModal');
+  const titleEl = byId('nodeOpsLogModalTitle');
+  const metaEl = byId('nodeOpsLogModalMeta');
+  const boxEl = byId('nodeOpsLogModalBox');
+  state.nodeOpsModalJobId = batchId;
+  if (titleEl) titleEl.textContent = `${batchId} 배치 통합 실행 로그`;
+  if (metaEl) metaEl.textContent = '배치 내 전체 서버의 실행 로그를 불러오는 중...';
+  if (boxEl) boxEl.textContent = '로딩 중...';
+  if (modal) modal.hidden = false;
+
+  const res = await maintenanceFetch('superadmin', `/api/v1/node-ops/batches/${encodeURIComponent(batchId)}/evidence?format=json`);
+  if (!res || !res.ok) {
+    if (boxEl) boxEl.textContent = '배치 통합 로그를 불러오지 못했습니다.';
+    return;
+  }
+  const ev = await res.json().catch(() => ({}));
+  const b = ev.batch || {};
+  const jobs = Array.isArray(ev.jobs) ? ev.jobs : [];
+  const okCnt = jobs.filter(x => (x.job?.status || x.status) === 'completed').length;
+  const failCnt = jobs.filter(x => ['failed', 'rejected', 'rolled_back'].includes(String(x.job?.status || x.status || ''))).length;
+  if (metaEl) {
+    metaEl.textContent = `제목: ${b.title || '-'} · 실행자: ${b.actor || '-'} · 총 ${jobs.length}대 (완료 ${okCnt} · 실패 ${failCnt}) · 요청 시각: ${formatUnixLocalTime(b.created_at)}`;
+  }
+  const sections = jobs.map(entry => {
+    const j = entry.job || entry;
+    const logs = Array.isArray(entry.logs) ? entry.logs : [];
+    const srv = describeAgentServer(j.agent_id);
+    const header = `==================== [${srv.displayName}] (${j.job_id} · ${j.status}${j.tx_id ? ` · tx#${j.tx_id}` : ''}) ====================`;
+    const body = logs.length > 0
+      ? logs.map(l => `[${l.phase}/${l.stream}] ${l.message}`).join('\n')
+      : (j.error_reason ? `[error] ${j.error_reason}` : '(기록된 실행 로그가 아직 없습니다)');
+    return `${header}\n${body}`;
+  });
+  if (boxEl) boxEl.textContent = sections.length > 0 ? sections.join('\n\n') : '(이 배치에 기록된 작업이 없습니다)';
 }
 
 async function retryFailedBatch(batchId) {
@@ -11073,6 +11163,7 @@ const consoleActions = new Map(Object.entries({
   setRolloutViewMode,
   renderRolloutHistory,
   toggleBatchSplitView,
+  openBatchCombinedLogModal,
   retryFailedBatch,
   downloadBatchEvidence,
   downloadJobEvidence,

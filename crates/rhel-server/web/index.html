@@ -471,37 +471,11 @@
       <div><span>저장소 패키지</span><strong id="repoPackages">—</strong></div>
       <div><span>보안 공지</span><strong id="repoNotices">—</strong></div>
     </div>
-    <div class="card">
-      <div class="card-pad" style="padding-bottom:6px;">
-        <div class="card-title">
-          <span>등록된 저장소 · 미러</span>
-          <div class="toolbar-group"><button data-click="loadRepoSources">목록 조회</button><button data-click="reloadLocalRepos">색인 다시 만들기</button><button class="primary" data-click="syncAllEnabledRepos">활성 저장소 동기화</button></div>
-        </div>
-      </div>
-      <div class="list-tools" data-list="repoSourcesBody"><input type="search" aria-label="저장소 검색" placeholder="저장소 검색"><select aria-label="저장소 정렬"><option value="">기본 순서</option><option value="asc">저장소 ID 오름차순</option><option value="desc">저장소 ID 내림차순</option></select></div>
-      <div class="table-scroll" tabindex="0"><table>
-        <thead>
-          <tr>
-            <th>저장소 / 이름</th>
-            <th>구분</th>
-            <th>연결 주소</th>
-            <th>우선순위</th>
-            <th>패키지 수 / SHA-256</th>
-            <th>활성</th>
-            <th>제어</th>
-          </tr>
-        </thead>
-        <tbody id="repoSourcesBody">
-          <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:16px;">접근 토큰에 저장소 토큰을 입력한 뒤 목록을 조회하세요.</td></tr>
-        </tbody>
-      </table></div>
-    </div>
-
     <div class="card card-pad" id="repoRegisterCard">
       <div class="card-title">
-        <span>미러 · 저장소 등록</span>
+        <span>NAS · 오프라인 미러 설정 및 저장소 등록</span>
         <div class="toolbar-group">
-          <button type="button" id="repoModeOfflineBtn" class="sm primary" data-click="setRepoRegisterMode" data-args='["offline"]'>오프라인 · 에어갭 미러 (NAS · 로컬 · ISO)</button>
+          <button type="button" id="repoModeOfflineBtn" class="sm primary" data-click="setRepoRegisterMode" data-args='["offline"]'>NAS · 오프라인 · 에어갭 미러 (로컬 · ISO)</button>
           <button type="button" id="repoModeRemoteBtn" class="sm" data-click="setRepoRegisterMode" data-args='["remote"]'>원격 · 사내/외부 HTTP 미러 &amp; 연결 설정</button>
           <span class="mono" id="repoCfgPathBadge" style="color:var(--muted);font-size:11px;">data/config/repos.json</span>
         </div>
@@ -513,11 +487,11 @@
           <span id="offlineMirrorAllowedBadge" class="pill pill-muted mono" style="margin-left:6px;font-size:11px;">허용 미러 루트 확인 중</span>
         </div>
 
-        <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;">① 오프라인 미러 디렉터리 자동 탐색 및 일괄 등록</div>
+        <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;">① NAS · 오프라인 미러 디렉터리 자동 탐색 및 일괄 등록</div>
         <div class="form-row">
-          <label for="offlineMirrorRootInput" style="width:110px;">미러 루트 경로:</label>
+          <label for="offlineMirrorRootInput" style="width:120px;">NAS · 미러 경로:</label>
           <input type="text" id="offlineMirrorRootInput" aria-label="오프라인 미러 루트 경로" placeholder="/mnt/smb_storage/rhel-mirror (또는 ISO 마운트 / 로컬 미러 폴더)" style="flex:1;" data-enter="discoverOfflineMirror" />
-          <button type="button" data-click="discoverOfflineMirror">1) 오프라인 미러 탐색 (스캔)</button>
+          <button type="button" data-click="discoverOfflineMirror">1) NAS · 오프라인 미러 탐색</button>
           <button type="button" id="offlineMirrorImportBtn" class="primary" data-click="importOfflineMirror">2) 선택 미러 일괄 등록 · 색인</button>
         </div>
         <div class="form-row" style="margin-top:4px;">
@@ -612,6 +586,32 @@
           <div id="repoProbeBox" role="status" class="code-box" style="display:none;margin-top:6px;"></div>
         </div>
       </div>
+    </div>
+
+    <div class="card">
+      <div class="card-pad" style="padding-bottom:6px;">
+        <div class="card-title">
+          <span>등록된 저장소 · 미러</span>
+          <div class="toolbar-group"><button data-click="loadRepoSources">목록 조회</button><button data-click="reloadLocalRepos">색인 다시 만들기</button><button class="primary" data-click="syncAllEnabledRepos">활성 저장소 동기화</button></div>
+        </div>
+      </div>
+      <div class="list-tools" data-list="repoSourcesBody"><input type="search" aria-label="저장소 검색" placeholder="저장소 검색"><select aria-label="저장소 정렬"><option value="">기본 순서</option><option value="asc">저장소 ID 오름차순</option><option value="desc">저장소 ID 내림차순</option></select></div>
+      <div class="table-scroll" tabindex="0" style="max-height:460px;"><table>
+        <thead>
+          <tr>
+            <th>저장소 / 이름</th>
+            <th>구분</th>
+            <th>연결 주소</th>
+            <th>우선순위</th>
+            <th>패키지 수 / SHA-256</th>
+            <th>활성</th>
+            <th>제어</th>
+          </tr>
+        </thead>
+        <tbody id="repoSourcesBody">
+          <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:16px;">접근 토큰에 저장소 토큰을 입력한 뒤 목록을 조회하세요.</td></tr>
+        </tbody>
+      </table></div>
     </div>
     <div class="card card-pad">
       <div class="card-title">
@@ -1330,8 +1330,8 @@
         <div class="card-title">
           <span>배포 배치 · 스트림 작업 이력</span>
           <div class="toolbar-group">
-            <button type="button" class="sm primary" id="rolloutViewBatchesBtn" data-click="setRolloutViewMode" data-args='["batches"]'>배치별 묶음 보기</button>
-            <button type="button" class="sm" id="rolloutViewJobsBtn" data-click="setRolloutViewMode" data-args='["jobs"]'>개별 작업 전체 보기</button>
+            <button type="button" class="sm primary" id="rolloutViewBatchesBtn" data-click="setRolloutViewMode" data-args='["batches"]'>배치 단위 보기</button>
+            <button type="button" class="sm" id="rolloutViewJobsBtn" data-click="setRolloutViewMode" data-args='["jobs"]'>서버별 작업 목록</button>
             <span id="nodeOpsCacheBadge" class="pill" style="font-size:11px;">NVMe 캐시 대기</span>
             <button type="button" class="sm" data-click="loadNodeOpsJobs">새로고침</button>
           </div>
@@ -1350,12 +1350,12 @@
       <div id="nodeOpsBatchesTableWrap" class="table-scroll" tabindex="0"><table>
         <thead>
           <tr>
-            <th>Batch ID / 제목 · 시나리오</th>
+            <th>배치 / 대상 서버 · 패키지 요약</th>
             <th>실행자 / 사유</th>
             <th>요청 시각 / 소요 시간</th>
             <th>진행 현황</th>
             <th>전송량</th>
-            <th>분할 조회 · 감사 증적</th>
+            <th>서버별 상세 · 통합 로그 · 증적</th>
           </tr>
         </thead>
         <tbody id="nodeOpsBatchesBody">

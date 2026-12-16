@@ -2045,12 +2045,13 @@ test('Fleet CVE basket groups multi-CVE fixes per server into one atomic transac
   assert.equal(canaryBatch.targets.length, 1, 'canary mode must dispatch 1st server only');
   assert.ok(fields.get('fleetBasketBadge').textContent.includes('서버 1대'), '2nd server must remain in basket');
 
-  // Row-level multi-host patch button ("N대 전체 패치") dispatches to ALL affected servers for that CVE, not just the 1st!
+  // Row-level multi-host patch button ("N대 전체 패치") dispatches ONE unified batch covering ALL affected servers!
   assert.ok(fields.get('fleetCveBody').textContent.includes('2대 전체 패치'));
-  const beforeRowAll = calls.filter(c => c.url === '/api/v1/vulns/remediate').length;
+  const beforeRowAll = calls.filter(c => c.url === '/api/v1/node-ops/batch-jobs').length;
   await vm.runInContext('remediateFleetCveAll("CVE-2024-2398")', context);
-  const afterRowAll = calls.filter(c => c.url === '/api/v1/vulns/remediate').length;
-  assert.equal(afterRowAll - beforeRowAll, 2, 'row patch button must dispatch to all affected hosts');
+  const rowAllBatches = calls.filter(c => c.url === '/api/v1/node-ops/batch-jobs');
+  assert.equal(rowAllBatches.length - beforeRowAll, 1, 'row patch button must dispatch one unified batch');
+  assert.equal(JSON.parse(rowAllBatches.at(-1).body).targets.length, 2, 'batch must cover all affected hosts');
 
   // Immediate patchable bulk-add skips minor-upgrade-only targets while keeping immediately patchable targets.
   vm.runInContext(`
