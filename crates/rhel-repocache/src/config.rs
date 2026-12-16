@@ -497,35 +497,85 @@ pub fn discover_local_mirror_repos(
         ));
     }
 
-    let repos_dir = safe_join(mirror_root, ["repos"])
-        .map_err(|e| format!("invalid mirror repos directory: {e}"))?;
-    let repos_meta = fs::symlink_metadata(&repos_dir)
-        .map_err(|e| format!("missing repos directory {}: {}", repos_dir.display(), e))?;
-    if repos_meta.file_type().is_symlink() || !repos_meta.is_dir() {
-        return Err(format!(
-            "mirror repos path {} must be a real directory",
-            repos_dir.display()
-        ));
-    }
-
     let state_dir = safe_join(mirror_root, ["state"]).ok().filter(|p| {
         fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
     });
 
-    let entries = fs::read_dir(&repos_dir)
-        .map_err(|e| format!("read mirror repos {}: {}", repos_dir.display(), e))?;
+    // Support 3 air-gap layouts:
+    //  1) Standard NAS/EL-Manager layout: <root>/repos/<repo_id>/repodata/repomd.xml
+    //  2) Single direct repo directory:    <root>/repodata/repomd.xml
+    //  3) ISO / grouped subdir layout:     <root>/<subdir>/repodata/repomd.xml (e.g. BaseOS, AppStream)
+    let repos_subdir = safe_join(mirror_root, ["repos"]).ok();
+    let has_repos_subdir = repos_subdir.as_ref().is_some_and(|p| {
+        fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    });
+    let direct_repomd = safe_join(mirror_root, ["repodata", "repomd.xml"]).ok();
+    let is_direct_repo = direct_repomd.as_ref().is_some_and(|p| {
+        fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+    });
+
+    let mut candidate_dirs: Vec<(String, PathBuf)> = Vec::new();
+    if has_repos_subdir {
+        let repos_dir = repos_subdir.unwrap();
+        let entries = fs::read_dir(&repos_dir)
+            .map_err(|e| format!("read mirror repos {}: {}", repos_dir.display(), e))?;
+        for entry in entries.flatten() {
+            let Some(id) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if StorageName::new(&id).is_err() {
+                continue;
+            }
+            let Ok(repo_dir) = safe_join(&repos_dir, [id.as_str()]) else {
+                continue;
+            };
+            candidate_dirs.push((id, repo_dir));
+        }
+    } else if is_direct_repo {
+        let raw_id = mirror_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("local-mirror")
+            .to_string();
+        let id = if StorageName::new(&raw_id).is_ok() {
+            raw_id
+        } else {
+            "local-mirror".to_string()
+        };
+        candidate_dirs.push((id, mirror_root.to_path_buf()));
+    } else {
+        let entries = fs::read_dir(mirror_root)
+            .map_err(|e| format!("read mirror root {}: {}", mirror_root.display(), e))?;
+        for entry in entries.flatten() {
+            let Some(id) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if StorageName::new(&id).is_err() {
+                continue;
+            }
+            let Ok(repo_dir) = safe_join(mirror_root, [id.as_str()]) else {
+                continue;
+            };
+            candidate_dirs.push((id, repo_dir));
+        }
+        let has_any_repomd = candidate_dirs.iter().any(|(_, d)| {
+            fs::symlink_metadata(d).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+                && safe_join(d, ["repodata", "repomd.xml"]).ok().is_some_and(|p| {
+                    fs::symlink_metadata(&p)
+                        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                })
+        });
+        if !has_any_repomd {
+            return Err(format!(
+                "missing repos directory {} and no repodata/repomd.xml found under {}",
+                mirror_root.join("repos").display(),
+                mirror_root.display()
+            ));
+        }
+    }
 
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let Some(id) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if StorageName::new(&id).is_err() {
-            continue;
-        }
-        let Ok(repo_dir) = safe_join(&repos_dir, [id.as_str()]) else {
-            continue;
-        };
+    for (id, repo_dir) in candidate_dirs {
         if !fs::symlink_metadata(&repo_dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
         {
             continue;

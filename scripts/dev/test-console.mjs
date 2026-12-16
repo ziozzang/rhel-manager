@@ -2451,6 +2451,34 @@ test('Entity cross-links open CVE detail modal, host profile page, package analy
         async json() { return [{ agent_id: 'agt-web1', hostname: 'web-node-1', os_version: '9.6', arch: 'x86_64' }]; }
       };
     }
+    if (url === '/api/v1/vulns/cves/CVE-2026-9999') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            cve_id: 'CVE-2026-9999',
+            found: true,
+            title: 'Critical: openssl remote memory corruption',
+            summary: 'TLS handshake heap overflow allowing remote code execution.',
+            exploit_note: '공개 익스플로잇 확인 및 야생 악용 관측',
+            severity: 'Critical',
+            cvss_score: 9.8,
+            cvss_vector: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H',
+            cwe: 'CWE-787',
+            published_date: '2026-03-10',
+            advisory_issued_date: '2026-03-12',
+            has_kev: true,
+            kev_date_added: '2026-03-14',
+            kev_due_date: '2026-04-04',
+            kev_ransomware: 'Known',
+            kev_vendor_product: 'OpenSSL / OpenSSL',
+            kev_required_action: 'Apply vendor security update immediately.',
+            epss_score: 0.42,
+            repo_advisories: [{ advisory_id: 'RHSA-2026:1234', title: 'Critical: openssl security update', issued_at: '2026-03-12', repo_id: 'rhel-9.6-baseos-x86_64' }]
+          };
+        }
+      };
+    }
     if (url === '/api/v1/agents/agt-web1/profile') {
       return {
         ok: true, status: 200,
@@ -2557,6 +2585,11 @@ test('Entity cross-links open CVE detail modal, host profile page, package analy
   assert.ok(fields.get('cveDetailModalBadge').textContent.includes('CISA KEV'));
   assert.ok(fields.get('cveDetailModalBody').textContent.includes('web-node-1'));
   assert.ok(fields.get('cveDetailModalBody').textContent.includes('openssl'));
+  assert.ok(fields.get('cveDetailModalBody').textContent.includes('2026-03-10'), 'offline published date must be shown');
+  assert.ok(fields.get('cveDetailModalBody').textContent.includes('2026-03-14 야생 악용 확인'), 'offline KEV exploit date must be shown');
+  assert.ok(fields.get('cveDetailModalBody').textContent.includes('랜섬웨어'), 'ransomware alert must be shown');
+  assert.ok(fields.get('cveDetailModalBody').textContent.includes('원격 네트워크'), 'offline CVSS v3 Korean decode must be shown');
+  assert.ok(fields.get('cveDetailModalBody').textContent.includes('메모리 범위 밖 쓰기'), 'offline CWE Korean explanation must be shown');
   assert.equal(cveModalInnerHtmlSets, 0, 'CVE detail modal must never assign innerHTML');
 
   // 3. Clicking host link closes modal, switches to hosts tab, and loads profile + history
@@ -2572,4 +2605,213 @@ test('Entity cross-links open CVE detail modal, host profile page, package analy
   assert.equal(fields.get('standalonePkgInput').value, 'openssl');
   assert.equal(fields.get('standaloneOsVer').value, '9.6');
   assert.ok(calls.some(c => c.url === '/api/v1/repocache/analyze' && c.method === 'POST'));
+});
+
+test('Package dependency details render capability mapping and offline airgap mirror discovery/import works without innerHTML', async () => {
+  let offlineInnerHtmlSets = 0;
+  function makeNode(tag, trackInner = false) {
+    const children = [];
+    let text = '';
+    let html = '';
+    const attrs = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      id: '',
+      value: '',
+      checked: true,
+      className: '',
+      hidden: false,
+      disabled: false,
+      title: '',
+      style: {},
+      dataset: {},
+      children,
+      childNodes: children,
+      options: [],
+      add(o) { this.options.push(o); },
+      get textContent() { return text + children.map(c => c.textContent || '').join(''); },
+      set textContent(v) { text = String(v); children.length = 0; },
+      get innerHTML() { return html; },
+      set innerHTML(v) { html = String(v); if (trackInner) offlineInnerHtmlSets += 1; },
+      appendChild(c) { children.push(c); return c; },
+      append(...xs) { xs.forEach(x => { if (x) children.push(x); }); },
+      replaceChildren(...xs) { text = ''; children.length = 0; xs.forEach(x => { if (x) children.push(x); }); },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) || null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener() {},
+      focus() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; }
+    };
+  }
+
+  const fields = new Map();
+  const trackIds = new Set(['offlineMirrorDiscoveredBody', 'offlineMirrorStatus', 'offlineMirrorSelBadge', 'offlineSingleProbeBox']);
+  const document = {
+    getElementById(id) {
+      if (!fields.has(id)) {
+        const n = makeNode('div', trackIds.has(id));
+        n.id = id;
+        fields.set(id, n);
+      }
+      return fields.get(id);
+    },
+    createElement(tag) { return makeNode(tag, true); },
+    createTextNode(t) { return { textContent: String(t) }; },
+    querySelectorAll() { return []; },
+    addEventListener() {}
+  };
+
+  const calls = [];
+  const fetch = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || 'GET', body: opts.body || null });
+    if (url === '/api/v1/auth/me') {
+      return { ok: true, status: 200, async json() { return { authenticated: true, username: 'admin', role: 'super_admin' }; } };
+    }
+    if (url.startsWith('/api/v1/repocache/package-detail')) {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            name: 'openssh-server',
+            repo_id: 'rhel-9.6-baseos-x86_64',
+            nevra: 'openssh-server-8.7p1-45.el9.x86_64',
+            evr: '0:8.7p1-45.el9',
+            arch: 'x86_64',
+            size_bytes: 512000,
+            build_time: 1700000000,
+            srpm_name: 'openssh-8.7p1-45.el9.src.rpm',
+            summary: 'An open source SSH server daemon',
+            description: 'OpenSSH server',
+            direct_dependencies: [{
+              name: 'openssl-libs',
+              repo_id: 'rhel-9.6-baseos-x86_64',
+              nevra: 'openssl-libs-1:3.2.2-6.el9_5.1.x86_64',
+              evr: '1:3.2.2-6.el9_5.1',
+              arch: 'x86_64',
+              size_bytes: 2200000,
+              via_capability: 'libcrypto.so.3()(64bit)',
+              via_capabilities: ['libcrypto.so.3()(64bit)', 'libcrypto.so.3(OPENSSL_3.0.0)(64bit)']
+            }],
+            reverse_dependents: [{
+              name: 'cockpit-system',
+              repo_id: 'rhel-9.6-appstream-x86_64',
+              nevra: 'cockpit-system-311-1.el9.noarch',
+              evr: '0:311-1.el9',
+              arch: 'noarch',
+              via_capability: 'openssh-server',
+              via_capabilities: ['openssh-server']
+            }],
+            reverse_total_count: 1,
+            missing_dependencies: [],
+            requires_resolved: [{
+              capability: 'libcrypto.so.3(OPENSSL_3.0.0)(64bit)',
+              name: 'libcrypto.so.3(OPENSSL_3.0.0)(64bit)',
+              kind: 'library',
+              status: 'resolved',
+              providers: [{ name: 'openssl-libs', evr: '1:3.2.2-6.el9_5.1', repo_id: 'rhel-9.6-baseos-x86_64', nevra: 'openssl-libs-1:3.2.2-6.el9_5.1.x86_64' }]
+            }],
+            systemd_units: ['sshd.service'],
+            transitive_summary: { forward_total: 14, forward_by_depth: [1, 5, 8], forward_truncated: false, reverse_total: 2, reverse_by_depth: [1, 1, 0], reverse_truncated: false },
+            provides: ['openssh-server = 8.7p1-45.el9', '/usr/sbin/sshd'],
+            provides_total: 2,
+            requires: ['libcrypto.so.3(OPENSSL_3.0.0)(64bit)'],
+            requires_total: 1,
+            available_versions: []
+          };
+        }
+      };
+    }
+    if (url === '/api/v1/repocache/mirror/discover' && opts.method === 'POST') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            mirror_root: '/mnt/smb_storage/rhel-mirror',
+            discovered_count: 2,
+            discovered_repos: [
+              { repo_id: 'rhel-9.6-baseos-x86_64', source_url: '/mnt/smb_storage/rhel-mirror/repos/rhel-9.6-baseos-x86_64', priority: 20, selected_packages: 1850, already_registered: true, enabled: true },
+              { repo_id: 'rhel-9.8-baseos-x86_64', source_url: '/mnt/smb_storage/rhel-mirror/repos/rhel-9.8-baseos-x86_64', priority: 20, selected_packages: 1920, already_registered: false, enabled: false }
+            ]
+          };
+        }
+      };
+    }
+    if (url === '/api/v1/repocache/mirror/import' && opts.method === 'POST') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            mirror_root: '/mnt/smb_storage/rhel-mirror',
+            discovered_count: 2,
+            imported_count: 1,
+            synced: true,
+            imported_repos: [{ repo_id: 'rhel-9.8-baseos-x86_64' }]
+          };
+        }
+      };
+    }
+    if (url === '/api/v1/repocache/config') {
+      return {
+        ok: true, status: 200,
+        async json() {
+          return {
+            config_path: 'data/config/repos.json',
+            mirror_root: '/mnt/smb_storage/rhel-mirror',
+            allowed_mirror_roots: ['/mnt/smb_storage/rhel-mirror'],
+            settings: {},
+            repositories: []
+          };
+        }
+      };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  const context = vm.createContext({
+    document,
+    window: { scrollTo() {}, addEventListener() {} },
+    localStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem() { return null; }, setItem() {}, removeItem() {} },
+    fetch,
+    Intl,
+    URL,
+    URLSearchParams,
+    Option: class { constructor(text = '', value = '') { this.text = text; this.value = value; this.textContent = text; } },
+    Blob: class {},
+    FormData: class {},
+    setTimeout() {},
+    clearTimeout() {},
+    confirm: () => true,
+    console
+  });
+  const source = readFileSync(new URL('../../crates/rhel-server/web/console.js', import.meta.url), 'utf8');
+  vm.runInContext(source, context);
+  vm.runInContext("state.session = { authenticated: true, role: 'super_admin' };", context);
+
+  // 1. Rich package dependency details
+  await vm.runInContext("loadPackageDetail('openssh-server', 'x86_64', '9.6', 'pkgDetailCard')", context);
+  const detailHtml = fields.get('pkgDetailCard').innerHTML;
+  assert.ok(detailHtml.includes('libcrypto.so.3(OPENSSL_3.0.0)(64bit)'));
+  assert.ok(detailHtml.includes('openssl-libs'));
+  assert.ok(detailHtml.includes('cockpit-system'));
+  assert.ok(detailHtml.includes('sshd.service'));
+  assert.ok(detailHtml.includes('전이(3-hop) 14개'));
+
+  // 2. Offline / airgap mirror discovery & import (default selects unregistered repos)
+  document.getElementById('offlineMirrorRootInput').value = '/mnt/smb_storage/rhel-mirror';
+  await vm.runInContext('discoverOfflineMirror()', context);
+  assert.equal(fields.get('offlineMirrorDiscoveredWrap').hidden, false);
+  assert.ok(fields.get('offlineMirrorSelBadge').textContent.includes('1 / 2개 선택'));
+  assert.ok(fields.get('offlineMirrorDiscoveredBody').textContent.includes('rhel-9.8-baseos-x86_64'));
+  assert.equal(offlineInnerHtmlSets, 0, 'offline mirror discovery must not assign innerHTML');
+
+  await vm.runInContext('importOfflineMirror()', context);
+  const impCall = calls.find(c => c.url === '/api/v1/repocache/mirror/import' && c.method === 'POST');
+  assert.ok(impCall, 'importOfflineMirror must POST to /api/v1/repocache/mirror/import');
+  const impBody = JSON.parse(impCall.body);
+  assert.deepEqual(impBody.only, ['rhel-9.8-baseos-x86_64']);
+  assert.equal(impBody.sync, true);
+  assert.equal(offlineInnerHtmlSets, 0);
 });

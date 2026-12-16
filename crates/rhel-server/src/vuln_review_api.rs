@@ -203,6 +203,7 @@ pub(super) fn handle_vulns_route(
 
     match (method, parts.as_slice()) {
         ("GET", ["fleet"]) => handle_get_fleet_cves(stream, query, state),
+        ("GET", ["cves", cve_id]) => handle_get_cve_dossier(stream, cve_id, state),
         ("GET", ["exceptions"]) => handle_list_exceptions(stream, state),
         ("POST", ["exceptions"]) => handle_create_exception(stream, body, admin_actor, state),
         ("DELETE", ["exceptions", exception_id]) => {
@@ -712,6 +713,15 @@ fn handle_get_fleet_cves(
         json: Value,
     }
 
+    let all_cve_ids: Vec<String> = by_cve.keys().cloned().collect();
+    let briefs_map = state
+        .matcher
+        .read()
+        .ok()
+        .map(|m| m.lookup_cve_briefs_batch(&all_cve_ids))
+        .unwrap_or_default();
+    let default_dossier = rhel_secdb::CveDossier::default();
+
     let mut built_items: Vec<BuiltItem> = Vec::with_capacity(by_cve.len());
 
     for (_, acc) in by_cve {
@@ -888,6 +898,8 @@ fn handle_get_fleet_cves(
             })
             .unwrap_or(("unfixed", "미발행 (Track B)", ""));
 
+        let dossier = briefs_map.get(&acc.cve_id).unwrap_or(&default_dossier);
+
         let item_json = json!({
             "cve_id": acc.cve_id,
             "advisory_id": acc.advisory_id,
@@ -895,7 +907,16 @@ fn handle_get_fleet_cves(
             "max_cvss": acc.max_cvss,
             "max_epss": acc.max_epss,
             "has_kev": acc.has_kev,
-            "kev_date_added": acc.kev_date_added,
+            "kev_date_added": if !acc.kev_date_added.is_empty() { acc.kev_date_added.clone() } else { dossier.kev_date_added.clone() },
+            "kev_due_date": dossier.kev_due_date,
+            "kev_ransomware": dossier.kev_ransomware,
+            "published_date": dossier.published_date,
+            "advisory_issued_date": dossier.advisory_issued_date,
+            "title": dossier.title,
+            "summary": dossier.summary,
+            "exploit_note": dossier.exploit_note,
+            "cvss_vector": dossier.cvss_vector,
+            "cwe": dossier.cwe,
             "risk_score": risk_score,
             "track": acc.track,
             "fix_strategy": primary_fix_strategy.0,
@@ -1471,4 +1492,101 @@ fn handle_remediate(stream: &mut TcpStream, body: &[u8], admin_actor: &str, stat
         }
         Err((code, msg)) => send_error(stream, code, &msg),
     }
+}
+
+fn handle_get_cve_dossier(stream: &mut TcpStream, cve_id: &str, state: &AppState) {
+    let id = cve_id.trim().to_ascii_uppercase();
+    if id.is_empty() || id.len() > 64 {
+        send_error(stream, 400, "invalid CVE identifier");
+        return;
+    }
+
+    let mut dossier = state
+        .matcher
+        .read()
+        .ok()
+        .map(|m| m.lookup_cve_dossier(&id))
+        .unwrap_or_default();
+
+    // Enrich with offline updateinfo.xml advisories from repocache (titles, issued/updated dates).
+    let mut repo_advisories: Vec<Value> = Vec::new();
+    if let Ok(val) = state.repocache.list_advisories(None, Some(&id), 20) {
+        if let Some(arr) = val.get("advisories").and_then(|v| v.as_array()) {
+            let mut seen = HashSet::new();
+            for item in arr {
+                let adv_id = item.get_str("advisory_id");
+                let title = item.get_str("title");
+                let issued_at = item.get_str("issued_at");
+                let updated_at = item.get_str("updated_at");
+                let severity = item.get_str("severity");
+                let repo_id = item.get_str("repo_id");
+                if dossier.title.is_empty() && !title.is_empty() {
+                    dossier.title = title.clone();
+                }
+                if dossier.advisory_issued_date.is_empty() && !issued_at.is_empty() {
+                    dossier.advisory_issued_date = issued_at.clone();
+                }
+                if dossier.severity.is_empty() && !severity.is_empty() {
+                    dossier.severity = severity.clone();
+                }
+                if !adv_id.is_empty() && seen.insert(adv_id.clone()) {
+                    repo_advisories.push(json!({
+                        "advisory_id": adv_id,
+                        "title": title,
+                        "issued_at": issued_at,
+                        "updated_at": updated_at,
+                        "severity": severity,
+                        "repo_id": repo_id,
+                    }));
+                }
+            }
+        }
+    }
+
+    let secdb_advs: Vec<Value> = dossier
+        .advisories
+        .iter()
+        .map(|a| {
+            json!({
+                "advisory_id": a.advisory_id,
+                "title": a.title,
+                "issued_date": a.issued_date,
+                "severity": a.severity,
+            })
+        })
+        .collect();
+
+    send_serde_json(
+        stream,
+        200,
+        &json!({
+            "cve_id": dossier.cve_id,
+            "found": dossier.found || !repo_advisories.is_empty(),
+            "title": dossier.title,
+            "summary": dossier.summary,
+            "exploit_note": dossier.exploit_note,
+            "severity": dossier.severity,
+            "cvss_score": dossier.cvss_score,
+            "cvss_vector": dossier.cvss_vector,
+            "cwe": dossier.cwe,
+            "published_date": dossier.published_date,
+            "advisory_issued_date": dossier.advisory_issued_date,
+            "has_kev": dossier.has_kev,
+            "kev_date_added": dossier.kev_date_added,
+            "kev_due_date": dossier.kev_due_date,
+            "kev_ransomware": dossier.kev_ransomware,
+            "kev_vendor_product": dossier.kev_vendor_product,
+            "kev_short_description": dossier.kev_short_description,
+            "kev_required_action": dossier.kev_required_action,
+            "epss_score": dossier.epss_score,
+            "advisories": secdb_advs,
+            "repo_advisories": repo_advisories,
+            "affected_packages": dossier.affected_packages,
+            "status_counts": {
+                "fixed": dossier.fixed_count,
+                "known_affected": dossier.affected_count,
+                "under_investigation": dossier.under_investigation_count,
+            }
+        }),
+    );
 }

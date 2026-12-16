@@ -282,20 +282,41 @@ impl AppState {
             }
         }
 
+        let mut allowed_roots: Vec<String> = Vec::new();
+        let mut push_root = |p: &Path| {
+            let s = p.to_string_lossy().to_string();
+            if !s.is_empty() && !allowed_roots.contains(&s) {
+                allowed_roots.push(s);
+            }
+        };
+        if let Some(ref mr) = self.mirror_root {
+            push_root(mr);
+        }
+        for r in &self.allowed_mirror_roots {
+            push_root(r);
+        }
+        let default_mirror = self
+            .mirror_root
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let gw = self.stream_gateway.mirror_root();
+                if gw.is_dir() {
+                    push_root(gw);
+                    gw.to_string_lossy().to_string()
+                } else {
+                    String::new()
+                }
+            });
+
         obj(vec![
             (
                 "config_path",
                 JsonValue::String(self.repo_config_path.to_string_lossy().to_string()),
             ),
-            (
-                "mirror_root",
-                JsonValue::String(
-                    self.mirror_root
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                ),
-            ),
+            ("mirror_root", JsonValue::String(default_mirror)),
+            ("allowed_mirror_roots", str_array(&allowed_roots)),
             ("settings", cfg.settings.to_json()),
             ("repositories", JsonValue::Array(merged_repos)),
         ])
@@ -3122,6 +3143,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 ),
             }
         }
+        ("POST", "/api/v1/repocache/mirror/discover") => {
+            handle_repocache_mirror_discover(&mut stream, &body_str, &admin_actor, &state);
+        }
         ("POST", "/api/v1/repocache/mirror/import") => {
             handle_repocache_mirror_import(&mut stream, &body_str, &admin_actor, &state);
         }
@@ -4405,6 +4429,84 @@ fn validate_mirror_root(state: &AppState, requested: &str) -> Result<PathBuf, St
         "mirror_root {} is outside allowed mirror roots",
         candidate.display()
     ))
+}
+
+fn handle_repocache_mirror_discover(
+    stream: &mut TcpStream,
+    body_str: &str,
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let v = if body_str.trim().is_empty() {
+        obj(vec![])
+    } else {
+        match json::parse(body_str) {
+            Ok(val) => val,
+            Err(_) => {
+                send_error(stream, 400, "invalid json");
+                return;
+            }
+        }
+    };
+    let mirror_root_req = v.get_str("mirror_root");
+    let mirror_path = match validate_mirror_root(state, &mirror_root_req) {
+        Ok(p) => p,
+        Err(e) => {
+            state.audit.record(
+                admin_actor,
+                "repocache.mirror.discover",
+                &mirror_root_req,
+                "denied",
+                &e,
+            );
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    let discovered = match discover_local_mirror_repos(&mirror_path) {
+        Ok(list) => list,
+        Err(e) => {
+            send_error(stream, 400, &e);
+            return;
+        }
+    };
+    let existing_map: BTreeMap<String, bool> = {
+        let cfg = state.repo_config.read().unwrap();
+        cfg.repositories
+            .iter()
+            .map(|r| (r.repo_id.clone(), r.enabled))
+            .collect()
+    };
+    let repos_json: Vec<JsonValue> = discovered
+        .iter()
+        .map(|r| {
+            let mut j = r.to_json();
+            if let JsonValue::Object(ref mut map) = j {
+                let already = existing_map.contains_key(&r.repo_id);
+                map.insert("already_registered".to_string(), JsonValue::Bool(already));
+                map.insert(
+                    "enabled".to_string(),
+                    JsonValue::Bool(*existing_map.get(&r.repo_id).unwrap_or(&false)),
+                );
+            }
+            j
+        })
+        .collect();
+    send_json(
+        stream,
+        200,
+        &obj(vec![
+            (
+                "mirror_root",
+                JsonValue::String(mirror_path.to_string_lossy().to_string()),
+            ),
+            (
+                "discovered_count",
+                JsonValue::Number(discovered.len() as f64),
+            ),
+            ("discovered_repos", JsonValue::Array(repos_json)),
+        ]),
+    );
 }
 
 fn handle_repocache_mirror_import(

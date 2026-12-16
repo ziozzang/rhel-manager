@@ -998,6 +998,9 @@ async function runImpactForSelected() {
   state.impact = impact;
   renderGraph();
   const imp = state.impact;
+  const pkgLinkChips = arr => (arr && arr.length)
+    ? arr.map(x => `<span class="chip"><button type="button" class="entity-link mono" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([x, 'pkgDetailCard']))}">${escapeHtml(x)}</button></span>`).join('')
+    : '<span style="color:var(--muted);font-size:11.5px;">없음</span>';
   const chips = arr => (arr && arr.length) ? arr.map(x => `<span class="chip">${escapeHtml(x)}</span>`).join('') : '<span style="color:var(--muted);font-size:11.5px;">없음</span>';
   const restartHtml = renderRestartImpactBox({
     reboot_required: imp.reboot_required,
@@ -1015,9 +1018,9 @@ async function runImpactForSelected() {
     <div style="font-size:12px;color:var(--muted);margin-bottom:6px;">${escapeHtml(imp.summary)}</div>
     ${restartHtml}
     <div style="font-size:12px;font-weight:600;">업그레이드 대상 (${escapeHtml(imp.target_packages.length)})</div>
-    <div class="chip-list" style="margin-bottom:8px;">${chips(imp.target_packages)}</div>
-    <div style="font-size:12px;font-weight:600;color:var(--blast);">역의존 패키지 (${escapeHtml(imp.reverse_dependents.length)})</div>
-    <div class="chip-list" style="margin-bottom:8px;">${chips(imp.reverse_dependents)}</div>
+    <div class="chip-list" style="margin-bottom:8px;">${pkgLinkChips(imp.target_packages)}</div>
+    <div style="font-size:12px;font-weight:600;color:var(--blast);">역의존 패키지 (${escapeHtml(imp.reverse_dependents.length)} · 클릭 시 상세 의존성 확인)</div>
+    <div class="chip-list" style="margin-bottom:8px;">${pkgLinkChips(imp.reverse_dependents)}</div>
     <div style="font-size:12px;font-weight:600;color:var(--imp);">실행 중 재시작 대상 systemd 서비스 (${escapeHtml((imp.impacted_services||[]).length)})</div>
     <div class="chip-list" style="margin-bottom:8px;">${chips(imp.impacted_services)}</div>
     <div style="font-size:12px;font-weight:600;">권장 적용 순서</div>
@@ -1045,7 +1048,9 @@ async function runRemovalImpactForSelected() {
   const badge = rem.safe_to_remove
     ? '<span class="pill pill-safe">안전 제거 가능</span>'
     : '<span class="pill pill-kev">제거 위험 / 보호됨</span>';
-  const chips = arr => (arr && arr.length) ? arr.map(x => `<span class="chip">${escapeHtml(x)}</span>`).join('') : '<span style="color:var(--muted);font-size:11.5px;">없음</span>';
+  const chips = arr => (arr && arr.length)
+    ? arr.map(x => `<span class="chip"><button type="button" class="entity-link mono" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([x, 'pkgDetailCard']))}">${escapeHtml(x)}</button></span>`).join('')
+    : '<span style="color:var(--muted);font-size:11.5px;">없음</span>';
   document.getElementById('impactPanel').innerHTML = `
     <div class="card-title"><span>패키지 제거 영향도 검사</span>${badge}</div>
     <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">${escapeHtml(rem.summary)}</div>
@@ -1827,11 +1832,16 @@ async function loadPackageDetail(nameOrNevra, arch, osVer, containerId = 'pkgDet
   }
 }
 
+function formatPkgSizeCompact(bytes) {
+  const b = Number(bytes || 0);
+  if (b >= 1048576) return `${(b / 1048576).toFixed(2)} MiB`;
+  if (b > 0) return `${(b / 1024).toFixed(1)} KiB`;
+  return '-';
+}
+
 function renderPackageDetail(el, d, containerId, osVer) {
   const href = safeHttpUrl(d.url);
-  const sizeStr = d.size_bytes >= 1048576
-    ? `${(d.size_bytes / 1048576).toFixed(2)} MiB`
-    : `${((d.size_bytes || 0) / 1024).toFixed(1)} KiB`;
+  const sizeStr = formatPkgSizeCompact(d.size_bytes);
   const relBadge = d.release_match === 'exact' && osVer
     ? `<span class="pill pill-safe">RHEL ${escapeHtml(osVer)} 우선</span>`
     : '';
@@ -1843,23 +1853,138 @@ function renderPackageDetail(el, d, containerId, osVer) {
   const vers = d.available_versions || [];
   const provs = d.provides || [];
   const reqs = d.requires || [];
+  const reqResolved = d.requires_resolved || [];
+  const missingDeps = d.missing_dependencies || [];
+  const systemdUnits = d.systemd_units || [];
+  const trans = d.transitive_summary || null;
 
-  const depChips = deps.length
-    ? deps.slice(0, 24).map(x =>
-        `<button class="sm" title="${escapeHtml(x.via_capability || '')}" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([x.name, containerId]))}">${escapeHtml(x.name)}</button>`
-      ).join('') + (deps.length > 24 ? `<span style="font-size:11px;color:var(--muted);">외 ${deps.length - 24}개</span>` : '')
-    : '<span style="font-size:11.5px;color:var(--muted);">없음</span>';
+  const formatViaCaps = item => {
+    const list = Array.isArray(item.via_capabilities) && item.via_capabilities.length
+      ? item.via_capabilities
+      : (item.via_capability ? [item.via_capability] : []);
+    if (!list.length) return '<span style="color:var(--muted);">-</span>';
+    const fullTip = list.join('\n');
+    const preview = list.slice(0, 3).map(c => `<span class="chip mono" style="font-size:10.5px;padding:1px 5px;">${escapeHtml(c)}</span>`).join(' ');
+    const more = list.length > 3 ? ` <span class="has-tip" title="${escapeHtml(fullTip)}" style="font-size:11px;color:var(--muted);">+${list.length - 3}건</span>` : '';
+    return `<div class="chip-list" title="${escapeHtml(fullTip)}" style="gap:3px;">${preview}${more}</div>`;
+  };
 
-  const revChips = revs.length
-    ? revs.slice(0, 20).map(x =>
-        `<button class="sm" title="${escapeHtml(x.via_capability || '')}" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([x.name, containerId]))}">${escapeHtml(x.name)}</button>`
-      ).join('') + ((d.reverse_total_count || revs.length) > 20 ? `<span style="font-size:11px;color:var(--muted);">외 ${(d.reverse_total_count || revs.length) - 20}개</span>` : '')
-    : '<span style="font-size:11.5px;color:var(--muted);">없음</span>';
+  // Current host rpmdb context (when a host scan is loaded)
+  let hostInstalledBox = '';
+  if (state.summary && state.graph && Array.isArray(state.graph.nodes) && !state.rawGraph?.standalone) {
+    const hNode = state.graph.nodes.find(n => n.id === d.name || n.name === d.name);
+    if (hNode) {
+      const edges = Array.isArray(state.graph.edges) ? state.graph.edges : [];
+      const hostFwd = [...new Set(edges.filter(e => e.from === hNode.id).map(e => e.to))];
+      const hostRev = [...new Set(edges.filter(e => e.to === hNode.id).map(e => e.from))];
+      hostInstalledBox = `<div style="padding:7px 10px;border:1px solid var(--border);border-left:3px solid var(--safe);border-radius:6px;background:var(--surface-2);margin-bottom:8px;font-size:12px;">
+        <strong>호스트(${escapeHtml(state.summary.hostname || '')}) rpmdb 설치 현황:</strong>
+        <span class="mono" style="margin-left:4px;">${escapeHtml(hNode.evr || hNode.version || '설치됨')}</span>
+        · 호스트 내 직접 의존 <strong>${hostFwd.length}개</strong> · 호스트 내 역의존 <strong>${hostRev.length}개</strong>
+        ${hostRev.length ? `<div class="chip-list" style="margin-top:4px;gap:3px;">${hostRev.slice(0, 12).map(n => `<button type="button" class="entity-link mono" style="font-size:11px;" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([n, containerId]))}">${escapeHtml(n)}</button>`).join(' · ')}${hostRev.length > 12 ? ` <span style="color:var(--muted);font-size:11px;">외 ${hostRev.length - 12}개</span>` : ''}</div>` : ''}
+      </div>`;
+    }
+  }
+
+  const fwdDepthText = trans && Array.isArray(trans.forward_by_depth)
+    ? `전이(3-hop) ${trans.forward_total}${trans.forward_truncated ? '+' : ''}개 (${trans.forward_by_depth.map((n, i) => `d${i + 1}:${n}`).join(' · ')})`
+    : `직접 ${deps.length}개`;
+  const revDepthText = trans && Array.isArray(trans.reverse_by_depth)
+    ? `전이(3-hop) ${trans.reverse_total}${trans.reverse_truncated ? '+' : ''}개 (${trans.reverse_by_depth.map((n, i) => `d${i + 1}:${n}`).join(' · ')})`
+    : `직접 ${d.reverse_total_count || revs.length}개`;
+
+  const kpiStrip = `
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:6px;margin-bottom:8px;">
+      <div style="padding:7px 9px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);">
+        <div style="font-size:11px;color:var(--muted);">직접 의존 (Requires)</div>
+        <div style="font-weight:700;font-size:14px;">${deps.length}개</div>
+        <div style="font-size:10.5px;color:var(--muted);">${escapeHtml(fwdDepthText)}</div>
+      </div>
+      <div style="padding:7px 9px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);">
+        <div style="font-size:11px;color:var(--muted);">직접 역의존 (영향 대상)</div>
+        <div style="font-weight:700;font-size:14px;color:${(d.reverse_total_count || revs.length) > 0 ? 'var(--imp)' : 'var(--text)'};">${d.reverse_total_count || revs.length}개</div>
+        <div style="font-size:10.5px;color:var(--muted);">${escapeHtml(revDepthText)}</div>
+      </div>
+      <div style="padding:7px 9px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);">
+        <div style="font-size:11px;color:var(--muted);">요구 심볼 / 누락 검사</div>
+        <div style="font-weight:700;font-size:14px;">${d.requires_total || reqs.length}건</div>
+        <div style="font-size:10.5px;color:${missingDeps.length ? 'var(--crit)' : 'var(--safe)'};">${missingDeps.length ? `미해결 ${missingDeps.length}건 ⚠` : '누락 없음 ✓'}</div>
+      </div>
+      <div style="padding:7px 9px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);">
+        <div style="font-size:11px;color:var(--muted);">제공 심볼 · 서비스</div>
+        <div style="font-weight:700;font-size:14px;">${d.provides_total || provs.length}건</div>
+        <div style="font-size:10.5px;color:var(--muted);">systemd 서비스 ${systemdUnits.length}개</div>
+      </div>
+    </div>`;
+
+  const missingBox = missingDeps.length
+    ? `<div style="padding:7px 10px;border:1px solid var(--crit);border-left:4px solid var(--crit);border-radius:6px;background:var(--danger-bg);margin-bottom:8px;font-size:12px;">
+        <strong style="color:var(--crit);">미해결 의존 심볼 (${missingDeps.length}건)</strong> — 현재 활성 저장소에서 제공 패키지를 찾지 못했습니다.
+        <div class="mono" style="font-size:11px;margin-top:4px;">${missingDeps.slice(0, 20).map(m => escapeHtml(m.display || m.capability)).join('<br/>')}</div>
+      </div>`
+    : '';
+
+  const svcBox = systemdUnits.length
+    ? `<div style="margin-bottom:8px;font-size:12px;">
+        <strong>포함 systemd 서비스 (${systemdUnits.length}개):</strong>
+        <span class="chip-list" style="display:inline-flex;margin-left:6px;gap:4px;">${systemdUnits.map(u => `<span class="chip mono">${escapeHtml(u)}</span>`).join('')}</span>
+      </div>`
+    : '';
+
+  const depTableHtml = deps.length
+    ? `<div class="table-scroll" style="max-height:220px;margin:4px 0 8px;"><table>
+        <thead><tr><th>의존 패키지</th><th>버전 (EVR) / 리포</th><th>요구 심볼 · 공유 라이브러리</th><th>크기</th></tr></thead>
+        <tbody>${deps.map(x => `<tr>
+          <td><button type="button" class="entity-link mono" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([x.nevra || x.name, containerId]))}">${escapeHtml(x.name)}</button></td>
+          <td class="mono" style="font-size:11px;">${escapeHtml(x.evr || x.nevra || '-')}<div style="color:var(--muted);">${escapeHtml(x.repo_id || '')}</div></td>
+          <td>${formatViaCaps(x)}</td>
+          <td class="mono" style="font-size:11px;">${escapeHtml(formatPkgSizeCompact(x.size_bytes))}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>`
+    : '<div style="font-size:11.5px;color:var(--muted);margin:4px 0 8px;">직접 의존하는 외부 패키지가 없습니다.</div>';
+
+  const revTableHtml = revs.length
+    ? `<div class="table-scroll" style="max-height:220px;margin:4px 0 8px;"><table>
+        <thead><tr><th>역의존 상위 패키지</th><th>버전 (EVR) / 리포</th><th>참조 중인 심볼 · 라이브러리</th></tr></thead>
+        <tbody>${revs.map(x => `<tr>
+          <td><button type="button" class="entity-link mono" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([x.nevra || x.name, containerId]))}">${escapeHtml(x.name)}</button></td>
+          <td class="mono" style="font-size:11px;">${escapeHtml(x.evr || x.nevra || '-')}<div style="color:var(--muted);">${escapeHtml(x.repo_id || '')}</div></td>
+          <td>${formatViaCaps(x)}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>${(d.reverse_total_count || revs.length) > revs.length ? `<div style="font-size:11px;color:var(--muted);margin-bottom:6px;">전체 ${d.reverse_total_count}개 중 상위 ${revs.length}개 표시</div>` : ''}`
+    : '<div style="font-size:11.5px;color:var(--muted);margin:4px 0 8px;">이 패키지에 직접 의존하는 상위 패키지가 없습니다.</div>';
+
+  const kindLabel = k => ({ library: '공유라이브러리', file: '파일경로', package: '패키지/심볼', rpmlib: 'RPM내장', rich: '조건식' }[k] || k || '심볼');
+  const statusPill = s => s === 'missing'
+    ? '<span class="pill pill-critical">미해결</span>'
+    : (s === 'builtin' ? '<span class="pill pill-muted">RPM 내장</span>'
+      : (s === 'self' ? '<span class="pill pill-dep">자체 제공</span>' : '<span class="pill pill-safe">해결됨</span>'));
+
+  const reqResolvedHtml = reqResolved.length
+    ? `<div class="table-scroll" style="max-height:220px;margin-top:6px;"><table>
+        <thead><tr><th>요구 심볼 (Requires)</th><th>구분</th><th>제공 패키지</th><th>상태</th></tr></thead>
+        <tbody>${reqResolved.map(r => {
+          const provHtml = (r.providers || []).length
+            ? r.providers.map(p => `<button type="button" class="entity-link mono" style="font-size:11px;" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([p.nevra || p.name, containerId]))}">${escapeHtml(p.name)}</button> <span class="mono" style="font-size:10.5px;color:var(--muted);">(${escapeHtml(p.evr || '')})</span>`).join('<br/>')
+            : `<span style="font-size:11px;color:var(--muted);">${r.status === 'builtin' ? 'RPM 엔진 기본' : (r.status === 'self' ? '본 패키지' : '-')}</span>`;
+          return `<tr>
+            <td class="mono" style="font-size:11px;">${escapeHtml(r.capability || r.name || '')}</td>
+            <td><span class="pill pill-muted">${escapeHtml(kindLabel(r.kind))}</span></td>
+            <td>${provHtml}</td>
+            <td>${statusPill(r.status)}</td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table></div>`
+    : `<div class="code-box" style="max-height:140px;margin-top:4px;">${reqs.length ? escapeHtml(reqs.join('\n')) : '(없음)'}</div>`;
+
+  const libProvs = provs.filter(p => p.includes('.so'));
+  const fileProvs = provs.filter(p => p.startsWith('/'));
+  const pkgProvs = provs.filter(p => !p.includes('.so') && !p.startsWith('/'));
 
   const verHtml = vers.length > 1
     ? `<details style="margin-top:8px;">
          <summary style="font-size:12px;font-weight:600;">저장소 내 다른 버전 (${d.total_versions || vers.length}개)</summary>
-         <div style="margin-top:4px;max-height:130px;overflow-y:auto;">${vers.map(v => {
+         <div style="margin-top:4px;max-height:140px;overflow-y:auto;">${vers.map(v => {
            const badge = v.selected ? '<span class="pill pill-safe">현재 선택</span>' : (v.release_match === 'exact' && osVer ? `<span class="pill pill-safe">RHEL ${escapeHtml(osVer)}</span>` : '');
            const vBuild = formatBuildTimeUtc(v);
            return `<div class="mono" style="font-size:11px;margin:2px 0;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -1890,24 +2015,32 @@ function renderPackageDetail(el, d, containerId, osVer) {
       <span style="font-size:11.5px;color:var(--muted);">${escapeHtml(sizeStr)}</span>
     </div>
     ${sumText ? `<div style="font-size:12.5px;font-weight:600;margin-bottom:6px;">${escapeHtml(sumText)}</div>` : ''}
-    <div style="font-size:12px;line-height:1.5;white-space:pre-wrap;background:var(--panel-alt);border:1px solid var(--border);border-radius:6px;padding:8px 10px;margin-bottom:8px;max-height:160px;overflow-y:auto;">${descText ? escapeHtml(descText) : '<span style="color:var(--muted);">상세 설명(Description)이 메타데이터에 기록되어 있지 않습니다.</span>'}</div>
-    <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px;">
+    <div style="font-size:12px;line-height:1.5;white-space:pre-wrap;background:var(--panel-alt);border:1px solid var(--border);border-radius:6px;padding:8px 10px;margin-bottom:8px;max-height:110px;overflow-y:auto;">${descText ? escapeHtml(descText) : '<span style="color:var(--muted);">상세 설명(Description)이 메타데이터에 기록되어 있지 않습니다.</span>'}</div>
+    <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px;">
       SRPM: <span class="mono">${escapeHtml(d.srpm_name || '-')}</span>
       · 빌드 일시: <span class="mono">${escapeHtml(buildTimeStr || '-')}</span>
-      ${href ? ` · 홈페이지: <a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(href)}</a>` : ''}
+      ${d.pkg_sha256 ? ` · SHA-256: <span class="mono has-tip" title="${escapeHtml(d.pkg_sha256)}">${escapeHtml(d.pkg_sha256.slice(0, 14))}…</span>` : ''}
+      ${href ? ` · 홈페이지: <a class="entity-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(href)}</a>` : ''}
     </div>
-    <div style="font-size:12px;font-weight:600;margin-top:6px;">직접 의존 패키지 (${deps.length}개)</div>
-    <div class="chip-list" style="margin:4px 0 6px;max-height:92px;overflow-y:auto;">${depChips}</div>
-    <div style="font-size:12px;font-weight:600;margin-top:6px;">직접 역의존 패키지 (${d.reverse_total_count || revs.length}개)</div>
-    <div class="chip-list" style="margin:4px 0 6px;max-height:92px;overflow-y:auto;">${revChips}</div>
-    ${verHtml}
-    <details style="margin-top:6px;">
-      <summary style="font-size:11.5px;color:var(--muted);">Provides (${d.provides_total || provs.length}) / Requires (${d.requires_total || reqs.length})</summary>
-      <div style="font-size:11px;font-weight:600;margin-top:4px;">Provides</div>
-      <div class="code-box" style="max-height:100px;">${provs.length ? escapeHtml(provs.join('\n')) : '(없음)'}</div>
-      <div style="font-size:11px;font-weight:600;margin-top:4px;">Requires</div>
-      <div class="code-box" style="max-height:100px;">${reqs.length ? escapeHtml(reqs.join('\n')) : '(없음)'}</div>
+    ${hostInstalledBox}
+    ${kpiStrip}
+    ${missingBox}
+    ${svcBox}
+    <div style="font-size:12.5px;font-weight:700;margin-top:8px;">① 직접 의존 패키지 — 이 패키지가 필요로 하는 패키지 (${deps.length}개)</div>
+    ${depTableHtml}
+    <div style="font-size:12.5px;font-weight:700;margin-top:8px;color:var(--imp);">② 직접 역의존 패키지 — 이 패키지에 의존하는 상위 패키지 (${d.reverse_total_count || revs.length}개)</div>
+    ${revTableHtml}
+    <details style="margin-top:8px;" ${missingDeps.length ? 'open' : ''}>
+      <summary style="font-size:12px;font-weight:700;">③ Requires 심볼 → 제공 패키지 상세 매핑 (${d.requires_total || reqs.length}건)</summary>
+      ${reqResolvedHtml}
     </details>
+    <details style="margin-top:6px;">
+      <summary style="font-size:12px;font-weight:600;color:var(--muted);">④ Provides 제공 심볼 분류 (${d.provides_total || provs.length}건 · 라이브러리 ${libProvs.length} / 파일 ${fileProvs.length} / 패키지 ${pkgProvs.length})</summary>
+      ${libProvs.length ? `<div style="font-size:11px;font-weight:600;margin-top:6px;">공유 라이브러리 (.so, ${libProvs.length}건)</div><div class="code-box" style="max-height:110px;">${escapeHtml(libProvs.join('\n'))}</div>` : ''}
+      ${fileProvs.length ? `<div style="font-size:11px;font-weight:600;margin-top:6px;">제공 파일 경로 (${fileProvs.length}건)</div><div class="code-box" style="max-height:110px;">${escapeHtml(fileProvs.join('\n'))}</div>` : ''}
+      ${pkgProvs.length ? `<div style="font-size:11px;font-weight:600;margin-top:6px;">패키지 · 가상 능력 (${pkgProvs.length}건)</div><div class="code-box" style="max-height:110px;">${escapeHtml(pkgProvs.join('\n'))}</div>` : ''}
+    </details>
+    ${verHtml}
   `;
 }
 
@@ -2194,15 +2327,15 @@ async function analyzeStandalonePackage() {
   })() : '';
   const revHtml = rev.length
     ? rev.slice(0, 60).map(r =>
-        `<span class="chip">${escapeHtml(r.name)} <span style="color:var(--muted);">(d=${escapeHtml(r.depth)}, ${escapeHtml(r.repo_id || '')})</span></span>`
+        `<span class="chip"><button type="button" class="entity-link mono" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([r.name, 'pkgDetailCard']))}">${escapeHtml(r.name)}</button> <span style="color:var(--muted);">(d=${escapeHtml(r.depth)}, ${escapeHtml(r.repo_id || '')})</span></span>`
       ).join('') + (rev.length > 60 ? `<span class="chip">외 ${rev.length - 60}개</span>` : '')
     : '<span style="font-size:11.5px;color:var(--muted);">역의존 패키지 없음</span>';
   const secdbRevNote = secdbImpacted.length
-    ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">Sec-DB 전체 역의존: <strong>${escapeHtml(data.secdb_blast_radius.total_impacted)}개</strong> (${secdbImpacted.slice(0, 12).map(p => escapeHtml(p.name)).join(', ')}${secdbImpacted.length > 12 ? ' …' : ''})</div>`
+    ? `<div style="font-size:11.5px;color:var(--muted);margin-top:4px;">Sec-DB 전체 역의존: <strong>${escapeHtml(data.secdb_blast_radius.total_impacted)}개</strong> (${secdbImpacted.slice(0, 12).map(p => `<button type="button" class="entity-link mono" style="font-size:11px;" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([p.name, 'pkgDetailCard']))}">${escapeHtml(p.name)}</button>`).join(', ')}${secdbImpacted.length > 12 ? ' …' : ''})</div>`
     : '';
   const findingHtml = findings.length
     ? findings.slice(0, 30).map(f =>
-        `<div style="font-size:11.5px;margin:3px 0;"><span class="pill pill-${escapeHtml((f.has_kev ? 'kev' : f.severity || 'muted').toLowerCase())}">${escapeHtml(f.has_kev ? 'KEV' : f.severity)}</span> <strong>${escapeHtml(f.package_name)}</strong> <span class="mono">${escapeHtml(f.installed_evr)} → ${escapeHtml(f.fixed_evr)}</span> (${escapeHtml(f.advisory_id)})</div>`
+        `<div style="font-size:11.5px;margin:3px 0;"><span class="pill pill-${escapeHtml((f.has_kev ? 'kev' : f.severity || 'muted').toLowerCase())}">${escapeHtml(f.has_kev ? 'KEV' : f.severity)}</span> <button type="button" class="entity-link mono" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([f.package_name, 'pkgDetailCard']))}">${escapeHtml(f.package_name)}</button> <span class="mono">${escapeHtml(f.installed_evr)} → ${escapeHtml(f.fixed_evr)}</span> (${buildAdvisoryHtml(f.advisory_id)})</div>`
       ).join('') + (findings.length > 30 ? `<div style="font-size:11px;color:var(--muted);">외 ${findings.length - 30}건</div>` : '')
     : '<span style="font-size:11.5px;color:var(--safe);">패치 가능한 미적용 RHSA 취약점 없음 ✓</span>';
   const unfixedHtml = unfixedFindings.length
@@ -2210,14 +2343,25 @@ async function analyzeStandalonePackage() {
          <summary style="font-size:12px;font-weight:600;color:var(--muted);">수정 RPM 미발행 / 참고 공지 — Track B (${unfixedPackages}개 패키지 · ${unfixedFindings.length}건)</summary>
          <div style="font-size:11px;color:var(--muted);margin:4px 0;">Red Hat에서 수정 RPM을 아직 발행하지 않았거나 Will-not-fix/보류 상태인 공지입니다.</div>
          <div style="max-height:150px;overflow-y:auto;">${unfixedFindings.slice(0, 40).map(f =>
-           `<div style="font-size:11.5px;margin:3px 0;"><span class="pill pill-${escapeHtml((f.severity || 'muted').toLowerCase())}">${escapeHtml(f.severity || 'Notice')}</span> <strong>${escapeHtml(f.package_name)}</strong> <span class="mono">${escapeHtml(f.installed_evr)}</span> · <span style="color:var(--muted);">수정 버전 미발행</span> (${escapeHtml(f.advisory_id)})</div>`
+           `<div style="font-size:11.5px;margin:3px 0;"><span class="pill pill-${escapeHtml((f.severity || 'muted').toLowerCase())}">${escapeHtml(f.severity || 'Notice')}</span> <button type="button" class="entity-link mono" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([f.package_name, 'pkgDetailCard']))}">${escapeHtml(f.package_name)}</button> <span class="mono">${escapeHtml(f.installed_evr)}</span> · <span style="color:var(--muted);">수정 버전 미발행</span> (${buildAdvisoryHtml(f.advisory_id)})</div>`
          ).join('')}${unfixedFindings.length > 40 ? `<div style="font-size:11px;color:var(--muted);">외 ${unfixedFindings.length - 40}건</div>` : ''}</div>
        </details>`
     : '';
-  const dlListHtml = dl.slice(0, 80).map(x => {
-    const bt = formatBuildTimeUtc(x);
-    return `<div class="mono" style="font-size:11px;">[${escapeHtml(x.repo_id)}] ${escapeHtml(x.nevra)} (${escapeHtml(x.reason)})${bt ? ` · 빌드 ${escapeHtml(bt)}` : ''}</div>`;
-  }).join('') + (dl.length > 80 ? `<div style="font-size:11px;color:var(--muted);">외 ${dl.length - 80}개 RPM</div>` : '');
+  const dlTableHtml = dl.length
+    ? `<div class="table-scroll" style="max-height:220px;margin:4px 0 8px;"><table>
+        <thead><tr><th>패키지 (클릭 시 의존성 상세)</th><th>구분</th><th>리포 / NEVRA</th><th>크기 · 빌드</th></tr></thead>
+        <tbody>${dl.slice(0, 80).map(x => {
+          const bt = formatBuildTimeUtc(x);
+          const isTarget = x.reason === 'target';
+          return `<tr>
+            <td><button type="button" class="entity-link mono" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([x.nevra || x.name, 'pkgDetailCard']))}">${escapeHtml(x.name || x.nevra)}</button></td>
+            <td><span class="pill ${isTarget ? 'pill-dep' : 'pill-muted'}">${escapeHtml(isTarget ? '요청 대상' : (x.reason || '의존성'))}</span></td>
+            <td class="mono" style="font-size:11px;">${escapeHtml(x.nevra)}<div style="color:var(--muted);">${escapeHtml(x.repo_id || '')}</div></td>
+            <td class="mono" style="font-size:11px;">${escapeHtml(formatPkgSizeCompact(x.size_bytes))}${bt ? `<div style="color:var(--muted);">${escapeHtml(bt)}</div>` : ''}</td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table></div>${dl.length > 80 ? `<div style="font-size:11px;color:var(--muted);margin-bottom:6px;">외 ${dl.length - 80}개 RPM</div>` : ''}`
+    : '<div style="font-size:11.5px;color:var(--muted);">(없음)</div>';
 
   panel.innerHTML = `
     <div class="card-title">
@@ -2230,16 +2374,16 @@ async function analyzeStandalonePackage() {
     ${mismatchHtml}
     ${notFoundHtml}
     ${restartBoxHtml}
-    <div style="font-size:12px;font-weight:600;margin-top:8px;">1. 빌드·설치 범위 — 소스 패키지(SRPM ${srpms.length}개)</div>
-    <div class="chip-list" style="margin:4px 0 8px;max-height:140px;overflow-y:auto;">${srpmHtml}</div>
+    <div style="font-size:12px;font-weight:700;margin-top:8px;">1. 설치·업그레이드 필수 의존성 패키지 (${dl.length}개 · 클릭 시 상세 의존성 표시)</div>
+    ${dlTableHtml}
     <details style="margin-bottom:8px;">
-      <summary style="font-size:12px;font-weight:600;">필요 RPM 목록 전체 (${dl.length}개)</summary>
-      <div class="code-box" style="max-height:180px;">${dlListHtml || '(없음)'}</div>
+      <summary style="font-size:12px;font-weight:600;">빌드 범위 — 소스 패키지(SRPM ${srpms.length}개)</summary>
+      <div class="chip-list" style="margin:4px 0 8px;max-height:140px;overflow-y:auto;">${srpmHtml}</div>
     </details>
     <div style="font-size:12px;font-weight:600;margin-top:8px;">2. 누락된 의존성 (${mis.length}건)</div>
     <div style="margin:4px 0 8px;max-height:110px;overflow-y:auto;">${misHtml}</div>
     ${misResolutionHtml}
-    <div style="font-size:12px;font-weight:600;color:var(--imp);margin-top:8px;">3. 역방향 영향도 / 재빌드 검토 (${rev.length}개)</div>
+    <div style="font-size:12px;font-weight:600;color:var(--imp);margin-top:8px;">3. 역방향 영향도 / 재빌드 검토 (${rev.length}개 · 클릭 시 상세)</div>
     <div class="chip-list" style="margin:4px 0 4px;max-height:140px;overflow-y:auto;">${revHtml}</div>
     ${secdbRevNote}
     <div style="font-size:12px;font-weight:600;color:var(--crit);margin-top:8px;">4. RHEL ${escapeHtml(data.os_version)} 기준 패치 가능 취약점 — Track A (${findings.length}건)</div>
@@ -2284,8 +2428,7 @@ async function resolveMissingWithRepos(repos) {
 
 async function prefillRecommendedRepo(id, name, url, prio) {
   await switchTab('repo');
-  const details = document.querySelector('#tab-repo details.config');
-  if (details) details.open = true;
+  setRepoRegisterMode('remote');
   fillRepoPreset(id, name, url, prio);
   byId('repoSyncUrl')?.focus();
 }
@@ -2332,6 +2475,20 @@ function renderRepoSettings(data) {
   document.getElementById('cfgAutoSync').checked = !!st.auto_sync_on_startup;
 
   const repos = data.repositories || [];
+  const rootInp = byId('offlineMirrorRootInput');
+  if (rootInp && !rootInp.value.trim() && data.mirror_root) {
+    rootInp.value = data.mirror_root;
+  }
+  const allowedBadge = byId('offlineMirrorAllowedBadge');
+  if (allowedBadge) {
+    const roots = Array.isArray(data.allowed_mirror_roots) && data.allowed_mirror_roots.length
+      ? data.allowed_mirror_roots
+      : (data.mirror_root ? [data.mirror_root] : []);
+    allowedBadge.textContent = roots.length
+      ? `허용 미러 루트: ${roots.join(' · ')}`
+      : '서버 RHEL_MIRROR_ROOT 미설정 (단일 경로/URL 직접 등록 가능)';
+    allowedBadge.className = roots.length ? 'pill pill-safe mono' : 'pill pill-muted mono';
+  }
   const filterSel = document.getElementById('repoPkgRepoFilter');
   const prevFilter = filterSel.value;
   filterSel.innerHTML = `<option value="">전체 활성 리포</option>` +
@@ -2356,9 +2513,14 @@ function renderRepoList() {
   tbody.innerHTML = repos.map(r => {
     const hasIndex = Boolean(r.primary_sha256);
     const shaInfo = hasIndex ? `${r.primary_sha256.slice(0, 12)}…` : '해시 없음';
+    const isLocal = String(r.kind || '').toLowerCase() === 'local'
+      || (!/^https?:\/\//i.test(String(r.resolved_url || r.source_url || '')));
+    const kindPill = isLocal
+      ? '<span class="pill pill-safe">오프라인 로컬</span>'
+      : '<span class="pill pill-dep">원격 HTTP</span>';
     return `<tr>
       <td><strong>${escapeHtml(r.repo_id)}</strong><div style="font-size:11px;color:var(--muted);">${escapeHtml(r.name || '')}</div></td>
-      <td><span class="pill">${escapeHtml(r.kind || 'repo')}</span></td>
+      <td>${kindPill}</td>
       <td class="mono">${escapeHtml(r.resolved_url || r.source_url)}<div style="font-size:10.5px;color:var(--muted);">원본 설정: ${escapeHtml(r.source_url)}</div></td>
       <td class="mono">${escapeHtml(r.priority)}</td>
       <td class="mono"><strong>${escapeHtml(r.pkg_count || 0)}</strong> 개 <span class="pill ${hasIndex ? 'pill-safe' : 'pill-muted'}">${hasIndex ? '색인 있음' : '색인 미확인'}</span><div style="font-size:12px;color:var(--muted);">${escapeHtml(shaInfo)}</div></td>
@@ -2366,12 +2528,228 @@ function renderRepoList() {
       <td>
         <div class="toolbar-group">
           <button class="sm" data-click="probeSingleRepo" data-args="${escapeHtml(JSON.stringify([r.repo_id]))}">연결조회</button>
-          <button class="sm primary" data-click="syncSingleRepo" data-args="${escapeHtml(JSON.stringify([r.repo_id]))}">동기화</button>
+          <button class="sm primary" data-click="syncSingleRepo" data-args="${escapeHtml(JSON.stringify([r.repo_id]))}">${isLocal ? '색인갱신' : '동기화'}</button>
           <button class="sm danger" data-click="removeRepoSource" data-args="${escapeHtml(JSON.stringify([r.repo_id]))}">삭제</button>
         </div>
       </td>
     </tr>`;
   }).join('');
+}
+
+function setRepoRegisterMode(mode) {
+  const isRemote = mode === 'remote';
+  const offPanel = byId('repoOfflineMirrorPanel');
+  const remPanel = byId('repoRemoteMirrorPanel');
+  const offBtn = byId('repoModeOfflineBtn');
+  const remBtn = byId('repoModeRemoteBtn');
+  if (offPanel) offPanel.hidden = isRemote;
+  if (remPanel) remPanel.hidden = !isRemote;
+  if (offBtn) offBtn.className = isRemote ? 'sm' : 'sm primary';
+  if (remBtn) remBtn.className = isRemote ? 'sm primary' : 'sm';
+}
+
+function renderOfflineMirrorDiscovered() {
+  const wrap = byId('offlineMirrorDiscoveredWrap');
+  const tbody = byId('offlineMirrorDiscoveredBody');
+  const badge = byId('offlineMirrorSelBadge');
+  const items = Array.isArray(state.offlineMirrorDiscovered) ? state.offlineMirrorDiscovered : [];
+  if (!(state.offlineMirrorSelectedIds instanceof Set)) state.offlineMirrorSelectedIds = new Set();
+  const sel = state.offlineMirrorSelectedIds;
+  if (badge) {
+    badge.textContent = `${sel.size} / ${items.length}개 선택`;
+    badge.className = sel.size > 0 ? 'pill pill-dep' : 'pill pill-muted';
+  }
+  if (!wrap || !tbody) return;
+  wrap.hidden = items.length === 0;
+  tbody.textContent = '';
+  items.forEach(item => {
+    const id = String(item.repo_id || '');
+    const pkgText = item.selected_packages != null ? `${item.selected_packages}개` : 'repodata 확인됨';
+    const tr = domEl('tr', {},
+      domEl('td', {}, domEl('input', {
+        type: 'checkbox',
+        checked: sel.has(id),
+        'aria-label': `${id} 선택`,
+        dataset: { change: 'toggleOfflineMirrorRepo', args: JSON.stringify([id]) }
+      })),
+      domEl('td', {},
+        domEl('strong', { className: 'mono', text: id }),
+        domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);word-break:break-all;', text: item.source_url || '' })
+      ),
+      domEl('td', { className: 'mono', text: pkgText }),
+      domEl('td', {},
+        item.already_registered
+          ? domEl('span', { className: 'pill pill-safe', text: item.enabled ? '등록됨 (활성)' : '등록됨 (비활성)' })
+          : domEl('span', { className: 'pill pill-important', text: '미등록 (신규)' })
+      ),
+      domEl('td', { className: 'mono', text: String(item.priority ?? 40) })
+    );
+    tbody.appendChild(tr);
+  });
+}
+
+function toggleOfflineMirrorRepo(repoId, checked) {
+  if (!(state.offlineMirrorSelectedIds instanceof Set)) state.offlineMirrorSelectedIds = new Set();
+  if (checked) state.offlineMirrorSelectedIds.add(repoId);
+  else state.offlineMirrorSelectedIds.delete(repoId);
+  renderOfflineMirrorDiscovered();
+}
+
+function selectOfflineMirrorRepos(mode) {
+  const items = Array.isArray(state.offlineMirrorDiscovered) ? state.offlineMirrorDiscovered : [];
+  if (!(state.offlineMirrorSelectedIds instanceof Set)) state.offlineMirrorSelectedIds = new Set();
+  state.offlineMirrorSelectedIds.clear();
+  if (mode === 'all') {
+    items.forEach(it => { if (it.repo_id) state.offlineMirrorSelectedIds.add(it.repo_id); });
+  } else if (mode === 'new') {
+    items.forEach(it => { if (it.repo_id && !it.already_registered) state.offlineMirrorSelectedIds.add(it.repo_id); });
+  }
+  renderOfflineMirrorDiscovered();
+}
+
+async function discoverOfflineMirror() {
+  const mirrorRoot = (byId('offlineMirrorRootInput')?.value || '').trim();
+  const statusEl = byId('offlineMirrorStatus');
+  if (statusEl) statusEl.textContent = '오프라인 미러 디렉터리 스캔 중…';
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/mirror/discover', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mirror_root: mirrorRoot })
+  });
+  if (!res) return;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (statusEl) statusEl.textContent = `탐색 실패: ${data.error || ('HTTP ' + res.status)}`;
+    notify('오프라인 미러 탐색 실패: ' + (data.error || res.status));
+    return;
+  }
+  const items = Array.isArray(data.discovered_repos) ? data.discovered_repos : [];
+  state.offlineMirrorDiscovered = items;
+  if (!(state.offlineMirrorSelectedIds instanceof Set)) state.offlineMirrorSelectedIds = new Set();
+  state.offlineMirrorSelectedIds.clear();
+  const newOnes = items.filter(it => !it.already_registered);
+  (newOnes.length > 0 ? newOnes : items).forEach(it => {
+    if (it.repo_id) state.offlineMirrorSelectedIds.add(it.repo_id);
+  });
+  if (byId('offlineMirrorRootInput') && data.mirror_root) {
+    byId('offlineMirrorRootInput').value = data.mirror_root;
+  }
+  if (statusEl) {
+    statusEl.textContent = `${data.mirror_root}에서 오프라인 미러 ${items.length}개 탐색됨 (신규 미등록 ${newOnes.length}개)`;
+  }
+  renderOfflineMirrorDiscovered();
+}
+
+async function importOfflineMirror() {
+  const mirrorRoot = (byId('offlineMirrorRootInput')?.value || '').trim();
+  const enable = byId('offlineMirrorEnableChk') ? Boolean(byId('offlineMirrorEnableChk').checked) : true;
+  const sync = byId('offlineMirrorSyncChk') ? Boolean(byId('offlineMirrorSyncChk').checked) : true;
+  const statusEl = byId('offlineMirrorStatus');
+  const selected = state.offlineMirrorSelectedIds instanceof Set ? [...state.offlineMirrorSelectedIds] : [];
+  if (Array.isArray(state.offlineMirrorDiscovered) && state.offlineMirrorDiscovered.length > 0 && selected.length === 0) {
+    notify('등록할 오프라인 미러를 1개 이상 선택하세요.');
+    return;
+  }
+  if (statusEl) {
+    statusEl.textContent = sync
+      ? '오프라인 미러 등록 및 패키지·의존성 색인 생성 중…'
+      : '오프라인 미러 등록 중…';
+  }
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/mirror/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      mirror_root: mirrorRoot,
+      only: selected,
+      enable,
+      sync
+    })
+  });
+  if (!res) return;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (statusEl) statusEl.textContent = `등록 실패: ${data.error || ('HTTP ' + res.status)}`;
+    notify('오프라인 미러 등록 실패: ' + (data.error || res.status));
+    return;
+  }
+  const msg = `오프라인 미러 ${data.imported_count || 0}개 등록 완료${data.synced ? ' · 패키지 색인 반영됨' : ''}`;
+  if (statusEl) statusEl.textContent = msg;
+  notify(msg);
+  await Promise.all([loadRepoSources(), refreshAll(state.currentScanId)]);
+  if (Array.isArray(state.offlineMirrorDiscovered) && state.offlineMirrorDiscovered.length > 0) {
+    const importedSet = new Set((data.imported_repos || []).map(r => r.repo_id));
+    state.offlineMirrorDiscovered = state.offlineMirrorDiscovered.map(it =>
+      importedSet.has(it.repo_id) ? { ...it, already_registered: true, enabled: enable } : it
+    );
+    renderOfflineMirrorDiscovered();
+  }
+}
+
+async function probeOfflineSingleMirror() {
+  const pathVal = (byId('offlineSinglePath')?.value || '').trim();
+  const id = (byId('offlineSingleId')?.value || '').trim();
+  if (!pathVal) {
+    notify('확인할 로컬 미러 디렉터리 경로 또는 사내 URL을 입력하세요.');
+    return;
+  }
+  const box = byId('offlineSingleProbeBox');
+  if (box) {
+    box.style.display = 'block';
+    box.textContent = '로컬/사내 미러 경로(repodata/repomd.xml 또는 RPM 폴더) 확인 중…';
+  }
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/probe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source_url: pathVal, repo_id: id })
+  });
+  if (!res) return;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (box) box.textContent = `[경로/연결 확인 실패] ${data.error || ('HTTP ' + res.status)}`;
+    return;
+  }
+  if (box) {
+    box.textContent =
+      `[미러 확인 정상 ✓] 구분: ${data.kind || 'local'} | 응답: ${data.latency_ms} ms | 위치: ${data.repomd_endpoint}\n` +
+      `메타데이터: ${(data.metadata_types || []).join(', ') || 'plain-rpm'} | Primary: ${data.primary_href || '(직접 RPM 스캔)'} (${((data.primary_size_bytes || 0) / 1024).toFixed(1)} KB)`;
+  }
+}
+
+async function registerOfflineSingleMirror() {
+  const id = (byId('offlineSingleId')?.value || '').trim();
+  const name = (byId('offlineSingleName')?.value || '').trim() || id;
+  const prio = Number(byId('offlineSinglePrio')?.value || 35) || 35;
+  const pathVal = (byId('offlineSinglePath')?.value || '').trim();
+  if (!id || !pathVal) {
+    notify('Repo ID와 로컬 경로(또는 사내 미러 URL)를 모두 입력하세요.');
+    return;
+  }
+  const box = byId('offlineSingleProbeBox');
+  if (box) {
+    box.style.display = 'block';
+    box.textContent = `${id} 오프라인/사내 미러 등록 및 패키지 색인 생성 중…`;
+  }
+  const res = await maintenanceFetch('reload', '/api/v1/repocache/sync', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      force: false,
+      persist: true,
+      sources: [{ repo_id: id, name, source_url: pathVal, priority: prio, enabled: true }]
+    })
+  });
+  if (!res) return;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (box) box.textContent = `[단일 미러 등록 실패] ${data.error || ('HTTP ' + res.status)}`;
+    notify('미러 등록 실패: ' + (data.error || res.status));
+    return;
+  }
+  const synced = (data.synced_repos || [])[0] || {};
+  const msg = `오프라인/사내 미러 등록 완료: ${id} (${synced.pkg_count || 0}개 패키지 색인됨)`;
+  if (box) box.textContent = `[등록 완료 ✓] ${msg}`;
+  notify(msg);
+  await Promise.all([refreshAll(state.currentScanId), loadRepoSources()]);
 }
 
 async function saveRepoServerSettings() {
@@ -2552,7 +2930,7 @@ function renderRepoPackages() {
       : '';
     const buildTimeStr = formatBuildTimeUtc(p);
     return `<tr>
-    <td><strong>${escapeHtml(p.name)}</strong>${relBadge}<div class="mono" style="color:var(--accent);">${escapeHtml(p.nevra)}</div>${buildTimeStr ? `<div class="mono" style="color:var(--muted);font-size:10.5px;">빌드 일시: ${escapeHtml(buildTimeStr)}</div>` : ''}</td>
+    <td><button type="button" class="entity-link mono" data-click="inspectPackageDetail" data-args="${escapeHtml(JSON.stringify([p.nevra || p.name, 'repoPkgDetailCard']))}">${escapeHtml(p.name)}</button>${relBadge}<div class="mono" style="color:var(--accent);">${escapeHtml(p.nevra)}</div>${buildTimeStr ? `<div class="mono" style="color:var(--muted);font-size:10.5px;">빌드 일시: ${escapeHtml(buildTimeStr)}</div>` : ''}</td>
     <td><span class="pill pill-dep">${escapeHtml(p.repo_id)}</span></td>
     <td class="mono">${escapeHtml(((p.size_bytes||0)/1024).toFixed(1))} KB</td>
     <td class="mono">${escapeHtml((p.pkg_sha256||'').slice(0,14))}…</td>
@@ -4417,9 +4795,17 @@ function renderFleetCves() {
     const sevLower = String(item.severity || 'moderate').toLowerCase();
     const tr = domEl('tr');
 
+    const pubShort = formatOfflineCveDate(item.published_date || item.advisory_issued_date);
+    const kevShort = formatOfflineCveDate(item.kev_date_added);
+    const timelineBits = [];
+    if (pubShort) timelineBits.push(`발표 ${pubShort}`);
+    if (kevShort) timelineBits.push(`악용(KEV) ${kevShort}`);
+    const briefText = (item.summary || item.title || explainCweKo(item.cwe) || '').trim();
     const tdCve = domEl('td', {},
       buildCveLink(item.cve_id || ''),
-      domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);' }, buildAdvisoryLink(item.advisory_id || ''))
+      domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);' }, buildAdvisoryLink(item.advisory_id || '')),
+      timelineBits.length ? domEl('div', { className: 'mono', style: 'font-size:10.5px;color:var(--muted);margin-top:2px;', text: timelineBits.join(' · ') }) : null,
+      briefText ? domEl('div', { style: 'font-size:11px;color:var(--text);margin-top:2px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;', title: briefText, text: briefText }) : null
     );
 
     const tdSev = domEl('td', {},
@@ -6428,7 +6814,103 @@ async function jumpToFleetCveException(cveId, pkgName = '') {
   prefillFleetException(id, pkgName || '');
 }
 
-function renderCveDetailModalContent(cveId, item, fallbackFindings = []) {
+const CWE_KO_LABELS = {
+  'CWE-787': '메모리 범위 밖 쓰기 (Out-of-bounds Write · 원격 코드 실행/충돌 위험)',
+  'CWE-125': '메모리 범위 밖 읽기 (Out-of-bounds Read · 메모리 정보 유출/충돌)',
+  'CWE-416': '해제된 메모리 재사용 (Use After Free · 임의 코드 실행 위험)',
+  'CWE-119': '메모리 버퍼 경계 오류 (Memory Corruption)',
+  'CWE-120': '버퍼 오버플로우 (Buffer Copy without Size Check)',
+  'CWE-122': '힙 기반 버퍼 오버플로우 (Heap Buffer Overflow)',
+  'CWE-121': '스택 기반 버퍼 오버플로우 (Stack Buffer Overflow)',
+  'CWE-190': '정수 오버플로우 (Integer Overflow · 크기 계산 우회)',
+  'CWE-476': 'NULL 포인터 역참조 (서비스 강제 종료 / DoS)',
+  'CWE-362': '경쟁 상태 (Race Condition · 동시성 타이밍 악용 권한 상승/RCE)',
+  'CWE-20': '입력값 검증 미흡 (Improper Input Validation)',
+  'CWE-22': '경로 탐색 (Path Traversal · 허용 외 파일 접근)',
+  'CWE-78': 'OS 명령어 삽입 (OS Command Injection)',
+  'CWE-79': '크로스사이트 스크립팅 (XSS)',
+  'CWE-89': 'SQL 인젝션 (SQL Injection)',
+  'CWE-94': '임의 코드 삽입 (Code Injection)',
+  'CWE-200': '민감 정보 노출 (Information Exposure)',
+  'CWE-269': '부적절한 권한 관리 (권한 상승 위험)',
+  'CWE-287': '인증 우회 / 부적절한 인증 (Improper Authentication)',
+  'CWE-295': 'TLS/인증서 검증 미흡 (중간자 공격 위험)',
+  'CWE-327': '취약한 암호화 알고리즘 사용',
+  'CWE-400': '리소스 과다 소모 (서비스 거부 / DoS)',
+  'CWE-401': '메모리 누수 (Memory Leak · 장기 서비스 장애)',
+  'CWE-502': '신뢰할 수 없는 데이터 역직렬화 (Deserialization RCE)',
+  'CWE-611': 'XML 외부 엔티티 참조 (XXE)',
+  'CWE-674': '무한/과도한 재귀 호출 (스택 고갈 DoS)',
+  'CWE-770': '제한 없는 자원 할당 (DoS)',
+  'CWE-862': '인가(권한 확인) 누락 (Missing Authorization)',
+  'CWE-863': '잘못된 권한 인가 (Incorrect Authorization)',
+  'CWE-918': '서버 측 요청 위조 (SSRF)'
+};
+
+function formatOfflineCveDate(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : s;
+}
+
+function explainCweKo(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const codes = s.match(/CWE-\d+/gi) || [];
+  if (!codes.length) return s;
+  return codes.map(c => {
+    const up = c.toUpperCase();
+    return CWE_KO_LABELS[up] ? `${up}: ${CWE_KO_LABELS[up]}` : up;
+  }).join(' / ');
+}
+
+function explainCvssVectorKo(vec) {
+  const s = String(vec || '').trim();
+  if (!s) return [];
+  const parts = {};
+  s.split('/').forEach(tok => {
+    const idx = tok.indexOf(':');
+    if (idx > 0) parts[tok.slice(0, idx).toUpperCase()] = tok.slice(idx + 1).toUpperCase();
+  });
+  const badges = [];
+  const avMap = {
+    N: { text: '공격 경로: 원격 네트워크 (AV:N)', cls: 'pill-critical' },
+    A: { text: '공격 경로: 인접 네트워크 (AV:A)', cls: 'pill-important' },
+    L: { text: '공격 경로: 로컬 접근 (AV:L)', cls: 'pill-moderate' },
+    P: { text: '공격 경로: 물리 접근 (AV:P)', cls: 'pill-muted' }
+  };
+  const acMap = {
+    L: { text: '공격 난이도: 낮음 (AC:L)', cls: 'pill-important' },
+    H: { text: '공격 난이도: 높음 (AC:H)', cls: 'pill-muted' }
+  };
+  const prMap = {
+    N: { text: '사전 권한: 불필요 (PR:N)', cls: 'pill-critical' },
+    L: { text: '사전 권한: 일반 계정 (PR:L)', cls: 'pill-moderate' },
+    H: { text: '사전 권한: 관리자 필요 (PR:H)', cls: 'pill-muted' }
+  };
+  const uiMap = {
+    N: { text: '사용자 개입: 불필요 (UI:N)', cls: 'pill-important' },
+    R: { text: '사용자 클릭/실행 필요 (UI:R)', cls: 'pill-muted' }
+  };
+  if (avMap[parts.AV]) badges.push(avMap[parts.AV]);
+  if (acMap[parts.AC]) badges.push(acMap[parts.AC]);
+  if (prMap[parts.PR]) badges.push(prMap[parts.PR]);
+  if (uiMap[parts.UI]) badges.push(uiMap[parts.UI]);
+  const impParts = [];
+  if (parts.C === 'H') impParts.push('기밀성 높음');
+  else if (parts.C === 'L') impParts.push('기밀성 일부');
+  if (parts.I === 'H') impParts.push('무결성 높음');
+  else if (parts.I === 'L') impParts.push('무결성 일부');
+  if (parts.A === 'H') impParts.push('가용성 높음');
+  else if (parts.A === 'L') impParts.push('가용성 일부');
+  if (impParts.length) {
+    badges.push({ text: `파급 영향: ${impParts.join(' · ')}`, cls: (parts.C === 'H' || parts.I === 'H' || parts.A === 'H') ? 'pill-important' : 'pill-muted' });
+  }
+  return badges;
+}
+
+function renderCveDetailModalContent(cveId, item, fallbackFindings = [], dossier = null) {
   const titleEl = byId('cveDetailModalTitle');
   const badgeEl = byId('cveDetailModalBadge');
   const actionsEl = byId('cveDetailModalActions');
@@ -6436,23 +6918,27 @@ function renderCveDetailModalContent(cveId, item, fallbackFindings = []) {
   if (!bodyEl) return;
 
   if (titleEl) titleEl.textContent = cveId;
-  const sev = item?.severity || fallbackFindings[0]?.severity || 'Unknown';
+  const sev = item?.severity || dossier?.severity || fallbackFindings[0]?.severity || 'Unknown';
   const sevLow = String(sev).toLowerCase();
   const sevCls = sevLow === 'critical' ? 'pill-critical' : (sevLow === 'important' ? 'pill-important' : (sevLow === 'moderate' ? 'pill-moderate' : 'pill-muted'));
-  const cvss = Number(item?.max_cvss ?? fallbackFindings[0]?.max_cvss ?? 0);
-  const hasKev = Boolean(item?.has_kev || fallbackFindings.some(f => f.has_kev));
+  const cvss = Number(item?.max_cvss ?? dossier?.cvss_score ?? fallbackFindings[0]?.max_cvss ?? 0);
+  const epssVal = Number(item?.max_epss ?? dossier?.epss_score ?? fallbackFindings[0]?.max_epss ?? 0);
+  const hasKev = Boolean(item?.has_kev || dossier?.has_kev || fallbackFindings.some(f => f.has_kev));
+  const kevRansomware = String(dossier?.kev_ransomware || item?.kev_ransomware || '').trim();
 
   if (badgeEl) {
     badgeEl.className = `pill ${hasKev ? 'pill-kev' : sevCls}`;
-    badgeEl.textContent = `${sev} · CVSS ${cvss.toFixed(1)}${hasKev ? ' · CISA KEV' : ''}`;
+    badgeEl.textContent = `${sev} · CVSS ${cvss.toFixed(1)}${hasKev ? ' · CISA KEV(실제 악용)' : ''}${kevRansomware === 'Known' ? ' · 랜섬웨어' : ''}`;
   }
 
   const hosts = Array.isArray(item?.affected_hosts) ? item.affected_hosts : [];
   const patchableAgents = [...new Set(hosts.filter(h => h.agent_id && h.track === 'A' && !h.excepted).map(h => h.agent_id))];
   const packages = item?.packages?.length
     ? item.packages
-    : [...new Set(fallbackFindings.map(f => f.package_name).filter(Boolean))];
-  const advisoryId = item?.advisory_id || fallbackFindings[0]?.advisory_id || '';
+    : (dossier?.affected_packages?.length
+      ? dossier.affected_packages
+      : [...new Set(fallbackFindings.map(f => f.package_name).filter(Boolean))]);
+  const advisoryId = item?.advisory_id || dossier?.advisories?.[0]?.advisory_id || dossier?.repo_advisories?.[0]?.advisory_id || fallbackFindings[0]?.advisory_id || '';
   const firstPkg = packages[0] || '';
 
   if (actionsEl) {
@@ -6486,49 +6972,122 @@ function renderCveDetailModalContent(cveId, item, fallbackFindings = []) {
   }
 
   bodyEl.textContent = '';
-  const epssPct = (Number(item?.max_epss ?? fallbackFindings[0]?.max_epss ?? 0) * 100).toFixed(2) + '%';
+  const epssPct = (epssVal * 100).toFixed(2) + '%';
   const distros = (item?.distros || []).join(', ') || (state.summary?.os_version ? `RHEL ${state.summary.os_version}` : '-');
   const imp = item?.impact || {};
   const svcsText = (imp.affected_services || []).length > 0 ? imp.affected_services.join(', ') : '없음';
-  const rhUrl = buildCveExternalUrl(cveId);
-  const nvdUrl = /^CVE-\d{4}-\d{4,}$/i.test(cveId) ? `https://nvd.nist.gov/vuln/detail/${encodeURIComponent(cveId.toUpperCase())}` : '';
 
-  const extLinks = domEl('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;' });
-  if (rhUrl) {
-    extLinks.appendChild(domEl('a', {
-      className: 'entity-link',
-      href: rhUrl,
-      target: '_blank',
-      rel: 'noopener noreferrer',
-      text: 'Red Hat CVE 페이지 ↗'
+  // --- 오프라인(에어갭) 자체 취약점 브리핑 & 타임라인 ---
+  const pubDate = formatOfflineCveDate(dossier?.published_date || item?.published_date);
+  const cveYearMatch = String(cveId || '').match(/^CVE-(\d{4})-/i);
+  const pubDisplay = pubDate || (cveYearMatch ? `${cveYearMatch[1]}년 등재 (상세 공개일 미기록)` : '미기록');
+  const kevDate = formatOfflineCveDate(dossier?.kev_date_added || item?.kev_date_added);
+  const kevDue = formatOfflineCveDate(dossier?.kev_due_date || item?.kev_due_date);
+  const advIssued = formatOfflineCveDate(
+    dossier?.advisory_issued_date || item?.advisory_issued_date || dossier?.repo_advisories?.[0]?.issued_at
+  );
+  const advUpdated = formatOfflineCveDate(dossier?.repo_advisories?.[0]?.updated_at);
+  const cvssVec = String(dossier?.cvss_vector || item?.cvss_vector || fallbackFindings[0]?.cves?.find(c => String(c.id || '').toUpperCase() === cveId.toUpperCase())?.cvss_vector || '').trim();
+  const cweRaw = String(dossier?.cwe || item?.cwe || '').trim();
+  const cweKo = explainCweKo(cweRaw);
+  const cveTitle = String(dossier?.title || item?.title || fallbackFindings[0]?.title || '').trim();
+  const summaryRaw = String(dossier?.summary || item?.summary || dossier?.kev_short_description || '').trim();
+  const exploitNote = String(dossier?.exploit_note || item?.exploit_note || '').trim();
+  const kevAction = String(dossier?.kev_required_action || '').trim();
+  const kevVendor = String(dossier?.kev_vendor_product || '').trim();
+  const vecBadges = explainCvssVectorKo(cvssVec);
+
+  let synthesizedDesc = summaryRaw;
+  if (!synthesizedDesc) {
+    const pkgPhrase = packages.length ? `${packages.slice(0, 3).join(', ')} 패키지` : '관련 패키지';
+    const cwePhrase = cweKo ? ` (${cweKo})` : '';
+    const vecPhrase = vecBadges.length ? ` — ${vecBadges.map(b => b.text).join(', ')}` : '';
+    synthesizedDesc = `${pkgPhrase}에서 보고된 ${sev} 등급(CVSS ${cvss.toFixed(1)}) 보안 취약점입니다${cwePhrase}${vecPhrase}.`;
+  }
+
+  const offlineCard = domEl('div', {
+    style: 'padding:10px 12px;border:1px solid var(--border);border-left:4px solid ' + (hasKev ? 'var(--kev)' : (sevLow === 'critical' ? 'var(--crit)' : 'var(--link)')) + ';border-radius:6px;background:var(--surface-2);margin-bottom:12px;'
+  });
+  offlineCard.appendChild(domEl('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;' },
+    domEl('strong', { style: 'font-size:13px;', text: cveTitle || `${cveId} 오프라인 취약점 브리핑` }),
+    domEl('span', { className: 'pill pill-muted', style: 'font-size:10.5px;', text: '로컬 Sec-DB · KEV · EPSS 기반 (에어갭 동작)' })
+  ));
+  offlineCard.appendChild(domEl('div', { style: 'font-size:12.5px;line-height:1.55;margin-bottom:8px;white-space:pre-wrap;', text: synthesizedDesc }));
+
+  if (exploitNote) {
+    offlineCard.appendChild(domEl('div', {
+      style: 'font-size:12px;padding:6px 8px;border-radius:4px;background:var(--danger-bg);color:var(--crit);margin-bottom:8px;font-weight:600;',
+      text: `악용 현황: ${exploitNote}`
     }));
   }
-  if (nvdUrl) {
-    extLinks.appendChild(domEl('a', {
-      className: 'entity-link',
-      href: nvdUrl,
-      target: '_blank',
-      rel: 'noopener noreferrer',
-      text: 'NVD 상세 ↗'
-    }));
+  if (cweKo || kevVendor) {
+    const infoBits = [];
+    if (cweKo) infoBits.push(`취약점 유형: ${cweKo}`);
+    if (kevVendor) infoBits.push(`벤더/제품: ${kevVendor}`);
+    offlineCard.appendChild(domEl('div', { style: 'font-size:11.5px;color:var(--muted);margin-bottom:8px;', text: infoBits.join(' · ') }));
   }
-  if (advisoryId) {
-    extLinks.appendChild(domEl('span', { style: 'color:var(--muted);', text: '·' }));
-    extLinks.appendChild(buildAdvisoryLink(advisoryId));
+
+  // Timeline 3-column strip: Disclosed / Exploited (KEV) / Patch Released
+  const timelineGrid = domEl('div', {
+    style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:8px;margin-bottom:8px;'
+  },
+    domEl('div', { style: 'padding:7px 9px;border:1px solid var(--border);border-radius:5px;background:var(--panel);' },
+      domEl('div', { style: 'font-size:11px;color:var(--muted);', text: '① CVE 최초 발표 · 공개' }),
+      domEl('div', { className: 'mono', style: 'font-weight:700;font-size:12.5px;margin-top:2px;', text: pubDisplay })
+    ),
+    domEl('div', { style: 'padding:7px 9px;border:1px solid ' + (hasKev ? 'var(--kev)' : 'var(--border)') + ';border-radius:5px;background:var(--panel);' },
+      domEl('div', { style: 'font-size:11px;color:var(--muted);', text: '② 실제 악용 발생 (CISA KEV)' }),
+      domEl('div', { style: 'font-weight:700;font-size:12.5px;margin-top:2px;color:' + (hasKev ? 'var(--kev)' : 'var(--text)') + ';', text: hasKev ? (kevDate ? `${kevDate} 야생 악용 확인` : '야생 악용 확인됨 (KEV)') : `공식 악용 미보고 · EPSS ${epssPct}` }),
+      kevRansomware === 'Known' ? domEl('div', { style: 'font-size:11px;color:var(--crit);font-weight:700;margin-top:2px;', text: '⚠ 랜섬웨어 캠페인 악용 확인' }) : null,
+      kevDue ? domEl('div', { className: 'mono', style: 'font-size:10.5px;color:var(--muted);margin-top:2px;', text: `CISA 패치 기한: ${kevDue}` }) : null
+    ),
+    domEl('div', { style: 'padding:7px 9px;border:1px solid var(--border);border-radius:5px;background:var(--panel);' },
+      domEl('div', { style: 'font-size:11px;color:var(--muted);', text: '③ 패치 공지 발행 (RHSA)' }),
+      domEl('div', { className: 'mono', style: 'font-weight:700;font-size:12.5px;margin-top:2px;', text: advIssued ? `${advIssued}${advUpdated && advUpdated !== advIssued ? ` (갱신 ${advUpdated})` : ''}` : (advisoryId ? `${advisoryId} 발행` : '수정 공지 미발행 (Track B)') }),
+      advisoryId ? domEl('div', { className: 'mono', style: 'font-size:10.5px;color:var(--muted);margin-top:2px;', text: advisoryId }) : null
+    )
+  );
+  offlineCard.appendChild(timelineGrid);
+
+  if (vecBadges.length > 0 || cvssVec) {
+    const vecRow = domEl('div', { style: 'display:flex;gap:5px;flex-wrap:wrap;align-items:center;margin-top:4px;' });
+    vecBadges.forEach(b => vecRow.appendChild(domEl('span', { className: `pill ${b.cls}`, style: 'font-size:11px;', text: b.text })));
+    if (cvssVec) {
+      vecRow.appendChild(domEl('span', { className: 'mono', style: 'font-size:10.5px;color:var(--muted);margin-left:4px;', text: cvssVec }));
+    }
+    offlineCard.appendChild(vecRow);
   }
+  if (kevAction) {
+    offlineCard.appendChild(domEl('div', { style: 'font-size:11.5px;color:var(--text);margin-top:6px;padding-top:6px;border-top:1px solid var(--border);', text: `권고 조치: ${kevAction}` }));
+  }
+  bodyEl.appendChild(offlineCard);
 
   const metaBox = domEl('div', {
     style: 'display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:8px;padding:10px 12px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);margin-bottom:12px;'
   },
-    domEl('div', {}, domEl('div', { style: 'font-size:11px;color:var(--muted);', text: '위험도 · EPSS' }), domEl('div', { style: 'font-weight:600;', text: `${sev} · CVSS ${cvss.toFixed(1)} · EPSS ${epssPct}` })),
+    domEl('div', {}, domEl('div', { style: 'font-size:11px;color:var(--muted);', text: '위험도 · EPSS(30일 악용확률)' }), domEl('div', { style: 'font-weight:600;', text: `${sev} · CVSS ${cvss.toFixed(1)} · EPSS ${epssPct}` })),
     domEl('div', {}, domEl('div', { style: 'font-size:11px;color:var(--muted);', text: '패치 가능 상태' }), domEl('div', { style: 'font-weight:600;', text: item ? (item.has_track_a ? `Track A 패치 가능 (${patchableAgents.length}/${hosts.length}대)` : 'Track B (수정판 미발행)') : (fallbackFindings.length ? '단건 스캔 기준 탐지됨' : '전사 영향 서버 없음') })),
     domEl('div', {}, domEl('div', { style: 'font-size:11px;color:var(--muted);', text: '배포판 / 영향 서버' }), domEl('div', { style: 'font-weight:600;', text: `${distros} · ${hosts.length || fallbackFindings.length}대` })),
     domEl('div', {}, domEl('div', { style: 'font-size:11px;color:var(--muted);', text: '재부팅 · 서비스 영향' }), domEl('div', { style: 'font-weight:600;', text: `재부팅 ${imp.reboot_hosts_count || 0}대 · 재시작 ${imp.service_restart_hosts_count || 0}대 (${svcsText})` }))
   );
   bodyEl.appendChild(metaBox);
 
-  if (extLinks.childNodes.length > 0) {
-    bodyEl.appendChild(domEl('div', { style: 'margin-bottom:12px;font-size:12px;' }, extLinks));
+  const repoAdvs = Array.isArray(dossier?.repo_advisories) ? dossier.repo_advisories : [];
+  if (repoAdvs.length > 0) {
+    bodyEl.appendChild(domEl('div', { className: 'expand-sub-title', text: `로컬 미러 패치 공지 (updateinfo · ${repoAdvs.length}건)` }));
+    const advBody = domEl('tbody');
+    repoAdvs.slice(0, 8).forEach(a => {
+      advBody.appendChild(domEl('tr', {},
+        domEl('td', { className: 'mono' }, buildAdvisoryLink(a.advisory_id || '')),
+        domEl('td', { text: a.title || '-' }),
+        domEl('td', { className: 'mono', text: formatOfflineCveDate(a.issued_at) || '-' }),
+        domEl('td', { className: 'mono', text: a.repo_id || '-' })
+      ));
+    });
+    bodyEl.appendChild(domEl('div', { className: 'table-scroll', style: 'margin-bottom:12px;' }, domEl('table', {},
+      domEl('thead', {}, domEl('tr', {}, domEl('th', { text: '공지 ID' }), domEl('th', { text: '제목' }), domEl('th', { text: '발행일' }), domEl('th', { text: '로컬 미러' }))),
+      advBody
+    )));
   }
 
   if (packages.length > 0) {
@@ -6613,7 +7172,25 @@ function renderCveDetailModalContent(cveId, item, fallbackFindings = []) {
       tbody
     )));
   } else {
-    bodyEl.appendChild(domEl('div', { style: 'padding:12px;color:var(--muted);', text: '현재 활성 호스트에서 이 CVE에 영향받는 항목이 확인되지 않았습니다. 위 외부 링크(Red Hat / NVD)에서 공식 권고 정보를 확인할 수 있습니다.' }));
+    bodyEl.appendChild(domEl('div', { style: 'padding:12px;color:var(--muted);', text: '현재 활성 호스트에서 이 CVE에 영향받는 항목이 확인되지 않았습니다.' }));
+  }
+
+  const rhUrl = buildCveExternalUrl(cveId);
+  const nvdUrl = /^CVE-\d{4}-\d{4,}$/i.test(cveId) ? `https://nvd.nist.gov/vuln/detail/${encodeURIComponent(cveId.toUpperCase())}` : '';
+  const extLinks = domEl('div', { style: 'display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:12px;padding-top:8px;border-top:1px solid var(--border);font-size:11.5px;color:var(--muted);' },
+    domEl('span', { text: '인터넷 연결 환경 참고:' })
+  );
+  if (rhUrl) {
+    extLinks.appendChild(domEl('a', { className: 'entity-link', href: rhUrl, target: '_blank', rel: 'noopener noreferrer', text: 'Red Hat CVE ↗' }));
+  }
+  if (nvdUrl) {
+    extLinks.appendChild(domEl('a', { className: 'entity-link', href: nvdUrl, target: '_blank', rel: 'noopener noreferrer', text: 'NVD ↗' }));
+  }
+  if (advisoryId) {
+    extLinks.appendChild(buildAdvisoryLink(advisoryId));
+  }
+  if (extLinks.childNodes.length > 1) {
+    bodyEl.appendChild(extLinks);
   }
 }
 
@@ -6626,17 +7203,19 @@ async function openCveDetail(cveId) {
   const bodyEl = byId('cveDetailModalBody');
   if (titleEl) titleEl.textContent = id;
   if (modal) modal.hidden = false;
-  if (!state.fleetCves && hasAccess('superadmin')) {
-    if (bodyEl) {
-      bodyEl.textContent = '';
-      bodyEl.appendChild(domEl('div', { style: 'padding:14px;color:var(--muted);', text: '전사 취약점 상세 데이터를 불러오는 중…' }));
-    }
-    await loadFleetCves();
+  if (bodyEl && !state.fleetCves) {
+    bodyEl.textContent = '';
+    bodyEl.appendChild(domEl('div', { style: 'padding:14px;color:var(--muted);', text: '로컬 Sec-DB · KEV · 전사 취약점 정보를 불러오는 중…' }));
   }
+  const dossierPromise = apiFetch(`/api/v1/vulns/cves/${encodeURIComponent(id)}`)
+    .then(r => (r && r.ok ? r.json().catch(() => null) : null))
+    .catch(() => null);
+  const fleetPromise = (!state.fleetCves && hasAccess('superadmin')) ? loadFleetCves() : Promise.resolve();
+  const [dossier] = await Promise.all([dossierPromise, fleetPromise]);
   const idUp = id.toUpperCase();
   const item = (state.fleetCves?.items || []).find(it => String(it.cve_id || '').toUpperCase() === idUp) || null;
   const fallbackFindings = (state.findings || []).filter(f => (f.cves || []).some(c => String(c.id || '').toUpperCase() === idUp));
-  renderCveDetailModalContent(id, item, fallbackFindings);
+  renderCveDetailModalContent(id, item, fallbackFindings, dossier);
 }
 
 function defaultReposForAgent(agt) {
@@ -10539,6 +11118,13 @@ const consoleActions = new Map(Object.entries({
   runRemovalImpactForSelected,
   runUpdateCheck,
   saveRepoServerSettings,
+  setRepoRegisterMode,
+  discoverOfflineMirror,
+  importOfflineMirror,
+  toggleOfflineMirrorRepo,
+  selectOfflineMirrorRepos,
+  probeOfflineSingleMirror,
+  registerOfflineSingleMirror,
   saveUpdaterConfig,
   searchRepoPackages,
   selectByCriteria,
@@ -10595,6 +11181,7 @@ for (const event of ['click', 'change', 'input', 'keydown']) {
     if (name === 'toggleMirrorRepo' && el.type === 'checkbox') args.push(Boolean(el.checked));
     if (name === 'togglePkgOpsTargetAgent' && el.type === 'checkbox') args.push(Boolean(el.checked));
     if (name === 'toggleHostClusterSelect' && el.type === 'checkbox') args.push(Boolean(el.checked));
+    if (name === 'toggleOfflineMirrorRepo' && el.type === 'checkbox') args.push(Boolean(el.checked));
     const button = el.tagName === 'BUTTON' && event === 'click';
     if (button && el.hasAttribute('aria-busy')) return;
     try {

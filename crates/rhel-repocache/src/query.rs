@@ -1500,12 +1500,22 @@ pub fn query_package_detail(
     let target_os = os_version.and_then(parse_target_os_version);
     let (_, rel_label) = release_match_rank(&cand.release, target_os);
 
-    // Direct forward dependencies (deduplicated by target package name).
-    let mut direct_deps: Vec<JsonValue> = Vec::new();
-    let mut seen_dep_names: BTreeSet<String> = BTreeSet::new();
+    // Direct forward dependencies (grouped by target package name, keeping ALL via_capabilities + EVR/arch/size).
+    struct DepGroup {
+        repo_id: String,
+        nevra: String,
+        evr: String,
+        arch: String,
+        size_bytes: i64,
+        caps: BTreeSet<String>,
+    }
+    let mut direct_dep_map: BTreeMap<String, DepGroup> = BTreeMap::new();
+    let mut cap_to_providers: HashMap<String, Vec<(String, String, String, String)>> =
+        HashMap::new();
+    let mut direct_dst_ids: Vec<i64> = Vec::new();
     {
         let mut stmt = conn.prepare_cached(
-            "SELECT dp.name, dp.repo_id, dp.nevra, d.via_cap
+            "SELECT dp.pkg_id, dp.name, dp.repo_id, dp.nevra, dp.epoch, dp.version, dp.release, dp.arch, dp.size_bytes, d.via_cap
              FROM repo_resolved_deps d
              JOIN repo_packages dp ON dp.pkg_id = d.dst_pkg_id
              WHERE d.src_pkg_id = ?1
@@ -1514,31 +1524,66 @@ pub fn query_package_detail(
         )?;
         let rows = stmt.query_map(params![cand.pkg_id, arch], |r| {
             Ok((
-                r.get::<_, String>(0)?,
+                r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, String>(9)?,
             ))
         })?;
         for r in rows {
-            let (dname, drepo, dnevra, via_cap) = r?;
-            if dname != cand.name && seen_dep_names.insert(dname.clone()) {
-                direct_deps.push(obj(vec![
-                    ("name", JsonValue::String(dname)),
-                    ("repo_id", JsonValue::String(drepo)),
-                    ("nevra", JsonValue::String(dnevra)),
-                    ("via_capability", JsonValue::String(via_cap)),
-                ]));
+            let (dpid, dname, drepo, dnevra, dep, dver, drel, darch, dsize, via_cap) = r?;
+            if dname == cand.name {
+                continue;
+            }
+            let devr = format!("{dep}:{dver}-{drel}");
+            direct_dst_ids.push(dpid);
+            let provs = cap_to_providers.entry(via_cap.clone()).or_default();
+            if !provs.iter().any(|p| p.0 == dname && p.1 == devr) {
+                provs.push((dname.clone(), devr.clone(), drepo.clone(), dnevra.clone()));
+            }
+            let entry = direct_dep_map.entry(dname).or_insert_with(|| DepGroup {
+                repo_id: drepo,
+                nevra: dnevra,
+                evr: devr,
+                arch: darch,
+                size_bytes: dsize,
+                caps: BTreeSet::new(),
+            });
+            if !via_cap.is_empty() {
+                entry.caps.insert(via_cap);
             }
         }
     }
+    let direct_deps: Vec<JsonValue> = direct_dep_map
+        .into_iter()
+        .map(|(dname, g)| {
+            let caps_vec: Vec<String> = g.caps.into_iter().collect();
+            let first_cap = caps_vec.first().cloned().unwrap_or_default();
+            obj(vec![
+                ("name", JsonValue::String(dname)),
+                ("repo_id", JsonValue::String(g.repo_id)),
+                ("nevra", JsonValue::String(g.nevra)),
+                ("evr", JsonValue::String(g.evr)),
+                ("arch", JsonValue::String(g.arch)),
+                ("size_bytes", JsonValue::Number(g.size_bytes as f64)),
+                ("via_capability", JsonValue::String(first_cap)),
+                ("via_capabilities", str_array(&caps_vec)),
+            ])
+        })
+        .collect();
 
-    // Direct 1-hop reverse dependents (deduplicated by source package name).
-    let mut reverse_deps: Vec<JsonValue> = Vec::new();
-    let mut seen_rev_names: BTreeSet<String> = BTreeSet::new();
+    // Direct 1-hop reverse dependents (grouped by source package name, keeping ALL via_capabilities).
+    let mut reverse_dep_map: BTreeMap<String, DepGroup> = BTreeMap::new();
+    let mut direct_src_ids: Vec<i64> = Vec::new();
     {
         let mut stmt = conn.prepare_cached(
-            "SELECT sp.name, sp.repo_id, sp.nevra, d.via_cap
+            "SELECT sp.pkg_id, sp.name, sp.repo_id, sp.nevra, sp.epoch, sp.version, sp.release, sp.arch, sp.size_bytes, d.via_cap
              FROM repo_resolved_deps d
              JOIN repo_packages sp ON sp.pkg_id = d.src_pkg_id
              WHERE d.dst_pkg_id = ?1
@@ -1547,29 +1592,90 @@ pub fn query_package_detail(
         )?;
         let rows = stmt.query_map(params![cand.pkg_id, arch], |r| {
             Ok((
-                r.get::<_, String>(0)?,
+                r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, String>(9)?,
             ))
         })?;
         for r in rows {
-            let (sname, srepo, snevra, via_cap) = r?;
-            if sname != cand.name && seen_rev_names.insert(sname.clone()) {
-                reverse_deps.push(obj(vec![
-                    ("name", JsonValue::String(sname)),
-                    ("repo_id", JsonValue::String(srepo)),
-                    ("nevra", JsonValue::String(snevra)),
-                    ("via_capability", JsonValue::String(via_cap)),
-                ]));
+            let (spid, sname, srepo, snevra, sep, sver, srel, sarch, ssize, via_cap) = r?;
+            if sname == cand.name {
+                continue;
+            }
+            let sevr = format!("{sep}:{sver}-{srel}");
+            direct_src_ids.push(spid);
+            let entry = reverse_dep_map.entry(sname).or_insert_with(|| DepGroup {
+                repo_id: srepo,
+                nevra: snevra,
+                evr: sevr,
+                arch: sarch,
+                size_bytes: ssize,
+                caps: BTreeSet::new(),
+            });
+            if !via_cap.is_empty() {
+                entry.caps.insert(via_cap);
             }
         }
     }
-    let reverse_total_count = reverse_deps.len();
-    reverse_deps.truncate(50);
+    let reverse_total_count = reverse_dep_map.len();
+    let reverse_deps: Vec<JsonValue> = reverse_dep_map
+        .into_iter()
+        .take(100)
+        .map(|(sname, g)| {
+            let caps_vec: Vec<String> = g.caps.into_iter().collect();
+            let first_cap = caps_vec.first().cloned().unwrap_or_default();
+            obj(vec![
+                ("name", JsonValue::String(sname)),
+                ("repo_id", JsonValue::String(g.repo_id)),
+                ("nevra", JsonValue::String(g.nevra)),
+                ("evr", JsonValue::String(g.evr)),
+                ("arch", JsonValue::String(g.arch)),
+                ("size_bytes", JsonValue::Number(g.size_bytes as f64)),
+                ("via_capability", JsonValue::String(first_cap)),
+                ("via_capabilities", str_array(&caps_vec)),
+            ])
+        })
+        .collect();
 
-    // Provides & Requires capabilities.
+    // Missing / unresolved capabilities precomputed for this package.
+    let mut missing_caps: BTreeSet<String> = BTreeSet::new();
+    let mut missing_deps_json: Vec<JsonValue> = Vec::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT missing_cap, req_flag, req_evr
+             FROM repo_missing_deps
+             WHERE src_pkg_id = ?1
+             ORDER BY missing_cap ASC",
+        )?;
+        for r in stmt.query_map(params![cand.pkg_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            let (mcap, mflag, mevr) = r?;
+            missing_caps.insert(mcap.clone());
+            let disp = format_cap_display(&mcap, &mflag, &mevr);
+            missing_deps_json.push(obj(vec![
+                ("capability", JsonValue::String(mcap)),
+                ("flag", JsonValue::String(mflag)),
+                ("evr", JsonValue::String(mevr)),
+                ("display", JsonValue::String(disp)),
+            ]));
+        }
+    }
+
+    // Provides & Requires capabilities (plus resolved provider mapping for each Require).
     let mut provides: Vec<String> = Vec::new();
+    let mut provide_names: BTreeSet<String> = BTreeSet::new();
     {
         let mut stmt = conn.prepare_cached(
             "SELECT c.name, c.flag, c.evr
@@ -1579,19 +1685,22 @@ pub fn query_package_detail(
              ORDER BY c.name ASC",
         )?;
         for r in stmt.query_map(params![cand.pkg_id], |r| {
-            Ok(format_cap_display(
-                &r.get::<_, String>(0)?,
-                &r.get::<_, String>(1)?,
-                &r.get::<_, String>(2)?,
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
             ))
         })? {
-            provides.push(r?);
+            let (cname, cflag, cevr) = r?;
+            provide_names.insert(cname.clone());
+            provides.push(format_cap_display(&cname, &cflag, &cevr));
         }
     }
     let provides_total = provides.len();
-    provides.truncate(80);
+    provides.truncate(150);
 
     let mut requires: Vec<String> = Vec::new();
+    let mut requires_resolved: Vec<JsonValue> = Vec::new();
     {
         let mut stmt = conn.prepare_cached(
             "SELECT c.name, c.flag, c.evr
@@ -1601,17 +1710,137 @@ pub fn query_package_detail(
              ORDER BY c.name ASC",
         )?;
         for r in stmt.query_map(params![cand.pkg_id], |r| {
-            Ok(format_cap_display(
-                &r.get::<_, String>(0)?,
-                &r.get::<_, String>(1)?,
-                &r.get::<_, String>(2)?,
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
             ))
         })? {
-            requires.push(r?);
+            let (cname, cflag, cevr) = r?;
+            let disp = format_cap_display(&cname, &cflag, &cevr);
+            requires.push(disp.clone());
+            if requires_resolved.len() < 150 {
+                let kind = if cname.starts_with("rpmlib(") {
+                    "rpmlib"
+                } else if cname.starts_with('/') {
+                    "file"
+                } else if cname.contains(".so") {
+                    "library"
+                } else if cname.starts_with('(') {
+                    "rich"
+                } else {
+                    "package"
+                };
+                let providers_json: Vec<JsonValue> = cap_to_providers
+                    .get(&cname)
+                    .map(|list| {
+                        list.iter()
+                            .take(6)
+                            .map(|(pn, pevr, prepo, pnevra)| {
+                                obj(vec![
+                                    ("name", JsonValue::String(pn.clone())),
+                                    ("evr", JsonValue::String(pevr.clone())),
+                                    ("repo_id", JsonValue::String(prepo.clone())),
+                                    ("nevra", JsonValue::String(pnevra.clone())),
+                                ])
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let status = if kind == "rpmlib" {
+                    "builtin"
+                } else if missing_caps.contains(&cname) {
+                    "missing"
+                } else if !providers_json.is_empty() {
+                    "resolved"
+                } else if provide_names.contains(&cname) {
+                    "self"
+                } else {
+                    "resolved"
+                };
+                requires_resolved.push(obj(vec![
+                    ("capability", JsonValue::String(disp)),
+                    ("name", JsonValue::String(cname)),
+                    ("kind", JsonValue::String(kind.to_string())),
+                    ("status", JsonValue::String(status.to_string())),
+                    ("providers", JsonValue::Array(providers_json)),
+                ]));
+            }
         }
     }
     let requires_total = requires.len();
-    requires.truncate(80);
+    requires.truncate(150);
+
+    // Bounded 3-hop transitive BFS summary (fast indexed queries, max 400 visited packages per direction).
+    let bfs_summary = |forward: bool, seeds: &[i64]| -> Result<(usize, Vec<usize>, bool)> {
+        let max_depth: usize = 3;
+        let max_nodes: usize = 400;
+        let mut visited_ids: BTreeSet<i64> = BTreeSet::new();
+        let mut visited_names: BTreeSet<String> = BTreeSet::new();
+        visited_ids.insert(cand.pkg_id);
+        visited_names.insert(cand.name.clone());
+        let mut by_depth: Vec<usize> = vec![0; max_depth];
+        let mut queue: VecDeque<(i64, usize)> = VecDeque::new();
+        let mut truncated = false;
+
+        let mut stmt_name = conn.prepare_cached("SELECT name FROM repo_packages WHERE pkg_id = ?1")?;
+        for &sid in seeds {
+            if visited_ids.insert(sid) {
+                if let Ok(nm) = stmt_name.query_row(params![sid], |r| r.get::<_, String>(0)) {
+                    if visited_names.insert(nm) {
+                        by_depth[0] += 1;
+                    }
+                }
+                queue.push_back((sid, 1));
+                if visited_ids.len() >= max_nodes {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        let sql = if forward {
+            "SELECT dp.pkg_id, dp.name
+             FROM repo_resolved_deps d
+             JOIN repo_packages dp ON dp.pkg_id = d.dst_pkg_id
+             WHERE d.src_pkg_id = ?1
+               AND (dp.arch = ?2 OR dp.arch = 'noarch' OR dp.arch = '')"
+        } else {
+            "SELECT sp.pkg_id, sp.name
+             FROM repo_resolved_deps d
+             JOIN repo_packages sp ON sp.pkg_id = d.src_pkg_id
+             WHERE d.dst_pkg_id = ?1
+               AND (sp.arch = ?2 OR sp.arch = 'noarch' OR sp.arch = '')"
+        };
+        let mut stmt = conn.prepare_cached(sql)?;
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= max_depth || truncated {
+                continue;
+            }
+            let next_rows = stmt.query_map(params![cur, arch], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for nr in next_rows {
+                let (nid, nname) = nr?;
+                if visited_ids.insert(nid) {
+                    if visited_names.insert(nname) {
+                        by_depth[depth] += 1;
+                    }
+                    queue.push_back((nid, depth + 1));
+                    if visited_ids.len() >= max_nodes {
+                        truncated = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let total = visited_names.len().saturating_sub(1);
+        Ok((total, by_depth, truncated))
+    };
+    let (fwd_total, fwd_depths, fwd_trunc) = bfs_summary(true, &direct_dst_ids)?;
+    let (rev_trans_total, rev_depths, rev_trunc) = bfs_summary(false, &direct_src_ids)?;
+    let systemd_units = query_systemd_units_for_packages(conn, &[cand.name.clone()])?
+        .remove(&cand.name)
+        .unwrap_or_default();
 
     // Other available versions of the same package name in enabled repos.
     let mut all_versions: Vec<(u8, String, String, String, i32, JsonValue)> = Vec::new();
@@ -1705,6 +1934,36 @@ pub fn query_package_detail(
         (
             "reverse_total_count",
             JsonValue::Number(reverse_total_count as f64),
+        ),
+        ("missing_dependencies", JsonValue::Array(missing_deps_json)),
+        ("requires_resolved", JsonValue::Array(requires_resolved)),
+        ("systemd_units", str_array(&systemd_units)),
+        (
+            "transitive_summary",
+            obj(vec![
+                ("forward_total", JsonValue::Number(fwd_total as f64)),
+                (
+                    "forward_by_depth",
+                    JsonValue::Array(
+                        fwd_depths
+                            .into_iter()
+                            .map(|n| JsonValue::Number(n as f64))
+                            .collect(),
+                    ),
+                ),
+                ("forward_truncated", JsonValue::Bool(fwd_trunc)),
+                ("reverse_total", JsonValue::Number(rev_trans_total as f64)),
+                (
+                    "reverse_by_depth",
+                    JsonValue::Array(
+                        rev_depths
+                            .into_iter()
+                            .map(|n| JsonValue::Number(n as f64))
+                            .collect(),
+                    ),
+                ),
+                ("reverse_truncated", JsonValue::Bool(rev_trunc)),
+            ]),
         ),
         ("provides", str_array(&provides)),
         ("provides_total", JsonValue::Number(provides_total as f64)),

@@ -474,7 +474,7 @@
     <div class="card">
       <div class="card-pad" style="padding-bottom:6px;">
         <div class="card-title">
-          <span>등록된 저장소</span>
+          <span>등록된 저장소 · 미러</span>
           <div class="toolbar-group"><button data-click="loadRepoSources">목록 조회</button><button data-click="reloadLocalRepos">색인 다시 만들기</button><button class="primary" data-click="syncAllEnabledRepos">활성 저장소 동기화</button></div>
         </div>
       </div>
@@ -497,12 +497,79 @@
       </table></div>
     </div>
 
-    <details class="config"><summary>저장소 연결 설정과 등록</summary>
-      <div class="card card-pad">
-        <div class="card-title">
-          <span>서버 연결 설정</span>
-          <span class="mono" id="repoCfgPathBadge" style="color:var(--muted);">data/config/repos.json</span>
+    <div class="card card-pad" id="repoRegisterCard">
+      <div class="card-title">
+        <span>미러 · 저장소 등록</span>
+        <div class="toolbar-group">
+          <button type="button" id="repoModeOfflineBtn" class="sm primary" data-click="setRepoRegisterMode" data-args='["offline"]'>오프라인 · 에어갭 미러 (NAS · 로컬 · ISO)</button>
+          <button type="button" id="repoModeRemoteBtn" class="sm" data-click="setRepoRegisterMode" data-args='["remote"]'>원격 · 사내/외부 HTTP 미러 &amp; 연결 설정</button>
+          <span class="mono" id="repoCfgPathBadge" style="color:var(--muted);font-size:11px;">data/config/repos.json</span>
         </div>
+      </div>
+
+      <div id="repoOfflineMirrorPanel">
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+          폐쇄망·에어갭 환경의 <strong>NAS 미러 루트(<code>repos/*</code>)</strong>, <strong>RHEL DVD ISO 마운트(<code>BaseOS/</code>, <code>AppStream/</code>)</strong>, 또는 <strong>단일 로컬 리포(<code>repodata/</code>)</strong>를 스캔해 오프라인 미러를 일괄 등록하고 패키지·의존성 색인을 생성합니다.
+          <span id="offlineMirrorAllowedBadge" class="pill pill-muted mono" style="margin-left:6px;font-size:11px;">허용 미러 루트 확인 중</span>
+        </div>
+
+        <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;">① 오프라인 미러 디렉터리 자동 탐색 및 일괄 등록</div>
+        <div class="form-row">
+          <label for="offlineMirrorRootInput" style="width:110px;">미러 루트 경로:</label>
+          <input type="text" id="offlineMirrorRootInput" aria-label="오프라인 미러 루트 경로" placeholder="/mnt/smb_storage/rhel-mirror (또는 ISO 마운트 / 로컬 미러 폴더)" style="flex:1;" data-enter="discoverOfflineMirror" />
+          <button type="button" data-click="discoverOfflineMirror">1) 오프라인 미러 탐색 (스캔)</button>
+          <button type="button" id="offlineMirrorImportBtn" class="primary" data-click="importOfflineMirror">2) 선택 미러 일괄 등록 · 색인</button>
+        </div>
+        <div class="form-row" style="margin-top:4px;">
+          <label><input type="checkbox" id="offlineMirrorEnableChk" checked /> 등록 즉시 활성화</label>
+          <label><input type="checkbox" id="offlineMirrorSyncChk" checked /> 등록 즉시 패키지·의존성 색인(Sync)</label>
+          <span id="offlineMirrorStatus" style="font-size:12px;color:var(--muted);"></span>
+        </div>
+
+        <div id="offlineMirrorDiscoveredWrap" style="margin-top:8px;" hidden>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <span style="font-size:12px;font-weight:600;">탐색된 오프라인 미러 목록 <span id="offlineMirrorSelBadge" class="pill pill-dep">0개 선택</span></span>
+            <div class="toolbar-group">
+              <button type="button" class="sm" data-click="selectOfflineMirrorRepos" data-args='["all"]'>전체 선택</button>
+              <button type="button" class="sm" data-click="selectOfflineMirrorRepos" data-args='["new"]'>미등록만 선택</button>
+              <button type="button" class="sm" data-click="selectOfflineMirrorRepos" data-args='["none"]'>선택 해제</button>
+            </div>
+          </div>
+          <div class="table-scroll" style="max-height:260px;"><table>
+            <thead>
+              <tr>
+                <th style="width:34px;">선택</th>
+                <th>Repo ID / 로컬 경로</th>
+                <th>패키지 수</th>
+                <th>등록 상태</th>
+                <th>우선순위</th>
+              </tr>
+            </thead>
+            <tbody id="offlineMirrorDiscoveredBody"></tbody>
+          </table></div>
+        </div>
+
+        <div style="border-top:1px solid var(--border);margin-top:12px;padding-top:10px;">
+          <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;">② 단일 로컬 디렉터리 / 사내 폐쇄망 미러 직접 등록</div>
+          <div style="font-size:11.5px;color:var(--muted);margin-bottom:6px;">
+            특정 로컬 폴더(<code>/mnt/.../custom-repo</code>, <code>file:///...</code> — <code>repodata/</code> 또는 일반 <code>.rpm</code> 폴더 지원)나 사내 HTTP/HTTPS 미러(<code>http://10.x.x.x/rhel9/baseos</code>)를 개별 등록합니다.
+          </div>
+          <div class="form-row">
+            <input type="text" id="offlineSingleId" aria-label="오프라인 Repo ID" placeholder="Repo ID (예: internal-custom-el9)" style="width:180px;" />
+            <input type="text" id="offlineSingleName" aria-label="오프라인 표시 이름" placeholder="표시 이름 (선택)" style="width:160px;" />
+            <input type="number" id="offlineSinglePrio" value="35" title="우선순위(낮을수록 우선)" style="width:66px;" />
+            <input type="text" id="offlineSinglePath" aria-label="로컬 경로 또는 사내 미러 URL" placeholder="로컬 경로(/mnt/...) 또는 사내 URL(http://mirror.internal/...)" style="flex:1;" />
+          </div>
+          <div class="form-row">
+            <button type="button" data-click="probeOfflineSingleMirror">경로 · 메타데이터 확인 (Probe)</button>
+            <button type="button" class="primary" data-click="registerOfflineSingleMirror">단일 미러 등록 · 색인</button>
+          </div>
+          <div id="offlineSingleProbeBox" role="status" class="code-box" style="display:none;margin-top:6px;"></div>
+        </div>
+      </div>
+
+      <div id="repoRemoteMirrorPanel" hidden>
+        <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;">원격 · 사내 HTTP 미러 서버 기본 연결 설정</div>
         <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
           사내 미러 서버(Nexus / Pulp / Satellite) 또는 외부 CDN 기본 주소를 변경하면 <code>{default_base_url}</code> 변수를 사용하는 모든 리포지토리에 즉시 적용되며 설정 파일에 영구 저장됩니다.
         </div>
@@ -519,7 +586,7 @@
         </div>
 
         <div style="border-top:1px solid var(--border);margin-top:10px;padding-top:10px;">
-          <div style="font-size:12px;font-weight:700;margin-bottom:6px;">패키지 저장소 등록</div>
+          <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;">원격 · 외부 패키지 저장소 등록</div>
           <div class="chip-list" style="margin-bottom:8px;">
             <button class="sm" data-click="fillRepoPreset" data-args="[&quot;ubi9-codeready&quot;, &quot;UBI 9 CRB&quot;, &quot;{default_base_url}/codeready-builder/os&quot;, 35]">프리셋: UBI 9 CRB</button>
             <button class="sm" data-click="fillRepoPreset" data-args="[&quot;ubi9-baseos&quot;, &quot;UBI 9 BaseOS&quot;, &quot;{default_base_url}/baseos/os&quot;, 40]">프리셋: UBI 9 BaseOS</button>
@@ -540,13 +607,12 @@
           </div>
           <div class="form-row">
             <button data-click="probeExternalRepo">1) 원격 repomd.xml 연결 조회 (Probe)</button>
-            <button class="success" data-click="syncExternalRepo">2) 리포 등록 & 패키지 동기화 (Sync)</button>
-
+            <button class="success" data-click="syncExternalRepo">2) 리포 등록 &amp; 패키지 동기화 (Sync)</button>
           </div>
           <div id="repoProbeBox" role="status" class="code-box" style="display:none;margin-top:6px;"></div>
         </div>
       </div>
-    </details>
+    </div>
     <div class="card card-pad">
       <div class="card-title">
         <span>저장소 패키지 검색</span>

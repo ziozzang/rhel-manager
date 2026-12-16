@@ -92,6 +92,7 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
         ("POST", "/api/v1/repocache/sync") => "repocache.sync",
         ("POST", "/api/v1/repocache/config") => "repocache.config.save",
         ("POST", "/api/v1/repocache/probe") => "repocache.probe",
+        ("POST", "/api/v1/repocache/mirror/discover") => "repocache.mirror.discover",
         ("POST", "/api/v1/repocache/mirror/import") => "repocache.mirror.import",
         ("GET", "/api/v1/repocache/modules") => "repocache.modules.read",
         ("GET", "/api/v1/repocache/advisories") => "repocache.advisories.read",

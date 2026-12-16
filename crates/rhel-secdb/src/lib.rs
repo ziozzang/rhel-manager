@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
@@ -28,6 +28,49 @@ pub struct KevRecord {
     pub cve_id: String,
     pub date_added: String,
     pub short_description: String,
+    pub vulnerability_name: String,
+    pub vendor_project: String,
+    pub product: String,
+    pub due_date: String,
+    pub required_action: String,
+    pub ransomware_use: String,
+    pub cwes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CveDossierAdvisory {
+    pub advisory_id: String,
+    pub title: String,
+    pub issued_date: String,
+    pub severity: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CveDossier {
+    pub cve_id: String,
+    pub found: bool,
+    pub title: String,
+    pub summary: String,
+    pub exploit_note: String,
+    pub severity: String,
+    pub cvss_score: f64,
+    pub cvss_vector: String,
+    pub cwe: String,
+    pub published_date: String,
+    pub advisory_issued_date: String,
+    pub has_kev: bool,
+    pub kev_date_added: String,
+    pub kev_due_date: String,
+    pub kev_ransomware: String,
+    pub kev_vendor_product: String,
+    pub kev_short_description: String,
+    pub kev_required_action: String,
+    pub epss_score: f64,
+    pub advisories: Vec<CveDossierAdvisory>,
+    pub affected_packages: Vec<String>,
+    pub fixed_count: usize,
+    pub affected_count: usize,
+    pub under_investigation_count: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -98,12 +141,66 @@ fn load_kev_file(path: &Path) -> Result<HashMap<String, KevRecord>, String> {
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            let vulnerability_name = item
+                .get("vulnerabilityName")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let vendor_project = item
+                .get("vendorProject")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let product = item
+                .get("product")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let due_date = item
+                .get("dueDate")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let required_action = item
+                .get("requiredAction")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let ransomware_use = item
+                .get("knownRansomwareCampaignUse")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let cwes = item
+                .get("cwes")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
             map.insert(
                 cve.clone(),
                 KevRecord {
                     cve_id: cve,
                     date_added,
                     short_description,
+                    vulnerability_name,
+                    vendor_project,
+                    product,
+                    due_date,
+                    required_action,
+                    ransomware_use,
+                    cwes,
                 },
             );
         }
@@ -296,6 +393,305 @@ impl Matcher {
 
     pub fn threat_intel_counts(&self) -> (usize, usize) {
         (self.threat_intel.kev.len(), self.threat_intel.epss.len())
+    }
+
+    /// Returns an offline, self-contained CVE briefing assembled from the active Sec-DB
+    /// (JSON or SQLite) plus local CISA KEV and FIRST EPSS overlays.
+    pub fn lookup_cve_dossier(&self, cve_id: &str) -> CveDossier {
+        let id = cve_id.trim().to_ascii_uppercase();
+        let mut out = CveDossier {
+            cve_id: id.clone(),
+            ..Default::default()
+        };
+        if id.is_empty() {
+            return out;
+        }
+
+        let mut pkg_set: BTreeSet<String> = BTreeSet::new();
+        let mut seen_advs: BTreeSet<String> = BTreeSet::new();
+
+        match &self.backend {
+            SecDbBackend::Json(db) => {
+                for adv in &db.advisories {
+                    for c in &adv.cves {
+                        if !c.id.eq_ignore_ascii_case(&id) {
+                            continue;
+                        }
+                        out.found = true;
+                        if out.title.is_empty() && !adv.title.is_empty() {
+                            out.title = adv.title.clone();
+                        }
+                        if out.summary.is_empty() && !c.summary.is_empty() {
+                            out.summary = c.summary.clone();
+                        }
+                        if out.exploit_note.is_empty() && !c.exploit_note.is_empty() {
+                            out.exploit_note = c.exploit_note.clone();
+                        }
+                        if out.severity.is_empty() && !adv.severity.is_empty() {
+                            out.severity = adv.severity.clone();
+                        }
+                        if c.cvss_score > out.cvss_score {
+                            out.cvss_score = c.cvss_score;
+                        }
+                        if out.cvss_vector.is_empty() && !c.cvss_vector.is_empty() {
+                            out.cvss_vector = c.cvss_vector.clone();
+                        }
+                        if out.advisory_issued_date.is_empty() && !adv.issued_date.is_empty() {
+                            out.advisory_issued_date = adv.issued_date.clone();
+                        }
+                        if out.published_date.is_empty() && !adv.issued_date.is_empty() {
+                            out.published_date = adv.issued_date.clone();
+                        }
+                        if c.kev {
+                            out.has_kev = true;
+                        }
+                        if out.kev_date_added.is_empty() && !c.kev_date_added.is_empty() {
+                            out.kev_date_added = c.kev_date_added.clone();
+                        }
+                        if c.epss > out.epss_score {
+                            out.epss_score = c.epss;
+                        }
+                        if !adv.id.is_empty() && seen_advs.insert(adv.id.clone()) {
+                            out.advisories.push(CveDossierAdvisory {
+                                advisory_id: adv.id.clone(),
+                                title: adv.title.clone(),
+                                issued_date: adv.issued_date.clone(),
+                                severity: adv.severity.clone(),
+                            });
+                        }
+                        for aff in &adv.affected {
+                            if !aff.package_name.is_empty() {
+                                pkg_set.insert(aff.package_name.clone());
+                            }
+                            if !aff.fixed_version.is_empty() {
+                                out.fixed_count += 1;
+                            } else {
+                                out.affected_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            SecDbBackend::Sqlite { conn, .. } => {
+                if let Ok(guard) = conn.lock() {
+                    if let Ok((score, vec, cwe, sev, pub_dt)) = guard.query_row(
+                        "SELECT COALESCE(cvss_v3_score, 0.0), cvss_v3_vector, cwe, severity, published_date
+                         FROM cves WHERE cve_id = ?1",
+                        rusqlite::params![&id],
+                        |r| {
+                            Ok((
+                                r.get::<_, f64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                            ))
+                        },
+                    ) {
+                        out.found = true;
+                        out.cvss_score = score;
+                        out.cvss_vector = vec;
+                        out.cwe = cwe;
+                        out.severity = sev;
+                        out.published_date = pub_dt;
+                    }
+                    if let Ok(mut stmt) = guard.prepare_cached(
+                        "SELECT pkg_name, status, rhsa_id FROM vuln_status WHERE cve_id = ?1",
+                    ) {
+                        if let Ok(rows) = stmt.query_map(rusqlite::params![&id], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                            ))
+                        }) {
+                            for row in rows.flatten() {
+                                let (pkg, st, rhsa) = row;
+                                out.found = true;
+                                if !pkg.is_empty() {
+                                    pkg_set.insert(pkg);
+                                }
+                                match st.as_str() {
+                                    "fixed" => out.fixed_count += 1,
+                                    "known_affected" => out.affected_count += 1,
+                                    "under_investigation" => out.under_investigation_count += 1,
+                                    _ => {}
+                                }
+                                if !rhsa.is_empty() && seen_advs.insert(rhsa.clone()) {
+                                    out.advisories.push(CveDossierAdvisory {
+                                        advisory_id: rhsa,
+                                        title: String::new(),
+                                        issued_date: String::new(),
+                                        severity: out.severity.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(kev) = self.threat_intel.kev.get(&id) {
+            out.found = true;
+            out.has_kev = true;
+            if !kev.date_added.is_empty() {
+                out.kev_date_added = kev.date_added.clone();
+            }
+            if !kev.due_date.is_empty() {
+                out.kev_due_date = kev.due_date.clone();
+            }
+            if !kev.ransomware_use.is_empty() {
+                out.kev_ransomware = kev.ransomware_use.clone();
+            }
+            if !kev.short_description.is_empty() {
+                out.kev_short_description = kev.short_description.clone();
+                if out.summary.is_empty() {
+                    out.summary = kev.short_description.clone();
+                }
+            }
+            if !kev.required_action.is_empty() {
+                out.kev_required_action = kev.required_action.clone();
+            }
+            if out.title.is_empty() && !kev.vulnerability_name.is_empty() {
+                out.title = kev.vulnerability_name.clone();
+            }
+            let vp = [kev.vendor_project.as_str(), kev.product.as_str()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            if !vp.is_empty() {
+                out.kev_vendor_product = vp;
+            }
+            if out.cwe.is_empty() && !kev.cwes.is_empty() {
+                out.cwe = kev.cwes.join(", ");
+            }
+        }
+        if let Some(&epss) = self.threat_intel.epss.get(&id) {
+            if epss > out.epss_score {
+                out.epss_score = epss;
+            }
+        }
+        out.affected_packages = pkg_set.into_iter().take(40).collect();
+        out
+    }
+
+    /// Fast batch lookup for fleet CVE lists: acquires SQLite lock once and uses PRIMARY KEY
+    /// indexed `cves(cve_id)` lookups + O(1) KEV map lookups (no `vuln_status` scan).
+    pub fn lookup_cve_briefs_batch(&self, cve_ids: &[String]) -> HashMap<String, CveDossier> {
+        let mut out: HashMap<String, CveDossier> = HashMap::with_capacity(cve_ids.len());
+        match &self.backend {
+            SecDbBackend::Json(db) => {
+                let want: HashSet<String> = cve_ids
+                    .iter()
+                    .map(|s| s.trim().to_ascii_uppercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                for adv in &db.advisories {
+                    for c in &adv.cves {
+                        let id = c.id.trim().to_ascii_uppercase();
+                        if !want.contains(&id) {
+                            continue;
+                        }
+                        let e = out.entry(id.clone()).or_insert_with(|| CveDossier {
+                            cve_id: id,
+                            found: true,
+                            ..Default::default()
+                        });
+                        if e.title.is_empty() {
+                            e.title = adv.title.clone();
+                        }
+                        if e.summary.is_empty() {
+                            e.summary = c.summary.clone();
+                        }
+                        if e.exploit_note.is_empty() {
+                            e.exploit_note = c.exploit_note.clone();
+                        }
+                        if e.cvss_vector.is_empty() {
+                            e.cvss_vector = c.cvss_vector.clone();
+                        }
+                        if e.advisory_issued_date.is_empty() {
+                            e.advisory_issued_date = adv.issued_date.clone();
+                        }
+                        if e.published_date.is_empty() {
+                            e.published_date = adv.issued_date.clone();
+                        }
+                        if c.kev {
+                            e.has_kev = true;
+                        }
+                        if e.kev_date_added.is_empty() {
+                            e.kev_date_added = c.kev_date_added.clone();
+                        }
+                    }
+                }
+            }
+            SecDbBackend::Sqlite { conn, .. } => {
+                if let Ok(guard) = conn.lock() {
+                    if let Ok(mut stmt) = guard.prepare_cached(
+                        "SELECT cvss_v3_vector, cwe, published_date FROM cves WHERE cve_id = ?1",
+                    ) {
+                        for raw in cve_ids {
+                            let id = raw.trim().to_ascii_uppercase();
+                            if id.is_empty() || out.contains_key(&id) {
+                                continue;
+                            }
+                            if let Ok((vec, cwe, pub_dt)) =
+                                stmt.query_row(rusqlite::params![&id], |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, String>(1)?,
+                                        r.get::<_, String>(2)?,
+                                    ))
+                                })
+                            {
+                                out.insert(
+                                    id.clone(),
+                                    CveDossier {
+                                        cve_id: id,
+                                        found: true,
+                                        cvss_vector: vec,
+                                        cwe,
+                                        published_date: pub_dt,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for raw in cve_ids {
+            let id = raw.trim().to_ascii_uppercase();
+            if let Some(kev) = self.threat_intel.kev.get(&id) {
+                let e = out.entry(id.clone()).or_insert_with(|| CveDossier {
+                    cve_id: id,
+                    found: true,
+                    ..Default::default()
+                });
+                e.has_kev = true;
+                if !kev.date_added.is_empty() {
+                    e.kev_date_added = kev.date_added.clone();
+                }
+                if !kev.due_date.is_empty() {
+                    e.kev_due_date = kev.due_date.clone();
+                }
+                if !kev.ransomware_use.is_empty() {
+                    e.kev_ransomware = kev.ransomware_use.clone();
+                }
+                if e.title.is_empty() && !kev.vulnerability_name.is_empty() {
+                    e.title = kev.vulnerability_name.clone();
+                }
+                if e.summary.is_empty() && !kev.short_description.is_empty() {
+                    e.summary = kev.short_description.clone();
+                }
+                if e.cwe.is_empty() && !kev.cwes.is_empty() {
+                    e.cwe = kev.cwes.join(", ");
+                }
+            }
+        }
+        out
     }
 
     pub fn clear_cache(&self) {
@@ -1863,6 +2259,7 @@ mod tests {
                 cve_id: "CVE-2024-1000".to_string(),
                 date_added: "2026-01-01".to_string(),
                 short_description: "test kev".to_string(),
+                ..Default::default()
             },
         );
         intel.epss.insert("CVE-2024-1000".to_string(), 0.91);
