@@ -2063,6 +2063,16 @@ pub fn query_package_detail(
         ),
         ("provides", str_array(&provides)),
         ("provides_total", JsonValue::Number(provides_total as f64)),
+        (
+            "files",
+            str_array(
+                &provide_names
+                    .iter()
+                    .filter(|s| s.starts_with('/'))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            ),
+        ),
         ("requires", str_array(&requires)),
         ("requires_total", JsonValue::Number(requires_total as f64)),
         ("available_versions", JsonValue::Array(other_versions)),
@@ -2108,6 +2118,237 @@ pub fn query_systemd_units_for_packages(
         .into_iter()
         .map(|(k, v)| (k, v.into_iter().collect()))
         .collect())
+}
+
+pub fn classify_file_kind(path: &str) -> &'static str {
+    let p = path.trim();
+    if p.contains("/systemd/system/") && (p.ends_with(".service") || p.ends_with(".socket") || p.ends_with(".timer")) {
+        "service"
+    } else if p.starts_with("/usr/bin/")
+        || p.starts_with("/usr/sbin/")
+        || p.starts_with("/bin/")
+        || p.starts_with("/sbin/")
+        || p.starts_with("/usr/libexec/")
+    {
+        "executable"
+    } else if p.starts_with("/etc/") {
+        "config"
+    } else if p.contains(".so") {
+        "library"
+    } else {
+        "file"
+    }
+}
+
+/// Reverse lookup (`rpm -qf` style): finds enabled repository packages owning or providing a
+/// file path, executable name (e.g. `curl` or `/usr/bin/curl`), config file, or shared library.
+pub fn query_file_owners(
+    conn: &Connection,
+    path_query: &str,
+    arch: &str,
+    os_version: Option<&str>,
+    limit: usize,
+) -> Result<JsonValue> {
+    let q = path_query.trim();
+    if q.is_empty() {
+        return Ok(obj(vec![
+            ("query", JsonValue::String(String::new())),
+            ("total", JsonValue::Number(0.0)),
+            ("matches", JsonValue::Array(Vec::new())),
+        ]));
+    }
+    let arch = if arch.trim().is_empty() {
+        "x86_64"
+    } else {
+        arch.trim()
+    };
+    let target_os = os_version.and_then(parse_target_os_version);
+    let max_rows = limit.clamp(1, 200);
+
+    // Build exact candidate paths (including UsrMove aliases and bare command names).
+    let mut exact_paths: Vec<String> = vec![q.to_string()];
+    if q.starts_with('/') {
+        if let Some(rest) = q.strip_prefix("/usr/") {
+            if rest.starts_with("bin/")
+                || rest.starts_with("sbin/")
+                || rest.starts_with("lib/")
+                || rest.starts_with("lib64/")
+            {
+                exact_paths.push(format!("/{rest}"));
+            }
+        } else if q.starts_with("/bin/")
+            || q.starts_with("/sbin/")
+            || q.starts_with("/lib/")
+            || q.starts_with("/lib64/")
+        {
+            exact_paths.push(format!("/usr{q}"));
+        }
+    } else if !q.contains('/') && !q.contains(".so") {
+        exact_paths.push(format!("/usr/bin/{q}"));
+        exact_paths.push(format!("/usr/sbin/{q}"));
+        exact_paths.push(format!("/bin/{q}"));
+        exact_paths.push(format!("/sbin/{q}"));
+    }
+
+    struct RawMatch {
+        rank: u8,
+        rel_rank: u8,
+        file_path: String,
+        name: String,
+        epoch: String,
+        version: String,
+        release: String,
+        arch: String,
+        repo_id: String,
+        nevra: String,
+        prio: i32,
+    }
+
+    let mut found: Vec<RawMatch> = Vec::new();
+    let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+
+    // 1. Exact capability / file path lookup (uses idx on repo_capabilities.name)
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.name, p.name, p.epoch, p.version, p.release, p.arch, p.repo_id, p.nevra, s.priority
+             FROM repo_capabilities c
+             JOIN repo_pkg_provides pp ON pp.cap_id = c.cap_id
+             JOIN repo_packages p ON p.pkg_id = pp.pkg_id
+             JOIN repo_sources s ON s.repo_id = p.repo_id
+             WHERE s.enabled = 1
+               AND c.name = ?1
+               AND (p.arch = ?2 OR p.arch = 'noarch' OR ?2 = '')
+             LIMIT 120",
+        )?;
+        for cand_path in &exact_paths {
+            let rows = stmt.query_map(params![cand_path, arch], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i32>(8)?,
+                ))
+            })?;
+            for row in rows {
+                let (fp, pn, ep, ver, rel, pa, rid, nevra, prio) = row?;
+                if seen.insert((fp.clone(), pn.clone(), rid.clone())) {
+                    let (rr, _) = release_match_rank(&rel, target_os);
+                    found.push(RawMatch {
+                        rank: if fp == q { 0 } else { 1 },
+                        rel_rank: rr,
+                        file_path: fp,
+                        name: pn,
+                        epoch: ep,
+                        version: ver,
+                        release: rel,
+                        arch: pa,
+                        repo_id: rid,
+                        nevra,
+                        prio,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Substring fallback across indexed files & shared libraries
+    if found.len() < max_rows {
+        let like_pat = if q.starts_with('/') || q.contains(".so") {
+            format!("%{q}%")
+        } else {
+            format!("%/{q}%")
+        };
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.name, p.name, p.epoch, p.version, p.release, p.arch, p.repo_id, p.nevra, s.priority
+             FROM repo_capabilities c
+             JOIN repo_pkg_provides pp ON pp.cap_id = c.cap_id
+             JOIN repo_packages p ON p.pkg_id = pp.pkg_id
+             JOIN repo_sources s ON s.repo_id = p.repo_id
+             WHERE s.enabled = 1
+               AND (c.name LIKE '/%' OR c.name LIKE '%.so%')
+               AND c.name LIKE ?1
+               AND (p.arch = ?2 OR p.arch = 'noarch' OR ?2 = '')
+             LIMIT 250",
+        )?;
+        let rows = stmt.query_map(params![like_pat, arch], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, i32>(8)?,
+            ))
+        })?;
+        for row in rows {
+            let (fp, pn, ep, ver, rel, pa, rid, nevra, prio) = row?;
+            if seen.insert((fp.clone(), pn.clone(), rid.clone())) {
+                let (rr, _) = release_match_rank(&rel, target_os);
+                let is_exec = classify_file_kind(&fp) == "executable";
+                found.push(RawMatch {
+                    rank: if is_exec { 2 } else { 3 },
+                    rel_rank: rr,
+                    file_path: fp,
+                    name: pn,
+                    epoch: ep,
+                    version: ver,
+                    release: rel,
+                    arch: pa,
+                    repo_id: rid,
+                    nevra,
+                    prio,
+                });
+            }
+        }
+    }
+
+    found.sort_by(|a, b| {
+        a.rank
+            .cmp(&b.rank)
+            .then_with(|| a.rel_rank.cmp(&b.rel_rank))
+            .then_with(|| a.file_path.len().cmp(&b.file_path.len()))
+            .then_with(|| compare_evr(&b.epoch, &b.version, &b.release, &a.epoch, &a.version, &a.release))
+            .then_with(|| a.prio.cmp(&b.prio))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    // Deduplicate to best EVR per (file_path, pkg_name)
+    let mut best_per_pair: Vec<JsonValue> = Vec::new();
+    let mut emitted_pair: BTreeSet<(String, String)> = BTreeSet::new();
+    for m in found {
+        if !emitted_pair.insert((m.file_path.clone(), m.name.clone())) {
+            continue;
+        }
+        let kind = classify_file_kind(&m.file_path);
+        let evr = format!("{}:{}-{}", m.epoch, m.version, m.release);
+        best_per_pair.push(obj(vec![
+            ("file_path", JsonValue::String(m.file_path)),
+            ("kind", JsonValue::String(kind.to_string())),
+            ("name", JsonValue::String(m.name)),
+            ("evr", JsonValue::String(evr)),
+            ("arch", JsonValue::String(m.arch)),
+            ("repo_id", JsonValue::String(m.repo_id)),
+            ("nevra", JsonValue::String(m.nevra)),
+            ("source", JsonValue::String("repocache".to_string())),
+        ]));
+        if best_per_pair.len() >= max_rows {
+            break;
+        }
+    }
+
+    Ok(obj(vec![
+        ("query", JsonValue::String(q.to_string())),
+        ("total", JsonValue::Number(best_per_pair.len() as f64)),
+        ("matches", JsonValue::Array(best_per_pair)),
+    ]))
 }
 
 pub fn query_module_streams(conn: &Connection, repo_id_filter: Option<&str>) -> Result<JsonValue> {

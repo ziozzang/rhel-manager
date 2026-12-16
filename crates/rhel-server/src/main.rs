@@ -3022,8 +3022,15 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 .get("os_version")
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty());
+            let agent_id = query
+                .get("agent_id")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
             match state.repocache.package_detail(name, arch, os_version) {
-                Ok(Some(res)) => send_json(&mut stream, 200, &res),
+                Ok(Some(mut res)) => {
+                    enrich_package_detail_with_files(&state, &mut res, agent_id);
+                    send_json(&mut stream, 200, &res);
+                }
                 Ok(None) => send_json(
                     &mut stream,
                     404,
@@ -3038,6 +3045,28 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                     &obj(vec![("error", JsonValue::String(e))]),
                 ),
             }
+        }
+        ("GET", "/api/v1/repocache/file-owners") => {
+            let path_q = query
+                .get("path")
+                .or_else(|| query.get("q"))
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let arch = query.get("arch").map(|s| s.as_str()).unwrap_or("x86_64");
+            let os_version = query
+                .get("os_version")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let agent_id = query
+                .get("agent_id")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(80)
+                .clamp(1, 200);
+            handle_repocache_file_owners(&mut stream, &state, path_q, arch, os_version, agent_id, limit);
         }
         ("POST", "/api/v1/repocache/plan") => {
             let v = json::parse(&body_str).unwrap_or(JsonValue::Null);
@@ -4373,6 +4402,255 @@ fn handle_repocache_source_action(
             "error",
             JsonValue::String("unknown repo source action".to_string()),
         )]),
+    );
+}
+
+fn classify_pkg_file_kind(path: &str) -> &'static str {
+    let p = path.trim();
+    if p.contains("/systemd/system/")
+        && (p.ends_with(".service") || p.ends_with(".socket") || p.ends_with(".timer"))
+    {
+        "service"
+    } else if p.starts_with("/usr/bin/")
+        || p.starts_with("/usr/sbin/")
+        || p.starts_with("/bin/")
+        || p.starts_with("/sbin/")
+        || p.starts_with("/usr/libexec/")
+    {
+        "executable"
+    } else if p.starts_with("/etc/") {
+        "config"
+    } else if p.contains(".so") {
+        "library"
+    } else {
+        "file"
+    }
+}
+
+fn enrich_package_detail_with_files(
+    state: &AppState,
+    res: &mut JsonValue,
+    agent_id_opt: Option<&str>,
+) {
+    let pkg_name = res.get_str("name");
+    let pkg_sha = res.get_str("pkg_sha256");
+    let download_url = res.get_str("download_url");
+    let mut files: Vec<String> = Vec::new();
+    let mut source = "repocache_primary".to_string();
+
+    // 1. Try live host rpmdb snapshot first if agent_id is given (exact installed files on that host!)
+    if let Some(aid) = agent_id_opt {
+        if let Some(snap) = state.snapshots.latest_for_agent(aid) {
+            if let Some(pkgs) = patch_planner::read_agent_rpmdb_package_files(&state.scan_dir, &snap)
+            {
+                let mut set = std::collections::BTreeSet::new();
+                for p in pkgs {
+                    if p.name == pkg_name {
+                        for f in p.files {
+                            set.insert(f);
+                        }
+                    }
+                }
+                if !set.is_empty() {
+                    files = set.into_iter().collect();
+                    source = format!("host_rpmdb ({aid})");
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: read full RPM header directly from local NAS CAS pool or local repo file
+    if files.is_empty() {
+        let sha_low = pkg_sha.trim().to_ascii_lowercase();
+        let mut candidate_rpm: Option<PathBuf> = None;
+        if sha_low.len() == 64 && sha_low.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let cas = state
+                .stream_gateway
+                .mirror_root()
+                .join("pool")
+                .join("sha256")
+                .join(&sha_low[..2])
+                .join(format!("{sha_low}.rpm"));
+            if cas.is_file() {
+                candidate_rpm = Some(cas);
+            }
+        }
+        if candidate_rpm.is_none()
+            && !download_url.starts_with("http://")
+            && !download_url.starts_with("https://")
+        {
+            let p = PathBuf::from(download_url.strip_prefix("file://").unwrap_or(&download_url));
+            if p.is_file() {
+                candidate_rpm = Some(p);
+            }
+        }
+        if let Some(rpm_path) = candidate_rpm {
+            if let Some(rpm_files) = patch_planner::read_rpm_file_paths_from_disk(&rpm_path) {
+                if !rpm_files.is_empty() {
+                    files = rpm_files;
+                    source = "nas_rpm_header".to_string();
+                }
+            }
+        }
+    }
+
+    // 3. Fallback: repocache primary file paths already in JSON
+    if files.is_empty() {
+        if let Some(arr) = res.get("files").and_then(|v| v.as_array()) {
+            files = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+        }
+    }
+
+    let mut executables: Vec<String> = Vec::new();
+    let mut configs: Vec<String> = Vec::new();
+    let mut services: Vec<String> = Vec::new();
+    let mut libraries: Vec<String> = Vec::new();
+    let mut other_files: Vec<String> = Vec::new();
+    for f in &files {
+        match classify_pkg_file_kind(f) {
+            "executable" => executables.push(f.clone()),
+            "config" => configs.push(f.clone()),
+            "service" => services.push(f.clone()),
+            "library" => libraries.push(f.clone()),
+            _ => other_files.push(f.clone()),
+        }
+    }
+    let files_total = files.len();
+    let capped_all: Vec<String> = files.into_iter().take(400).collect();
+
+    if let JsonValue::Object(map) = res {
+        map.insert("files_source".to_string(), JsonValue::String(source));
+        map.insert(
+            "files_total".to_string(),
+            JsonValue::Number(files_total as f64),
+        );
+        map.insert(
+            "executables".to_string(),
+            str_array(&executables.into_iter().take(120).collect::<Vec<_>>()),
+        );
+        map.insert(
+            "config_files".to_string(),
+            str_array(&configs.into_iter().take(120).collect::<Vec<_>>()),
+        );
+        map.insert(
+            "service_files".to_string(),
+            str_array(&services.into_iter().take(60).collect::<Vec<_>>()),
+        );
+        map.insert(
+            "library_files".to_string(),
+            str_array(&libraries.into_iter().take(120).collect::<Vec<_>>()),
+        );
+        map.insert("all_files".to_string(), str_array(&capped_all));
+    }
+}
+
+fn handle_repocache_file_owners(
+    stream: &mut TcpStream,
+    state: &AppState,
+    path_q: &str,
+    arch: &str,
+    os_version: Option<&str>,
+    agent_id_opt: Option<&str>,
+    limit: usize,
+) {
+    let q = path_q.trim();
+    if q.is_empty() {
+        send_json(
+            stream,
+            200,
+            &obj(vec![
+                ("query", JsonValue::String(String::new())),
+                ("total", JsonValue::Number(0.0)),
+                ("matches", JsonValue::Array(Vec::new())),
+            ]),
+        );
+        return;
+    }
+
+    let mut combined: Vec<JsonValue> = Vec::new();
+    let mut seen: std::collections::BTreeSet<(String, String, String)> =
+        std::collections::BTreeSet::new();
+
+    // 1. Live host rpmdb lookup (exact `rpm -qf` across ALL files on the selected host!)
+    if let Some(aid) = agent_id_opt {
+        if let Some(snap) = state.snapshots.latest_for_agent(aid) {
+            if let Some(pkgs) = patch_planner::read_agent_rpmdb_package_files(&state.scan_dir, &snap)
+            {
+                let q_low = q.to_ascii_lowercase();
+                let mut host_hits: Vec<(u8, String, String, String, String)> = Vec::new();
+                for p in pkgs {
+                    for f in p.files {
+                        let f_low = f.to_ascii_lowercase();
+                        let rank = if f == q {
+                            Some(0)
+                        } else if f.ends_with(&format!("/{q}")) {
+                            Some(1)
+                        } else if f_low.contains(&q_low) {
+                            Some(2)
+                        } else {
+                            None
+                        };
+                        if let Some(rk) = rank {
+                            host_hits.push((rk, f, p.name.clone(), p.evr.clone(), p.arch.clone()));
+                        }
+                    }
+                }
+                host_hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.len().cmp(&b.1.len())));
+                for (_, fp, pname, evr, parch) in host_hits.into_iter().take(limit) {
+                    if seen.insert((fp.clone(), pname.clone(), "host_rpmdb".to_string())) {
+                        combined.push(obj(vec![
+                            ("file_path", JsonValue::String(fp.clone())),
+                            (
+                                "kind",
+                                JsonValue::String(classify_pkg_file_kind(&fp).to_string()),
+                            ),
+                            ("name", JsonValue::String(pname.clone())),
+                            ("evr", JsonValue::String(evr.clone())),
+                            ("arch", JsonValue::String(parch.clone())),
+                            (
+                                "repo_id",
+                                JsonValue::String(format!("호스트 설치됨 ({aid})")),
+                            ),
+                            ("nevra", JsonValue::String(format!("{pname}-{evr}.{parch}"))),
+                            ("source", JsonValue::String("host_rpmdb".to_string())),
+                            ("agent_id", JsonValue::String(aid.to_string())),
+                        ]));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Repository catalog lookup across all enabled mirrors
+    if let Ok(repo_res) = state
+        .repocache
+        .query_file_owners(q, arch, os_version, limit)
+    {
+        if let Some(arr) = repo_res.get("matches").and_then(|v| v.as_array()) {
+            for item in arr {
+                if combined.len() >= limit {
+                    break;
+                }
+                let fp = item.get_str("file_path");
+                let pn = item.get_str("name");
+                if seen.insert((fp, pn, "repocache".to_string())) {
+                    combined.push(item.clone());
+                }
+            }
+        }
+    }
+
+    send_json(
+        stream,
+        200,
+        &obj(vec![
+            ("query", JsonValue::String(q.to_string())),
+            ("total", JsonValue::Number(combined.len() as f64)),
+            ("matches", JsonValue::Array(combined)),
+        ]),
     );
 }
 

@@ -126,6 +126,7 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
             | "/api/v1/secdb/blast-radius"
             | "/api/v1/repocache/packages"
             | "/api/v1/repocache/package-detail"
+            | "/api/v1/repocache/file-owners"
             | "/api/v1/repocache/sources",
         )
         | (

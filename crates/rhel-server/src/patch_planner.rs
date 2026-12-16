@@ -1410,6 +1410,127 @@ fn extract_rpmdb_file_lists(
     Some(files)
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct RpmdbPackageFiles {
+    pub name: String,
+    pub evr: String,
+    pub arch: String,
+    pub files: Vec<String>,
+}
+
+/// Reads all installed packages and their full installed file path lists from a host's
+/// stored raw `rpmdb.sqlite` snapshot (supports `rpm -qf` and `rpm -ql` completely offline).
+pub(super) fn read_agent_rpmdb_package_files(
+    scan_dir: &Path,
+    snap: &rhel_control::snapshots::AgentSnapshotRecord,
+) -> Option<Vec<RpmdbPackageFiles>> {
+    if !snap.raw_rpmdb.present || snap.raw_rpmdb.path.is_empty() {
+        return None;
+    }
+    let rpmdb_root = scan_dir.join("rpmdb").canonicalize().ok()?;
+    let artifact_path = Path::new(&snap.raw_rpmdb.path);
+    let meta = fs::symlink_metadata(artifact_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let canon = artifact_path.canonicalize().ok()?;
+    if !canon.starts_with(&rpmdb_root) {
+        return None;
+    }
+    let raw_bytes = fs::read(&canon).ok()?;
+    let uncompressed = decompress_rpmdb_bytes(&raw_bytes, &snap.raw_rpmdb.compression).ok()?;
+    let wal_bytes = if snap.raw_rpmdb.wal_present {
+        let wal_name = format!("{}.rpmdb-wal", snap.snapshot_id);
+        canon
+            .parent()
+            .map(|p| p.join(wal_name))
+            .filter(|wp| {
+                fs::symlink_metadata(wp).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            })
+            .and_then(|wp| fs::read(wp).ok())
+    } else {
+        None
+    };
+    let mut wal_cursor = wal_bytes.as_ref().map(Cursor::new);
+    let parsed = read_snapshot(
+        Cursor::new(&uncompressed),
+        wal_cursor.as_mut().map(|c| c as &mut dyn ReadSeek),
+    )
+    .ok()?;
+
+    let mut out = Vec::with_capacity(parsed.packages.len());
+    for pkg in parsed.packages {
+        let evr = format!(
+            "{}:{}-{}",
+            pkg.epoch.unwrap_or(0),
+            pkg.version,
+            pkg.release
+        );
+        let mut files = Vec::new();
+        for entry in pkg.files.iter() {
+            if matches!(entry.state, None | Some(0 | 3)) {
+                let p = String::from_utf8_lossy(&entry.path()).into_owned();
+                if !p.is_empty() {
+                    files.push(p);
+                }
+            }
+        }
+        out.push(RpmdbPackageFiles {
+            name: pkg.name,
+            evr,
+            arch: pkg.arch.unwrap_or_default(),
+            files,
+        });
+    }
+    Some(out)
+}
+
+/// Reads the full RPM header file list (`rpm -qlp`) directly from a local `.rpm` file on disk
+/// (reads only lead + signature header + main header, never decompressing the payload).
+pub(super) fn read_rpm_file_paths_from_disk(rpm_path: &Path) -> Option<Vec<String>> {
+    use std::io::Read;
+    let mut f = fs::File::open(rpm_path).ok()?;
+    // Read up to 4 MiB which covers lead + signature + main header even for huge packages.
+    let mut buf = Vec::with_capacity(65536);
+    f.by_ref().take(4 * 1024 * 1024).read_to_end(&mut buf).ok()?;
+    if buf.len() < 96 + 16 || &buf[0..4] != b"\xed\xab\xee\xdb" {
+        return None;
+    }
+    let sig_start = 96usize;
+    if &buf[sig_start..sig_start + 4] != b"\x8e\xad\xe8\x01" {
+        return None;
+    }
+    let sig_nindex = u32::from_be_bytes(buf[sig_start + 8..sig_start + 12].try_into().ok()?) as usize;
+    let sig_hsize = u32::from_be_bytes(buf[sig_start + 12..sig_start + 16].try_into().ok()?) as usize;
+    let sig_len = 16usize
+        .checked_add(sig_nindex.checked_mul(16)?)?
+        .checked_add(sig_hsize)?;
+    let sig_padded = (sig_len + 7) & !7;
+    let hdr_start = sig_start.checked_add(sig_padded)?;
+    if buf.len() < hdr_start + 16 || &buf[hdr_start..hdr_start + 4] != b"\x8e\xad\xe8\x01" {
+        return None;
+    }
+    let hdr_nindex = u32::from_be_bytes(buf[hdr_start + 8..hdr_start + 12].try_into().ok()?) as usize;
+    let hdr_hsize = u32::from_be_bytes(buf[hdr_start + 12..hdr_start + 16].try_into().ok()?) as usize;
+    let hdr_len = 16usize
+        .checked_add(hdr_nindex.checked_mul(16)?)?
+        .checked_add(hdr_hsize)?;
+    let hdr_end = hdr_start.checked_add(hdr_len)?;
+    if hdr_end > buf.len() {
+        return None;
+    }
+    let parsed = rhel_rpmdb::parse_header(&buf[hdr_start..hdr_end]).ok()?;
+    let mut files: Vec<String> = parsed
+        .files
+        .iter()
+        .map(|e| String::from_utf8_lossy(&e.path()).into_owned())
+        .filter(|p| !p.is_empty())
+        .collect();
+    files.sort();
+    files.dedup();
+    Some(files)
+}
+
 fn decompress_rpmdb_bytes(bytes: &[u8], compression: &str) -> Result<Vec<u8>, String> {
     let comp = compression.trim().to_ascii_lowercase();
     let is_gzip =

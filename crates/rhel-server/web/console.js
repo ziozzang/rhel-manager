@@ -1800,22 +1800,28 @@ function formatBuildTimeUtc(item) {
 }
 
 function closePkgDetail(containerId) {
+  if (containerId === 'pkgDetailModalBody') {
+    closePkgDetailModal();
+    return;
+  }
   const el = byId(containerId || 'pkgDetailCard');
   if (!el) return;
   el.hidden = true;
   el.innerHTML = '';
 }
 
-async function loadPackageDetail(nameOrNevra, arch, osVer, containerId = 'pkgDetailCard') {
+async function loadPackageDetail(nameOrNevra, arch, osVer, containerId = 'pkgDetailCard', agentIdOpt = '') {
   const el = byId(containerId);
   if (!el || !nameOrNevra || nameOrNevra === '__core_baseos__') return;
   const seq = ++pkgDetailSeq;
   const useArch = arch || byId('standaloneArch')?.value || state.summary?.arch || 'x86_64';
   const useOs = (osVer !== undefined ? osVer : (byId('standaloneOsVer')?.value || state.summary?.os_version || '')).trim();
+  const resolvedAgentId = String(agentIdOpt || findCurrentAgentForScan()?.agent_id || '').trim();
   el.hidden = false;
   el.innerHTML = `<div class="card-title"><span>패키지 상세 조회 중…</span><button class="sm" data-click="closePkgDetail" data-args="${escapeHtml(JSON.stringify([containerId]))}">닫기</button></div><div class="mono" style="font-size:12px;color:var(--muted);">${escapeHtml(nameOrNevra)}</div>`;
   try {
-    const qs = `name=${encodeURIComponent(nameOrNevra)}&arch=${encodeURIComponent(useArch)}&os_version=${encodeURIComponent(useOs)}`;
+    let qs = `name=${encodeURIComponent(nameOrNevra)}&arch=${encodeURIComponent(useArch)}&os_version=${encodeURIComponent(useOs)}`;
+    if (resolvedAgentId) qs += `&agent_id=${encodeURIComponent(resolvedAgentId)}`;
     const res = await apiFetch(`/api/v1/repocache/package-detail?${qs}`);
     if (seq !== pkgDetailSeq) return;
     if (!res.ok) {
@@ -1982,6 +1988,34 @@ function renderPackageDetail(el, d, containerId, osVer) {
   const fileProvs = provs.filter(p => p.startsWith('/'));
   const pkgProvs = provs.filter(p => !p.includes('.so') && !p.startsWith('/'));
 
+  const execFiles = Array.isArray(d.executables) ? d.executables : fileProvs.filter(p => /^\/(usr\/)?s?bin\//.test(p));
+  const cfgFiles = Array.isArray(d.config_files) ? d.config_files : fileProvs.filter(p => p.startsWith('/etc/'));
+  const svcFiles = Array.isArray(d.service_files) ? d.service_files : fileProvs.filter(p => p.includes('/systemd/system/'));
+  const libFiles = Array.isArray(d.library_files) ? d.library_files : [];
+  const allFiles = Array.isArray(d.all_files) ? d.all_files : fileProvs;
+  const filesTotal = Number(d.files_total || allFiles.length || 0);
+  const filesSource = String(d.files_source || 'repocache_primary');
+  const filesSourceLabel = filesSource.startsWith('host_rpmdb')
+    ? `호스트 rpmdb 전체 파일 (${filesTotal}개)`
+    : (filesSource === 'nas_rpm_header' ? `NAS RPM 헤더 전체 파일 (${filesTotal}개)` : `저장소 주요 파일 (${filesTotal}개)`);
+
+  const filesSectionHtml = `
+    <div style="margin-top:10px;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--surface-2);">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+        <span style="font-size:12.5px;font-weight:700;">⑤ 포함 실행파일 · 설정 · 파일 목록 (rpm -ql)</span>
+        <span class="pill ${filesSource.startsWith('host_rpmdb') || filesSource === 'nas_rpm_header' ? 'pill-safe' : 'pill-muted'}" style="font-size:10.5px;">${escapeHtml(filesSourceLabel)}</span>
+      </div>
+      <div style="font-size:11.5px;font-weight:600;margin-bottom:4px;">실행파일 (/usr/bin · /usr/sbin · /usr/libexec, ${execFiles.length}개)</div>
+      <div class="chip-list" style="margin-bottom:6px;max-height:110px;overflow-y:auto;">${execFiles.length ? execFiles.slice(0, 60).map(f => `<span class="chip mono" style="font-size:11px;">${escapeHtml(f)}</span>`).join('') + (execFiles.length > 60 ? `<span class="chip">외 ${execFiles.length - 60}개</span>` : '') : '<span style="font-size:11.5px;color:var(--muted);">포함된 실행파일 없음 (라이브러리/데이터 패키지)</span>'}</div>
+      ${cfgFiles.length ? `<div style="font-size:11.5px;font-weight:600;margin-bottom:4px;">설정 파일 (/etc, ${cfgFiles.length}개)</div><div class="chip-list" style="margin-bottom:6px;max-height:90px;overflow-y:auto;">${cfgFiles.slice(0, 40).map(f => `<span class="chip mono" style="font-size:10.5px;">${escapeHtml(f)}</span>`).join('')}${cfgFiles.length > 40 ? `<span class="chip">외 ${cfgFiles.length - 40}개</span>` : ''}</div>` : ''}
+      ${svcFiles.length ? `<div style="font-size:11.5px;font-weight:600;margin-bottom:4px;">systemd 유닛 파일 (${svcFiles.length}개)</div><div class="chip-list" style="margin-bottom:6px;">${svcFiles.map(f => `<span class="chip mono" style="font-size:10.5px;">${escapeHtml(f)}</span>`).join('')}</div>` : ''}
+      ${libFiles.length ? `<details style="margin-top:4px;"><summary style="font-size:11.5px;font-weight:600;color:var(--muted);">공유 라이브러리 파일 (.so, ${libFiles.length}개)</summary><div class="code-box" style="max-height:110px;margin-top:4px;">${escapeHtml(libFiles.join('\n'))}</div></details>` : ''}
+      <details style="margin-top:4px;">
+        <summary style="font-size:11.5px;font-weight:600;color:var(--muted);">전체 파일 목록 보기 (${filesTotal}개${filesTotal > allFiles.length ? ` 중 상위 ${allFiles.length}개` : ''})</summary>
+        <div class="code-box" style="max-height:180px;margin-top:4px;">${allFiles.length ? escapeHtml(allFiles.join('\n')) : '(기록된 파일 경로 없음)'}</div>
+      </details>
+    </div>`;
+
   const verHtml = vers.length > 1
     ? `<details style="margin-top:8px;">
          <summary style="font-size:12px;font-weight:600;">저장소 내 다른 버전 (${d.total_versions || vers.length}개)</summary>
@@ -2041,8 +2075,115 @@ function renderPackageDetail(el, d, containerId, osVer) {
       ${fileProvs.length ? `<div style="font-size:11px;font-weight:600;margin-top:6px;">제공 파일 경로 (${fileProvs.length}건)</div><div class="code-box" style="max-height:110px;">${escapeHtml(fileProvs.join('\n'))}</div>` : ''}
       ${pkgProvs.length ? `<div style="font-size:11px;font-weight:600;margin-top:6px;">패키지 · 가상 능력 (${pkgProvs.length}건)</div><div class="code-box" style="max-height:110px;">${escapeHtml(pkgProvs.join('\n'))}</div>` : ''}
     </details>
+    ${filesSectionHtml}
     ${verHtml}
   `;
+}
+
+async function openPackageDetailModal(nameOrNevra, agentId = '') {
+  const pkg = String(nameOrNevra || '').trim();
+  if (!pkg) return;
+  const modal = byId('pkgDetailModal');
+  const titleEl = byId('pkgDetailModalTitle');
+  if (titleEl) titleEl.textContent = `${pkg} — 패키지 상세 (파일 · 의존성 · 영향도)`;
+  if (modal) modal.hidden = false;
+  const aid = String(agentId || byId('pkgOpsAgentSelect')?.value || findCurrentAgentForScan()?.agent_id || '').trim();
+  const agt = aid ? (state.agents || []).find(a => a.agent_id === aid) : null;
+  const arch = agt?.arch || byId('standaloneArch')?.value || state.summary?.arch || 'x86_64';
+  const osVer = agt?.os_version || byId('standaloneOsVer')?.value || state.summary?.os_version || '';
+  await loadPackageDetail(pkg, arch, osVer, 'pkgDetailModalBody', aid);
+}
+
+function closePkgDetailModal() {
+  const modal = byId('pkgDetailModal');
+  if (modal) modal.hidden = true;
+}
+
+function onPkgDetailModalBackdrop(e) {
+  if (e && e.target && e.target.id === 'pkgDetailModal') {
+    closePkgDetailModal();
+  }
+}
+
+async function searchFileOwners() {
+  const q = (byId('fileOwnerQueryInput')?.value || '').trim();
+  const statusEl = byId('fileOwnerStatus');
+  const wrap = byId('fileOwnerResultsWrap');
+  const tbody = byId('fileOwnerResultsBody');
+  if (!q) {
+    if (statusEl) statusEl.textContent = '검색할 파일 경로나 명령어를 입력하세요 (예: /usr/bin/curl, sshd)';
+    return;
+  }
+  const agt = findCurrentAgentForScan();
+  const arch = agt?.arch || byId('standaloneArch')?.value || state.summary?.arch || 'x86_64';
+  const osVer = agt?.os_version || byId('standaloneOsVer')?.value || state.summary?.os_version || '';
+  if (statusEl) statusEl.textContent = '소유 패키지 조회 중…';
+  let qs = `path=${encodeURIComponent(q)}&arch=${encodeURIComponent(arch)}&os_version=${encodeURIComponent(osVer)}&limit=80`;
+  if (agt?.agent_id) qs += `&agent_id=${encodeURIComponent(agt.agent_id)}`;
+  const res = await apiFetch(`/api/v1/repocache/file-owners?${qs}`);
+  const data = res && res.ok ? await res.json().catch(() => null) : null;
+  if (!data) {
+    if (statusEl) statusEl.textContent = '파일 역조회에 실패했습니다.';
+    return;
+  }
+  const matches = Array.isArray(data.matches) ? data.matches : [];
+  if (statusEl) {
+    statusEl.textContent = matches.length > 0
+      ? `"${q}" 일치 ${matches.length}건${agt ? ` (${agt.hostname} rpmdb + 저장소)` : ' (저장소 기준)'}`
+      : `"${q}"에 해당하는 파일·실행파일을 찾지 못했습니다.`;
+  }
+  if (!wrap || !tbody) return;
+  wrap.hidden = false;
+  tbody.textContent = '';
+  if (matches.length === 0) {
+    const tr = domEl('tr');
+    const td = domEl('td', { text: '일치하는 파일·실행파일이 없습니다. 전체 경로(/usr/bin/...)나 명령어 이름으로 다시 검색해 보세요.' });
+    td.colSpan = 5;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  const kindMap = {
+    executable: { label: '실행파일', cls: 'pill-safe' },
+    config: { label: '설정파일', cls: 'pill-dep' },
+    service: { label: '서비스', cls: 'pill-important' },
+    library: { label: '라이브러리', cls: 'pill-moderate' },
+    file: { label: '파일', cls: 'pill-muted' }
+  };
+  matches.forEach(m => {
+    const km = kindMap[m.kind] || kindMap.file;
+    const isHost = m.source === 'host_rpmdb';
+    const aid = m.agent_id || agt?.agent_id || '';
+    tbody.appendChild(domEl('tr', {},
+      domEl('td', {}, domEl('span', { className: `pill ${km.cls}`, text: km.label })),
+      domEl('td', { className: 'mono', style: 'font-size:11.5px;word-break:break-all;', text: m.file_path || '' }),
+      domEl('td', {}, domEl('button', {
+        type: 'button',
+        className: 'entity-link mono',
+        title: `${m.name} 패키지 상세(파일·의존성) 모달 열기`,
+        text: m.name || '',
+        dataset: { click: 'openPackageDetailModal', args: JSON.stringify([m.nevra || m.name || '', aid]) }
+      })),
+      domEl('td', { className: 'mono', style: 'font-size:11px;' },
+        domEl('div', { text: m.evr || '-' }),
+        domEl('div', { style: 'color:' + (isHost ? 'var(--safe)' : 'var(--muted)') + ';', text: m.repo_id || '' })
+      ),
+      domEl('td', {}, domEl('div', { className: 'toolbar-group' },
+        domEl('button', {
+          type: 'button',
+          className: 'sm primary',
+          text: '상세(파일·의존성)',
+          dataset: { click: 'openPackageDetailModal', args: JSON.stringify([m.nevra || m.name || '', aid]) }
+        }),
+        domEl('button', {
+          type: 'button',
+          className: 'sm',
+          text: '그래프',
+          dataset: { click: 'openPackageEntity', args: JSON.stringify([m.name || '', aid]) }
+        })
+      ))
+    ));
+  });
 }
 
 function inspectPackageDetail(nameOrNevra, containerId) {
@@ -6953,6 +7094,7 @@ function buildJobLink(jobId) {
 function closeAllEntityModals() {
   closeCveDetailModal();
   closeHostInfoModal();
+  closePkgDetailModal();
   if (state.nodeOpsModalJobId) closeNodeOpsLogModal();
   const bucketModal = byId('patchBucketModal');
   if (bucketModal && !bucketModal.hidden) closePatchBucketModal();
@@ -8160,6 +8302,13 @@ function renderPkgOpsInstalled() {
     const tdArch = domEl('td', { className: 'mono', text: p.arch || 'x86_64' });
     const tdCve = buildPkgCveCell(p.name, v, [], { installedContext: true, repoChecked });
     const act = domEl('div', { className: 'toolbar-group' });
+    act.appendChild(domEl('button', {
+      type: 'button',
+      className: 'sm',
+      text: '상세',
+      title: `${p.name} 실행파일 · 파일 목록 · 의존성 상세 모달 열기`,
+      dataset: { click: 'openPackageDetailModal', args: JSON.stringify([p.name, byId('pkgOpsAgentSelect')?.value || '']) }
+    }));
     if (canUpgrade) {
       act.appendChild(domEl('button', {
         type: 'button',
@@ -8213,6 +8362,13 @@ function renderPkgOpsMirrorRows() {
     const inBasket = isInPkgOpsBasket(name);
     const tdCve = buildPkgCveCell(name, p, p.resolves_cves || []);
     const act = domEl('div', { className: 'toolbar-group' });
+    act.appendChild(domEl('button', {
+      type: 'button',
+      className: 'sm',
+      text: '상세',
+      title: `${name} 실행파일 · 파일 목록 · 의존성 상세 모달 열기`,
+      dataset: { click: 'openPackageDetailModal', args: JSON.stringify([name, byId('pkgOpsAgentSelect')?.value || '']) }
+    }));
     act.appendChild(domEl('button', {
       type: 'button',
       className: inBasket ? 'sm primary' : 'sm',
@@ -11321,6 +11477,8 @@ const consoleActions = new Map(Object.entries({
   searchStandaloneCandidates, toggleStandaloneTarget, clearStandaloneTargets, pickAndAnalyzeStandalone, focusGraphCard,
   applyStandaloneGraphFilters, resetStandaloneGraphExpansion, rerootStandaloneFromFocused,
   inspectPackageDetail, closePkgDetail,
+  openPackageDetailModal, closePkgDetailModal, onPkgDetailModalBackdrop,
+  searchFileOwners,
   loginSession, logoutSession, openLoginModal,
   startSecDbJob, refreshSecDbJobs, showSecDbLog, downloadSecDbArtifact, publishSecDbJob, cancelSecDbJob, deleteSecDbJob,
   importSecDb, importSecDbPackage, refreshSecDbPackage, switchSecDbEdition, exportSecDbEdition, updateSecDbCollectForm,
@@ -11547,7 +11705,7 @@ for (const event of ['click', 'change', 'input', 'keydown']) {
       e.preventDefault();
       e.stopPropagation();
     }
-    if (name === 'onNodeOpsLogModalBackdrop' || name === 'onPatchBucketBackdrop' || name === 'onCveDetailBackdrop' || name === 'onHostInfoBackdrop') args.push(e);
+    if (name === 'onNodeOpsLogModalBackdrop' || name === 'onPatchBucketBackdrop' || name === 'onCveDetailBackdrop' || name === 'onHostInfoBackdrop' || name === 'onPkgDetailModalBackdrop') args.push(e);
     if (name === 'assignHostAdmin') args.push(el.value);
     if (name === 'toggleRepoSource') args.push(el);
     if (name === 'toggleMirrorRepo' && el.type === 'checkbox') args.push(Boolean(el.checked));
@@ -11570,6 +11728,8 @@ for (const event of ['click', 'change', 'input', 'keydown']) {
 
 document.addEventListener('keydown', e => {
   if (e && e.key === 'Escape') {
+    const pkgModal = byId('pkgDetailModal');
+    if (pkgModal && !pkgModal.hidden) closePkgDetailModal();
     if (state.hostInfoModalKey) closeHostInfoModal();
     if (state.cveDetailModalId) closeCveDetailModal();
     if (state.nodeOpsModalJobId) closeNodeOpsLogModal();

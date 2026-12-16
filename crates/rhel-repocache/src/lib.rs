@@ -319,6 +319,18 @@ impl RepoCacheStore {
             .map_err(|e| e.to_string())
     }
 
+    pub fn query_file_owners(
+        &self,
+        path_query: &str,
+        arch: &str,
+        os_version: Option<&str>,
+        limit: usize,
+    ) -> Result<JsonValue, String> {
+        let guard = self.conn.lock().unwrap();
+        query::query_file_owners(&guard, path_query, arch, os_version, limit)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn systemd_units_for_packages(
         &self,
         pkg_names: &[String],
