@@ -774,6 +774,31 @@
     </div>
   </div>
 
+    <details class="config" id="vulnHostHistoryBox">
+      <summary>
+        <span>이 서버의 최근 패치 · 배포 이력</span>
+        <span id="vulnHostHistoryBadge" class="pill pill-muted" style="margin-left:8px;">호스트 선택 대기</span>
+      </summary>
+      <div class="card" style="margin:0;">
+        <div class="table-scroll" tabindex="0"><table>
+          <thead>
+            <tr>
+              <th>Job / Batch</th>
+              <th>작업 / 대상 패키지</th>
+              <th>실행자 / 사유</th>
+              <th>요청 시각 / 소요</th>
+              <th>상태</th>
+              <th>전송량 / TX</th>
+              <th>로그 · 증적</th>
+            </tr>
+          </thead>
+          <tbody id="vulnHostHistoryBody">
+            <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:14px;">호스트를 선택하면 이 서버의 패치 이력이 표시됩니다.</td></tr>
+          </tbody>
+        </table></div>
+      </div>
+    </details>
+
 
     <div class="toolbar">
       <div class="toolbar-group">
@@ -1598,6 +1623,31 @@
         </table></div>
       </div>
     </div>
+
+    <details class="config" id="pkgOpsHostHistoryBox" style="margin-top:12px;">
+      <summary>
+        <span>선택 서버 최근 패치 · 패키지 작업 이력</span>
+        <span id="pkgOpsHostHistoryBadge" class="pill pill-muted" style="margin-left:8px;">서버 선택 대기</span>
+      </summary>
+      <div class="card" style="margin:0;">
+        <div class="table-scroll" tabindex="0"><table>
+          <thead>
+            <tr>
+              <th>Job / Batch</th>
+              <th>작업 / 대상 패키지</th>
+              <th>실행자 / 사유</th>
+              <th>요청 시각 / 소요</th>
+              <th>상태</th>
+              <th>전송량 / TX</th>
+              <th>로그 · 증적</th>
+            </tr>
+          </thead>
+          <tbody id="pkgOpsHostHistoryBody">
+            <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:14px;">대상 서버를 선택하면 이 서버의 최근 패치·설치·판올림 이력이 표시됩니다.</td></tr>
+          </tbody>
+        </table></div>
+      </div>
+    </details>
   </section>
 
   <section id="tab-hosts" class="tab-panel" data-section="자산 · 호스트" data-description="관리 대상 서버를 1줄 명령으로 등록하고 하드웨어·담당자 메타데이터 및 에이전트 버전을 관리합니다." hidden>
@@ -1795,6 +1845,42 @@
           <div id="hostMetaSaveStatus" class="status-banner" style="margin-top:6px;"></div>
         </div>
       </div>
+    </div>
+
+    <div class="card" id="hostPatchHistoryCard">
+      <div class="card-pad" style="padding-bottom:6px;">
+        <div class="card-title">
+          <div>
+            <span>이 서버의 패치 · 작업 이력</span>
+            <span id="hostHistorySummaryBadge" class="pill pill-muted" style="margin-left:8px;">호스트 선택 대기</span>
+          </div>
+          <div class="toolbar-group">
+            <select id="hostHistoryStatusFilter" aria-label="호스트 이력 상태 필터" data-change="renderSelectedHostPatchHistory">
+              <option value="">전체 상태</option>
+              <option value="completed">완료</option>
+              <option value="failed">실패 / 거절</option>
+              <option value="running">진행 중</option>
+            </select>
+            <button type="button" class="sm" id="hostHistoryRefreshBtn" data-click="reloadSelectedHostHistory">이력 새로고침</button>
+          </div>
+        </div>
+      </div>
+      <div class="table-scroll" tabindex="0"><table>
+        <thead>
+          <tr>
+            <th>Job / Batch</th>
+            <th>작업 / 대상 패키지</th>
+            <th>실행자 / 사유</th>
+            <th>요청 시각 / 소요</th>
+            <th>상태</th>
+            <th>전송량 / TX</th>
+            <th>로그 · 증적</th>
+          </tr>
+        </thead>
+        <tbody id="hostHistoryBody">
+          <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:16px;">위 목록에서 호스트를 선택하면 해당 서버의 패치·설치·판올림·에이전트 업그레이드 이력이 표시됩니다.</td></tr>
+        </tbody>
+      </table></div>
     </div>
   </section>
 

@@ -1161,10 +1161,31 @@ pub(super) fn handle_node_ops_route(
                 }),
             );
         }
-        ("GET", ["jobs"]) => match state.node_ops.list_jobs(None) {
-            Ok(jobs) => send_serde_json(stream, 200, &jobs),
-            Err(e) => send_error(stream, 500, &e),
-        },
+        ("GET", ["jobs"]) => {
+            let agent_filter = query
+                .get("agent_id")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            if let Some(aid) = agent_filter {
+                if StorageName::new(aid).is_err() {
+                    send_error(stream, 400, "invalid agent_id");
+                    return;
+                }
+            }
+            let limit = query
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .map(|n| n.clamp(1, 500));
+            match state.node_ops.list_jobs(agent_filter) {
+                Ok(mut jobs) => {
+                    if let Some(max_n) = limit {
+                        jobs.truncate(max_n);
+                    }
+                    send_serde_json(stream, 200, &jobs);
+                }
+                Err(e) => send_error(stream, 500, &e),
+            }
+        }
         ("GET", ["jobs", job_id]) => {
             if StorageName::new(job_id).is_err() {
                 send_error(stream, 400, "invalid job_id");
