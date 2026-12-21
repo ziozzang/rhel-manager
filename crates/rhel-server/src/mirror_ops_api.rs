@@ -81,11 +81,18 @@ fn find_mirror_binary(state: &AppState) -> Option<PathBuf> {
     None
 }
 
+fn has_mirror_configs(dir: &Path) -> bool {
+    dir.join("mirror-rhel9-security-feeds.json").is_file()
+        || dir.join("mirror-rhel9-public.json").is_file()
+        || dir.join("mirror-rhel9-subscription.json").is_file()
+        || dir.join("mirror-rhel9-runtimes.json").is_file()
+}
+
 fn find_mirror_config_dir() -> Option<PathBuf> {
     if let Ok(env_dir) = std::env::var("RHEL_MIRROR_CFG_DIR") {
         let p = PathBuf::from(env_dir);
-        if p.is_dir() {
-            return Some(p);
+        if has_mirror_configs(&p) {
+            return Some(fs::canonicalize(&p).unwrap_or(p));
         }
     }
     [
@@ -93,7 +100,8 @@ fn find_mirror_config_dir() -> Option<PathBuf> {
         PathBuf::from("/data/scratch/rhel-manager/data/config"),
     ]
     .into_iter()
-    .find(|cand| cand.is_dir())
+    .find(|cand| has_mirror_configs(cand))
+    .map(|p| fs::canonicalize(&p).unwrap_or(p))
 }
 
 fn find_sync_script() -> Option<PathBuf> {
