@@ -84,10 +84,21 @@ for name in ("security-feeds", "runtimes", "public", "subscription"):
         "pruned_files": sum(x.get("pruned_files", 0) for x in items),
         "failed": [x["id"] for x in items if x.get("failed")],
     }
+payload = json.dumps(summary, indent=2)
 tmp = out_path + ".tmp"
-with open(tmp, "w") as f:
-    json.dump(summary, f, indent=2)
-os.replace(tmp, out_path)
+try:
+    with open(tmp, "w") as f:
+        f.write(payload)
+    os.replace(tmp, out_path)
+except PermissionError:
+    # SMB/CIFS (`nounix`) can reject rename-over-open-target; fall back to in-place write.
+    with open(out_path, "w") as f:
+        f.write(payload)
+    if os.path.exists(tmp):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 print(json.dumps(summary, ensure_ascii=False))
 PY
 
