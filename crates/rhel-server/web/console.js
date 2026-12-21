@@ -509,17 +509,21 @@ function updateSidebarBadges() {
     if (title) el.title = title;
   };
 
-  // 1. Fleet CVE badge: prioritize KEV count, else Track A patchable CVE count
+  // 1. Fleet CVE badge: prioritize KEV count, else immediately patchable (mirror-backed) CVE count
   const fleet = state.fleetCves;
   if (fleet && Array.isArray(fleet.items)) {
-    const kevCnt = fleet.items.filter(i => i.has_kev && !i.excepted).length;
-    const patchableCnt = fleet.items.filter(i => i.track === 'A' && !i.excepted).length;
+    const kevCnt = typeof fleet.kev_cves === 'number'
+      ? fleet.kev_cves
+      : fleet.items.filter(i => i.has_kev && !i.excepted).length;
+    const patchableCnt = typeof fleet.patchable_now_cves === 'number'
+      ? fleet.patchable_now_cves
+      : fleet.items.filter(i => i.patchable_now !== false && i.track === 'A' && !i.excepted).length;
     if (kevCnt > 0) {
       setBadge('navBadgeFleetCve', kevCnt, 'badge-crit', `긴급 KEV 취약점 ${kevCnt}건`);
     } else if (patchableCnt > 0) {
-      setBadge('navBadgeFleetCve', patchableCnt, 'badge-warn', `패치 가능한 CVE ${patchableCnt}건`);
+      setBadge('navBadgeFleetCve', patchableCnt, 'badge-warn', `즉시 패치 가능(미러 보유) CVE ${patchableCnt}건`);
     } else {
-      setBadge('navBadgeFleetCve', 0, '', '');
+      setBadge('navBadgeFleetCve', 0, 'badge-safe', '즉시 패치할 미러 대상 없음');
     }
   }
 
@@ -5031,9 +5035,23 @@ function domEl(tag, opts = {}, ...children) {
   return node;
 }
 
+function isHostPatchableNow(h) {
+  if (!h || !h.agent_id || h.excepted || h.track !== 'A') return false;
+  if (typeof h.patchable_now === 'boolean') return h.patchable_now;
+  return !h.upgrade_minor;
+}
+
+function trackSubmittedNodeOpsJobs(jobIds) {
+  if (!(state.activeNodeOpsJobIds instanceof Set)) state.activeNodeOpsJobIds = new Set();
+  for (const id of (jobIds || [])) {
+    if (id) state.activeNodeOpsJobIds.add(String(id));
+  }
+}
+
 async function loadFleetCves() {
   const params = new URLSearchParams();
   if (byId('fleetKevOnly')?.checked) params.set('kev_only', '1');
+  if (byId('fleetPatchableOnly')?.checked) params.set('patchable_only', '1');
   const sev = (byId('fleetSeverityFilter')?.value || '').trim();
   if (sev) params.set('severity', sev);
   const track = (byId('fleetTrackFilter')?.value || '').trim();
@@ -5044,8 +5062,8 @@ async function loadFleetCves() {
 
   const qs = params.toString();
   const [fleetRes, excRes] = await Promise.all([
-    apiFetch('/api/v1/vulns/fleet' + (qs ? '?' + qs : '')),
-    apiFetch('/api/v1/vulns/exceptions')
+    apiFetch('/api/v1/vulns/fleet' + (qs ? '?' + qs : ''), { cache: 'no-store' }),
+    apiFetch('/api/v1/vulns/exceptions', { cache: 'no-store' })
   ]);
   if (!fleetRes.ok) {
     const tbody = byId('fleetCveBody');
@@ -5096,9 +5114,12 @@ function renderFleetCves() {
   if (byId('fleetIntelSub')) {
     byId('fleetIntelSub').textContent = `KEV 피드 ${data.intel_kev_count ?? 0} · EPSS ${data.intel_epss_count ?? 0}`;
   }
-  if (byId('fleetTrackACves')) byId('fleetTrackACves').textContent = String(data.track_a_cves ?? 0);
+  const patchNowCnt = data.patchable_now_cves ?? data.track_a_cves ?? 0;
+  if (byId('fleetTrackACves')) byId('fleetTrackACves').textContent = String(patchNowCnt);
   if (byId('fleetTrackSub')) {
-    byId('fleetTrackSub').textContent = `Track B ${data.track_b_cves ?? 0} · 영향 호스트 ${data.affected_hosts_total ?? 0}대`;
+    const minorCnt = data.minor_upgrade_only_cves ?? 0;
+    const missCnt = data.mirror_missing_cves ?? 0;
+    byId('fleetTrackSub').textContent = `판올림 필요 ${minorCnt} · 미러 미보유 ${missCnt} · Track B ${data.track_b_cves ?? 0} · 영향 호스트 ${data.affected_hosts_total ?? 0}대`;
   }
 
   const q = (byId('fleetSearchInput')?.value || '').trim().toLowerCase();
@@ -5155,14 +5176,32 @@ function renderFleetCves() {
       domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: 'EPSS ' + epssPct })
     );
 
-    const trackLabel = item.fix_strategy_label || (item.track === 'A' ? 'Track A (수정 있음)' : 'Track B (미발행)');
+    const patchNowHosts = Number(item.patchable_hosts_count ?? 0);
+    const minorHosts = Number(item.minor_upgrade_hosts_count ?? 0);
+    const mirrorMissingHosts = Number(item.mirror_missing_hosts_count ?? 0);
+    let trackLabel = item.fix_strategy_label || (item.track === 'A' ? 'Track A (수정 있음)' : 'Track B (미발행)');
+    let trackPillCls = 'pill-muted';
+    if (item.track === 'A') {
+      if (item.patchable_now || patchNowHosts > 0) {
+        trackLabel = `즉시 패치 가능 (${patchNowHosts || 1}대)`;
+        trackPillCls = 'pill-safe';
+      } else if (minorHosts > 0 || item.upgrade_minor) {
+        trackLabel = item.upgrade_minor ? `판올림 필요 (→ ${item.upgrade_minor})` : '판올림 필요';
+        trackPillCls = 'pill-important';
+      } else if (mirrorMissingHosts > 0) {
+        trackLabel = '현 판 미러 미보유';
+        trackPillCls = 'pill-muted';
+      } else {
+        trackPillCls = 'pill-safe';
+      }
+    }
     const statusParts = [];
-    if (item.track === 'A') statusParts.push('Track A');
+    if (item.track === 'A' && item.fix_strategy_label) statusParts.push(item.fix_strategy_label);
     if (item.pending_reboot) statusParts.push('재부팅 대기');
     if (item.in_memory_loaded) statusParts.push('메모리 적재됨');
     if (item.excepted) statusParts.push('예외 승인됨');
     const tdTrack = domEl('td', {},
-      domEl('span', { className: 'pill ' + (item.track === 'A' ? (item.upgrade_minor ? 'pill-important' : 'pill-safe') : 'pill-muted'), text: trackLabel }),
+      domEl('span', { className: 'pill ' + trackPillCls, text: trackLabel }),
       statusParts.length
         ? domEl('div', { style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: statusParts.join(' · ') })
         : null
@@ -5236,7 +5275,7 @@ function renderFleetCves() {
     });
     actionWrap.appendChild(excBtn);
 
-    const patchableHosts = hostsList.filter(h => h.agent_id && h.track === 'A' && !h.excepted && h.package_name);
+    const patchableHosts = hostsList.filter(h => isHostPatchableNow(h) && h.package_name);
     if (patchableHosts.length > 0 && item.track === 'A') {
       const uniqueAgents = [...new Set(patchableHosts.map(h => h.agent_id))];
       const uniqueNames = [...new Set(patchableHosts.map(h => h.hostname || h.agent_id))];
@@ -5371,6 +5410,15 @@ function groupFleetItemsByPackage(filteredItems) {
             prev.upgrade_minor = h.upgrade_minor || prev.upgrade_minor;
             prev.fix_strategy_label = h.fix_strategy_label || prev.fix_strategy_label;
           }
+          if (h.patchable_now) {
+            prev.patchable_now = true;
+            prev.patch_status = 'patchable_now';
+            prev.mirror_available_evr = h.mirror_available_evr || prev.mirror_available_evr;
+            prev.mirror_repo_id = h.mirror_repo_id || prev.mirror_repo_id;
+          } else if (!prev.patchable_now && h.patch_status === 'minor_upgrade_required' && prev.patch_status !== 'minor_upgrade_required') {
+            prev.patch_status = 'minor_upgrade_required';
+            prev.upgrade_minor = h.upgrade_minor || prev.upgrade_minor;
+          }
           if (h.reboot_required) prev.reboot_required = true;
         }
       }
@@ -5378,15 +5426,25 @@ function groupFleetItemsByPackage(filteredItems) {
   }
 
   return [...pkgMap.values()]
-    .map(g => ({
-      ...g,
-      hosts: [...g.hostsMap.values()].map(h => ({ ...h, cveList: [...h.cves], advisoryList: [...h.advisories] })),
-      advisoryList: [...g.advisories],
-      distroList: [...g.distros],
-      serviceList: [...g.services]
-    }))
+    .map(g => {
+      const hostsArr = [...g.hostsMap.values()].map(h => ({ ...h, cveList: [...h.cves], advisoryList: [...h.advisories] }));
+      const patchableHostsCount = hostsArr.filter(h => isHostPatchableNow(h)).length;
+      const minorHostsCount = hostsArr.filter(h => !h.excepted && h.patch_status === 'minor_upgrade_required').length;
+      const mirrorMissingCount = hostsArr.filter(h => !h.excepted && h.patch_status === 'mirror_missing').length;
+      return {
+        ...g,
+        hosts: hostsArr,
+        patchableHostsCount,
+        minorHostsCount,
+        mirrorMissingCount,
+        advisoryList: [...g.advisories],
+        distroList: [...g.distros],
+        serviceList: [...g.services]
+      };
+    })
     .sort((a, b) =>
       (b.kevCount - a.kevCount)
+      || ((b.patchableHostsCount > 0 ? 1 : 0) - (a.patchableHostsCount > 0 ? 1 : 0))
       || (b.maxSevRank - a.maxSevRank)
       || (b.cves.length - a.cves.length)
       || (b.hosts.length - a.hosts.length)
@@ -5395,7 +5453,7 @@ function groupFleetItemsByPackage(filteredItems) {
 }
 
 function isFleetPkgFullyInBasket(pkgGroup) {
-  const targets = (pkgGroup.hosts || []).filter(h => h.agent_id && h.track === 'A' && !h.excepted);
+  const targets = (pkgGroup.hosts || []).filter(h => isHostPatchableNow(h));
   if (targets.length === 0) return false;
   return targets.every(h => isInFleetBasket(h.agent_id, pkgGroup.package_name));
 }
@@ -5405,9 +5463,9 @@ function toggleFleetPkgBasket(pkgName) {
   const groups = groupFleetItemsByPackage(items);
   const grp = groups.find(g => g.package_name === pkgName);
   if (!grp) return;
-  const targets = grp.hosts.filter(h => h.agent_id && h.track === 'A' && !h.excepted);
+  const targets = grp.hosts.filter(h => isHostPatchableNow(h));
   if (targets.length === 0) {
-    notify(`${pkgName}: 패치 가능한 Track A 서버가 없습니다.`);
+    notify(`${pkgName}: 현 판 로컬 미러에서 즉시 패치 가능한 서버가 없습니다. (판올림 또는 미러 동기화 필요)`);
     return;
   }
   const allIn = isFleetPkgFullyInBasket(grp);
@@ -5420,7 +5478,7 @@ function toggleFleetPkgBasket(pkgName) {
   } else {
     grp.cves.forEach(item => {
       (item.affected_hosts || [])
-        .filter(h => h && h.package_name === pkgName && h.agent_id && h.track === 'A' && !h.excepted)
+        .filter(h => h && h.package_name === pkgName && isHostPatchableNow(h))
         .forEach(h => upsertFleetBasketTarget(item, h));
     });
   }
@@ -5432,9 +5490,9 @@ async function remediateFleetPkgAll(pkgName) {
   const groups = groupFleetItemsByPackage(items);
   const grp = groups.find(g => g.package_name === pkgName);
   if (!grp) return;
-  const targets = grp.hosts.filter(h => h.agent_id && h.track === 'A' && !h.excepted);
+  const targets = grp.hosts.filter(h => isHostPatchableNow(h));
   if (targets.length === 0) {
-    notify(`${pkgName}: 패치 가능한 등록 에이전트가 없습니다.`);
+    notify(`${pkgName}: 현 판 로컬 미러에 최신 RPM이 없어 즉시 패치할 서버가 없습니다. (판올림 또는 미러 확인 필요)`);
     return;
   }
   const cvePreview = grp.cves.map(c => c.cve_id).slice(0, 5).join(', ')
@@ -5464,6 +5522,8 @@ async function remediateFleetPkgAll(pkgName) {
     notify(`${pkgName} 패치 실패: ${out.error || res.status}`);
     return;
   }
+  const jobIds = (out.results || []).filter(r => r.ok && r.job_id).map(r => r.job_id);
+  trackSubmittedNodeOpsJobs(jobIds);
   notify(`배치 ${out.batch_id || ''} 등록됨 · ${pkgName} (${out.succeeded || 0}/${targets.length}대, CVE ${grp.cves.length}건 해소 대상)`);
   await Promise.all([loadFleetCves(), loadNodeOpsJobs()]);
 }
@@ -5474,7 +5534,7 @@ function buildFleetPkgExpandRow(grp) {
     domEl('span', { className: grp.kevCount > 0 ? 'pill pill-kev' : 'pill pill-important', text: `CVE ${grp.cves.length}건${grp.kevCount > 0 ? ` · KEV ${grp.kevCount}건` : ''}` }),
     domEl('span', { className: 'pill pill-dep', text: `영향 서버 ${grp.hosts.length}대 (${grp.distroList.join(', ') || '-'})` })
   );
-  const patchableHosts = grp.hosts.filter(h => h.agent_id && h.track === 'A' && !h.excepted);
+  const patchableHosts = grp.hosts.filter(h => isHostPatchableNow(h));
   const headBtns = domEl('div', { className: 'toolbar-group' });
   if (patchableHosts.length > 0) {
     const inBasket = isFleetPkgFullyInBasket(grp);
@@ -5502,11 +5562,13 @@ function buildFleetPkgExpandRow(grp) {
   const hostBody = domEl('tbody');
   grp.hosts.forEach(h => {
     const tr = domEl('tr');
-    const verArrow = h.fixed_evr ? `${h.installed_evr || ''} → ${h.fixed_evr}` : `${h.installed_evr || ''} (미발행)`;
+    const verArrow = h.mirror_available_evr
+      ? `${h.installed_evr || ''} → ${h.mirror_available_evr} (미러)`
+      : (h.fixed_evr ? `${h.installed_evr || ''} → ${h.fixed_evr}` : `${h.installed_evr || ''} (미발행)`);
     const actBtns = domEl('div', { className: 'toolbar-group' });
-    if (h.agent_id && h.track === 'A' && !h.excepted) {
+    const repCve = h.cveList[0] || '';
+    if (isHostPatchableNow(h)) {
       const hIn = isInFleetBasket(h.agent_id, grp.package_name);
-      const repCve = h.cveList[0] || '';
       actBtns.appendChild(domEl('button', {
         type: 'button',
         className: hIn ? 'sm primary' : 'sm',
@@ -5519,14 +5581,20 @@ function buildFleetPkgExpandRow(grp) {
         text: '이 서버 패치',
         dataset: { click: 'remediateFleetCve', args: JSON.stringify([h.agent_id, repCve, h.advisoryList[0] || '', [grp.package_name]]) }
       }));
-      if (h.upgrade_minor) {
-        actBtns.appendChild(domEl('button', {
-          type: 'button',
-          className: 'sm',
-          text: `${h.upgrade_minor} 판올림`,
-          dataset: { click: 'upgradeHostMinorFromFleet', args: JSON.stringify([h.agent_id, h.upgrade_minor, repCve]) }
-        }));
-      }
+    } else if (h.agent_id && !h.excepted && h.patch_status === 'minor_upgrade_required' && h.upgrade_minor) {
+      actBtns.appendChild(domEl('button', {
+        type: 'button',
+        className: 'sm',
+        text: `RHEL ${h.upgrade_minor} 판올림`,
+        title: `현 판(${h.os_version || '-'})에는 수정 RPM이 없으며 RHEL ${h.upgrade_minor} 판올림이 필요합니다`,
+        dataset: { click: 'upgradeHostMinorFromFleet', args: JSON.stringify([h.agent_id, h.upgrade_minor, repCve]) }
+      }));
+    } else if (!h.excepted && h.patch_status === 'mirror_missing') {
+      actBtns.appendChild(domEl('span', {
+        className: 'pill pill-muted has-tip',
+        title: `현 판(${h.os_version || '-'}) 로컬 미러에 현재 설치 버전(${h.installed_evr || '-'})보다 최신 RPM이 없습니다. 상위 판올림 또는 미러 동기화가 필요합니다.`,
+        text: '현 판 미러 미보유'
+      }));
     } else {
       actBtns.appendChild(domEl('span', { className: 'pill pill-muted', text: h.excepted ? '예외 승인됨' : (h.track !== 'A' ? 'Track B' : '미등록') }));
     }
@@ -5628,7 +5696,7 @@ function renderFleetPkgGrouped(filteredItems) {
     const isExp = expSet.has(g.package_name);
     const sevLow = String(g.maxSeverity || 'Moderate').toLowerCase();
     const sevCls = sevLow === 'critical' ? 'pill-critical' : (sevLow === 'important' ? 'pill-important' : 'pill-moderate');
-    const patchableHosts = g.hosts.filter(h => h.agent_id && h.track === 'A' && !h.excepted);
+    const patchableHosts = g.hosts.filter(h => isHostPatchableNow(h));
     const cvePreview = g.cves.slice(0, 2).map(c => c.cve_id).join(', ') + (g.cves.length > 2 ? ` 외 ${g.cves.length - 2}건` : '');
     const impText = g.rebootHosts.size > 0
       ? `재부팅 필요 (${g.rebootHosts.size}대)`
@@ -5675,9 +5743,13 @@ function renderFleetPkgGrouped(filteredItems) {
         domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: `CVSS ${g.maxCvss.toFixed(1)} · EPSS ${(g.maxEpss * 100).toFixed(1)}%` })
       ),
       domEl('td', {},
-        g.hasTrackA
-          ? domEl('span', { className: 'pill pill-safe', text: 'Track A · 패치 가능' })
-          : domEl('span', { className: 'pill pill-muted', text: 'Track B · 미발행' })
+        patchableHosts.length > 0
+          ? domEl('span', { className: 'pill pill-safe', text: `즉시 패치 가능 (${patchableHosts.length}대)` })
+          : (g.minorHostsCount > 0
+            ? domEl('span', { className: 'pill pill-important', text: `판올림 필요 (${g.minorHostsCount}대)` })
+            : (g.mirrorMissingCount > 0
+              ? domEl('span', { className: 'pill pill-muted has-tip', title: '현 판 로컬 미러에 설치 버전보다 최신 RPM이 없습니다 (EUS EOL 또는 판올림 필요)', text: `현 판 미러 미보유 (${g.mirrorMissingCount}대)` })
+              : domEl('span', { className: 'pill pill-muted', text: 'Track B · 미발행' })))
       ),
       domEl('td', {},
         domEl('strong', { text: `${g.hosts.length}대` }),
@@ -5767,12 +5839,14 @@ function buildFleetImpactExpandRow(allItems, selected) {
   const perHostClear = hosts.map(h => computeHostPatchClearedCves(allItems, selected, h));
   const allBonusCves = new Set();
   perHostClear.forEach(c => c.bonusIds.forEach(id => allBonusCves.add(id)));
-  const fixableHostsCount = hosts.filter(h => h.track === 'A' && !h.excepted).length;
-  const patchableAgents = [...new Set(hosts.filter(h => h.agent_id && h.track === 'A' && !h.excepted).map(h => h.agent_id))];
+  const fixableHostsCount = hosts.filter(h => isHostPatchableNow(h)).length;
+  const patchableAgents = [...new Set(hosts.filter(h => isHostPatchableNow(h)).map(h => h.agent_id))];
 
   const clearTag = fixableHostsCount > 0
-    ? `패치 시 해소 (${fixableHostsCount}/${hosts.length}대${allBonusCves.size > 0 ? ` · 연관 CVE +${allBonusCves.size}건 동시 해소` : ''})`
-    : '수정판 미발행 (Track B)';
+    ? `즉시 패치 해소 (${fixableHostsCount}/${hosts.length}대${allBonusCves.size > 0 ? ` · 연관 CVE +${allBonusCves.size}건 동시 해소` : ''})`
+    : (hosts.some(h => h.patch_status === 'minor_upgrade_required')
+      ? '상위 판올림 시 해소'
+      : (hosts.some(h => h.patch_status === 'mirror_missing') ? '현 판 미러 미보유' : '수정판 미발행 (Track B)'));
   const epssPct = (Number(selected.max_epss || 0) * 100).toFixed(2) + '%';
   const svcsText = (imp.affected_services || []).length > 0 ? (imp.affected_services || []).join(', ') : '없음';
   const summaryText = `Advisory: ${selected.advisory_id || '-'} | 배포판: ${distros} | KEV: ${selected.has_kev ? '예' : '아니오'} (EPSS ${epssPct}) | 재부팅: ${imp.reboot_hosts_count || 0}대 · 서비스 재시작: ${imp.service_restart_hosts_count || 0}대 · 영향 서비스: ${svcsText}`;
@@ -5889,7 +5963,7 @@ function buildFleetImpactExpandRow(allItems, selected) {
 
       const tdAct = domEl('td');
       const actBtns = domEl('div', { className: 'toolbar-group' });
-      if (h.agent_id && h.track === 'A' && !h.excepted) {
+      if (isHostPatchableNow(h)) {
         const hostInBasket = isInFleetBasket(h.agent_id, h.package_name);
         actBtns.appendChild(domEl('button', {
           type: 'button',
@@ -5910,18 +5984,24 @@ function buildFleetImpactExpandRow(allItems, selected) {
             args: JSON.stringify([h.agent_id, selected.cve_id || '', h.advisory_id || selected.advisory_id || '', [h.package_name]])
           }
         }));
-        if (h.upgrade_minor) {
-          actBtns.appendChild(domEl('button', {
-            type: 'button',
-            className: 'sm',
-            text: `${h.upgrade_minor} 판올림`,
-            dataset: {
-              click: 'upgradeHostMinorFromFleet',
-              args: JSON.stringify([h.agent_id, h.upgrade_minor, selected.cve_id || ''])
-            }
-          }));
-        }
         tdAct.appendChild(actBtns);
+      } else if (h.agent_id && !h.excepted && h.patch_status === 'minor_upgrade_required' && h.upgrade_minor) {
+        actBtns.appendChild(domEl('button', {
+          type: 'button',
+          className: 'sm',
+          text: `RHEL ${h.upgrade_minor} 판올림`,
+          dataset: {
+            click: 'upgradeHostMinorFromFleet',
+            args: JSON.stringify([h.agent_id, h.upgrade_minor, selected.cve_id || ''])
+          }
+        }));
+        tdAct.appendChild(actBtns);
+      } else if (!h.excepted && h.patch_status === 'mirror_missing') {
+        tdAct.appendChild(domEl('span', {
+          className: 'pill pill-muted has-tip',
+          title: `현 판(${h.os_version || '-'}) 로컬 미러에 설치 버전보다 최신 RPM이 없습니다. 판올림 또는 미러 동기화가 필요합니다.`,
+          text: '현 판 미러 미보유'
+        }));
       } else {
         tdAct.appendChild(domEl('span', { style: 'font-size:11px;color:var(--muted);', text: h.excepted ? '예외 승인됨' : (h.track !== 'A' ? 'Track B' : '에이전트 미등록') }));
       }
@@ -5980,14 +6060,14 @@ async function remediateFleetCveAll(cveId = '') {
   }
   const byAgent = new Map();
   for (const h of (selected.affected_hosts || [])) {
-    if (!h.agent_id || h.track !== 'A' || h.excepted) continue;
+    if (!isHostPatchableNow(h)) continue;
     if (!byAgent.has(h.agent_id)) {
       byAgent.set(h.agent_id, { hostname: h.hostname || h.agent_id, pkgs: new Set() });
     }
     if (h.package_name) byAgent.get(h.agent_id).pkgs.add(h.package_name);
   }
   if (byAgent.size === 0) {
-    notify('패치 가능한 등록 에이전트가 없습니다.');
+    notify('현 판 로컬 미러에서 즉시 패치 가능한 서버가 없습니다. (판올림 또는 미러 확인 필요)');
     return;
   }
   const entries = [...byAgent.entries()];
@@ -6028,6 +6108,7 @@ async function remediateFleetCveAll(cveId = '') {
   const lastJobId = okList.length > 0 ? okList[okList.length - 1].jobId : '';
   state.rolloutViewMode = 'batches';
   if (okList.length > 0) {
+    trackSubmittedNodeOpsJobs(okList.map(r => r.jobId));
     state.selectedNodeOpsJobId = lastJobId || state.selectedNodeOpsJobId;
     const failNote = failList.length > 0
       ? ` · 실패 ${failList.length}대 (${failList.map(f => `${f.hostname}: ${f.error}`).join(', ')})`
@@ -6050,13 +6131,13 @@ function isInFleetBasket(agentId, pkgName) {
 
 function isFleetCveFullyInBasket(item) {
   if (!item) return false;
-  const targets = (item.affected_hosts || []).filter(h => h && h.agent_id && h.track === 'A' && !h.excepted && h.package_name);
+  const targets = (item.affected_hosts || []).filter(h => isHostPatchableNow(h) && h.package_name);
   if (targets.length === 0) return false;
   return targets.every(h => isInFleetBasket(h.agent_id, h.package_name));
 }
 
 function upsertFleetBasketTarget(item, hostRow) {
-  if (!hostRow || !hostRow.agent_id || !hostRow.package_name || hostRow.track !== 'A' || hostRow.excepted) {
+  if (!isHostPatchableNow(hostRow) || !hostRow.package_name) {
     return false;
   }
   const key = fleetBasketKey(hostRow.agent_id, hostRow.package_name);
@@ -6152,6 +6233,7 @@ async function addPatchableFleetCvesToBasket(mode = 'immediate') {
   });
   let addedTargets = 0;
   let skippedMinorUpgrade = 0;
+  let skippedMirrorMissing = 0;
   for (const item of visible) {
     if (item.track !== 'A') continue;
     if (mode === 'priority') {
@@ -6160,17 +6242,21 @@ async function addPatchableFleetCvesToBasket(mode = 'immediate') {
     }
     for (const h of (item.affected_hosts || [])) {
       if (!h || !h.agent_id || h.track !== 'A' || h.excepted || !h.package_name) continue;
-      if (mode === 'immediate' && h.upgrade_minor) {
-        skippedMinorUpgrade += 1;
+      if (!isHostPatchableNow(h)) {
+        if (h.patch_status === 'minor_upgrade_required' || h.upgrade_minor) skippedMinorUpgrade += 1;
+        else skippedMirrorMissing += 1;
         continue;
       }
       if (upsertFleetBasketTarget(item, h)) addedTargets += 1;
     }
   }
   if (addedTargets === 0) {
-    const hint = mode === 'immediate' && skippedMinorUpgrade > 0
-      ? `즉시 패치 가능한 항목은 없고 판올림 필요 항목 ${skippedMinorUpgrade}건만 있습니다. '전체 담기 (판올림 포함)'을 사용하세요.`
-      : '현재 조건에 담을 수 있는 패치 가능(Track A) 수정 대상이 없습니다.';
+    const parts = [];
+    if (skippedMinorUpgrade > 0) parts.push(`판올림 필요 ${skippedMinorUpgrade}건`);
+    if (skippedMirrorMissing > 0) parts.push(`현 판 미러 미보유 ${skippedMirrorMissing}건`);
+    const hint = parts.length > 0
+      ? `즉시 패치 가능한 항목은 모두 최신 상태입니다. (제외: ${parts.join(' · ')})`
+      : '현재 조건에 담을 수 있는 즉시 패치 가능 대상이 없습니다.';
     notify(hint);
     return;
   }
@@ -6180,10 +6266,11 @@ async function addPatchableFleetCvesToBasket(mode = 'immediate') {
   groups.forEach(g => g.cves.forEach(c => allCves.add(c)));
   const modeLabel = mode === 'immediate'
     ? '즉시 패치 가능 대상'
-    : (mode === 'priority' ? 'KEV · Critical 패치 가능 대상' : '전체 패치 가능 대상');
-  const skipNote = mode === 'immediate' && skippedMinorUpgrade > 0
-    ? ` (판올림 필요 ${skippedMinorUpgrade}건 제외)`
-    : '';
+    : (mode === 'priority' ? 'KEV · Critical 즉시 패치 대상' : '즉시 패치 가능 전체 대상');
+  const skipBits = [];
+  if (skippedMinorUpgrade > 0) skipBits.push(`판올림 필요 ${skippedMinorUpgrade}건`);
+  if (skippedMirrorMissing > 0) skipBits.push(`미러 미보유 ${skippedMirrorMissing}건`);
+  const skipNote = skipBits.length > 0 ? ` (${skipBits.join(' · ')} 제외)` : '';
   const msg = `${modeLabel} 일괄 담기 완료: 서버 ${groups.length}대 · 패키지 ${state.fleetBasket.entries.length}개 · CVE ${allCves.size}건${skipNote}`;
   const st = byId('fleetBasketStatus');
   if (st) st.textContent = msg;
@@ -6453,6 +6540,7 @@ async function executeFleetBasket(singleAgentId = '') {
   }
 
   if (okAgents.length > 0) {
+    trackSubmittedNodeOpsJobs(resList.filter(r => r.ok && r.job_id).map(r => r.job_id));
     const doneSet = new Set(okAgents);
     state.fleetBasket.entries = state.fleetBasket.entries.filter(e => !doneSet.has(e.agent_id));
     okAgents.forEach(aid => { delete state.fleetBasket.previews[aid]; });
@@ -7494,7 +7582,7 @@ function renderCveDetailModalContent(cveId, item, fallbackFindings = [], dossier
   }
 
   const hosts = Array.isArray(item?.affected_hosts) ? item.affected_hosts : [];
-  const patchableAgents = [...new Set(hosts.filter(h => h.agent_id && h.track === 'A' && !h.excepted).map(h => h.agent_id))];
+  const patchableAgents = [...new Set(hosts.filter(h => isHostPatchableNow(h)).map(h => h.agent_id))];
   const packages = item?.packages?.length
     ? item.packages
     : (dossier?.affected_packages?.length
@@ -9653,7 +9741,8 @@ const NODE_OPS_ACTION_LABELS = {
   os_minor_upgrade: '배포판 판올림',
   config_apply: '설정 파일 적용',
   service_action: '서비스 제어',
-  agent_self_update: '에이전트 셀프 업그레이드'
+  agent_self_update: '에이전트 셀프 업그레이드',
+  force_refresh: '강제 인벤토리 리프레시'
 };
 
 function describeAgentServer(agentId) {

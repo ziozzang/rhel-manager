@@ -240,6 +240,10 @@ struct FleetHostExposure {
     fix_strategy: String,
     fix_strategy_label: String,
     upgrade_minor: String,
+    patchable_now: bool,
+    patch_status: String,
+    mirror_available_evr: String,
+    mirror_repo_id: String,
     excepted: bool,
     exception: Option<VulnExceptionRecord>,
 }
@@ -272,7 +276,8 @@ fn snap_to_even_rhel9_minor(minor: u32) -> String {
         0..=2 => 2,
         3..=4 => 4,
         5..=6 => 6,
-        _ => 8,
+        7..=8 => 8,
+        m => m,
     };
     format!("9.{target}")
 }
@@ -487,6 +492,7 @@ fn handle_get_fleet_cves(
 
     let summaries = collect_fleet_summaries(state);
     let op_meta_map = state.host_meta.list_operator_meta();
+    let mirror_upgrades = crate::node_ops_api::build_agent_mirror_upgrade_map(state);
     let mut by_cve: HashMap<String, FleetCveAccum> = HashMap::new();
 
     for (agent_id, summary) in &summaries {
@@ -495,8 +501,15 @@ fn handle_get_fleet_cves(
         } else {
             agent_id.clone()
         };
+        let agent_mirror_info = if !agent_id.is_empty() {
+            mirror_upgrades.get(agent_id)
+        } else {
+            None
+        };
         for f in &summary.findings {
-            let track = if f.track.is_empty() {
+            let track = if f.fixed_evr.trim().is_empty() {
+                "B".to_string()
+            } else if f.track.is_empty() {
                 Finding::classify_track(&f.fixed_evr).to_string()
             } else {
                 f.track.clone()
@@ -617,6 +630,34 @@ fn handle_get_fleet_cves(
                     );
                     let (fix_strategy, fix_strategy_label, upgrade_minor) =
                         classify_fix_strategy(&summary.os_version, &f.installed_evr, &f.fixed_evr);
+                    let (patchable_now, patch_status, mirror_available_evr, mirror_repo_id) =
+                        if track != "A" || f.fixed_evr.trim().is_empty() {
+                            (false, "unfixed".to_string(), String::new(), String::new())
+                        } else if !upgrade_minor.is_empty() {
+                            (
+                                false,
+                                "minor_upgrade_required".to_string(),
+                                String::new(),
+                                String::new(),
+                            )
+                        } else if let Some((checked_any, pkg_map)) = agent_mirror_info {
+                            if *checked_any {
+                                if let Some((m_evr, m_repo)) = pkg_map.get(&f.package_name) {
+                                    (true, "patchable_now".to_string(), m_evr.clone(), m_repo.clone())
+                                } else {
+                                    (
+                                        false,
+                                        "mirror_missing".to_string(),
+                                        String::new(),
+                                        String::new(),
+                                    )
+                                }
+                            } else {
+                                (true, "patchable_now".to_string(), String::new(), String::new())
+                            }
+                        } else {
+                            (true, "patchable_now".to_string(), String::new(), String::new())
+                        };
                     acc.hosts.push(FleetHostExposure {
                         agent_id: agent_id.clone(),
                         hostname: summary.hostname.clone(),
@@ -655,6 +696,10 @@ fn handle_get_fleet_cves(
                         fix_strategy: fix_strategy.to_string(),
                         fix_strategy_label,
                         upgrade_minor,
+                        patchable_now,
+                        patch_status,
+                        mirror_available_evr,
+                        mirror_repo_id,
                         excepted,
                         exception: matched_exc,
                     });
@@ -668,6 +713,9 @@ fn handle_get_fleet_cves(
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let kev_only = query
         .get("kev_only")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let patchable_only = query
+        .get("patchable_only")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let sev_filter = query
         .get("severity")
@@ -697,10 +745,14 @@ fn handle_get_fleet_cves(
     let mut kev_cves = 0usize;
     let mut track_a_cves = 0usize;
     let mut track_b_cves = 0usize;
+    let mut patchable_now_cves = 0usize;
+    let mut minor_upgrade_only_cves = 0usize;
+    let mut mirror_missing_cves = 0usize;
     let mut active_hosts_set: HashSet<String> = HashSet::new();
 
     struct BuiltItem {
         has_kev: bool,
+        patchable_now: bool,
         risk_score: f64,
         max_epss: f64,
         max_cvss: f64,
@@ -735,6 +787,18 @@ fn handle_get_fleet_cves(
             }
             if acc.track == "A" {
                 track_a_cves += 1;
+                let any_now = acc.hosts.iter().any(|h| !h.excepted && h.patchable_now);
+                let any_minor = acc
+                    .hosts
+                    .iter()
+                    .any(|h| !h.excepted && h.patch_status == "minor_upgrade_required");
+                if any_now {
+                    patchable_now_cves += 1;
+                } else if any_minor {
+                    minor_upgrade_only_cves += 1;
+                } else {
+                    mirror_missing_cves += 1;
+                }
             } else {
                 track_b_cves += 1;
             }
@@ -860,6 +924,10 @@ fn handle_get_fleet_cves(
                     "fix_strategy": h.fix_strategy,
                     "fix_strategy_label": h.fix_strategy_label,
                     "upgrade_minor": h.upgrade_minor,
+                    "patchable_now": h.patchable_now,
+                    "patch_status": h.patch_status,
+                    "mirror_available_evr": h.mirror_available_evr,
+                    "mirror_repo_id": h.mirror_repo_id,
                     "excepted": h.excepted,
                     "exception_id": h.exception.as_ref().map(|e| e.exception_id.as_str()),
                 })
@@ -886,9 +954,48 @@ fn handle_get_fleet_cves(
             }
         }
 
+        let patchable_hosts_count: usize = visible_hosts
+            .iter()
+            .filter(|h| !h.excepted && h.patchable_now)
+            .map(|h| {
+                if h.agent_id.is_empty() {
+                    h.hostname.as_str()
+                } else {
+                    h.agent_id.as_str()
+                }
+            })
+            .collect::<HashSet<_>>()
+            .len();
+        let minor_upgrade_hosts_count: usize = visible_hosts
+            .iter()
+            .filter(|h| !h.excepted && h.patch_status == "minor_upgrade_required")
+            .map(|h| {
+                if h.agent_id.is_empty() {
+                    h.hostname.as_str()
+                } else {
+                    h.agent_id.as_str()
+                }
+            })
+            .collect::<HashSet<_>>()
+            .len();
+        let mirror_missing_hosts_count: usize = visible_hosts
+            .iter()
+            .filter(|h| !h.excepted && h.patch_status == "mirror_missing")
+            .map(|h| {
+                if h.agent_id.is_empty() {
+                    h.hostname.as_str()
+                } else {
+                    h.agent_id.as_str()
+                }
+            })
+            .collect::<HashSet<_>>()
+            .len();
+        let item_patchable_now = patchable_hosts_count > 0;
+
         let primary_fix_strategy = visible_hosts
             .iter()
-            .find(|h| !h.fix_strategy_label.is_empty())
+            .find(|h| !h.excepted && h.patchable_now)
+            .or_else(|| visible_hosts.iter().find(|h| !h.fix_strategy_label.is_empty()))
             .map(|h| {
                 (
                     h.fix_strategy.as_str(),
@@ -919,6 +1026,10 @@ fn handle_get_fleet_cves(
             "cwe": dossier.cwe,
             "risk_score": risk_score,
             "track": acc.track,
+            "patchable_now": item_patchable_now,
+            "patchable_hosts_count": patchable_hosts_count,
+            "minor_upgrade_hosts_count": minor_upgrade_hosts_count,
+            "mirror_missing_hosts_count": mirror_missing_hosts_count,
             "fix_strategy": primary_fix_strategy.0,
             "fix_strategy_label": primary_fix_strategy.1,
             "upgrade_minor": primary_fix_strategy.2,
@@ -943,6 +1054,7 @@ fn handle_get_fleet_cves(
 
         built_items.push(BuiltItem {
             has_kev: acc.has_kev,
+            patchable_now: item_patchable_now,
             risk_score,
             max_epss: acc.max_epss,
             max_cvss: acc.max_cvss,
@@ -961,6 +1073,9 @@ fn handle_get_fleet_cves(
             return false;
         }
         if kev_only && !it.has_kev {
+            return false;
+        }
+        if patchable_only && !it.patchable_now {
             return false;
         }
         if let Some(ref sev) = sev_filter {
@@ -984,6 +1099,7 @@ fn handle_get_fleet_cves(
     built_items.sort_by(|a, b| {
         b.has_kev
             .cmp(&a.has_kev)
+            .then_with(|| b.patchable_now.cmp(&a.patchable_now))
             .then_with(|| {
                 b.risk_score
                     .partial_cmp(&a.risk_score)
@@ -1023,6 +1139,9 @@ fn handle_get_fleet_cves(
             "kev_cves": kev_cves,
             "track_a_cves": track_a_cves,
             "track_b_cves": track_b_cves,
+            "patchable_now_cves": patchable_now_cves,
+            "minor_upgrade_only_cves": minor_upgrade_only_cves,
+            "mirror_missing_cves": mirror_missing_cves,
             "affected_hosts_total": active_hosts_set.len(),
             "intel_kev_count": intel_kev_count,
             "intel_epss_count": intel_epss_count,

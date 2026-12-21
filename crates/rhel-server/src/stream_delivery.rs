@@ -2524,9 +2524,39 @@ pub fn resolve_package_action_with_sources(
         return build_resolved_package_plan(&merged.selected);
     }
 
+    let mut any_strictly_newer = false;
     for spec in packages {
         let pkg = merged.find_package_spec(spec, downgrade_only)?;
-        merged.enqueue_pkg(pkg, &mut queue);
+        if action_kind == "pkg_upgrade" && !installed.is_empty() {
+            let inst_same = installed.iter().find(|i| {
+                i.name == pkg.name && (i.arch.is_empty() || i.arch == pkg.arch || pkg.arch == "noarch")
+            });
+            let is_newer = match inst_same {
+                Some(inst) => {
+                    compare_evr(
+                        &pkg.epoch,
+                        &pkg.version,
+                        &pkg.release,
+                        &inst.epoch,
+                        &inst.version,
+                        &inst.release,
+                    ) == std::cmp::Ordering::Greater
+                }
+                None => true,
+            };
+            if is_newer {
+                any_strictly_newer = true;
+                merged.enqueue_pkg(pkg, &mut queue);
+            }
+        } else {
+            merged.enqueue_pkg(pkg, &mut queue);
+        }
+    }
+    if action_kind == "pkg_upgrade" && !installed.is_empty() && !any_strictly_newer {
+        return Err(
+            "no package upgrades available in selected repositories (already at latest version in mirror; minor OS upgrade or mirror sync may be required)"
+                .to_string(),
+        );
     }
     merged.close_dependencies(queue);
 

@@ -918,12 +918,13 @@
     <div class="metric-strip">
       <div><span>활성 CVE (예외 제외)</span><strong id="fleetActiveCves">—</strong><span id="fleetActiveSub">전체 — · 예외 —</span></div>
       <div><span>CISA KEV 악용 CVE</span><strong id="fleetKevCves" style="color:var(--kev);">—</strong><span id="fleetIntelSub">KEV 피드 — · EPSS —</span></div>
-      <div><span>패치 가능 (Track A)</span><strong id="fleetTrackACves">—</strong><span id="fleetTrackSub">Track B — · 영향 호스트 —대</span></div>
+      <div><span>즉시 패치 가능 (미러 보유)</span><strong id="fleetTrackACves">—</strong><span id="fleetTrackSub">판올림 필요 — · 미러 미보유 — · Track B —</span></div>
     </div>
 
     <div class="toolbar">
       <div class="toolbar-group">
         <label><input type="checkbox" id="fleetKevOnly" data-change="loadFleetCves" /> KEV만</label>
+        <label title="로컬 미러에 현재 판 최신 패치 RPM이 실제로 존재하는 즉시 패치 대상만 표시합니다"><input type="checkbox" id="fleetPatchableOnly" data-change="loadFleetCves" /> 즉시 패치 가능만</label>
         <select id="fleetSeverityFilter" aria-label="심각도 필터" data-change="loadFleetCves">
           <option value="">전체 심각도</option>
           <option value="critical">Critical</option>

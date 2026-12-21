@@ -3542,6 +3542,108 @@ fn handle_retry_failed_batch(
     );
 }
 
+pub(super) type MirrorPkgMap = std::collections::HashMap<String, (String, String)>;
+pub(super) type AgentMirrorUpgradeMap = std::collections::HashMap<String, (bool, MirrorPkgMap)>;
+
+/// For every active enrolled agent, checks its pinned (or default EUS) local mirror repos
+/// and returns `agent_id -> (checked_any_repo, pkg_name -> (best_mirror_evr, repo_id))`
+/// containing ONLY packages where the mirror repo has a strictly newer EVR than installed.
+pub(super) fn build_agent_mirror_upgrade_map(state: &AppState) -> AgentMirrorUpgradeMap {
+    let agents = state.auth.list_agents();
+    let pinned_map = state.node_ops.list_all_pinned_repos();
+    let external_sources = configured_external_sources(state);
+    let mut repo_cache: std::collections::HashMap<
+        String,
+        Option<crate::stream_delivery::MirrorRepoIndex>,
+    > = std::collections::HashMap::new();
+    let mut out = std::collections::HashMap::new();
+
+    for agt in agents {
+        if agt.revoked {
+            continue;
+        }
+        let Some(installed) = extract_installed_packages_from_snapshot(state, &agt.agent_id) else {
+            continue;
+        };
+        let check_repos: Vec<String> = match pinned_map.get(&agt.agent_id) {
+            Some(p) if !p.is_empty() => p.clone(),
+            _ => default_eus_repos_for_agent(&agt.os_version, &agt.arch, false),
+        };
+        for rid in &check_repos {
+            repo_cache.entry(rid.clone()).or_insert_with(|| {
+                state
+                    .stream_gateway
+                    .load_repo_index_with_sources(rid, &external_sources)
+                    .ok()
+            });
+        }
+        let checked_repos: Vec<&String> = check_repos
+            .iter()
+            .filter(|rid| repo_cache.get(*rid).and_then(Option::as_ref).is_some())
+            .collect();
+        let checked_any = !checked_repos.is_empty();
+        let mut pkg_map = std::collections::HashMap::new();
+        if checked_any {
+            for inst in &installed {
+                if inst.name == "gpg-pubkey" {
+                    continue;
+                }
+                let mut best: Option<(&str, &crate::stream_delivery::MirrorPkg)> = None;
+                for rid in &checked_repos {
+                    let Some(idx) = repo_cache.get(*rid).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    if let Some(ids) = idx.by_name.get(&inst.name) {
+                        for &i in ids {
+                            let cand = &idx.packages[i];
+                            let arch_ok = if inst.arch.is_empty() {
+                                cand.arch == agt.arch || cand.arch == "noarch"
+                            } else {
+                                cand.arch == inst.arch || cand.arch == "noarch"
+                            };
+                            if !arch_ok {
+                                continue;
+                            }
+                            if best.is_none_or(|(_, b)| {
+                                compare_evr(
+                                    &cand.epoch,
+                                    &cand.version,
+                                    &cand.release,
+                                    &b.epoch,
+                                    &b.version,
+                                    &b.release,
+                                ) == std::cmp::Ordering::Greater
+                            }) {
+                                best = Some((rid.as_str(), cand));
+                            }
+                        }
+                    }
+                }
+                if let Some((repo_id, cand)) = best {
+                    if compare_evr(
+                        &cand.epoch,
+                        &cand.version,
+                        &cand.release,
+                        &inst.epoch,
+                        &inst.version,
+                        &inst.release,
+                    ) == std::cmp::Ordering::Greater
+                    {
+                        let evr = if cand.epoch.is_empty() || cand.epoch == "0" {
+                            format!("{}-{}", cand.version, cand.release)
+                        } else {
+                            format!("{}:{}-{}", cand.epoch, cand.version, cand.release)
+                        };
+                        pkg_map.insert(inst.name.clone(), (evr, repo_id.to_string()));
+                    }
+                }
+            }
+        }
+        out.insert(agt.agent_id, (checked_any, pkg_map));
+    }
+    out
+}
+
 fn handle_fleet_updates(stream: &mut TcpStream, state: &AppState) {
     let agents = state.auth.list_agents();
     let pinned_map = state.node_ops.list_all_pinned_repos();
