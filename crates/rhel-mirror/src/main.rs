@@ -1,11 +1,77 @@
-//! Command line: `rhel-mirror --config mirror.json [--repo ID]... [--dry-run] [--prune]`.
+//! Command line:
+//!   `rhel-mirror --config mirror.json [--repo ID]... [--dry-run] [--prune]`
+//!   `rhel-mirror snapshot --dest <dir> [--id <id>] [--label <text>] [--repo <id>]...`
+//!   `rhel-mirror diff --dest <dir> [--from <base-id>] --to <target-id>`
+//!   `rhel-mirror export --dest <dir> [--from <base-id>] --to <target-id> --out <pack.zip>`
+//!   `rhel-mirror import --dest <dir> --file <pack.zip> [--allow-missing-parent] [--no-prune]`
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use rhel_mirror::pack::{
+    create_snapshot, diff_snapshots, export_pack_zip, import_pack_zip, ImportOptions,
+    PackSignature, SnapshotOptions,
+};
 use rhel_mirror::{run, MirrorConfig, RunOptions};
+
+#[derive(Parser)]
+#[command(name = "rhel-mirror")]
+struct PackCli {
+    #[command(subcommand)]
+    cmd: PackCmd,
+}
+
+#[derive(Subcommand)]
+enum PackCmd {
+    /// Capture an immutable mirror snapshot manifest under `<dest>/snapshots/`.
+    Snapshot {
+        #[arg(long)]
+        dest: PathBuf,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, default_value = "")]
+        label: String,
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+        #[arg(long)]
+        include_feeds: bool,
+        #[arg(long)]
+        include_runtimes: bool,
+    },
+    /// Show Base or Incremental delta statistics between two snapshots.
+    Diff {
+        #[arg(long)]
+        dest: PathBuf,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: String,
+    },
+    /// Export a Base or Incremental packed `.zip` bundle for air-gap transfer.
+    Export {
+        #[arg(long)]
+        dest: PathBuf,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify and atomically import a Base or Incremental packed `.zip` bundle.
+    Import {
+        #[arg(long)]
+        dest: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        allow_missing_parent: bool,
+        #[arg(long)]
+        no_prune: bool,
+    },
+}
 
 #[derive(Parser)]
 #[command(
@@ -55,6 +121,78 @@ fn main() -> ExitCode {
 }
 
 fn real_main() -> Result<bool> {
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("snapshot" | "diff" | "export" | "import")
+    ) {
+        let cli = PackCli::parse();
+        match cli.cmd {
+            PackCmd::Snapshot {
+                dest,
+                id,
+                label,
+                repos,
+                include_feeds,
+                include_runtimes,
+            } => {
+                let snap = create_snapshot(
+                    &dest,
+                    &SnapshotOptions {
+                        snapshot_id: id,
+                        label,
+                        repos,
+                        include_keys: true,
+                        include_security_feeds: include_feeds,
+                        include_runtimes,
+                    },
+                )?;
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+                return Ok(true);
+            }
+            PackCmd::Diff { dest, from, to } => {
+                let diff = diff_snapshots(&dest, from.as_deref(), &to)?;
+                println!("{}", serde_json::to_string_pretty(&diff)?);
+                return Ok(true);
+            }
+            PackCmd::Export {
+                dest,
+                from,
+                to,
+                out,
+            } => {
+                let rep = export_pack_zip(
+                    &dest,
+                    from.as_deref(),
+                    &to,
+                    &out,
+                    None::<fn(&[u8]) -> Result<PackSignature>>,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(true);
+            }
+            PackCmd::Import {
+                dest,
+                file,
+                allow_missing_parent,
+                no_prune,
+            } => {
+                let rep = import_pack_zip(
+                    &dest,
+                    &file,
+                    &ImportOptions {
+                        allow_missing_parent,
+                        prune_removed: !no_prune,
+                        require_signature: false,
+                        expected_pubkey_hex: None,
+                    },
+                    None::<fn(&[u8], &PackSignature) -> Result<()>>,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(true);
+            }
+        }
+    }
+
     let args = Args::parse();
     let raw =
         std::fs::read(&args.config).with_context(|| format!("read {}", args.config.display()))?;

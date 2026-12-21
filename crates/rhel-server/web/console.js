@@ -581,7 +581,12 @@ async function switchTab(name) {
   byId('pageTitle').focus({ preventScroll: true });
   window.scrollTo(0, 0);
   clearTimeout(pollTimer);
-  if (name === 'repo' && hasAccess('reload')) await loadRepoSources();
+  if (name === 'repo') {
+    if (hasAccess('reload')) await loadRepoSources();
+    if (hasAccess('superadmin')) {
+      await Promise.all([loadMirrorSyncStatus(), loadMirrorSnapshots()]);
+    }
+  }
   if (name === 'graph') renderGraph();
   if (name === 'secdb') {
     await Promise.all([pollSecDbJobs(), loadSecDbImportStatus(), loadSecDbCatalog()]);
@@ -2896,6 +2901,332 @@ async function registerOfflineSingleMirror() {
   if (box) box.textContent = `[등록 완료 ✓] ${msg}`;
   notify(msg);
   await Promise.all([refreshAll(state.currentScanId), loadRepoSources()]);
+}
+
+let mirrorSyncPollTimer = null;
+
+async function loadMirrorSyncStatus() {
+  clearTimeout(mirrorSyncPollTimer);
+  const badge = byId('mirrorSyncStateBadge');
+  const sumEl = byId('mirrorSyncSummaryLine');
+  const logEl = byId('mirrorSyncLogBox');
+  const runBtn = byId('mirrorSyncRunBtn');
+  if (!badge) return;
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/sync/status', { cache: 'no-store' });
+  if (!res || !res.ok) {
+    badge.textContent = '조회 권한 필요';
+    badge.className = 'pill pill-muted';
+    return;
+  }
+  const data = await res.json().catch(() => ({}));
+  const st = data.sync || {};
+  if (st.running) {
+    badge.textContent = `동기화 진행 중 (${st.group || 'all'}${st.dry_run ? ' · Dry-Run' : ''})`;
+    badge.className = 'pill pill-dep';
+    if (runBtn) runBtn.disabled = true;
+    mirrorSyncPollTimer = setTimeout(() => { loadMirrorSyncStatus().catch(() => {}); }, 3000);
+  } else {
+    if (runBtn) runBtn.disabled = false;
+    if (st.last_exit_code === 0) {
+      badge.textContent = `최근 실행 성공 (${formatUnixLocalTime(st.finished_at)})`;
+      badge.className = 'pill pill-safe';
+    } else if (st.last_exit_code != null) {
+      badge.textContent = `최근 실행 오류 (exit=${st.last_exit_code})`;
+      badge.className = 'pill pill-critical';
+    } else {
+      badge.textContent = '대기 중 (자동 타이머 연동)';
+      badge.className = 'pill pill-safe';
+    }
+  }
+  const auto = data.last_auto_summary;
+  if (sumEl && auto && auto.groups) {
+    const bits = Object.entries(auto.groups).map(([k, v]) => {
+      if (v.error) return `${k}: 오류`;
+      const dl = Number(v.downloaded_files || 0);
+      const mb = (Number(v.downloaded_bytes || 0) / (1024 * 1024)).toFixed(1);
+      return `${k} (발행 ${v.published || 0}/${v.total || 0}${dl > 0 ? `, 신규 ${dl}건/${mb}MiB` : ', 변경 없음'})`;
+    });
+    sumEl.textContent = `최근 자동 동기화 (${auto.stamp || '-'}) · ${bits.join(' | ')}`;
+  }
+  const tail = Array.isArray(data.log_tail) ? data.log_tail : [];
+  if (logEl) {
+    if (tail.length > 0 && (st.running || st.finished_at > 0)) {
+      logEl.hidden = false;
+      logEl.textContent = tail.join('\n');
+      logEl.scrollTop = logEl.scrollHeight;
+    } else {
+      logEl.hidden = true;
+    }
+  }
+}
+
+async function runRemoteMirrorSync() {
+  const group = byId('mirrorSyncGroupSelect')?.value || 'all';
+  const dryRun = Boolean(byId('mirrorSyncDryRunChk')?.checked);
+  const prune = Boolean(byId('mirrorSyncPruneChk')?.checked);
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/sync/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ group, dry_run: dryRun, prune })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    notify('원격 미러 동기화 시작 실패: ' + (out.error || res.status));
+    return;
+  }
+  notify(`원격 → 로컬 미러 동기화를 시작했습니다 (그룹: ${group}${dryRun ? ', Dry-Run' : ''}).`);
+  await loadMirrorSyncStatus();
+}
+
+async function loadMirrorSnapshots() {
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/snapshots', { cache: 'no-store' });
+  if (!res || !res.ok) return;
+  const data = await res.json().catch(() => ({}));
+  const snaps = Array.isArray(data.snapshots) ? data.snapshots : [];
+  const exportsList = Array.isArray(data.exports) ? data.exports : [];
+  const importsList = Array.isArray(data.imports) ? data.imports : [];
+
+  const badge = byId('mirrorSnapCountBadge');
+  if (badge) {
+    badge.textContent = `스냅샷 ${snaps.length}개 · ZIP 팩 ${exportsList.length}개`;
+    badge.className = snaps.length > 0 ? 'pill pill-safe' : 'pill pill-muted';
+  }
+
+  const fromSel = byId('mirrorExportFromSelect');
+  const toSel = byId('mirrorExportToSelect');
+  if (fromSel) {
+    const prevFrom = fromSel.value;
+    fromSel.textContent = '';
+    fromSel.appendChild(domEl('option', { value: '', text: '(없음 — 전체 베이스 팩 생성)' }));
+    snaps.forEach(s => {
+      const sz = formatPlannerBytes(s.total_blob_bytes || 0);
+      fromSel.appendChild(domEl('option', {
+        value: s.snapshot_id,
+        text: `${s.snapshot_id} (${s.repo_count}리포 · ${s.total_unique_blobs} RPM · ${sz})${s.label ? ` — ${s.label}` : ''}`
+      }));
+    });
+    if (prevFrom && snaps.some(s => s.snapshot_id === prevFrom)) fromSel.value = prevFrom;
+    else if (snaps.length >= 2) fromSel.value = snaps[1].snapshot_id;
+  }
+  if (toSel) {
+    const prevTo = toSel.value;
+    toSel.textContent = '';
+    if (snaps.length === 0) {
+      toSel.appendChild(domEl('option', { value: '', text: '스냅샷을 먼저 생성하세요' }));
+    } else {
+      snaps.forEach(s => {
+        const sz = formatPlannerBytes(s.total_blob_bytes || 0);
+        toSel.appendChild(domEl('option', {
+          value: s.snapshot_id,
+          text: `${s.snapshot_id} (${s.repo_count}리포 · ${s.total_unique_blobs} RPM · ${sz})${s.label ? ` — ${s.label}` : ''}`
+        }));
+      });
+      toSel.value = (prevTo && snaps.some(s => s.snapshot_id === prevTo)) ? prevTo : snaps[0].snapshot_id;
+    }
+  }
+
+  const expBox = byId('mirrorExportFilesList');
+  if (expBox) {
+    expBox.textContent = '';
+    if (exportsList.length === 0) {
+      expBox.textContent = '생성된 ZIP 파일이 없습니다.';
+    } else {
+      exportsList.slice(0, 12).forEach(f => {
+        const row = domEl('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid var(--border);' },
+          domEl('div', {},
+            domEl('span', { className: f.kind === 'incremental' ? 'pill pill-dep' : 'pill pill-safe', text: f.kind === 'incremental' ? '증분' : '베이스' }),
+            domEl('span', { className: 'mono', style: 'margin-left:6px;font-size:11.5px;', text: f.filename || '' }),
+            domEl('span', { style: 'margin-left:6px;color:var(--muted);font-size:11px;', text: formatPlannerBytes(f.size_bytes || 0) })
+          ),
+          domEl('a', {
+            className: 'sm primary',
+            style: 'text-decoration:none;padding:3px 8px;border-radius:4px;',
+            href: f.download_url || '#',
+            download: f.filename || '',
+            text: 'ZIP 다운로드'
+          })
+        );
+        expBox.appendChild(row);
+      });
+    }
+  }
+
+  const snapBox = byId('mirrorSnapshotsTableBox');
+  if (snapBox) {
+    snapBox.textContent = '';
+    if (snaps.length === 0 && importsList.length === 0) {
+      snapBox.textContent = '생성된 스냅샷이나 반입 이력이 없습니다.';
+    } else {
+      snaps.slice(0, 10).forEach(s => {
+        snapBox.appendChild(domEl('div', { style: 'padding:4px 0;border-bottom:1px solid var(--border);' },
+          domEl('strong', { className: 'mono', text: s.snapshot_id }),
+          domEl('span', { style: 'margin-left:6px;color:var(--muted);', text: `리포 ${s.repo_count} · RPM ${s.total_unique_blobs} (${formatPlannerBytes(s.total_blob_bytes || 0)})${s.label ? ` · ${s.label}` : ''}` })
+        ));
+      });
+      if (importsList.length > 0) {
+        snapBox.appendChild(domEl('div', { style: 'font-weight:700;margin-top:8px;margin-bottom:4px;', text: `최근 ZIP 반입 이력 (${importsList.length}건)` }));
+        importsList.slice(0, 8).forEach(im => {
+          snapBox.appendChild(domEl('div', { className: 'mono', style: 'font-size:11px;padding:3px 0;border-bottom:1px solid var(--border);', text: `[${im.kind}] ${im.snapshot_id} · 신규 블롭 ${im.blobs_added} (재사용 ${im.blobs_reused}) · 리포 ${(im.repos_updated || []).length} · 서명 ${im.signature_status || '-'}` }));
+        });
+      }
+    }
+  }
+}
+
+async function createMirrorSnapshot() {
+  const label = (byId('mirrorSnapLabelInput')?.value || '').trim();
+  const reposRaw = (byId('mirrorSnapReposInput')?.value || '').trim();
+  const repos = reposRaw ? reposRaw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean) : [];
+  const includeKeys = Boolean(byId('mirrorSnapIncludeKeys')?.checked);
+  const includeFeeds = Boolean(byId('mirrorSnapIncludeFeeds')?.checked);
+  const includeRuntimes = Boolean(byId('mirrorSnapIncludeRuntimes')?.checked);
+  const st = byId('mirrorExportStatus');
+  if (st) st.textContent = '현재 미러 스냅샷 매니페스트 생성 중...';
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/snapshots', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      label,
+      repos,
+      include_keys: includeKeys,
+      include_security_feeds: includeFeeds,
+      include_runtimes: includeRuntimes
+    })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = '스냅샷 생성 실패: ' + (out.error || res.status);
+    if (st) st.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const msg = `스냅샷 생성 완료: ${out.snapshot_id} (리포 ${out.repo_count}개 · 고유 RPM ${out.total_unique_blobs}개 · ${formatPlannerBytes(out.total_blob_bytes || 0)})`;
+  if (st) st.textContent = msg;
+  notify(msg);
+  await loadMirrorSnapshots();
+}
+
+async function previewMirrorSnapshotDiff() {
+  const fromId = (byId('mirrorExportFromSelect')?.value || '').trim() || null;
+  const toId = (byId('mirrorExportToSelect')?.value || '').trim();
+  if (!toId) {
+    notify('먼저 대상 스냅샷을 선택하세요.');
+    return;
+  }
+  const st = byId('mirrorExportStatus');
+  if (st) st.textContent = '차분 계산 중...';
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/diff', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from_snapshot_id: fromId, to_snapshot_id: toId })
+  });
+  if (!res) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = '차분 계산 실패: ' + (d.error || res.status);
+    if (st) st.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const kindLabel = d.kind === 'incremental' ? `증분 (${d.base_snapshot_id} → ${d.target_snapshot_id})` : `베이스 (${d.target_snapshot_id})`;
+  const msg = `[미리보기 · ${kindLabel}] 변경 리포 ${(d.changed_repos || []).length}개 · 포함될 신규 RPM ${d.added_blobs_count}개 (${formatPlannerBytes(d.estimated_pack_bytes || 0)}) · 중복 생략 ${d.skipped_existing_blobs_count}개 (${formatPlannerBytes(d.saved_bytes || 0)} 절감)`;
+  if (st) st.textContent = msg;
+  notify(msg);
+}
+
+async function exportMirrorPackZip() {
+  const fromId = (byId('mirrorExportFromSelect')?.value || '').trim() || null;
+  const toId = (byId('mirrorExportToSelect')?.value || '').trim();
+  if (!toId) {
+    notify('먼저 대상 스냅샷을 선택하세요.');
+    return;
+  }
+  const st = byId('mirrorExportStatus');
+  if (st) st.textContent = '서명된 Packed ZIP 파일 생성 중... (용량에 따라 수 초~수 분 소요)';
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/export', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from_snapshot_id: fromId, to_snapshot_id: toId })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = 'ZIP 팩 생성 실패: ' + (out.error || res.status);
+    if (st) st.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const msg = `ZIP 팩 생성 완료: ${out.zip_filename} (${formatPlannerBytes(out.zip_bytes || 0)} · 신규 RPM ${out.included_blobs_count}개 · 중복 생략 ${out.skipped_existing_blobs_count}개 · Ed25519 서명됨)`;
+  if (st) st.textContent = msg;
+  notify(msg);
+  await loadMirrorSnapshots();
+}
+
+async function importMirrorPackUpload() {
+  const fileInput = byId('mirrorImportZipFile');
+  const file = fileInput && fileInput.files && fileInput.files[0];
+  if (!file) {
+    notify('먼저 반입할 .zip 팩 파일을 선택하세요.');
+    return;
+  }
+  const requireSig = Boolean(byId('mirrorImportRequireSig')?.checked);
+  const prune = Boolean(byId('mirrorImportPrune')?.checked);
+  const st = byId('mirrorImportStatus');
+  if (st) st.textContent = `${file.name} (${formatPlannerBytes(file.size)}) 업로드 및 무결성 검증·반입 중...`;
+  const qs = `require_signature=${requireSig ? '1' : '0'}&prune_removed=${prune ? '1' : '0'}`;
+  const res = await maintenanceFetch('superadmin', `/api/v1/mirror-ops/import?${qs}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/zip' },
+    body: file
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = 'ZIP 반입 실패: ' + (out.error || res.status);
+    if (st) st.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const msg = `ZIP 반입 완료 [${out.kind}]: 스냅샷 ${out.snapshot_id} · 신규 블롭 ${out.blobs_added}개 (재사용 ${out.blobs_reused}개) · 갱신 리포 ${(out.repos_updated || []).length}개 · 서명 ${out.signature_status}`;
+  if (st) st.textContent = msg;
+  notify(msg);
+  if (fileInput) fileInput.value = '';
+  await Promise.all([loadMirrorSnapshots(), loadRepoSources().catch(() => {})]);
+}
+
+async function importMirrorPackFromPath() {
+  const zipPath = (byId('mirrorImportZipPath')?.value || '').trim();
+  if (!zipPath) {
+    notify('반입할 로컬/NAS .zip 파일 경로를 입력하세요.');
+    return;
+  }
+  const requireSig = Boolean(byId('mirrorImportRequireSig')?.checked);
+  const prune = Boolean(byId('mirrorImportPrune')?.checked);
+  const st = byId('mirrorImportStatus');
+  if (st) st.textContent = `${zipPath} 무결성 검증 및 반입 중...`;
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/import-path', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      zip_path: zipPath,
+      require_signature: requireSig,
+      prune_removed: prune
+    })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = '경로 ZIP 반입 실패: ' + (out.error || res.status);
+    if (st) st.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const msg = `ZIP 반입 완료 [${out.kind}]: 스냅샷 ${out.snapshot_id} · 신규 블롭 ${out.blobs_added}개 (재사용 ${out.blobs_reused}개) · 갱신 리포 ${(out.repos_updated || []).length}개 · 서명 ${out.signature_status}`;
+  if (st) st.textContent = msg;
+  notify(msg);
+  await Promise.all([loadMirrorSnapshots(), loadRepoSources().catch(() => {})]);
 }
 
 async function saveRepoServerSettings() {
@@ -11958,6 +12289,14 @@ const consoleActions = new Map(Object.entries({
   runRemovalImpactForSelected,
   runUpdateCheck,
   saveRepoServerSettings,
+  loadMirrorSyncStatus,
+  runRemoteMirrorSync,
+  loadMirrorSnapshots,
+  createMirrorSnapshot,
+  previewMirrorSnapshotDiff,
+  exportMirrorPackZip,
+  importMirrorPackUpload,
+  importMirrorPackFromPath,
   setRepoRegisterMode,
   discoverOfflineMirror,
   importOfflineMirror,

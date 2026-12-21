@@ -19,6 +19,7 @@
 pub mod feeds;
 pub mod fetch;
 pub mod metadata;
+pub mod pack;
 pub mod redhat;
 pub mod runtimes;
 pub mod select;

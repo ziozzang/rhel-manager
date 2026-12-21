@@ -75,6 +75,11 @@ impl Limits {
                 self.scan_bytes
             }
             ("POST", "/api/v1/trust/internal-gpg/sign-rpm") => self.scan_bytes.max(64 << 20),
+            ("POST", "/api/v1/mirror-ops/import") => env::var("RHEL_HTTP_PACK_BYTES")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(512 << 20),
             ("POST", "/api/v1/secdb/upload") => self
                 .secdb_bytes
                 .min(rhel_secdb_core::delivery::MAX_DATABASE),

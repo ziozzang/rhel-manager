@@ -13,6 +13,7 @@ path = "src/main.rs"
 zeroize.workspace = true
 rustix = { version = "1", features = ["fs"] }
 rhel-solv = { path = "../rhel-solv" }
+rhel-mirror = { path = "../rhel-mirror" }
 rhel-mirror-policy = { path = "../rhel-mirror-policy" }
 anyhow.workspace = true
 rhel-nodelink = { path = "../rhel-nodelink", features = ["server"] }

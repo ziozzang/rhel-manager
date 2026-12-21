@@ -144,6 +144,12 @@ pub(super) fn policy(method: &str, path: &str) -> Option<(Role, &'static str)> {
         ("POST", p) if p.starts_with("/api/v1/trust/") => {
             return Some((Role::SuperAdmin, "trust.write"))
         }
+        ("GET", p) if p.starts_with("/api/v1/mirror-ops/") => {
+            return Some((Role::SuperAdmin, "mirror_ops.read"))
+        }
+        ("POST" | "DELETE", p) if p.starts_with("/api/v1/mirror-ops/") => {
+            return Some((Role::SuperAdmin, "mirror_ops.write"))
+        }
         ("GET", p) if p.starts_with("/api/v1/node-ops/agents/") && p.ends_with("/next") => {
             return None; // agent bearer auth checked in handler
         }

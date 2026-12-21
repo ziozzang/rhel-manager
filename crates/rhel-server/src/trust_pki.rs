@@ -514,6 +514,49 @@ impl TrustPki {
         })
     }
 
+    /// Signs arbitrary canonical payload bytes using the active Ed25519 signing key.
+    /// Returns `(key_id, pubkey_hex, payload_sha256, signature_hex)`.
+    pub fn sign_raw_bytes(&self, payload: &[u8]) -> Result<(String, String, String, String), String> {
+        let guard = self.chain.read().unwrap();
+        let now = unix_now();
+        let active_entry = guard
+            .policy
+            .delegated_keys
+            .iter()
+            .find(|k| k.key_id == guard.policy.active_key_id)
+            .ok_or_else(|| "active signing key missing from trust policy".to_string())?;
+        if active_entry.revoked || guard.policy.revoked_key_ids.contains(&active_entry.key_id) {
+            return Err("active signing key is revoked; rotate signing key first".to_string());
+        }
+        if now >= active_entry.not_after {
+            return Err("active signing key expired; rotate signing key first".to_string());
+        }
+        let digest = sha256_hex(payload);
+        let sig = guard.active_keypair.sign(payload);
+        Ok((
+            active_entry.key_id.clone(),
+            active_entry.pubkey_hex.clone(),
+            digest,
+            hex::encode(sig.as_ref()),
+        ))
+    }
+
+    /// Verifies a raw Ed25519 signature over `payload` using `pubkey_hex`.
+    pub fn verify_ed25519_raw(
+        payload: &[u8],
+        pubkey_hex: &str,
+        sig_hex: &str,
+    ) -> Result<(), String> {
+        let pk_bytes =
+            hex::decode(pubkey_hex.trim()).map_err(|e| format!("invalid pubkey_hex: {e}"))?;
+        let sig_bytes =
+            hex::decode(sig_hex.trim()).map_err(|e| format!("invalid signature_hex: {e}"))?;
+        let verifier = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, pk_bytes);
+        verifier
+            .verify(payload, &sig_bytes)
+            .map_err(|_| "Ed25519 signature verification failed".to_string())
+    }
+
     /// Rotates the server signing key: generates a fresh Ed25519 key, increments policy
     /// generation monotonically, re-signs with the Root key, and persists atomically.
     pub fn rotate_signing_key(

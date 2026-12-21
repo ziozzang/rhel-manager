@@ -588,6 +588,104 @@
       </div>
     </div>
 
+    <div class="card card-pad" id="mirrorRemoteSyncCard">
+      <div class="card-title">
+        <span>원격 저장소 → 로컬 미러 증분 동기화 (rhel-mirror)</span>
+        <div class="toolbar-group">
+          <span id="mirrorSyncStateBadge" class="pill pill-muted">상태 확인 중...</span>
+          <button type="button" class="sm" data-click="loadMirrorSyncStatus">상태 새로고침</button>
+        </div>
+      </div>
+      <div id="mirrorSyncSummaryLine" class="status-banner" style="margin-bottom:8px;">원격 저장소(RHEL 9 / EUS / 공개 RPM / 보안 피드 / 언어 런타임)의 변경분만 CAS 풀에 증분 미러링합니다.</div>
+      <div class="form-row">
+        <label>대상 그룹
+          <select id="mirrorSyncGroupSelect">
+            <option value="all">전체 (보안 피드 + 런타임 + 공개 RPM + RHEL 구독)</option>
+            <option value="subscription">RHEL 9 / EUS / CRB 구독 리포</option>
+            <option value="public">공개 RPM (Docker · CUDA · DOCA · K8s · EPEL · PGSQL · Temurin)</option>
+            <option value="security-feeds">보안 피드 24종 (CSAF · VEX · OVAL · KEV · EPSS · OSV)</option>
+            <option value="runtimes">언어 런타임 릴리스 (Node.js · Python · Go)</option>
+          </select>
+        </label>
+        <label title="실제 다운로드 없이 변경된 패키지·메타데이터만 점검합니다"><input type="checkbox" id="mirrorSyncDryRunChk" /> 변경 확인만 (Dry-Run)</label>
+        <label title="업스트림에서 사라진 구버전 패키지를 정리합니다"><input type="checkbox" id="mirrorSyncPruneChk" /> 미사용 파일 정리 (Prune)</label>
+        <button type="button" class="sm primary" id="mirrorSyncRunBtn" data-click="runRemoteMirrorSync">원격 → 로컬 미러 동기화 실행</button>
+      </div>
+      <pre id="mirrorSyncLogBox" class="code-box" style="max-height:180px;overflow:auto;margin-top:8px;white-space:pre-wrap;text-align:left;" hidden></pre>
+    </div>
+
+    <div class="card card-pad" id="mirrorAirgapPackCard">
+      <div class="card-title">
+        <span>에어갭 미러 스냅샷 · 베이스 / 증분(Incremental) ZIP 익스포트 &amp; 파일 반입</span>
+        <div class="toolbar-group">
+          <span id="mirrorSnapCountBadge" class="pill pill-muted">스냅샷 0개</span>
+          <button type="button" class="sm" data-click="loadMirrorSnapshots">스냅샷 · 팩 새로고침</button>
+        </div>
+      </div>
+      <div class="grid-2" style="gap:12px;">
+        <div style="border:1px solid var(--border);border-radius:8px;padding:12px;background:var(--panel-alt);">
+          <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;">① 미러 스냅샷 고정 &amp; 베이스 / 증분 ZIP 익스포트</div>
+          <div class="form-row">
+            <input type="text" id="mirrorSnapLabelInput" aria-label="스냅샷 설명" placeholder="스냅샷 설명 (예: 2026-12 정기 베이스)" style="flex:1;" />
+            <input type="text" id="mirrorSnapReposInput" aria-label="특정 리포 ID (비우면 전체)" placeholder="특정 리포만 (쉼표 구분, 비우면 전체)" style="flex:1;" />
+          </div>
+          <div class="form-row">
+            <label><input type="checkbox" id="mirrorSnapIncludeKeys" checked /> GPG 키 포함</label>
+            <label><input type="checkbox" id="mirrorSnapIncludeFeeds" /> 보안 피드 포함</label>
+            <label><input type="checkbox" id="mirrorSnapIncludeRuntimes" /> 언어 런타임 포함</label>
+            <button type="button" class="sm primary" data-click="createMirrorSnapshot">현재 미러 스냅샷 생성</button>
+          </div>
+          <div style="border-top:1px solid var(--border);margin:10px 0;padding-top:10px;">
+            <div style="font-size:12px;font-weight:700;margin-bottom:6px;">베이스(Base) / 증분(Incremental) Packed ZIP 생성</div>
+            <div class="form-row">
+              <label style="flex:1;">기준 스냅샷 (비우면 전체 베이스)
+                <select id="mirrorExportFromSelect" style="width:100%;margin-top:4px;"><option value="">(없음 — 전체 베이스 팩 생성)</option></select>
+              </label>
+              <label style="flex:1;">대상 스냅샷 (To)
+                <select id="mirrorExportToSelect" style="width:100%;margin-top:4px;"><option value="">스냅샷을 먼저 생성하세요</option></select>
+              </label>
+            </div>
+            <div class="form-row">
+              <button type="button" class="sm" data-click="previewMirrorSnapshotDiff">차분 미리보기 (용량 계산)</button>
+              <button type="button" class="sm primary" data-click="exportMirrorPackZip">서명된 ZIP 팩 생성</button>
+            </div>
+            <div id="mirrorExportStatus" class="status-banner" style="margin-top:6px;"></div>
+          </div>
+          <div style="margin-top:8px;">
+            <div style="font-size:12px;font-weight:700;margin-bottom:4px;">생성된 ZIP 반출 파일 목록</div>
+            <div id="mirrorExportFilesList" style="font-size:12px;color:var(--muted);">생성된 ZIP 파일이 없습니다.</div>
+          </div>
+        </div>
+
+        <div style="border:1px solid var(--border);border-radius:8px;padding:12px;">
+          <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;">② 폐쇄망 Packed ZIP 파일 반입 (Import)</div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+            베이스 또는 증분 <code>.zip</code> 팩을 업로드하거나 서버의 외장 디스크/NAS 경로에서 직접 반입합니다. SHA-256 무결성, Ed25519 서명, 부모 스냅샷 연속성 검증을 통과해야만 원자적으로 반영됩니다.
+          </div>
+          <div class="form-row">
+            <label class="upload" style="min-height:32px;padding:5px 12px;font-size:12px;">
+              ZIP 팩 파일 선택
+              <input type="file" id="mirrorImportZipFile" accept=".zip,application/zip" aria-label="반입할 ZIP 팩 파일" />
+            </label>
+            <button type="button" class="sm primary" data-click="importMirrorPackUpload">선택한 ZIP 파일 반입</button>
+          </div>
+          <div class="form-row" style="margin-top:6px;">
+            <input type="text" id="mirrorImportZipPath" aria-label="대용량 ZIP 로컬 경로" placeholder="대용량(512MB+) USB/NAS 로컬 경로 (예: /mnt/usb/base-snap.zip)" style="flex:1;" />
+            <button type="button" class="sm" data-click="importMirrorPackFromPath">경로에서 반입</button>
+          </div>
+          <div class="form-row" style="margin-top:6px;">
+            <label title="PACK_SIGNATURE.json의 Ed25519 서명이 반드시 있어야 반입을 허용합니다"><input type="checkbox" id="mirrorImportRequireSig" /> Ed25519 서명 필수</label>
+            <label title="새 스냅샷 목록에 없는 구버전 RPM 링크를 정리합니다"><input type="checkbox" id="mirrorImportPrune" checked /> 구버전 링크 정리</label>
+          </div>
+          <div id="mirrorImportStatus" class="status-banner" style="margin-top:6px;"></div>
+          <div style="border-top:1px solid var(--border);margin-top:10px;padding-top:8px;">
+            <div style="font-size:12px;font-weight:700;margin-bottom:4px;">스냅샷 · 반입 이력</div>
+            <div id="mirrorSnapshotsTableBox" style="max-height:200px;overflow:auto;font-size:12px;color:var(--muted);">스냅샷 없음</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-pad" style="padding-bottom:6px;">
         <div class="card-title">

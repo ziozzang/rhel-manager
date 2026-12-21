@@ -4,6 +4,7 @@ mod host_meta_api;
 mod http_limits;
 mod lifecycle;
 mod maintenance;
+mod mirror_ops_api;
 mod node_ops_api;
 mod patch_planner;
 mod sbom_import;
@@ -4032,6 +4033,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 &mut stream,
                 method,
                 path,
+                &body,
+                &admin_actor,
+                &state,
+            );
+        }
+        _ if path.starts_with("/api/v1/mirror-ops/") => {
+            mirror_ops_api::handle_mirror_ops_route(
+                &mut stream,
+                method,
+                path,
+                &query,
                 &body,
                 &admin_actor,
                 &state,
