@@ -2495,6 +2495,7 @@ dependencies = [
  "rhel-core",
  "rhel-crypto",
  "rhel-graph",
+ "rhel-mirror",
  "rhel-mirror-policy",
  "rhel-nodelink",
  "rhel-repocache",
