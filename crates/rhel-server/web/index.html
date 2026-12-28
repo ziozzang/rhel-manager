@@ -741,7 +741,10 @@
           <div id="mirrorExportProgressBox" class="progress-box" hidden>
             <div class="progress-head">
               <span id="mirrorExportProgressLabel">스냅샷 / ZIP 반출 작업 진행 중...</span>
-              <span id="mirrorExportProgressPct" class="progress-pct">0%</span>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span id="mirrorExportProgressPct" class="progress-pct">0%</span>
+                <button type="button" class="sm danger" id="mirrorExportCancelBtn" data-click="cancelActiveMirrorJob" data-args='["mirrorExport"]' hidden>작업 취소</button>
+              </div>
             </div>
             <div class="progress-track"><div id="mirrorExportProgressFill" class="progress-fill active" style="width:0%;"></div></div>
             <div class="progress-sub">
@@ -779,7 +782,10 @@
           <div id="mirrorImportProgressBox" class="progress-box" hidden>
             <div class="progress-head">
               <span id="mirrorImportProgressLabel">ZIP 반입 진행 중...</span>
-              <span id="mirrorImportProgressPct" class="progress-pct">0%</span>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span id="mirrorImportProgressPct" class="progress-pct">0%</span>
+                <button type="button" class="sm danger" id="mirrorImportCancelBtn" data-click="cancelActiveMirrorJob" data-args='["mirrorImport"]' hidden>작업 취소</button>
+              </div>
             </div>
             <div class="progress-track"><div id="mirrorImportProgressFill" class="progress-fill active" style="width:0%;"></div></div>
             <div class="progress-sub">
@@ -801,6 +807,36 @@
             <div id="mirrorSnapshotsTableBox" style="max-height:180px;overflow:auto;font-size:12px;color:var(--muted);">스냅샷 없음</div>
           </div>
         </div>
+      </div>
+    </div>
+
+    <div class="card card-pad" id="mirrorGitGraphCard">
+      <div class="card-title">
+        <span>스냅샷 · 델타 · 현재 상태 그래프 (Git 스타일 변경 추적 · 롤백 · 디스크 정리)</span>
+        <div class="toolbar-group">
+          <button type="button" class="sm primary" id="gitGraphModeRepoBtn" data-click="setMirrorGitGraphMode" data-args='["repo"]'>리포 미러 그래프</button>
+          <button type="button" class="sm" id="gitGraphModeSecDbBtn" data-click="setMirrorGitGraphMode" data-args='["secdb"]'>Sec-DB 그래프</button>
+          <button type="button" class="sm" id="gitGraphScanLiveBtn" data-click="scanMirrorGitLiveDiff" title="최신 스냅샷 대비 현재 NAS 미러의 미커밋 변경분(+/- RPM)을 스캔합니다">LIVE 변경분 스캔</button>
+          <button type="button" class="sm" data-click="pruneOldMirrorSnapshots" title="최근 N개 스냅샷과 사이트 고정·현재 배포 스냅샷만 남기고 오래된 스냅샷과 미사용 RPM 풀을 정리합니다">보존 정책 정리</button>
+          <button type="button" class="sm danger" id="cleanupStalePartsBtn" data-click="cleanupMirrorStaleParts" hidden>미완료 .part 정리</button>
+        </div>
+      </div>
+
+      <div id="mirrorActiveJobsBar" style="margin-bottom:8px;" hidden></div>
+
+      <div id="mirrorGitGraphList" style="display:flex;flex-direction:column;gap:0;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--surface,transparent);">
+        <div style="padding:14px;text-align:center;color:var(--muted);font-size:12px;">보관함을 조회하면 스냅샷·델타·현재 상태 그래프가 표시됩니다.</div>
+      </div>
+
+      <div id="mirrorGitDiffBox" style="margin-top:10px;border:1px solid var(--border);border-radius:8px;padding:10px;" hidden>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+          <strong id="mirrorGitDiffTitle" class="mono" style="font-size:12.5px;">Diff 상세</strong>
+          <div class="toolbar-group">
+            <span id="mirrorGitDiffStats" class="pill pill-dep">-</span>
+            <button type="button" class="sm" data-click="closeMirrorGitDiff">닫기 ✕</button>
+          </div>
+        </div>
+        <div id="mirrorGitDiffBody" style="max-height:320px;overflow:auto;font-size:12px;"></div>
       </div>
     </div>
 

@@ -10,26 +10,29 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rhel_mirror::pack::{
-    build_live_snapshot_manifest, create_snapshot_with_progress, delete_export_pack_in,
-    delete_local_mirror_repo, delete_snapshot, deploy_snapshot_with_progress, diff_against_live,
-    diff_manifests, diff_snapshots, export_pack_zip_with_progress, exports_dir,
-    get_active_deployed_snapshot, import_pack_zip_with_progress, imports_dir, list_export_packs,
+    build_live_snapshot_manifest_cancellable, cleanup_stale_part_files,
+    compute_snapshot_reclaimable_bytes, create_snapshot_with_progress_cancellable,
+    delete_export_pack_in, delete_local_mirror_repo, delete_snapshot,
+    deploy_snapshot_with_progress_cancellable, diff_against_live, diff_against_live_detailed,
+    diff_manifests, diff_snapshots, diff_snapshots_detailed,
+    export_pack_zip_with_progress_cancellable, exports_dir, get_active_deployed_snapshot,
+    import_pack_zip_with_progress_cancellable, imports_dir, is_cancelled_err, list_export_packs,
     list_import_history, list_local_mirror_repos, list_snapshot_pins, list_snapshots,
-    load_snapshot, resolve_pack_file, save_snapshot_manifest, set_snapshot_pin,
-    snapshot_options_from_base, validate_safe_id, ImportOptions, PackProgress, PackSignature,
-    SnapshotOptions,
+    load_snapshot, prune_snapshots_retention, resolve_pack_file, save_snapshot_manifest,
+    set_snapshot_pin, snapshot_options_from_base, validate_safe_id, ImportOptions, PackProgress,
+    PackSignature, SnapshotOptions,
 };
 use rhel_mirror::secdb_pack::{
     create_secdb_snapshot, delete_secdb_snapshot, export_release_pack_zip, export_secdb_pack_zip,
     import_release_pack_zip, import_secdb_pack_zip, inspect_pack_artifact_type,
-    list_secdb_snapshots, load_secdb_snapshot, secdb_snapshot_zst_path, ARTIFACT_TYPE_RELEASE,
-    ARTIFACT_TYPE_SECDB,
+    list_secdb_snapshots, load_secdb_snapshot, materialize_secdb_snapshot_for_deploy,
+    secdb_snapshot_zst_path, ARTIFACT_TYPE_RELEASE, ARTIFACT_TYPE_SECDB,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -57,7 +60,7 @@ fn sync_state() -> &'static Mutex<MirrorSyncState> {
 struct PackJobRecord {
     job_id: String,
     kind: String,
-    status: String, // "running" | "done" | "failed"
+    status: String, // "running" | "done" | "failed" | "cancelled"
     stage: String,
     message: String,
     current_item: String,
@@ -69,6 +72,7 @@ struct PackJobRecord {
     started_at: u64,
     finished_at: u64,
     elapsed_secs: u64,
+    cancel_requested: bool,
     result: Option<Value>,
     error: Option<String>,
 }
@@ -76,6 +80,18 @@ struct PackJobRecord {
 fn pack_jobs() -> &'static Mutex<BTreeMap<String, PackJobRecord>> {
     static JOBS: OnceLock<Mutex<BTreeMap<String, PackJobRecord>>> = OnceLock::new();
     JOBS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn pack_job_cancels() -> &'static Mutex<BTreeMap<String, Arc<AtomicBool>>> {
+    static CANCELS: OnceLock<Mutex<BTreeMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+    CANCELS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn job_cancel_flag(job_id: &str) -> Option<Arc<AtomicBool>> {
+    pack_job_cancels()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(job_id).cloned())
 }
 
 fn next_pack_job_id() -> String {
@@ -108,6 +124,7 @@ fn start_pack_job(kind: &str, stage: &str, message: &str) -> String {
         started_at: now,
         finished_at: 0,
         elapsed_secs: 0,
+        cancel_requested: false,
         result: None,
         error: None,
     };
@@ -115,11 +132,17 @@ fn start_pack_job(kind: &str, stage: &str, message: &str) -> String {
         while map.len() >= 32 {
             if let Some(oldest) = map.keys().next().cloned() {
                 map.remove(&oldest);
+                if let Ok(mut cm) = pack_job_cancels().lock() {
+                    cm.remove(&oldest);
+                }
             } else {
                 break;
             }
         }
         map.insert(id.clone(), rec);
+    }
+    if let Ok(mut cm) = pack_job_cancels().lock() {
+        cm.insert(id.clone(), Arc::new(AtomicBool::new(false)));
     }
     id
 }
@@ -172,12 +195,19 @@ fn fail_pack_job(job_id: &str, err: String) {
     if let Ok(mut map) = pack_jobs().lock() {
         if let Some(rec) = map.get_mut(job_id) {
             let now = unix_now();
-            rec.status = "failed".to_string();
-            rec.stage = "failed".to_string();
-            rec.message = err.clone();
+            if is_cancelled_err(&err) {
+                rec.status = "cancelled".to_string();
+                rec.stage = "cancelled".to_string();
+                rec.message = "사용자 요청으로 작업이 취소되었습니다.".to_string();
+                rec.error = Some("사용자 요청으로 작업이 취소되었습니다.".to_string());
+            } else {
+                rec.status = "failed".to_string();
+                rec.stage = "failed".to_string();
+                rec.message = err.clone();
+                rec.error = Some(err);
+            }
             rec.finished_at = now;
             rec.elapsed_secs = now.saturating_sub(rec.started_at);
-            rec.error = Some(err);
         }
     }
 }
@@ -415,9 +445,15 @@ pub(super) fn handle_mirror_ops_route(
         ("POST", ["sync", "run"]) => handle_sync_run(stream, body, admin_actor, state),
         ("GET", ["jobs"]) => handle_list_pack_jobs(stream),
         ("GET", ["jobs", job_id]) => handle_get_pack_job(stream, job_id),
+        ("POST", ["jobs", job_id, "cancel"]) => {
+            handle_cancel_pack_job(stream, job_id, admin_actor, state)
+        }
         ("GET", ["snapshots"]) => handle_list_snapshots(stream, state),
         ("POST", ["snapshots"]) => handle_create_snapshot(stream, query, body, admin_actor, state),
         ("POST", ["snapshots", "pin"]) => handle_pin_snapshot(stream, body, admin_actor, state),
+        ("POST", ["snapshots", "prune"]) => {
+            handle_prune_snapshots(stream, body, admin_actor, state)
+        }
         ("GET", ["snapshots", snap_id]) => handle_get_snapshot_detail(stream, snap_id, state),
         ("POST", ["snapshots", snap_id, "deploy"]) => {
             handle_deploy_snapshot(stream, query, body, snap_id, admin_actor, state)
@@ -451,6 +487,9 @@ pub(super) fn handle_mirror_ops_route(
         ("POST", ["db", "compact"]) => handle_compact_db(stream, admin_actor, state),
         ("GET", ["backup", "state"]) => handle_backup_state(stream, admin_actor, state),
         ("GET", ["exports"]) => handle_list_exports(stream, state),
+        ("POST", ["exports", "cleanup-parts"]) => {
+            handle_cleanup_part_files(stream, admin_actor, state)
+        }
         ("GET", ["exports", filename]) => handle_download_export(stream, query, filename, state),
         ("POST", ["exports", filename, "apply"]) => {
             handle_apply_export_pack(stream, query, body, filename, admin_actor, state)
@@ -492,6 +531,129 @@ fn handle_get_pack_job(stream: &mut TcpStream, job_id: &str) {
         job.elapsed_secs = unix_now().saturating_sub(job.started_at);
     }
     send_serde_json(stream, 200, &job);
+}
+
+fn handle_cancel_pack_job(
+    stream: &mut TcpStream,
+    job_id: &str,
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let Some(flag) = job_cancel_flag(job_id) else {
+        send_error(stream, 404, "pack job not found");
+        return;
+    };
+    let mut was_running = false;
+    if let Ok(mut map) = pack_jobs().lock() {
+        if let Some(rec) = map.get_mut(job_id) {
+            if rec.status == "running" {
+                was_running = true;
+                rec.cancel_requested = true;
+                rec.message = "취소 요청됨 — 진행 중인 항목 마무리 후 중단 중...".to_string();
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    if !was_running {
+        send_error(stream, 409, "job is no longer running");
+        return;
+    }
+    state.audit.record(
+        admin_actor,
+        "mirror_ops.job.cancel",
+        job_id,
+        "ok",
+        "cancel requested by operator",
+    );
+    send_serde_json(
+        stream,
+        200,
+        &json!({ "ok": true, "job_id": job_id, "cancel_requested": true }),
+    );
+}
+
+fn handle_prune_snapshots(
+    stream: &mut TcpStream,
+    body: &[u8],
+    admin_actor: &str,
+    state: &AppState,
+) {
+    #[derive(Deserialize)]
+    struct PruneReq {
+        #[serde(default = "default_keep_latest")]
+        keep_latest: usize,
+        #[serde(default = "default_true_prune")]
+        run_gc: bool,
+    }
+    fn default_keep_latest() -> usize {
+        5
+    }
+    fn default_true_prune() -> bool {
+        true
+    }
+    let req: PruneReq = if body.is_empty() {
+        PruneReq {
+            keep_latest: 5,
+            run_gc: true,
+        }
+    } else {
+        serde_json::from_slice(body).unwrap_or(PruneReq {
+            keep_latest: 5,
+            run_gc: true,
+        })
+    };
+    let mirror_root = state.stream_gateway.mirror_root();
+    match prune_snapshots_retention(mirror_root, req.keep_latest, req.run_gc) {
+        Ok(rep) => {
+            state.audit.record(
+                admin_actor,
+                "mirror_ops.snapshot.prune",
+                "retention",
+                "ok",
+                &format!(
+                    "keep={} deleted={} gc_blobs={}",
+                    rep.keep_latest,
+                    rep.deleted_snapshots.len(),
+                    rep.gc_removed_blobs
+                ),
+            );
+            send_serde_json(stream, 200, &rep);
+        }
+        Err(e) => send_error(stream, 400, &format!("prune snapshots failed: {e:#}")),
+    }
+}
+
+fn handle_cleanup_part_files(stream: &mut TcpStream, admin_actor: &str, state: &AppState) {
+    let export_running = pack_jobs()
+        .lock()
+        .map(|m| {
+            m.values()
+                .any(|j| j.status == "running" && (j.kind == "repo_export" || j.kind == "secdb_export"))
+        })
+        .unwrap_or(false);
+    let min_age = if export_running { 3600 } else { 0 };
+    let mirror_root = state.stream_gateway.mirror_root();
+    match cleanup_stale_part_files(mirror_root, min_age) {
+        Ok((removed, freed_bytes)) => {
+            state.audit.record(
+                admin_actor,
+                "mirror_ops.exports.cleanup_parts",
+                "parts",
+                "ok",
+                &format!("removed={} freed_bytes={freed_bytes}", removed.len()),
+            );
+            send_serde_json(
+                stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "removed": removed,
+                    "freed_bytes": freed_bytes,
+                }),
+            );
+        }
+        Err(e) => send_error(stream, 500, &format!("cleanup .part files failed: {e:#}")),
+    }
 }
 
 fn handle_list_exports(stream: &mut TcpStream, state: &AppState) {
@@ -604,8 +766,15 @@ fn handle_deploy_snapshot(
         });
         let cb_ref: Option<&dyn Fn(PackProgress)> = cb.as_ref().map(|f| f as &dyn Fn(PackProgress));
 
-        let rep = deploy_snapshot_with_progress(mirror_root, &clean_id, prune_removed, cb_ref)
-            .map_err(|e| format!("deploy snapshot failed: {e:#}"))?;
+        let cancel_flag = jid.and_then(job_cancel_flag);
+        let rep = deploy_snapshot_with_progress_cancellable(
+            mirror_root,
+            &clean_id,
+            prune_removed,
+            cb_ref,
+            cancel_flag.as_deref(),
+        )
+        .map_err(|e| format!("deploy snapshot failed: {e:#}"))?;
         let _ = st
             .trust_pki
             .sync_mirror_gpg_keys(mirror_root, actor, false);
@@ -660,17 +829,11 @@ fn handle_deploy_secdb_snapshot(
     state: &AppState,
 ) {
     let mirror_root = state.stream_gateway.mirror_root();
-    let snap = match load_secdb_snapshot(mirror_root, snap_id) {
-        Ok(s) => s,
+    let (snap, zst_path, zst_dig) = match materialize_secdb_snapshot_for_deploy(mirror_root, snap_id)
+    {
+        Ok(v) => v,
         Err(e) => {
-            send_error(stream, 404, &format!("Sec-DB snapshot not found: {e:#}"));
-            return;
-        }
-    };
-    let zst_path = match secdb_snapshot_zst_path(mirror_root, &snap.snapshot_id) {
-        Ok(p) if p.is_file() => p,
-        _ => {
-            send_error(stream, 404, "Sec-DB snapshot archive file missing");
+            send_error(stream, 404, &format!("Sec-DB snapshot load failed: {e:#}"));
             return;
         }
     };
@@ -687,7 +850,7 @@ fn handle_deploy_secdb_snapshot(
     let advisories = new_matcher.advisory_count;
     *state.matcher.write().unwrap() = new_matcher;
     *state.secdb_path.write().unwrap() = zst_path.display().to_string();
-    *state.secdb_sha256.write().unwrap() = snap.zst_sha256.clone();
+    *state.secdb_sha256.write().unwrap() = zst_dig.sha256;
 
     let rescan = crate::vuln_review_api::reanalyze_all_inventories(
         state,
@@ -699,7 +862,10 @@ fn handle_deploy_secdb_snapshot(
         "mirror_ops.secdb.snapshot.deploy",
         &snap.snapshot_id,
         "ok",
-        &format!("version={ver} raw_sha256={}", snap.raw_sqlite_sha256),
+        &format!(
+            "storage={} version={ver} raw_sha256={}",
+            snap.storage_kind, snap.raw_sqlite_sha256
+        ),
     );
     send_serde_json(
         stream,
@@ -707,6 +873,7 @@ fn handle_deploy_secdb_snapshot(
         &json!({
             "ok": true,
             "snapshot_id": snap.snapshot_id,
+            "storage_kind": snap.storage_kind,
             "version": ver,
             "advisory_count": advisories,
             "raw_sqlite_sha256": snap.raw_sqlite_sha256,
@@ -770,6 +937,72 @@ fn handle_apply_export_pack(
         expected_pubkey_hex: None,
     };
     let label = format!("{source_dir}/{filename}");
+
+    // Standalone `.zst` Sec-DB drop-in file support!
+    if filename.ends_with(".zst") {
+        let ver = jiff::Timestamp::now().to_string();
+        let snap = match create_secdb_snapshot(
+            mirror_root,
+            &zip_path,
+            None,
+            &format!("drop-in {filename}"),
+            &ver,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                send_error(stream, 400, &format!("standalone .zst Sec-DB import failed: {e:#}"));
+                return;
+            }
+        };
+        let (_, zst_deploy_path, zst_dig) =
+            match materialize_secdb_snapshot_for_deploy(mirror_root, &snap.snapshot_id) {
+                Ok(v) => v,
+                Err(e) => {
+                    send_error(stream, 500, &format!("materialize .zst Sec-DB failed: {e:#}"));
+                    return;
+                }
+            };
+        let mut new_matcher = match rhel_secdb::Matcher::load_from_file(&zst_deploy_path) {
+            Ok(m) => m,
+            Err(e) => {
+                send_error(stream, 400, &format!("invalid Sec-DB .zst file: {e}"));
+                return;
+            }
+        };
+        let intel = state.matcher.read().unwrap().threat_intel().clone();
+        new_matcher.set_threat_intel(intel);
+        *state.matcher.write().unwrap() = new_matcher;
+        *state.secdb_path.write().unwrap() = zst_deploy_path.display().to_string();
+        *state.secdb_sha256.write().unwrap() = zst_dig.sha256;
+        let rescan = crate::vuln_review_api::reanalyze_all_inventories(
+            state,
+            admin_actor,
+            "mirror_ops.secdb.dropin_zst",
+        );
+        state.audit.record(
+            admin_actor,
+            "mirror_ops.secdb.dropin_zst",
+            &snap.snapshot_id,
+            "ok",
+            &format!("source={label} storage={} raw_sha256={}", snap.storage_kind, snap.raw_sqlite_sha256),
+        );
+        send_serde_json(
+            stream,
+            200,
+            &json!({
+                "artifact_type": "secdb",
+                "kind": "zst_raw",
+                "snapshot_id": snap.snapshot_id,
+                "storage_kind": snap.storage_kind,
+                "raw_sqlite_sha256": snap.raw_sqlite_sha256,
+                "identity_verified": true,
+                "hot_reloaded": true,
+                "signature_status": "standalone_zst",
+                "rescan": rescan,
+            }),
+        );
+        return;
+    }
 
     if is_async_query(query) {
         let job_id = start_pack_job(
@@ -1215,10 +1448,15 @@ fn handle_list_snapshots(stream: &mut TcpStream, state: &AppState) {
     }
     available_repos.sort();
 
+    let reclaimable = compute_snapshot_reclaimable_bytes(&snaps);
     let snap_summaries: Vec<Value> = snaps
         .into_iter()
         .map(|s| {
             let repo_ids: Vec<String> = s.repos.keys().cloned().collect();
+            let (uniq_blobs, recl_bytes) = reclaimable
+                .get(&s.snapshot_id)
+                .copied()
+                .unwrap_or((0, 0));
             json!({
                 "snapshot_id": s.snapshot_id,
                 "created_at": s.created_at,
@@ -1232,11 +1470,32 @@ fn handle_list_snapshots(stream: &mut TcpStream, state: &AppState) {
                 "runtimes_count": s.runtimes.len(),
                 "total_unique_blobs": s.total_unique_blobs,
                 "total_blob_bytes": s.total_blob_bytes,
+                "unique_blobs_count": uniq_blobs,
+                "reclaimable_bytes": recl_bytes,
                 "canonical_state_sha256": s.canonical_state_sha256,
                 "manifest_sha256": s.manifest_sha256,
             })
         })
         .collect();
+
+    // Count stale `.part` files in exports/ and imports/ so operator sees wasted space at a glance.
+    let mut stale_part_count = 0usize;
+    let mut stale_part_bytes = 0u64;
+    for dir in [exports_dir(mirror_root), imports_dir(mirror_root)] {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for ent in entries.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".zip.part") || name.ends_with(".part") {
+                    if let Ok(md) = ent.metadata() {
+                        if md.is_file() {
+                            stale_part_count += 1;
+                            stale_part_bytes = stale_part_bytes.saturating_add(md.len());
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let active_deployed = get_active_deployed_snapshot(mirror_root);
     send_serde_json(
@@ -1248,6 +1507,8 @@ fn handle_list_snapshots(stream: &mut TcpStream, state: &AppState) {
             "exports_dir": exports_dir(mirror_root).display().to_string(),
             "deployment_mode": state.deployment_mode,
             "active_deployed_snapshot": active_deployed,
+            "stale_part_count": stale_part_count,
+            "stale_part_bytes": stale_part_bytes,
             "available_repos": available_repos,
             "snapshots": snap_summaries,
             "secdb_snapshots": secdb_snaps,
@@ -1956,8 +2217,14 @@ fn handle_create_snapshot(
             }
         });
         let cb_ref: Option<&dyn Fn(PackProgress)> = cb.as_ref().map(|f| f as &dyn Fn(PackProgress));
-        let snap = create_snapshot_with_progress(mirror_root, &snap_opts, cb_ref)
-            .map_err(|e| format!("create snapshot failed: {e:#}"))?;
+        let cancel_flag = jid.and_then(job_cancel_flag);
+        let snap = create_snapshot_with_progress_cancellable(
+            mirror_root,
+            &snap_opts,
+            cb_ref,
+            cancel_flag.as_deref(),
+        )
+        .map_err(|e| format!("create snapshot failed: {e:#}"))?;
         st.audit.record(
             actor,
             "mirror_ops.snapshot.create",
@@ -2023,6 +2290,10 @@ fn handle_diff_snapshots(stream: &mut TcpStream, body: &[u8], state: &AppState) 
         to_snapshot_id: String,
         #[serde(default)]
         repos: Vec<String>,
+        #[serde(default)]
+        include_packages: bool,
+        #[serde(default)]
+        max_pkg_per_repo: usize,
     }
     let req: DiffReq = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -2036,6 +2307,32 @@ fn handle_diff_snapshots(stream: &mut TcpStream, body: &[u8], state: &AppState) 
     let use_live = to_raw.is_empty()
         || to_raw.eq_ignore_ascii_case("__LIVE__")
         || to_raw.eq_ignore_ascii_case("live");
+    if req.include_packages {
+        let cap = if req.max_pkg_per_repo == 0 {
+            120
+        } else {
+            req.max_pkg_per_repo.min(500)
+        };
+        let res = if use_live {
+            diff_against_live_detailed(mirror_root, req.from_snapshot_id.as_deref(), req.repos, cap)
+        } else {
+            diff_snapshots_detailed(mirror_root, req.from_snapshot_id.as_deref(), to_raw, cap)
+        };
+        match res {
+            Ok(detailed) => {
+                let mut val = serde_json::to_value(&detailed.summary).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "repo_diffs".to_string(),
+                        serde_json::to_value(&detailed.repo_diffs).unwrap_or_else(|_| json!([])),
+                    );
+                }
+                send_serde_json(stream, 200, &val);
+            }
+            Err(e) => send_error(stream, 400, &format!("detailed diff failed: {e:#}")),
+        }
+        return;
+    }
     let res = if use_live {
         diff_against_live(mirror_root, req.from_snapshot_id.as_deref(), req.repos)
     } else {
@@ -2179,8 +2476,14 @@ fn handle_export_pack(
             let scan_cb_ref: Option<&dyn Fn(PackProgress)> =
                 scan_cb.as_ref().map(|f| f as &dyn Fn(PackProgress));
 
-            let mut live = build_live_snapshot_manifest(mirror_root, &opts, scan_cb_ref)
-                .map_err(|e| format!("scan live mirror state failed: {e:#}"))?;
+            let cancel_flag = jid.and_then(job_cancel_flag);
+            let mut live = build_live_snapshot_manifest_cancellable(
+                mirror_root,
+                &opts,
+                scan_cb_ref,
+                cancel_flag.as_deref(),
+            )
+            .map_err(|e| format!("scan live mirror state failed: {e:#}"))?;
             if let Some(ref base) = base_manifest {
                 live.parent_snapshot_id = Some(base.snapshot_id.clone());
                 let diff = diff_manifests(Some(base), &live);
@@ -2257,13 +2560,15 @@ fn handle_export_pack(
         });
         let cb_ref: Option<&dyn Fn(PackProgress)> = cb.as_ref().map(|f| f as &dyn Fn(PackProgress));
 
-        let rep = export_pack_zip_with_progress(
+        let cancel_flag = jid.and_then(job_cancel_flag);
+        let rep = export_pack_zip_with_progress_cancellable(
             mirror_root,
             from_clean.as_deref(),
             &to_id,
             &out_path,
             Some(signer),
             cb_ref,
+            cancel_flag.as_deref(),
         )
         .map_err(|e| format!("export ZIP pack failed: {e:#}"))?;
         st.audit.record(
@@ -2516,12 +2821,14 @@ fn run_verified_import(
             });
             let cb_ref: Option<&dyn Fn(PackProgress)> =
                 cb.as_ref().map(|f| f as &dyn Fn(PackProgress));
-            let report = import_pack_zip_with_progress(
+            let cancel_flag = job_id.and_then(job_cancel_flag);
+            let report = import_pack_zip_with_progress_cancellable(
                 mirror_root,
                 zip_path,
                 opts,
                 Some(verifier),
                 cb_ref,
+                cancel_flag.as_deref(),
             )
             .map_err(|e| format!("{e:#}"))?;
             let _ = state

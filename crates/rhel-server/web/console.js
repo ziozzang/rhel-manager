@@ -2952,11 +2952,93 @@ function formatElapsedSecs(secs) {
   return `${m}m ${rem}s`;
 }
 
+async function cancelMirrorJobById(jobId) {
+  if (!jobId) return;
+  const res = await maintenanceFetch('superadmin', `/api/v1/mirror-ops/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    notify('작업 취소 요청 실패: ' + (out.error || res.status));
+    return;
+  }
+  notify(`작업 [${jobId}] 취소 요청됨 — 현재 항목 마무리 후 중단됩니다.`);
+  loadMirrorActiveJobs().catch(() => {});
+}
+
+async function cancelActiveMirrorJob(prefix) {
+  const jid = state.activeMirrorJobs && state.activeMirrorJobs[prefix];
+  if (!jid) return;
+  const btn = byId(prefix + 'CancelBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '취소 중...'; }
+  await cancelMirrorJobById(jid);
+}
+
+async function loadMirrorActiveJobs() {
+  const bar = byId('mirrorActiveJobsBar');
+  if (!bar) return;
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/jobs', { cache: 'no-store' });
+  if (!res || !res.ok) { bar.hidden = true; return; }
+  const data = await res.json().catch(() => ({}));
+  const running = (data.jobs || []).filter(j => j.status === 'running');
+  bar.textContent = '';
+  if (running.length === 0) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  running.forEach(j => {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(j.percent || 0))));
+    const itemInfo = j.total_items > 0 ? ` (${j.done_items || 0}/${j.total_items})` : '';
+    const row = domEl('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 10px;border:1px solid var(--accent,#3b82f6);border-radius:6px;margin-bottom:6px;background:rgba(59,130,246,.08);' },
+      domEl('div', { style: 'flex:1;min-width:0;' },
+        domEl('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' },
+          domEl('span', { className: 'pill pill-dep', text: `실행 중 · ${pct}%` }),
+          domEl('strong', { style: 'font-size:12px;', text: j.message || j.kind }),
+          domEl('span', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `${j.job_id}${itemInfo} · ${formatElapsedSecs(j.elapsed_secs || 0)}` })
+        )
+      ),
+      domEl('div', { className: 'toolbar-group' },
+        domEl('button', { type: 'button', className: 'sm', text: '상태 갱신', 'data-click': 'loadMirrorActiveJobs' }),
+        domEl('button', {
+          type: 'button',
+          className: 'sm danger',
+          disabled: Boolean(j.cancel_requested),
+          text: j.cancel_requested ? '취소 중...' : '작업 취소',
+          'data-click': 'cancelMirrorJobById',
+          'data-args': JSON.stringify([j.job_id])
+        })
+      )
+    );
+    bar.appendChild(row);
+  });
+}
+
 async function pollMirrorPackJob(jobId, prefix, mapPercent) {
   const startedMs = Date.now();
+  if (!state.activeMirrorJobs) state.activeMirrorJobs = {};
+  state.activeMirrorJobs[prefix] = jobId;
+  const cancelBtn = byId(prefix + 'CancelBtn');
+  if (cancelBtn) {
+    cancelBtn.hidden = false;
+    cancelBtn.disabled = false;
+    cancelBtn.textContent = '작업 취소';
+  }
+  const clearCancelUi = () => {
+    if (state.activeMirrorJobs && state.activeMirrorJobs[prefix] === jobId) {
+      delete state.activeMirrorJobs[prefix];
+    }
+    if (cancelBtn) cancelBtn.hidden = true;
+    loadMirrorActiveJobs().catch(() => {});
+  };
+
   while (true) {
     const res = await maintenanceFetch('superadmin', `/api/v1/mirror-ops/jobs/${encodeURIComponent(jobId)}`, { cache: 'no-store' });
     if (!res || !res.ok) {
+      clearCancelUi();
       renderProgressBox(prefix, { label: '작업 상태 조회 실패', percent: 100, state: 'failed', detail: `HTTP ${res ? res.status : '-'}`, timeText: formatElapsedSecs((Date.now() - startedMs) / 1000) });
       throw new Error('pack job poll failed');
     }
@@ -2970,12 +3052,23 @@ async function pollMirrorPackJob(jobId, prefix, mapPercent) {
     const elapsed = formatElapsedSecs(job.elapsed_secs != null ? job.elapsed_secs : (Date.now() - startedMs) / 1000);
 
     if (job.status === 'done') {
+      clearCancelUi();
       renderProgressBox(prefix, { label: job.message || '완료됨', percent: 100, state: 'done', detail, timeText: elapsed });
       return job.result || {};
     }
+    if (job.status === 'cancelled') {
+      clearCancelUi();
+      renderProgressBox(prefix, { label: '작업 취소됨', percent: pct, state: 'failed', detail: '사용자 요청으로 중단되고 임시 파일이 정리되었습니다.', timeText: elapsed });
+      throw new Error('사용자 요청으로 작업이 취소되었습니다.');
+    }
     if (job.status === 'failed') {
+      clearCancelUi();
       renderProgressBox(prefix, { label: '작업 실패', percent: pct || 100, state: 'failed', detail: job.error || job.message || '오류', timeText: elapsed });
       throw new Error(job.error || job.message || 'pack job failed');
+    }
+    if (cancelBtn && job.cancel_requested) {
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = '취소 중...';
     }
     renderProgressBox(prefix, { label: job.message || '진행 중...', percent: pct, state: 'active', detail, timeText: elapsed });
     await new Promise(r => setTimeout(r, 700));
@@ -3252,11 +3345,21 @@ async function loadMirrorSnapshots() {
     exports: exportsList,
     sitePins: pinsObj,
     activeDeployed: data.active_deployed_snapshot || null,
+    stalePartCount: Number(data.stale_part_count || 0),
+    stalePartBytes: Number(data.stale_part_bytes || 0),
     mirrorRoot: data.mirror_root || '',
     importsDir: data.imports_dir || '',
     exportsDir: data.exports_dir || ''
   });
+  const partBtn = byId('cleanupStalePartsBtn');
+  if (partBtn) {
+    const pc = state.mirrorVault.stalePartCount;
+    const pb = state.mirrorVault.stalePartBytes;
+    partBtn.hidden = pc === 0;
+    if (pc > 0) partBtn.textContent = `미완료 .part 정리 (${pc}개 · ${formatPlannerBytes(pb)})`;
+  }
   renderMirrorVault();
+  renderMirrorGitGraph();
 }
 
 function describeZipPack(f) {
@@ -3268,13 +3371,13 @@ function describeZipPack(f) {
   let label = 'ZIP 팩';
   let pillCls = 'pill pill-muted';
   if (!valid) {
-    label = f.status === 'incomplete_or_not_zip' ? '복사/생성 중 (미완성)' : '미인식 ZIP';
+    label = (f.status === 'incomplete_or_not_zip' || f.status === 'incomplete_or_not_zst') ? '복사/생성 중 (미완성)' : '미인식 파일';
     pillCls = 'pill pill-important';
   } else if (at === 'release') {
     label = '프로그램 릴리스';
     pillCls = 'pill pill-important';
   } else if (at === 'secdb') {
-    label = isIncremental ? 'Sec-DB 증분' : 'Sec-DB 베이스';
+    label = kind === 'zst_raw' ? 'Sec-DB 단독 .zst' : (isIncremental ? 'Sec-DB 증분' : 'Sec-DB 베이스');
     pillCls = isIncremental ? 'pill pill-dep' : 'pill pill-safe';
   } else if (at === 'repo_mirror') {
     label = isIncremental ? '리포 증분' : '리포 베이스';
@@ -3313,7 +3416,8 @@ async function loadMirrorVault() {
   const [_, __, lrRes] = await Promise.all([
     loadMirrorSnapshots(),
     loadSecDbPackSnapshots(),
-    maintenanceFetch('superadmin', '/api/v1/mirror-ops/local-repos', { cache: 'no-store' })
+    maintenanceFetch('superadmin', '/api/v1/mirror-ops/local-repos', { cache: 'no-store' }),
+    loadMirrorActiveJobs().catch(() => {})
   ]);
   if (lrRes && lrRes.ok) {
     const lr = await lrRes.json().catch(() => ({}));
@@ -3323,6 +3427,394 @@ async function loadMirrorVault() {
     });
   }
   renderMirrorVault();
+  renderMirrorGitGraph();
+}
+
+function setMirrorGitGraphMode(mode) {
+  state.mirrorGitGraphMode = mode === 'secdb' ? 'secdb' : 'repo';
+  closeMirrorGitDiff();
+  renderMirrorGitGraph();
+}
+
+function makeGitRailSvg(kind, hasTop, hasBottom, isBranch) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('width', '40');
+  svg.setAttribute('height', '48');
+  svg.setAttribute('viewBox', '0 0 40 48');
+  svg.style.flexShrink = '0';
+  const railColor = isBranch ? '#f59e0b' : '#3b82f6';
+  const cx = isBranch ? 28 : 16;
+
+  const addLine = (x1, y1, x2, y2, stroke, dash) => {
+    const l = document.createElementNS(ns, 'line');
+    l.setAttribute('x1', String(x1));
+    l.setAttribute('y1', String(y1));
+    l.setAttribute('x2', String(x2));
+    l.setAttribute('y2', String(y2));
+    l.setAttribute('stroke', stroke);
+    l.setAttribute('stroke-width', '2.5');
+    if (dash) l.setAttribute('stroke-dasharray', dash);
+    svg.appendChild(l);
+  };
+
+  if (hasTop) addLine(16, 0, 16, 24, kind === 'live' ? '#94a3b8' : '#3b82f6', kind === 'live' ? '4 3' : '');
+  if (hasBottom) addLine(16, 24, 16, 48, kind === 'live' ? '#94a3b8' : '#3b82f6', kind === 'live' ? '4 3' : '');
+  if (isBranch) {
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', 'M 16 4 C 16 14, 28 14, 28 24 C 28 34, 16 34, 16 44');
+    path.setAttribute('fill', 'none');
+    path.setAttribute('stroke', railColor);
+    path.setAttribute('stroke-width', '2.5');
+    svg.appendChild(path);
+  }
+
+  if (kind === 'delta') {
+    const rect = document.createElementNS(ns, 'rect');
+    rect.setAttribute('x', String(cx - 5));
+    rect.setAttribute('y', '19');
+    rect.setAttribute('width', '10');
+    rect.setAttribute('height', '10');
+    rect.setAttribute('rx', '2');
+    rect.setAttribute('fill', '#8b5cf6');
+    rect.setAttribute('stroke', '#fff');
+    rect.setAttribute('stroke-width', '1.5');
+    svg.appendChild(rect);
+  } else {
+    const c = document.createElementNS(ns, 'circle');
+    c.setAttribute('cx', String(cx));
+    c.setAttribute('cy', '24');
+    c.setAttribute('r', kind === 'head' || kind === 'live' ? '7' : '6');
+    const fill = kind === 'live' ? '#10b981' : (kind === 'head' ? '#2563eb' : (kind === 'base' ? '#0ea5e9' : '#6366f1'));
+    c.setAttribute('fill', kind === 'live' ? '#fff' : fill);
+    c.setAttribute('stroke', fill);
+    c.setAttribute('stroke-width', kind === 'live' ? '3' : '2');
+    svg.appendChild(c);
+  }
+  return svg;
+}
+
+function renderMirrorGitGraph() {
+  const wrap = byId('mirrorGitGraphList');
+  if (!wrap) return;
+  const mode = state.mirrorGitGraphMode || 'repo';
+  const rBtn = byId('gitGraphModeRepoBtn');
+  const sBtn = byId('gitGraphModeSecDbBtn');
+  const scanBtn = byId('gitGraphScanLiveBtn');
+  if (rBtn) rBtn.className = mode === 'repo' ? 'sm primary' : 'sm';
+  if (sBtn) sBtn.className = mode === 'secdb' ? 'sm primary' : 'sm';
+  if (scanBtn) scanBtn.hidden = mode !== 'repo';
+
+  const v = state.mirrorVault || {};
+  const exportsList = Array.isArray(v.exports) ? v.exports : [];
+  wrap.textContent = '';
+
+  if (mode === 'secdb') {
+    const secSnaps = Array.isArray(v.secdbSnapshots) ? v.secdbSnapshots : [];
+    const activePath = String(v.activeSecDbPath || '');
+    const activeSha = String(v.activeSecDbSha256 || '');
+    const secDeltas = exportsList.filter(f => f.artifact_type === 'secdb' && f.kind === 'incremental');
+
+    wrap.appendChild(domEl('div', { style: 'display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid var(--border);background:rgba(16,185,129,.06);' },
+      makeGitRailSvg('live', false, secSnaps.length > 0, false),
+      domEl('div', { style: 'flex:1;min-width:0;' },
+        domEl('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' },
+          domEl('span', { className: 'pill pill-safe', text: 'WORKING TREE · 현재 활성 Sec-DB' }),
+          activeSha ? domEl('span', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: `zst sha256 ${activeSha.slice(0, 14)}` }) : ''
+        ),
+        domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;', text: activePath || '활성 Sec-DB 경로 미확인' })
+      ),
+      domEl('div', { className: 'toolbar-group' },
+        domEl('button', { type: 'button', className: 'sm primary', text: '스냅샷 커밋', 'data-click': 'createSecDbPackSnapshot' })
+      )
+    ));
+
+    if (secSnaps.length === 0) {
+      wrap.appendChild(domEl('div', { style: 'padding:14px;text-align:center;color:var(--muted);font-size:12px;', text: '보관된 Sec-DB 스냅샷이 없습니다. 위 [스냅샷 커밋]으로 첫 기준점을 만드세요.' }));
+      return;
+    }
+
+    secSnaps.forEach((s, idx) => {
+      const sid = String(s.snapshot_id || '');
+      const isHead = activePath.includes(sid);
+      const isDelta = s.storage_kind === 'delta';
+      const stored = Number(s.stored_bytes || s.zst_size || 0);
+      const fullSz = Number(s.zst_size || 0);
+      const savedPct = isDelta && fullSz > 0 ? Math.max(0, Math.round((1 - stored / fullSz) * 100)) : 0;
+      const matchingDeltas = secDeltas.filter(d => d.snapshot_id === sid);
+
+      matchingDeltas.forEach(d => {
+        wrap.appendChild(domEl('div', { style: 'display:flex;align-items:center;gap:10px;padding:6px 12px;border-bottom:1px dashed var(--border);background:rgba(139,92,246,.05);' },
+          makeGitRailSvg('delta', true, true, false),
+          domEl('div', { style: 'flex:1;min-width:0;' },
+            domEl('span', { className: 'pill pill-dep', text: 'Sec-DB 증분 패치 ZIP' }),
+            domEl('span', { className: 'mono', style: 'margin-left:6px;font-size:11.5px;', text: `${d.filename} (${formatPlannerBytes(d.size_bytes || 0)})` }),
+            d.base_snapshot_id ? domEl('span', { className: 'mono', style: 'margin-left:6px;font-size:11px;color:var(--muted);', text: `${d.base_snapshot_id} → ${d.snapshot_id}` }) : ''
+          ),
+          domEl('div', { className: 'toolbar-group' },
+            domEl('button', { type: 'button', className: 'sm primary', text: '증분 적용', 'data-click': 'applyMirrorExportPack', 'data-args': JSON.stringify([d.filename, d.source || 'exports']) })
+          )
+        ));
+      });
+
+      wrap.appendChild(domEl('div', { style: 'display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid var(--border);' },
+        makeGitRailSvg(isHead ? 'head' : (isDelta ? 'commit' : 'base'), true, idx < secSnaps.length - 1, false),
+        domEl('div', { style: 'flex:1;min-width:0;' },
+          domEl('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' },
+            isHead ? domEl('span', { className: 'pill pill-safe', text: 'HEAD · 현재 활성' }) : '',
+            domEl('span', { className: isDelta ? 'pill pill-dep' : 'pill pill-muted', text: isDelta ? `가상 델타 (-${savedPct}% 디스크 절감)` : '전체 베이스' }),
+            domEl('strong', { className: 'mono', style: 'font-size:12.5px;', text: sid }),
+            s.label ? domEl('span', { style: 'font-size:11.5px;color:var(--muted);', text: s.label }) : ''
+          ),
+          domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: `디스크 ${formatPlannerBytes(stored)} (원본 ${formatPlannerBytes(s.raw_sqlite_size || 0)}) · sha256 ${String(s.raw_sqlite_sha256 || '').slice(0, 14)}${s.delta_base_snapshot_id ? ` · 델타 기준 ${s.delta_base_snapshot_id}` : ''} · ${s.created_at ? formatUnixLocalTime(s.created_at) : '-'}` })
+        ),
+        domEl('div', { className: 'toolbar-group' },
+          domEl('button', { type: 'button', className: 'sm primary', disabled: isHead, text: '배포(롤백)', 'data-click': 'deploySecDbSnapshot', 'data-args': JSON.stringify([sid]) }),
+          domEl('button', { type: 'button', className: 'sm', text: 'Base ZIP', 'data-click': 'quickExportSecDbSnapshot', 'data-args': JSON.stringify([sid]) })
+        )
+      ));
+    });
+    return;
+  }
+
+  // Repo Mirror Git Graph
+  const snaps = Array.isArray(v.snapshots) ? v.snapshots : [];
+  const pins = v.sitePins || {};
+  const pinBySnap = {};
+  Object.entries(pins).forEach(([site, sid]) => {
+    if (!pinBySnap[sid]) pinBySnap[sid] = [];
+    pinBySnap[sid].push(site);
+  });
+  const activeDepId = (v.activeDeployed && v.activeDeployed.snapshot_id) || '';
+  const deltaZips = exportsList.filter(f => f.artifact_type === 'repo_mirror' && f.kind === 'incremental' && f.valid !== false);
+  const latestSnap = snaps[0] || null;
+  const liveDiff = state.mirrorGitLiveDiff || null;
+
+  const liveStatusEl = (() => {
+    if (!latestSnap) return domEl('span', { className: 'pill pill-muted', text: '기준 스냅샷 없음' });
+    if (!liveDiff || liveDiff.fromId !== latestSnap.snapshot_id) {
+      return domEl('span', { className: 'pill pill-muted', text: `기준 ${latestSnap.snapshot_id} 대비 [LIVE 변경분 스캔]으로 확인` });
+    }
+    const d = liveDiff.data || {};
+    const changed = (d.changed_repos || []).length;
+    const added = Number(d.added_blobs_count || 0);
+    const removed = Number(d.removed_repo_paths || 0);
+    if (changed === 0 && added === 0 && removed === 0) {
+      return domEl('span', { className: 'pill pill-safe', text: `✓ ${latestSnap.snapshot_id} 와 동일 (Clean)` });
+    }
+    return domEl('span', { className: 'pill pill-important', text: `미커밋 변경 · 리포 ${changed}개 · +${added} / -${removed} RPM (${formatPlannerBytes(d.estimated_pack_bytes || 0)})` });
+  })();
+
+  wrap.appendChild(domEl('div', { style: 'display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid var(--border);background:rgba(16,185,129,.06);' },
+    makeGitRailSvg('live', false, snaps.length > 0, false),
+    domEl('div', { style: 'flex:1;min-width:0;' },
+      domEl('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' },
+        domEl('span', { className: 'pill pill-safe', text: 'WORKING TREE · 현재 NAS 미러 (LIVE)' }),
+        liveStatusEl
+      ),
+      domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: `경로: ${v.mirrorRoot || '-'} · 로컬 미러 리포 ${(v.localRepos || []).length}개` })
+    ),
+    domEl('div', { className: 'toolbar-group' },
+      domEl('button', { type: 'button', className: 'sm primary', text: '스냅샷 커밋', 'data-click': 'createMirrorSnapshot' }),
+      latestSnap ? domEl('button', { type: 'button', className: 'sm', text: 'LIVE Diff 보기', 'data-click': 'showMirrorGitDiff', 'data-args': JSON.stringify([latestSnap.snapshot_id, '__LIVE__']) }) : ''
+    )
+  ));
+
+  if (snaps.length === 0) {
+    wrap.appendChild(domEl('div', { style: 'padding:14px;text-align:center;color:var(--muted);font-size:12px;', text: '저장된 리포 스냅샷이 없습니다. 위 [스냅샷 커밋]으로 첫 베이스 스냅샷을 생성하세요.' }));
+    return;
+  }
+
+  snaps.forEach((s, idx) => {
+    const sid = String(s.snapshot_id || '');
+    const isHead = activeDepId ? activeDepId === sid : idx === 0;
+    const isBase = !s.parent_snapshot_id;
+    const prevInOrder = snaps[idx + 1] ? snaps[idx + 1].snapshot_id : null;
+    const isBranch = Boolean(s.parent_snapshot_id && prevInOrder && s.parent_snapshot_id !== prevInOrder);
+    const pSites = pinBySnap[sid] || [];
+    const matchingDeltas = deltaZips.filter(d => d.snapshot_id === sid);
+
+    matchingDeltas.forEach(d => {
+      wrap.appendChild(domEl('div', { style: 'display:flex;align-items:center;gap:10px;padding:6px 12px;border-bottom:1px dashed var(--border);background:rgba(139,92,246,.05);' },
+        makeGitRailSvg('delta', true, true, false),
+        domEl('div', { style: 'flex:1;min-width:0;' },
+          domEl('div', { style: 'display:flex;align-items:center;gap:5px;flex-wrap:wrap;' },
+            domEl('span', { className: 'pill pill-dep', text: '증분 델타 ZIP' }),
+            domEl('span', { className: d.source === 'imports' ? 'pill pill-important' : 'pill pill-muted', text: d.source === 'imports' ? 'imports/' : 'exports/' }),
+            d.signed ? domEl('span', { className: 'pill pill-safe', text: '서명됨' }) : '',
+            domEl('span', { className: 'mono', style: 'font-size:11.5px;font-weight:600;', text: d.filename })
+          ),
+          domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: `${d.base_snapshot_id || '?'} → ${d.snapshot_id || '?'} · 리포 ${d.changed_repos_count || 0}개 · RPM ${Number(d.included_blobs_count || 0).toLocaleString()}개 · ${formatPlannerBytes(d.size_bytes || 0)}` })
+        ),
+        domEl('div', { className: 'toolbar-group' },
+          d.base_snapshot_id ? domEl('button', { type: 'button', className: 'sm', text: 'Diff 보기', 'data-click': 'showMirrorGitDiff', 'data-args': JSON.stringify([d.base_snapshot_id, sid]) }) : '',
+          domEl('button', { type: 'button', className: 'sm primary', text: '증분 적용', 'data-click': 'applyMirrorExportPack', 'data-args': JSON.stringify([d.filename, d.source || 'exports']) }),
+          domEl('a', { className: 'sm', style: 'text-decoration:none;padding:4px 8px;border-radius:4px;', href: d.download_url || '#', download: d.filename, text: '다운로드' })
+        )
+      ));
+    });
+
+    const reclBytes = Number(s.reclaimable_bytes || 0);
+    const uniqBlobs = Number(s.unique_blobs_count || 0);
+    const reclText = uniqBlobs > 0
+      ? ` · 고유 점유 ${uniqBlobs} RPM (${formatPlannerBytes(reclBytes)} 회수 가능)`
+      : ' · 추가 디스크 점유 0 B (완전 공유)';
+
+    wrap.appendChild(domEl('div', { style: 'display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid var(--border);' },
+      makeGitRailSvg(isHead ? 'head' : (isBase ? 'base' : 'commit'), true, idx < snaps.length - 1, isBranch),
+      domEl('div', { style: 'flex:1;min-width:0;' },
+        domEl('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' },
+          isHead ? domEl('span', { className: 'pill pill-safe', text: activeDepId ? 'HEAD · 현재 배포됨' : 'HEAD · 최신' }) : '',
+          domEl('span', { className: isBase ? 'pill pill-muted' : 'pill pill-dep', text: isBase ? '베이스' : (isBranch ? '분기 증분' : '증분') }),
+          domEl('strong', { className: 'mono', style: 'font-size:12.5px;', text: sid }),
+          ...pSites.map(ps => domEl('span', { className: 'pill pill-important', text: `📌 ${ps}` })),
+          s.label ? domEl('span', { style: 'font-size:11.5px;color:var(--muted);', text: s.label }) : ''
+        ),
+        domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: `리포 ${s.repo_count || 0}개 · RPM ${(s.total_unique_blobs || 0).toLocaleString()}개 (${formatPlannerBytes(s.total_blob_bytes || 0)})${reclText}${s.parent_snapshot_id ? ` · 부모 ${s.parent_snapshot_id}` : ''} · ${s.created_at ? formatUnixLocalTime(s.created_at) : '-'}` })
+      ),
+      domEl('div', { className: 'toolbar-group' },
+        domEl('button', { type: 'button', className: 'sm primary', text: '배포(롤백)', 'data-click': 'deployMirrorSnapshot', 'data-args': JSON.stringify([sid]) }),
+        s.parent_snapshot_id ? domEl('button', { type: 'button', className: 'sm', text: '부모 Diff', 'data-click': 'showMirrorGitDiff', 'data-args': JSON.stringify([s.parent_snapshot_id, sid]) }) : '',
+        domEl('button', { type: 'button', className: 'sm', text: 'LIVE Diff', 'data-click': 'showMirrorGitDiff', 'data-args': JSON.stringify([sid, '__LIVE__']) })
+      )
+    ));
+  });
+}
+
+async function scanMirrorGitLiveDiff() {
+  const snaps = (state.mirrorVault && state.mirrorVault.snapshots) || [];
+  if (snaps.length === 0) {
+    notify('비교할 기준 스냅샷이 없습니다. 먼저 스냅샷을 생성하세요.');
+    return;
+  }
+  const latestId = snaps[0].snapshot_id;
+  await showMirrorGitDiff(latestId, '__LIVE__', true);
+}
+
+async function showMirrorGitDiff(fromId, toId, updateLiveCache) {
+  const box = byId('mirrorGitDiffBox');
+  const titleEl = byId('mirrorGitDiffTitle');
+  const statsEl = byId('mirrorGitDiffStats');
+  const bodyEl = byId('mirrorGitDiffBody');
+  if (!box || !bodyEl) return;
+  box.hidden = false;
+  const toLabel = toId === '__LIVE__' ? '현재 NAS 미러(LIVE)' : toId;
+  if (titleEl) titleEl.textContent = `Git Diff: ${fromId || '(없음)'} → ${toLabel}`;
+  if (statsEl) statsEl.textContent = '변경분 계산 중...';
+  bodyEl.textContent = '리포지터리별 추가(+)·제거(-) RPM 목록을 계산하고 있습니다...';
+
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/diff', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      from_snapshot_id: fromId || null,
+      to_snapshot_id: toId || '__LIVE__',
+      include_packages: true,
+      max_pkg_per_repo: 120
+    })
+  });
+  if (!res) return;
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    if (statsEl) statsEl.textContent = '실패';
+    bodyEl.textContent = 'Diff 계산 실패: ' + (d.error || res.status);
+    return;
+  }
+  if (updateLiveCache || toId === '__LIVE__') {
+    state.mirrorGitLiveDiff = { fromId, data: d };
+    renderMirrorGitGraph();
+  }
+
+  const repoDiffs = Array.isArray(d.repo_diffs) ? d.repo_diffs : [];
+  const totalAdded = Number(d.added_blobs_count || 0);
+  const totalRemoved = Number(d.removed_repo_paths || 0);
+  if (statsEl) {
+    statsEl.textContent = `변경 리포 ${repoDiffs.length}개 · +${totalAdded} RPM (${formatPlannerBytes(d.added_blob_bytes || 0)}) · -${totalRemoved} RPM · 예상 증분 ${formatPlannerBytes(d.estimated_pack_bytes || 0)}`;
+    statsEl.className = (repoDiffs.length === 0 && totalAdded === 0 && totalRemoved === 0) ? 'pill pill-safe' : 'pill pill-dep';
+  }
+  bodyEl.textContent = '';
+  if (repoDiffs.length === 0) {
+    bodyEl.appendChild(domEl('div', { style: 'padding:12px;text-align:center;color:var(--muted);', text: '두 상태 간 변경된 리포지터리나 RPM 패키지가 없습니다 (100% 동일).' }));
+    return;
+  }
+
+  repoDiffs.forEach(rd => {
+    const plusN = Number(rd.added_count || 0);
+    const minusN = Number(rd.removed_count || 0);
+    const tot = Math.max(1, plusN + minusN);
+    const plusBars = '+'.repeat(Math.min(16, Math.round((plusN / tot) * 16)));
+    const minusBars = '-'.repeat(Math.min(16, Math.round((minusN / tot) * 16)));
+
+    const det = domEl('details', { style: 'border-bottom:1px solid var(--border);padding:5px 0;' });
+    const sum = domEl('summary', { style: 'cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;list-style:none;' },
+      domEl('div', { style: 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;' },
+        domEl('strong', { className: 'mono', text: rd.repo_id }),
+        plusN > 0 ? domEl('span', { className: 'pill pill-safe', text: `+${plusN} (${formatPlannerBytes(rd.added_bytes || 0)})` }) : '',
+        minusN > 0 ? domEl('span', { className: 'pill pill-critical', text: `-${minusN} (${formatPlannerBytes(rd.removed_bytes || 0)})` }) : '',
+        (plusN === 0 && minusN === 0 && rd.repodata_changed) ? domEl('span', { className: 'pill pill-muted', text: 'repodata 메타만 갱신' }) : ''
+      ),
+      domEl('span', { className: 'mono', style: 'font-size:11px;' },
+        domEl('span', { style: 'color:#16a34a;font-weight:700;', text: plusBars }),
+        domEl('span', { style: 'color:#dc2626;font-weight:700;', text: minusBars })
+      )
+    );
+    det.appendChild(sum);
+
+    const list = domEl('div', { className: 'mono', style: 'padding:6px 0 4px 12px;font-size:11px;line-height:1.5;' });
+    (rd.added_packages || []).forEach(p => {
+      list.appendChild(domEl('div', { style: 'color:#16a34a;', text: `+ ${p}` }));
+    });
+    if (plusN > (rd.added_packages || []).length) {
+      list.appendChild(domEl('div', { style: 'color:var(--muted);', text: `  ... 추가 RPM ${plusN - (rd.added_packages || []).length}건 더 있음` }));
+    }
+    (rd.removed_packages || []).forEach(p => {
+      list.appendChild(domEl('div', { style: 'color:#dc2626;', text: `- ${p}` }));
+    });
+    if (minusN > (rd.removed_packages || []).length) {
+      list.appendChild(domEl('div', { style: 'color:var(--muted);', text: `  ... 제거 RPM ${minusN - (rd.removed_packages || []).length}건 더 있음` }));
+    }
+    if ((rd.added_packages || []).length === 0 && (rd.removed_packages || []).length === 0) {
+      list.appendChild(domEl('div', { style: 'color:var(--muted);', text: '(패키지 변동 없음 — repodata/repomd.xml 갱신)' }));
+    }
+    det.appendChild(list);
+    bodyEl.appendChild(det);
+  });
+}
+
+function closeMirrorGitDiff() {
+  const box = byId('mirrorGitDiffBox');
+  if (box) box.hidden = true;
+}
+
+async function pruneOldMirrorSnapshots() {
+  const keepStr = prompt('최근 몇 개의 리포 스냅샷을 유지할까요?\n(사이트에 고정된 스냅샷과 현재 배포된 스냅샷은 항상 보호됩니다)', '5');
+  if (keepStr === null) return;
+  const keep = Math.max(1, parseInt(keepStr, 10) || 5);
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/snapshots/prune', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keep_latest: keep, run_gc: true })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) { notify('보존 정책 정리 실패: ' + (out.error || res.status)); return; }
+  const delCnt = (out.deleted_snapshots || []).length;
+  notify(`스냅샷 보존 정책 정리 완료: 유지 ${(out.kept_snapshots || []).length}개 · 삭제 ${delCnt}개 · 회수된 구버전 RPM 블롭 ${out.gc_removed_blobs || 0}개`);
+  await loadMirrorVault();
+}
+
+async function cleanupMirrorStaleParts() {
+  if (!confirm('중단된 미완료 .zip.part 임시 파일을 모두 삭제해 NAS 공간을 회수할까요?')) return;
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/exports/cleanup-parts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) { notify('임시 파일 정리 실패: ' + (out.error || res.status)); return; }
+  notify(`미완료 임시 파일 ${(out.removed || []).length}개 정리 완료 (${formatPlannerBytes(out.freed_bytes || 0)} 회수)`);
+  await loadMirrorVault();
 }
 
 function setMirrorVaultTab(tab) {
@@ -3482,7 +3974,12 @@ function renderMirrorVault() {
             s.label ? domEl('div', { style: 'font-size:11px;color:var(--muted);', text: s.label }) : ''
           ),
           domEl('td', { text: `리포 ${s.repo_count || 0}개 · RPM ${(s.total_unique_blobs || 0).toLocaleString()}개` }),
-          domEl('td', { className: 'mono', text: formatPlannerBytes(s.total_blob_bytes || 0) }),
+          domEl('td', {},
+            domEl('div', { className: 'mono', text: formatPlannerBytes(s.total_blob_bytes || 0) }),
+            Number(s.unique_blobs_count || 0) > 0
+              ? domEl('div', { style: 'font-size:10.5px;color:var(--muted);', text: `고유 점유 ${formatPlannerBytes(s.reclaimable_bytes || 0)} (${s.unique_blobs_count}개)` })
+              : domEl('div', { style: 'font-size:10.5px;color:var(--muted);', text: '추가 점유 0 B' })
+          ),
           shaCell,
           domEl('td', { className: 'mono', text: s.created_at ? formatUnixLocalTime(s.created_at) : '-' }),
           domEl('td', {},
@@ -3516,16 +4013,18 @@ function renderMirrorVault() {
       filtered.forEach(s => {
         const sid = String(s.snapshot_id || '');
         const isActive = activeSecDbPath.includes(sid);
+        const isDeltaSec = s.storage_kind === 'delta';
+        const storedSec = Number(s.stored_bytes || s.zst_size || 0);
         const tr = domEl('tr', {},
           domEl('td', {},
             domEl('div', { style: 'display:flex;align-items:center;gap:5px;flex-wrap:wrap;' },
-              domEl('span', { className: s.parent_snapshot_id ? 'pill pill-dep' : 'pill pill-safe', text: s.parent_snapshot_id ? '증분' : '베이스' }),
+              domEl('span', { className: isDeltaSec ? 'pill pill-dep' : 'pill pill-muted', text: isDeltaSec ? '가상 델타' : '전체' }),
               domEl('strong', { className: 'mono', text: sid })
             ),
-            s.parent_snapshot_id ? domEl('div', { className: 'mono', style: 'font-size:10.5px;color:var(--muted);margin-top:2px;', text: `기준(부모): ${s.parent_snapshot_id}` }) : '',
+            s.delta_base_snapshot_id ? domEl('div', { className: 'mono', style: 'font-size:10.5px;color:var(--muted);margin-top:2px;', text: `델타 기준: ${s.delta_base_snapshot_id}` }) : '',
             s.label ? domEl('div', { style: 'font-size:11px;color:var(--muted);', text: s.label }) : ''
           ),
-          domEl('td', { className: 'mono', text: `${formatPlannerBytes(s.raw_sqlite_size || 0)} / ${formatPlannerBytes(s.zst_size || 0)} zst` }),
+          domEl('td', { className: 'mono', text: isDeltaSec ? `${formatPlannerBytes(storedSec)} 델타 / 원본 ${formatPlannerBytes(s.raw_sqlite_size || 0)}` : `${formatPlannerBytes(s.raw_sqlite_size || 0)} / ${formatPlannerBytes(s.zst_size || 0)} zst` }),
           domEl('td', { className: 'mono', style: 'font-size:11px;', text: String(s.raw_sqlite_sha256 || '-').slice(0, 16) }),
           domEl('td', {}, domEl('span', { className: isActive ? 'pill pill-safe' : 'pill pill-muted', text: isActive ? '현재 활성 DB' : '보관 중' })),
           domEl('td', { className: 'mono', text: s.created_at ? formatUnixLocalTime(s.created_at) : '-' }),
@@ -13663,6 +14162,15 @@ const consoleActions = new Map(Object.entries({
   deployMirrorSnapshot,
   deploySecDbSnapshot,
   applyMirrorExportPack,
+  cancelMirrorJobById,
+  cancelActiveMirrorJob,
+  loadMirrorActiveJobs,
+  setMirrorGitGraphMode,
+  scanMirrorGitLiveDiff,
+  showMirrorGitDiff,
+  closeMirrorGitDiff,
+  pruneOldMirrorSnapshots,
+  cleanupMirrorStaleParts,
   inspectMirrorSnapshot,
   quickExportMirrorSnapshot,
   deleteMirrorSnapshot,

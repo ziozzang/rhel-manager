@@ -29,6 +29,10 @@ pub const ARTIFACT_TYPE_RELEASE: &str = "release";
 
 const ZSTD_CLI_THRESHOLD_BYTES: u64 = 64 << 20; // Use streaming `zstd --patch-from` above 64 MiB when available.
 
+fn default_storage_full() -> String {
+    "full".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SecDbSnapshotManifest {
     pub schema_version: u32,
@@ -46,6 +50,14 @@ pub struct SecDbSnapshotManifest {
     pub raw_sqlite_size: u64,
     pub zst_sha256: String,
     pub zst_size: u64,
+    /// `"full"` (stores `secdb.sqlite.zst`) or `"delta"` (virtual snapshot storing compact `secdb.zstpatch` against `delta_base_snapshot_id`).
+    #[serde(default = "default_storage_full")]
+    pub storage_kind: String,
+    #[serde(default)]
+    pub delta_base_snapshot_id: Option<String>,
+    /// Actual bytes stored on disk (`zst_size` for full, or `secdb.zstpatch` size for delta).
+    #[serde(default)]
+    pub stored_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -351,12 +363,121 @@ pub fn secdb_snapshot_zst_path(mirror_root: &Path, snapshot_id: &str) -> Result<
         .join("secdb.sqlite.zst"))
 }
 
+pub fn secdb_snapshot_patch_path(mirror_root: &Path, snapshot_id: &str) -> Result<PathBuf> {
+    let id = validate_safe_id(snapshot_id)?;
+    Ok(secdb_snapshots_dir(mirror_root)
+        .join(id)
+        .join("secdb.zstpatch"))
+}
+
+/// Reconstructs the exact raw SQLite bytes of any Sec-DB snapshot (whether stored as `"full"`
+/// or virtual `"delta"`) into `dst_raw`, verifying 100% `raw_sqlite_sha256` identity.
+pub fn materialize_secdb_snapshot_raw(
+    mirror_root: &Path,
+    snapshot_id: &str,
+    dst_raw: &Path,
+) -> Result<SecDbSnapshotManifest> {
+    let snap = load_secdb_snapshot(mirror_root, snapshot_id)?;
+    let full_zst = secdb_snapshot_zst_path(mirror_root, &snap.snapshot_id)?;
+    if full_zst.is_file() {
+        let dig = decompress_zst_to_file_and_hash(&full_zst, dst_raw)?;
+        if !dig.sha256.eq_ignore_ascii_case(&snap.raw_sqlite_sha256) {
+            bail!(
+                "Sec-DB snapshot '{}' full archive integrity mismatch: expected {}, got {}",
+                snap.snapshot_id,
+                snap.raw_sqlite_sha256,
+                dig.sha256
+            );
+        }
+        return Ok(snap);
+    }
+
+    let patch_path = secdb_snapshot_patch_path(mirror_root, &snap.snapshot_id)?;
+    let Some(ref base_id) = snap.delta_base_snapshot_id else {
+        bail!(
+            "Sec-DB snapshot '{}' is missing secdb.sqlite.zst and has no delta_base_snapshot_id",
+            snap.snapshot_id
+        );
+    };
+    if !patch_path.is_file() {
+        bail!(
+            "Sec-DB virtual delta snapshot '{}' missing patch file {}",
+            snap.snapshot_id,
+            patch_path.display()
+        );
+    }
+    let tmp_base = dst_raw.with_extension(format!("base-{}.sqlite", unix_now()));
+    let _ = materialize_secdb_snapshot_raw(mirror_root, base_id, &tmp_base)?;
+    let res = (|| -> Result<()> {
+        apply_zstd_binary_patch(&tmp_base, &patch_path, dst_raw)?;
+        let actual = hash_file_sha256(dst_raw)?;
+        if !actual.sha256.eq_ignore_ascii_case(&snap.raw_sqlite_sha256)
+            || actual.size != snap.raw_sqlite_size
+        {
+            bail!(
+                "Sec-DB virtual delta snapshot '{}' reconstruction SHA-256 mismatch: expected {}, got {}",
+                snap.snapshot_id,
+                snap.raw_sqlite_sha256,
+                actual.sha256
+            );
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&tmp_base);
+    res?;
+    Ok(snap)
+}
+
+/// Ensures a deployable `.sqlite.zst` file exists for `snapshot_id` (returning the existing file
+/// for `"full"` snapshots, or materializing a verified `.sqlite.zst` under `secdb-snapshots/.active-cache/`
+/// for virtual `"delta"` snapshots).
+pub fn materialize_secdb_snapshot_for_deploy(
+    mirror_root: &Path,
+    snapshot_id: &str,
+) -> Result<(SecDbSnapshotManifest, PathBuf, FileDigest)> {
+    let snap = load_secdb_snapshot(mirror_root, snapshot_id)?;
+    let full_zst = secdb_snapshot_zst_path(mirror_root, &snap.snapshot_id)?;
+    if full_zst.is_file() {
+        let dig = hash_file_sha256(&full_zst)?;
+        return Ok((snap, full_zst, dig));
+    }
+    let cache_dir = secdb_snapshots_dir(mirror_root).join(".materialized");
+    fs::create_dir_all(&cache_dir)?;
+    let tmp_raw = cache_dir.join(format!(".raw-{}-{}.sqlite", snap.snapshot_id, unix_now()));
+    let out_zst = cache_dir.join(format!("{}.sqlite.zst", snap.snapshot_id));
+    let tmp_zst = cache_dir.join(format!(".{}-{}.sqlite.zst.part", snap.snapshot_id, unix_now()));
+    let res = (|| -> Result<FileDigest> {
+        materialize_secdb_snapshot_raw(mirror_root, &snap.snapshot_id, &tmp_raw)?;
+        let zst_dig = compress_raw_to_zst_and_hash(&tmp_raw, &tmp_zst)?;
+        fs::rename(&tmp_zst, &out_zst)?;
+        Ok(zst_dig)
+    })();
+    let _ = fs::remove_file(&tmp_raw);
+    let _ = fs::remove_file(&tmp_zst);
+    let zst_dig = res?;
+    Ok((snap, out_zst, zst_dig))
+}
+
 /// Deletes a stored Sec-DB snapshot directory `<mirror_root>/secdb-snapshots/<id>/` and returns freed bytes.
+/// Refuses to delete a `"full"` base snapshot if any virtual `"delta"` snapshot still depends on it.
 pub fn delete_secdb_snapshot(mirror_root: &Path, snapshot_id: &str) -> Result<Option<u64>> {
     let id = validate_safe_id(snapshot_id)?;
     let dir = secdb_snapshots_dir(mirror_root).join(&id);
     if !dir.is_dir() {
         return Ok(None);
+    }
+    if let Ok(all) = list_secdb_snapshots(mirror_root) {
+        let dependents: Vec<String> = all
+            .into_iter()
+            .filter(|s| s.snapshot_id != id && s.delta_base_snapshot_id.as_deref() == Some(id.as_str()))
+            .map(|s| s.snapshot_id)
+            .collect();
+        if !dependents.is_empty() {
+            bail!(
+                "cannot delete base Sec-DB snapshot '{id}': virtual delta snapshots depend on it ({})",
+                dependents.join(", ")
+            );
+        }
     }
     let mut freed = 0u64;
     if let Ok(entries) = fs::read_dir(&dir) {
@@ -372,6 +493,8 @@ pub fn delete_secdb_snapshot(mirror_root: &Path, snapshot_id: &str) -> Result<Op
 }
 
 /// Captures an immutable Sec-DB snapshot from either a `.sqlite` or `.sqlite.zst` file.
+/// Automatically stores subsequent snapshots as compact virtual delta patches (`secdb.zstpatch`)
+/// against the latest full base snapshot whenever doing so saves >50% disk space.
 pub fn create_secdb_snapshot(
     mirror_root: &Path,
     source_secdb_path: &Path,
@@ -387,6 +510,16 @@ pub fn create_secdb_snapshot(
         Some(prev) => (Some(prev.snapshot_id.clone()), prev.sequence_number + 1),
         None => (None, 1),
     };
+    let latest_full_base = existing
+        .iter()
+        .find(|s| {
+            s.storage_kind != "delta"
+                && secdb_snapshot_zst_path(mirror_root, &s.snapshot_id)
+                    .map(|p| p.is_file())
+                    .unwrap_or(false)
+        })
+        .cloned();
+
     let snapshot_id = match custom_id {
         Some(c) if !c.trim().is_empty() => validate_safe_id(c)?,
         _ => {
@@ -400,19 +533,52 @@ pub fn create_secdb_snapshot(
     let snap_dir = secdb_snapshots_dir(mirror_root).join(&snapshot_id);
     fs::create_dir_all(&snap_dir)?;
     let dst_zst = snap_dir.join("secdb.sqlite.zst");
+    let dst_patch = snap_dir.join("secdb.zstpatch");
     let tmp_raw = snap_dir.join(".tmp-raw.sqlite");
 
-    let (raw_dig, zst_dig) = if is_zstd_file(source_secdb_path) {
-        fs::copy(source_secdb_path, &dst_zst)?;
-        let zst_d = hash_file_sha256(&dst_zst)?;
-        let raw_d = decompress_zst_to_file_and_hash(&dst_zst, &tmp_raw)?;
-        let _ = fs::remove_file(&tmp_raw);
-        (raw_d, zst_d)
-    } else {
-        let raw_d = hash_file_sha256(source_secdb_path)?;
-        let zst_d = compress_raw_to_zst_and_hash(source_secdb_path, &dst_zst)?;
-        (raw_d, zst_d)
-    };
+    let (raw_dig, zst_dig, storage_kind, delta_base_snapshot_id, stored_bytes) = (|| -> Result<_> {
+        let (raw_d, zst_d, src_raw_for_delta) = if is_zstd_file(source_secdb_path) {
+            let zst_d = hash_file_sha256(source_secdb_path)?;
+            let raw_d = decompress_zst_to_file_and_hash(source_secdb_path, &tmp_raw)?;
+            (raw_d, zst_d, tmp_raw.clone())
+        } else {
+            let raw_d = hash_file_sha256(source_secdb_path)?;
+            let zst_d = compress_raw_to_zst_and_hash(source_secdb_path, &dst_zst)?;
+            (raw_d, zst_d, source_secdb_path.to_path_buf())
+        };
+
+        // Try storing as a compact virtual delta against the latest full base snapshot!
+        if let Some(ref base_snap) = latest_full_base {
+            let tmp_base_raw = snap_dir.join(".tmp-base.sqlite");
+            if materialize_secdb_snapshot_raw(mirror_root, &base_snap.snapshot_id, &tmp_base_raw)
+                .is_ok()
+                && create_zstd_binary_patch(&tmp_base_raw, &src_raw_for_delta, &dst_patch).is_ok()
+            {
+                let _ = fs::remove_file(&tmp_base_raw);
+                let patch_len = fs::metadata(&dst_patch).map(|m| m.len()).unwrap_or(u64::MAX);
+                if patch_len.saturating_mul(2) < zst_d.size {
+                    let _ = fs::remove_file(&dst_zst);
+                    return Ok((
+                        raw_d,
+                        zst_d,
+                        "delta".to_string(),
+                        Some(base_snap.snapshot_id.clone()),
+                        patch_len,
+                    ));
+                }
+            }
+            let _ = fs::remove_file(&tmp_base_raw);
+            let _ = fs::remove_file(&dst_patch);
+        }
+
+        // Fall back to full `.sqlite.zst` storage
+        if !dst_zst.is_file() {
+            fs::copy(source_secdb_path, &dst_zst)?;
+        }
+        let zst_sz = zst_d.size;
+        Ok((raw_d, zst_d, "full".to_string(), None, zst_sz))
+    })()?;
+    let _ = fs::remove_file(&tmp_raw);
 
     let manifest = SecDbSnapshotManifest {
         schema_version: PACK_SCHEMA_VERSION,
@@ -427,6 +593,9 @@ pub fn create_secdb_snapshot(
         raw_sqlite_size: raw_dig.size,
         zst_sha256: zst_dig.sha256,
         zst_size: zst_dig.size,
+        storage_kind,
+        delta_base_snapshot_id,
+        stored_bytes,
     };
     write_atomic(
         &snap_dir.join("manifest.json"),
@@ -436,7 +605,7 @@ pub fn create_secdb_snapshot(
 }
 
 /// Exports a Base (`from_snapshot_id = None`) or Incremental zstd-patch (`from_snapshot_id = Some(Sk)`)
-/// Sec-DB Packed `.zip` archive from ANY historical snapshot `Sk` to `Sn`.
+/// Sec-DB Packed `.zip` archive from ANY historical snapshot `Sk` to `Sn` (supports both full and virtual delta snapshots).
 pub fn export_secdb_pack_zip<F>(
     mirror_root: &Path,
     from_snapshot_id: Option<&str>,
@@ -448,10 +617,6 @@ where
     F: FnOnce(&[u8]) -> Result<PackSignature>,
 {
     let target = load_secdb_snapshot(mirror_root, to_snapshot_id)?;
-    let target_zst = secdb_snapshot_zst_path(mirror_root, &target.snapshot_id)?;
-    if !target_zst.is_file() {
-        bail!("missing Sec-DB snapshot file {}", target_zst.display());
-    }
     let base = match from_snapshot_id {
         Some(id) if !id.trim().is_empty() => Some(load_secdb_snapshot(mirror_root, id)?),
         _ => None,
@@ -468,22 +633,22 @@ where
 
     let res = (|| -> Result<SecDbExportReport> {
         let (kind, pack_id, payload_entry, payload_src, saved_bytes) = if let Some(ref b) = base {
-            let base_zst = secdb_snapshot_zst_path(mirror_root, &b.snapshot_id)?;
-            if !base_zst.is_file() {
-                bail!("missing base Sec-DB snapshot file {}", base_zst.display());
-            }
-            let base_raw = work_dir.join("base.sqlite");
-            let target_raw = work_dir.join("target.sqlite");
-            let patch_path = work_dir.join("secdb.zstpatch");
-            let b_dig = decompress_zst_to_file_and_hash(&base_zst, &base_raw)?;
-            if b_dig.sha256 != b.raw_sqlite_sha256 {
-                bail!("base Sec-DB snapshot integrity mismatch on disk");
-            }
-            let t_dig = decompress_zst_to_file_and_hash(&target_zst, &target_raw)?;
-            if t_dig.sha256 != target.raw_sqlite_sha256 {
-                bail!("target Sec-DB snapshot integrity mismatch on disk");
-            }
-            create_zstd_binary_patch(&base_raw, &target_raw, &patch_path)?;
+            // Fast path: if target is already stored as a virtual delta against `b`, reuse `secdb.zstpatch` directly!
+            let direct_patch = secdb_snapshot_patch_path(mirror_root, &target.snapshot_id)?;
+            let patch_path = if target.storage_kind == "delta"
+                && target.delta_base_snapshot_id.as_deref() == Some(b.snapshot_id.as_str())
+                && direct_patch.is_file()
+            {
+                direct_patch
+            } else {
+                let base_raw = work_dir.join("base.sqlite");
+                let target_raw = work_dir.join("target.sqlite");
+                let out_patch = work_dir.join("secdb.zstpatch");
+                materialize_secdb_snapshot_raw(mirror_root, &b.snapshot_id, &base_raw)?;
+                materialize_secdb_snapshot_raw(mirror_root, &target.snapshot_id, &target_raw)?;
+                create_zstd_binary_patch(&base_raw, &target_raw, &out_patch)?;
+                out_patch
+            };
             let patch_len = fs::metadata(&patch_path)?.len();
             let saved = target.zst_size.saturating_sub(patch_len);
             (
@@ -494,11 +659,21 @@ where
                 saved,
             )
         } else {
+            let full_zst = secdb_snapshot_zst_path(mirror_root, &target.snapshot_id)?;
+            let src_zst = if full_zst.is_file() {
+                full_zst
+            } else {
+                let target_raw = work_dir.join("target.sqlite");
+                let built_zst = work_dir.join("secdb.sqlite.zst");
+                materialize_secdb_snapshot_raw(mirror_root, &target.snapshot_id, &target_raw)?;
+                compress_raw_to_zst_and_hash(&target_raw, &built_zst)?;
+                built_zst
+            };
             (
                 "base".to_string(),
                 format!("secdb-base-{}", target.snapshot_id),
                 "secdb.sqlite.zst".to_string(),
-                target_zst.clone(),
+                src_zst,
                 0u64,
             )
         };
@@ -717,18 +892,15 @@ where
                 .base_raw_sqlite_sha256
                 .as_deref()
                 .ok_or_else(|| anyhow!("incremental Sec-DB pack missing base_raw_sqlite_sha256"))?;
-            let base_zst = secdb_snapshot_zst_path(mirror_root, base_id)?;
-            if !base_zst.is_file() {
-                bail!(
-                    "base Sec-DB snapshot '{base_id}' not found on this air-gap host; import base Sec-DB pack first"
-                );
-            }
             let base_raw = work_dir.join("base.sqlite");
-            let base_dig = decompress_zst_to_file_and_hash(&base_zst, &base_raw)?;
-            if !base_dig.sha256.eq_ignore_ascii_case(base_expected_sha) {
+            let base_snap = materialize_secdb_snapshot_raw(mirror_root, base_id, &base_raw)
+                .with_context(|| {
+                    format!("base Sec-DB snapshot '{base_id}' not found or invalid on this host; import base Sec-DB pack first")
+                })?;
+            if !base_snap.raw_sqlite_sha256.eq_ignore_ascii_case(base_expected_sha) {
                 bail!(
                     "local base Sec-DB '{base_id}' SHA-256 mismatch: expected {base_expected_sha}, got {}",
-                    base_dig.sha256
+                    base_snap.raw_sqlite_sha256
                 );
             }
             apply_zstd_binary_patch(&base_raw, &extracted_payload, &target_raw)?;
@@ -757,6 +929,9 @@ where
         let mut stored_manifest = manifest.snapshot.clone();
         stored_manifest.zst_sha256 = zst_dig.sha256.clone();
         stored_manifest.zst_size = zst_dig.size;
+        stored_manifest.storage_kind = "full".to_string();
+        stored_manifest.delta_base_snapshot_id = None;
+        stored_manifest.stored_bytes = zst_dig.size;
         write_atomic(
             &snap_dir.join("manifest.json"),
             &serde_json::to_vec_pretty(&stored_manifest)?,
@@ -1143,7 +1318,17 @@ mod tests {
         assert!(i13.identity_verified);
         assert_eq!(i13.raw_sqlite_sha256, s3.raw_sqlite_sha256);
         assert_eq!(i13.raw_sqlite_size, s3.raw_sqlite_size);
-        let _ = s2;
+
+        // 4. Verify virtual delta-chain storage saved space on source & materializes cleanly for deploy!
+        assert_eq!(s1.storage_kind, "full");
+        assert_eq!(s2.storage_kind, "delta");
+        assert_eq!(s2.delta_base_snapshot_id.as_deref(), Some("secdb-s1"));
+        assert!(s2.stored_bytes < s1.stored_bytes / 2, "expected compact virtual delta, got {} vs {}", s2.stored_bytes, s1.stored_bytes);
+        // Deleting base while delta children depend on it must fail closed!
+        assert!(delete_secdb_snapshot(src.path(), "secdb-s1").is_err());
+        let (mat_snap, mat_zst, _) = materialize_secdb_snapshot_for_deploy(src.path(), "secdb-s3").unwrap();
+        assert_eq!(mat_snap.raw_sqlite_sha256, s3.raw_sqlite_sha256);
+        assert!(mat_zst.is_file());
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -19,6 +20,19 @@ pub const PACK_SCHEMA_VERSION: u32 = 1;
 pub const PACK_MANIFEST_ENTRY: &str = "PACK_MANIFEST.json";
 pub const PACK_SIGNATURE_ENTRY: &str = "PACK_SIGNATURE.json";
 pub const PACK_SHA256SUMS_ENTRY: &str = "SHA256SUMS";
+pub const CANCELLED_ERR_MARKER: &str = "OPERATION_CANCELLED";
+
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        bail!("{CANCELLED_ERR_MARKER}: 사용자 요청으로 작업이 취소되었습니다");
+    }
+    Ok(())
+}
+
+/// Returns true if an `anyhow::Error` or string represents a user-requested cancellation.
+pub fn is_cancelled_err(msg: &str) -> bool {
+    msg.contains(CANCELLED_ERR_MARKER)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileDigest {
@@ -294,21 +308,24 @@ fn snapshots_dir(mirror_root: &Path) -> PathBuf {
 
 pub fn validate_safe_zip_filename(filename: &str) -> Result<String> {
     let s = filename.trim();
-    if !s.ends_with(".zip") {
-        bail!("only .zip pack filenames are allowed: {s:?}");
-    }
-    let stem = s.trim_end_matches(".zip");
+    let stem = if let Some(st) = s.strip_suffix(".zip") {
+        st
+    } else if let Some(st) = s.strip_suffix(".zst") {
+        st
+    } else {
+        bail!("only .zip or .zst pack filenames are allowed: {s:?}");
+    };
     if stem.is_empty() || stem.len() > 180 {
-        bail!("invalid zip filename length: {s:?}");
+        bail!("invalid pack filename length: {s:?}");
     }
     if stem == "." || stem == ".." || stem.contains("..") {
-        bail!("disallowed path segments in zip filename: {s:?}");
+        bail!("disallowed path segments in pack filename: {s:?}");
     }
     if !stem
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
-        bail!("zip filename contains disallowed characters: {s:?}");
+        bail!("pack filename contains disallowed characters: {s:?}");
     }
     Ok(s.to_string())
 }
@@ -843,6 +860,17 @@ pub fn build_live_snapshot_manifest(
     opts: &SnapshotOptions,
     progress: Option<&dyn Fn(PackProgress)>,
 ) -> Result<MirrorSnapshotManifest> {
+    build_live_snapshot_manifest_cancellable(mirror_root, opts, progress, None)
+}
+
+/// Builds an in-memory snapshot manifest with cancellation support checked on every repository.
+pub fn build_live_snapshot_manifest_cancellable(
+    mirror_root: &Path,
+    opts: &SnapshotOptions,
+    progress: Option<&dyn Fn(PackProgress)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<MirrorSnapshotManifest> {
+    check_cancelled(cancel)?;
     let existing = list_snapshots(mirror_root)?;
     let (parent_snapshot_id, next_seq) = match existing.first() {
         Some(prev) => (Some(prev.snapshot_id.clone()), prev.sequence_number + 1),
@@ -895,6 +923,7 @@ pub fn build_live_snapshot_manifest(
     let total_repos = selected_repos.len();
 
     for (idx, repo_id) in selected_repos.into_iter().enumerate() {
+        check_cancelled(cancel)?;
         if let Some(cb) = progress {
             let pct = (idx * 85).checked_div(total_repos).unwrap_or(50).min(85) as u8;
             cb(PackProgress {
@@ -1076,11 +1105,24 @@ pub fn deploy_snapshot_with_progress(
     prune_removed: bool,
     progress: Option<&dyn Fn(PackProgress)>,
 ) -> Result<DeploySnapshotReport> {
+    deploy_snapshot_with_progress_cancellable(mirror_root, snapshot_id, prune_removed, progress, None)
+}
+
+/// Deploys (restores / rolls back) a stored snapshot manifest with mid-flight cancellation support.
+pub fn deploy_snapshot_with_progress_cancellable(
+    mirror_root: &Path,
+    snapshot_id: &str,
+    prune_removed: bool,
+    progress: Option<&dyn Fn(PackProgress)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<DeploySnapshotReport> {
+    check_cancelled(cancel)?;
     let snap = load_snapshot(mirror_root, snapshot_id)?;
     let total_repos = snap.repos.len();
 
     // 1. Pre-flight check: verify every required RPM blob and repodata file is available before mutating!
     for (rid, repo) in &snap.repos {
+        check_cancelled(cancel)?;
         validate_safe_id(rid)?;
         let rdir = mirror_root.join("repos").join(rid);
         for (rel, dig) in &repo.packages {
@@ -1123,6 +1165,7 @@ pub fn deploy_snapshot_with_progress(
     let mut removed_files_pruned = 0usize;
 
     for (idx, (rid, repo)) in snap.repos.iter().enumerate() {
+        check_cancelled(cancel)?;
         if let Some(cb) = progress {
             let pct = (10 + ((idx * 75).checked_div(total_repos).unwrap_or(75))).min(85) as u8;
             cb(PackProgress {
@@ -1140,7 +1183,10 @@ pub fn deploy_snapshot_with_progress(
         fs::create_dir_all(&repo_dir)?;
 
         let mut keep_rel_paths = BTreeSet::new();
-        for (rel, dig) in &repo.packages {
+        for (pkg_idx, (rel, dig)) in repo.packages.iter().enumerate() {
+            if pkg_idx % 256 == 0 {
+                check_cancelled(cancel)?;
+            }
             let safe_rel = validate_safe_rel_path(rel)?;
             let cas = pool_blob_path(mirror_root, &dig.sha256);
             let dst = repo_dir.join(&safe_rel);
@@ -1293,9 +1339,257 @@ pub fn create_snapshot_with_progress(
     opts: &SnapshotOptions,
     progress: Option<&dyn Fn(PackProgress)>,
 ) -> Result<MirrorSnapshotManifest> {
-    let manifest = build_live_snapshot_manifest(mirror_root, opts, progress)?;
+    create_snapshot_with_progress_cancellable(mirror_root, opts, progress, None)
+}
+
+/// Captures an immutable snapshot manifest with live progress and mid-flight cancellation.
+pub fn create_snapshot_with_progress_cancellable(
+    mirror_root: &Path,
+    opts: &SnapshotOptions,
+    progress: Option<&dyn Fn(PackProgress)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<MirrorSnapshotManifest> {
+    let manifest = build_live_snapshot_manifest_cancellable(mirror_root, opts, progress, cancel)?;
+    check_cancelled(cancel)?;
     save_snapshot_manifest(mirror_root, &manifest)?;
     Ok(manifest)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoPackageDiff {
+    pub repo_id: String,
+    pub added_count: usize,
+    pub removed_count: usize,
+    pub added_bytes: u64,
+    pub removed_bytes: u64,
+    pub repodata_changed: bool,
+    pub added_packages: Vec<String>,
+    pub removed_packages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotDetailedDiff {
+    pub summary: SnapshotDiff,
+    pub repo_diffs: Vec<RepoPackageDiff>,
+}
+
+/// Computes git-diff style per-repository added (`+`) and removed (`-`) package details.
+pub fn diff_manifests_detailed(
+    base: Option<&MirrorSnapshotManifest>,
+    target: &MirrorSnapshotManifest,
+    max_pkg_per_repo: usize,
+) -> SnapshotDetailedDiff {
+    let summary = diff_manifests(base, target);
+    let mut repo_diffs = Vec::new();
+    let mut all_rids: BTreeSet<String> = target.repos.keys().cloned().collect();
+    if let Some(b) = base {
+        for rid in b.repos.keys() {
+            all_rids.insert(rid.clone());
+        }
+    }
+    let cap = max_pkg_per_repo.max(1);
+    for rid in all_rids {
+        let brepo = base.and_then(|b| b.repos.get(&rid));
+        let trepo = target.repos.get(&rid);
+        let mut added_packages = Vec::new();
+        let mut removed_packages = Vec::new();
+        let mut added_count = 0usize;
+        let mut removed_count = 0usize;
+        let mut added_bytes = 0u64;
+        let mut removed_bytes = 0u64;
+
+        if let Some(tr) = trepo {
+            for (rel, tdig) in &tr.packages {
+                let unchanged = brepo
+                    .and_then(|br| br.packages.get(rel))
+                    .is_some_and(|bdig| bdig.sha256 == tdig.sha256);
+                if !unchanged {
+                    added_count += 1;
+                    added_bytes = added_bytes.saturating_add(tdig.size);
+                    if added_packages.len() < cap {
+                        added_packages.push(rel.clone());
+                    }
+                }
+            }
+        }
+        if let Some(br) = brepo {
+            for (rel, bdig) in &br.packages {
+                let still_present = trepo.is_some_and(|tr| tr.packages.contains_key(rel));
+                if !still_present {
+                    removed_count += 1;
+                    removed_bytes = removed_bytes.saturating_add(bdig.size);
+                    if removed_packages.len() < cap {
+                        removed_packages.push(rel.clone());
+                    }
+                }
+            }
+        }
+        let repodata_changed = match (brepo, trepo) {
+            (Some(br), Some(tr)) => br.repodata != tr.repodata,
+            _ => true,
+        };
+        if added_count > 0 || removed_count > 0 || repodata_changed {
+            repo_diffs.push(RepoPackageDiff {
+                repo_id: rid,
+                added_count,
+                removed_count,
+                added_bytes,
+                removed_bytes,
+                repodata_changed,
+                added_packages,
+                removed_packages,
+            });
+        }
+    }
+    repo_diffs.sort_by_key(|r| std::cmp::Reverse(r.added_count + r.removed_count));
+    SnapshotDetailedDiff {
+        summary,
+        repo_diffs,
+    }
+}
+
+pub fn diff_snapshots_detailed(
+    mirror_root: &Path,
+    from_snapshot_id: Option<&str>,
+    to_snapshot_id: &str,
+    max_pkg_per_repo: usize,
+) -> Result<SnapshotDetailedDiff> {
+    let target = load_snapshot(mirror_root, to_snapshot_id)?;
+    let base = match from_snapshot_id {
+        Some(id) if !id.trim().is_empty() => Some(load_snapshot(mirror_root, id)?),
+        _ => None,
+    };
+    Ok(diff_manifests_detailed(base.as_ref(), &target, max_pkg_per_repo))
+}
+
+pub fn diff_against_live_detailed(
+    mirror_root: &Path,
+    from_snapshot_id: Option<&str>,
+    repos_override: Vec<String>,
+    max_pkg_per_repo: usize,
+) -> Result<SnapshotDetailedDiff> {
+    let base = match from_snapshot_id {
+        Some(id) if !id.trim().is_empty() => Some(load_snapshot(mirror_root, id)?),
+        _ => None,
+    };
+    let opts = snapshot_options_from_base(base.as_ref(), String::new(), repos_override);
+    let mut live = build_live_snapshot_manifest(mirror_root, &opts, None)?;
+    live.snapshot_id = "LIVE".to_string();
+    Ok(diff_manifests_detailed(base.as_ref(), &live, max_pkg_per_repo))
+}
+
+/// Computes, for each stored snapshot, how many RPM blobs (and bytes) are UNIQUELY pinned
+/// by that snapshot (not present in any other snapshot), i.e., disk space reclaimable on delete + GC.
+pub fn compute_snapshot_reclaimable_bytes(
+    snaps: &[MirrorSnapshotManifest],
+) -> BTreeMap<String, (usize, u64)> {
+    let mut blob_ref_count: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+    let per_snap_blobs: Vec<(&str, BTreeMap<String, u64>)> = snaps
+        .iter()
+        .map(|s| {
+            let b = collect_snapshot_blobs(s);
+            for (sha, sz) in &b {
+                let ent = blob_ref_count.entry(sha.clone()).or_insert((0, *sz));
+                ent.0 += 1;
+            }
+            (s.snapshot_id.as_str(), b)
+        })
+        .collect();
+
+    let mut out = BTreeMap::new();
+    for (sid, blobs) in per_snap_blobs {
+        let mut uniq_cnt = 0usize;
+        let mut uniq_bytes = 0u64;
+        for (sha, sz) in blobs {
+            if blob_ref_count.get(&sha).is_some_and(|(c, _)| *c == 1) {
+                uniq_cnt += 1;
+                uniq_bytes = uniq_bytes.saturating_add(sz);
+            }
+        }
+        out.insert(sid.to_string(), (uniq_cnt, uniq_bytes));
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PruneSnapshotsReport {
+    pub keep_latest: usize,
+    pub kept_snapshots: Vec<String>,
+    pub deleted_snapshots: Vec<String>,
+    pub gc_removed_blobs: usize,
+}
+
+/// Applies retention policy: keeps the newest `keep_latest` snapshots plus ALL site-pinned
+/// snapshots and the currently active deployed snapshot, deleting older snapshots and optionally
+/// running snapshot-protected CAS pool GC.
+pub fn prune_snapshots_retention(
+    mirror_root: &Path,
+    keep_latest: usize,
+    run_gc: bool,
+) -> Result<PruneSnapshotsReport> {
+    let keep = keep_latest.max(1);
+    let snaps = list_snapshots(mirror_root)?;
+    let pins = list_snapshot_pins(mirror_root);
+    let pinned_ids: BTreeSet<String> = pins.values().cloned().collect();
+    let active_id = get_active_deployed_snapshot(mirror_root)
+        .and_then(|v| v.get("snapshot_id").and_then(|s| s.as_str()).map(str::to_string));
+
+    let mut kept_snapshots = Vec::new();
+    let mut deleted_snapshots = Vec::new();
+    for (idx, snap) in snaps.iter().enumerate() {
+        let protected = idx < keep
+            || pinned_ids.contains(&snap.snapshot_id)
+            || active_id.as_deref() == Some(snap.snapshot_id.as_str());
+        if protected {
+            kept_snapshots.push(snap.snapshot_id.clone());
+        } else if delete_snapshot(mirror_root, &snap.snapshot_id, false).unwrap_or(false) {
+            deleted_snapshots.push(snap.snapshot_id.clone());
+        }
+    }
+    let gc_removed_blobs = if run_gc {
+        crate::gc_pool(&mirror_root.join("pool")).unwrap_or(0)
+    } else {
+        0
+    };
+    Ok(PruneSnapshotsReport {
+        keep_latest: keep,
+        kept_snapshots,
+        deleted_snapshots,
+        gc_removed_blobs,
+    })
+}
+
+/// Removes stale incomplete `*.zip.part` files in `exports/` and `imports/` older than `min_age_secs`.
+pub fn cleanup_stale_part_files(mirror_root: &Path, min_age_secs: u64) -> Result<(Vec<String>, u64)> {
+    let mut removed = Vec::new();
+    let mut freed = 0u64;
+    for dir in [exports_dir(mirror_root), imports_dir(mirror_root)] {
+        if !dir.is_dir() {
+            continue;
+        }
+        for ent in fs::read_dir(&dir)?.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".zip.part") && !name.ends_with(".part") {
+                continue;
+            }
+            let p = ent.path();
+            let Ok(md) = fs::metadata(&p) else { continue };
+            if !md.is_file() {
+                continue;
+            }
+            let age_ok = min_age_secs == 0
+                || md
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|d| d.as_secs() >= min_age_secs);
+            if age_ok && fs::remove_file(&p).is_ok() {
+                freed = freed.saturating_add(md.len());
+                removed.push(name);
+            }
+        }
+    }
+    Ok((removed, freed))
 }
 
 fn collect_snapshot_blobs(snap: &MirrorSnapshotManifest) -> BTreeMap<String, u64> {
@@ -1570,6 +1864,32 @@ pub fn export_pack_zip_with_progress<F>(
 where
     F: FnOnce(&[u8]) -> Result<PackSignature>,
 {
+    export_pack_zip_with_progress_cancellable(
+        mirror_root,
+        from_snapshot_id,
+        to_snapshot_id,
+        out_zip_path,
+        signer,
+        progress,
+        None,
+    )
+}
+
+/// Exports Base/Incremental packed `.zip` archive with live progress and mid-flight cancellation.
+/// On cancellation, the partial `.zip.part` file is automatically deleted.
+pub fn export_pack_zip_with_progress_cancellable<F>(
+    mirror_root: &Path,
+    from_snapshot_id: Option<&str>,
+    to_snapshot_id: &str,
+    out_zip_path: &Path,
+    signer: Option<F>,
+    progress: Option<&dyn Fn(PackProgress)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<ExportReport>
+where
+    F: FnOnce(&[u8]) -> Result<PackSignature>,
+{
+    check_cancelled(cancel)?;
     let target = load_snapshot(mirror_root, to_snapshot_id)?;
     let base = match from_snapshot_id {
         Some(id) if !id.trim().is_empty() => Some(load_snapshot(mirror_root, id)?),
@@ -1632,6 +1952,11 @@ where
         });
     }
     for (idx, (sha, expected_size)) in blobs_to_pack.iter().enumerate() {
+        if let Err(e) = check_cancelled(cancel) {
+            drop(zw);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
         let src = locate_source_blob(mirror_root, sha, &target)
             .ok_or_else(|| anyhow!("missing source RPM blob sha256={sha} in mirror"))?;
         let entry = pool_blob_rel(sha);
@@ -1831,6 +2156,15 @@ fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(sm), Ok(dm)) = (fs::metadata(src), fs::metadata(dst)) {
+            if sm.dev() == dm.dev() && sm.ino() == dm.ino() && sm.len() == dm.len() {
+                return Ok(());
+            }
+        }
+    }
     if dst.exists() {
         let _ = fs::remove_file(dst);
     }
@@ -1904,6 +2238,22 @@ pub fn import_pack_zip_with_progress<V>(
 where
     V: FnOnce(&[u8], &PackSignature) -> Result<()>,
 {
+    import_pack_zip_with_progress_cancellable(mirror_root, zip_path, opts, verifier, progress, None)
+}
+
+/// Imports a Base or Incremental packed `.zip` bundle with live progress and cancellation support.
+pub fn import_pack_zip_with_progress_cancellable<V>(
+    mirror_root: &Path,
+    zip_path: &Path,
+    opts: &ImportOptions,
+    verifier: Option<V>,
+    progress: Option<&dyn Fn(PackProgress)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<ImportReport>
+where
+    V: FnOnce(&[u8], &PackSignature) -> Result<()>,
+{
+    check_cancelled(cancel)?;
     let file = File::open(zip_path).with_context(|| format!("open {}", zip_path.display()))?;
     let mut archive = ZipArchive::new(file).context("open ZIP archive")?;
 
@@ -2026,6 +2376,7 @@ where
     }
 
     for (idx, (sha, exp_sz)) in manifest.included_blobs.iter().enumerate() {
+        check_cancelled(cancel)?;
         if !is_valid_sha256(sha) {
             bail!("invalid sha256 in pack manifest: {sha}");
         }
@@ -2098,6 +2449,7 @@ where
     };
 
     for rid in repos_to_apply {
+        check_cancelled(cancel)?;
         validate_safe_id(&rid)?;
         let Some(repo) = manifest.snapshot.repos.get(&rid) else {
             continue;
@@ -2374,7 +2726,12 @@ pub fn list_export_packs(mirror_root: &Path) -> Vec<serde_json::Value> {
         };
         for ent in entries.flatten() {
             let name = ent.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || !name.ends_with(".zip") {
+            if name.starts_with('.') {
+                continue;
+            }
+            let is_zip = name.ends_with(".zip");
+            let is_zst = source == "imports" && name.ends_with(".zst");
+            if !is_zip && !is_zst {
                 continue;
             }
             let path = ent.path();
@@ -2388,6 +2745,34 @@ pub fn list_export_packs(mirror_root: &Path) -> Vec<serde_json::Value> {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
+
+            if is_zst {
+                let mut magic = [0u8; 4];
+                let valid_zst = File::open(&path)
+                    .and_then(|mut f| f.read_exact(&mut magic))
+                    .is_ok()
+                    && magic == [0x28, 0xB5, 0x2F, 0xFD];
+                rows.push(serde_json::json!({
+                    "filename": name,
+                    "source": source,
+                    "full_path": path.display().to_string(),
+                    "valid": valid_zst,
+                    "status": if valid_zst { "ready" } else { "incomplete_or_not_zst" },
+                    "artifact_type": "secdb",
+                    "kind": "zst_raw",
+                    "pack_id": name,
+                    "snapshot_id": serde_json::Value::Null,
+                    "base_snapshot_id": serde_json::Value::Null,
+                    "changed_repos_count": 0,
+                    "included_blobs_count": 0,
+                    "saved_bytes": 0,
+                    "signed": false,
+                    "size_bytes": md.len(),
+                    "modified_at": mtime,
+                    "download_url": format!("/api/v1/mirror-ops/exports/{}?source={}", name, source),
+                }));
+                continue;
+            }
 
             let meta = inspect_zip_pack(&path);
             let valid = meta.get("valid").and_then(|v| v.as_bool()).unwrap_or(false);
