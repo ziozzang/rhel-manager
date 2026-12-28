@@ -16,16 +16,18 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rhel_mirror::pack::{
-    create_snapshot_with_progress, delete_export_pack, delete_local_mirror_repo, delete_snapshot,
-    diff_snapshots, export_pack_zip_with_progress, exports_dir, import_pack_zip_with_progress,
-    list_export_packs, list_import_history, list_local_mirror_repos, list_snapshot_pins,
-    list_snapshots, load_snapshot, set_snapshot_pin, validate_safe_id, ImportOptions,
-    PackProgress, PackSignature, SnapshotOptions,
+    build_live_snapshot_manifest, create_snapshot_with_progress, delete_export_pack,
+    delete_local_mirror_repo, delete_snapshot, diff_against_live, diff_manifests, diff_snapshots,
+    export_pack_zip_with_progress, exports_dir, import_pack_zip_with_progress, list_export_packs,
+    list_import_history, list_local_mirror_repos, list_snapshot_pins, list_snapshots,
+    load_snapshot, save_snapshot_manifest, set_snapshot_pin, snapshot_options_from_base,
+    validate_safe_id, ImportOptions, PackProgress, PackSignature, SnapshotOptions,
 };
 use rhel_mirror::secdb_pack::{
     create_secdb_snapshot, delete_secdb_snapshot, export_release_pack_zip, export_secdb_pack_zip,
     import_release_pack_zip, import_secdb_pack_zip, inspect_pack_artifact_type,
-    list_secdb_snapshots, secdb_snapshot_zst_path, ARTIFACT_TYPE_RELEASE, ARTIFACT_TYPE_SECDB,
+    list_secdb_snapshots, load_secdb_snapshot, secdb_snapshot_zst_path, ARTIFACT_TYPE_RELEASE,
+    ARTIFACT_TYPE_SECDB,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1200,7 +1202,10 @@ fn handle_export_secdb_pack(
     struct Req {
         #[serde(default)]
         from_snapshot_id: Option<String>,
+        #[serde(default)]
         to_snapshot_id: String,
+        #[serde(default)]
+        label: String,
     }
     let req: Req = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -1209,11 +1214,19 @@ fn handle_export_secdb_pack(
             return;
         }
     };
-    let to_id = match validate_safe_id(&req.to_snapshot_id) {
-        Ok(v) => v,
-        Err(e) => {
-            send_error(stream, 400, &format!("{e:#}"));
-            return;
+    let to_raw = req.to_snapshot_id.trim().to_string();
+    let use_live = to_raw.is_empty()
+        || to_raw.eq_ignore_ascii_case("__LIVE__")
+        || to_raw.eq_ignore_ascii_case("live");
+    let explicit_to_id = if use_live {
+        None
+    } else {
+        match validate_safe_id(&to_raw) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                send_error(stream, 400, &format!("{e:#}"));
+                return;
+            }
         }
     };
     let from_clean = match req.from_snapshot_id.as_deref() {
@@ -1226,15 +1239,62 @@ fn handle_export_secdb_pack(
         },
         _ => None,
     };
-    let filename = if let Some(ref f) = from_clean {
-        format!("secdb-delta-{f}-to-{to_id}.zip")
-    } else {
-        format!("secdb-base-{to_id}.zip")
-    };
+    let custom_label = req.label.trim().to_string();
 
-    let done_filename = filename.clone();
     let execute = move |st: &AppState, actor: &str, jid: Option<&str>| -> Result<Value, String> {
         let mirror_root = st.stream_gateway.mirror_root();
+        let to_id = if let Some(ref existing) = explicit_to_id {
+            existing.clone()
+        } else {
+            if let Some(id) = jid {
+                update_pack_job_stage(
+                    id,
+                    "hashing_secdb",
+                    "현재 활성 Sec-DB 상태 확인 및 체크포인트 스냅샷 생성 중...",
+                    20,
+                );
+            }
+            let active = PathBuf::from(st.secdb_path.read().unwrap().clone());
+            let zst_cand = active.with_file_name("rhel9-secdb.sqlite.zst");
+            let source_path = if active.is_file()
+                && active
+                    .extension()
+                    .is_some_and(|e| e == "zst" || e == "sqlite" || e == "secdb")
+            {
+                active
+            } else if zst_cand.is_file() {
+                zst_cand
+            } else {
+                active
+            };
+            let ver = jiff::Timestamp::now().to_string();
+            let snap_label = if !custom_label.is_empty() {
+                custom_label.clone()
+            } else if let Some(ref f) = from_clean {
+                format!("delta-from-{f}")
+            } else {
+                "base".to_string()
+            };
+            let snap = create_secdb_snapshot(mirror_root, &source_path, None, &snap_label, &ver)
+                .map_err(|e| format!("create live Sec-DB checkpoint failed: {e:#}"))?;
+            if let Some(ref f) = from_clean {
+                if let Ok(base_snap) = load_secdb_snapshot(mirror_root, f) {
+                    if base_snap.raw_sqlite_sha256 == snap.raw_sqlite_sha256 {
+                        let _ = delete_secdb_snapshot(mirror_root, &snap.snapshot_id);
+                        return Err(format!(
+                            "기준 Sec-DB 스냅샷({f}) 이후 변경된 보안 데이터가 없습니다 (SHA-256 동일)."
+                        ));
+                    }
+                }
+            }
+            snap.snapshot_id
+        };
+
+        let filename = if let Some(ref f) = from_clean {
+            format!("secdb-delta-{f}-to-{to_id}.zip")
+        } else {
+            format!("secdb-base-{to_id}.zip")
+        };
         let out_path = exports_dir(mirror_root).join(&filename);
         if let Some(id) = jid {
             let msg = if from_clean.is_some() {
@@ -1242,7 +1302,7 @@ fn handle_export_secdb_pack(
             } else {
                 format!("Sec-DB Base ZIP 패키징 및 Ed25519 서명 중 ({filename})...")
             };
-            update_pack_job_stage(id, "packing_secdb", &msg, 35);
+            update_pack_job_stage(id, "packing_secdb", &msg, 55);
         }
         let trust_pki = &st.trust_pki;
         let signer = |manifest_bytes: &[u8]| -> anyhow::Result<PackSignature> {
@@ -1290,13 +1350,20 @@ fn handle_export_secdb_pack(
         let job_id = start_pack_job(
             "secdb_export",
             "preparing",
-            &format!("Sec-DB ZIP 반출 준비 중 ({done_filename})..."),
+            "Sec-DB Base/증분 ZIP 반출 준비 중...",
         );
         let jid = job_id.clone();
         let st = Arc::clone(state);
         let actor = admin_actor.to_string();
         thread::spawn(move || match execute(&st, &actor, Some(&jid)) {
-            Ok(val) => finish_pack_job(&jid, val, &format!("Sec-DB ZIP 생성 완료: {done_filename}")),
+            Ok(val) => {
+                let zname = val
+                    .get("zip_filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or("secdb.zip")
+                    .to_string();
+                finish_pack_job(&jid, val, &format!("Sec-DB ZIP 생성 완료: {zname}"));
+            }
             Err(e) => fail_pack_job(&jid, e),
         });
         send_serde_json(stream, 202, &json!({ "async": true, "job_id": job_id }));
@@ -1685,7 +1752,10 @@ fn handle_diff_snapshots(stream: &mut TcpStream, body: &[u8], state: &AppState) 
     struct DiffReq {
         #[serde(default)]
         from_snapshot_id: Option<String>,
+        #[serde(default)]
         to_snapshot_id: String,
+        #[serde(default)]
+        repos: Vec<String>,
     }
     let req: DiffReq = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -1695,11 +1765,16 @@ fn handle_diff_snapshots(stream: &mut TcpStream, body: &[u8], state: &AppState) 
         }
     };
     let mirror_root = state.stream_gateway.mirror_root();
-    match diff_snapshots(
-        mirror_root,
-        req.from_snapshot_id.as_deref(),
-        &req.to_snapshot_id,
-    ) {
+    let to_raw = req.to_snapshot_id.trim();
+    let use_live = to_raw.is_empty()
+        || to_raw.eq_ignore_ascii_case("__LIVE__")
+        || to_raw.eq_ignore_ascii_case("live");
+    let res = if use_live {
+        diff_against_live(mirror_root, req.from_snapshot_id.as_deref(), req.repos)
+    } else {
+        diff_snapshots(mirror_root, req.from_snapshot_id.as_deref(), to_raw)
+    };
+    match res {
         Ok(diff) => send_serde_json(stream, 200, &diff),
         Err(e) => send_error(stream, 400, &format!("diff snapshots failed: {e:#}")),
     }
@@ -1716,9 +1791,22 @@ fn handle_export_pack(
     struct ExportReq {
         #[serde(default)]
         from_snapshot_id: Option<String>,
+        #[serde(default)]
         to_snapshot_id: String,
         #[serde(default)]
         filename: String,
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        repos: Vec<String>,
+        #[serde(default)]
+        include_keys: Option<bool>,
+        #[serde(default)]
+        include_security_feeds: Option<bool>,
+        #[serde(default)]
+        include_runtimes: Option<bool>,
+        #[serde(default)]
+        allow_empty: bool,
     }
     let req: ExportReq = match serde_json::from_slice(body) {
         Ok(v) => v,
@@ -1728,11 +1816,19 @@ fn handle_export_pack(
         }
     };
 
-    let to_id = match validate_safe_id(&req.to_snapshot_id) {
-        Ok(v) => v,
-        Err(e) => {
-            send_error(stream, 400, &format!("{e:#}"));
-            return;
+    let to_raw = req.to_snapshot_id.trim().to_string();
+    let use_live = to_raw.is_empty()
+        || to_raw.eq_ignore_ascii_case("__LIVE__")
+        || to_raw.eq_ignore_ascii_case("live");
+    let explicit_to_id = if use_live {
+        None
+    } else {
+        match validate_safe_id(&to_raw) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                send_error(stream, 400, &format!("{e:#}"));
+                return;
+            }
         }
     };
     let from_clean = match req.from_snapshot_id.as_deref() {
@@ -1745,25 +1841,118 @@ fn handle_export_pack(
         },
         _ => None,
     };
-
-    let filename = if !req.filename.trim().is_empty() {
+    let custom_filename = if !req.filename.trim().is_empty() {
         let base = req.filename.trim().trim_end_matches(".zip");
         match validate_safe_id(base) {
-            Ok(safe) => format!("{safe}.zip"),
+            Ok(safe) => Some(format!("{safe}.zip")),
             Err(e) => {
                 send_error(stream, 400, &format!("invalid filename: {e:#}"));
                 return;
             }
         }
-    } else if let Some(ref f) = from_clean {
-        format!("delta-{f}-to-{to_id}.zip")
     } else {
-        format!("base-{to_id}.zip")
+        None
     };
+    let custom_label = req.label.trim().to_string();
+    let repos_override = req.repos;
+    let inc_keys_opt = req.include_keys;
+    let inc_feeds_opt = req.include_security_feeds;
+    let inc_rt_opt = req.include_runtimes;
+    let allow_empty = req.allow_empty;
 
-    let done_filename = filename.clone();
+    let has_from = from_clean.is_some();
     let execute = move |st: &AppState, actor: &str, jid: Option<&str>| -> Result<Value, String> {
         let mirror_root = st.stream_gateway.mirror_root();
+
+        let to_id = if let Some(ref existing) = explicit_to_id {
+            existing.clone()
+        } else {
+            let base_manifest = match from_clean.as_deref() {
+                Some(fid) => Some(
+                    load_snapshot(mirror_root, fid)
+                        .map_err(|e| format!("load base snapshot {fid}: {e:#}"))?,
+                ),
+                None => None,
+            };
+            let snap_label = if !custom_label.is_empty() {
+                custom_label.clone()
+            } else if let Some(ref fid) = from_clean {
+                format!("증분(from {fid})")
+            } else {
+                "베이스(Base)".to_string()
+            };
+            let mut opts = snapshot_options_from_base(
+                base_manifest.as_ref(),
+                snap_label,
+                repos_override.clone(),
+            );
+            if let Some(v) = inc_keys_opt {
+                opts.include_keys = v;
+            }
+            if let Some(v) = inc_feeds_opt {
+                opts.include_security_feeds = v;
+            }
+            if let Some(v) = inc_rt_opt {
+                opts.include_runtimes = v;
+            }
+            let scan_cb = jid.map(|id| {
+                let id_owned = id.to_string();
+                move |p: PackProgress| {
+                    let mapped = PackProgress {
+                        percent: ((p.percent as u16 * 25) / 100).min(25) as u8,
+                        ..p
+                    };
+                    let msg = format!(
+                        "1/2 단계 · 현재 미러 변경분 스캔 중 ({}/{}): {}",
+                        mapped.done_items, mapped.total_items, mapped.current_item
+                    );
+                    update_pack_job_progress(&id_owned, &mapped, Some(&msg));
+                }
+            });
+            let scan_cb_ref: Option<&dyn Fn(PackProgress)> =
+                scan_cb.as_ref().map(|f| f as &dyn Fn(PackProgress));
+
+            let mut live = build_live_snapshot_manifest(mirror_root, &opts, scan_cb_ref)
+                .map_err(|e| format!("scan live mirror state failed: {e:#}"))?;
+            if let Some(ref base) = base_manifest {
+                live.parent_snapshot_id = Some(base.snapshot_id.clone());
+                let diff = diff_manifests(Some(base), &live);
+                if !allow_empty
+                    && diff.changed_repos.is_empty()
+                    && diff.added_blobs_count == 0
+                    && diff.changed_extra_files == 0
+                {
+                    return Err(format!(
+                        "기준 스냅샷({}) 이후 변경된 리포·RPM이 없습니다 (신규 변경 0건). 새 증분 ZIP을 생성할 필요가 없습니다.",
+                        base.snapshot_id
+                    ));
+                }
+            }
+            save_snapshot_manifest(mirror_root, &live)
+                .map_err(|e| format!("save checkpoint snapshot failed: {e:#}"))?;
+            st.audit.record(
+                actor,
+                "mirror_ops.snapshot.create",
+                &live.snapshot_id,
+                "ok",
+                &format!(
+                    "auto_checkpoint=true parent={:?} repos={} blobs={}",
+                    live.parent_snapshot_id,
+                    live.repos.len(),
+                    live.total_unique_blobs
+                ),
+            );
+            live.snapshot_id
+        };
+
+        let filename = if let Some(ref cf) = custom_filename {
+            cf.clone()
+        } else if let Some(ref f) = from_clean {
+            format!("delta-{f}-to-{to_id}.zip")
+        } else {
+            format!("base-{to_id}.zip")
+        };
+
         let out_path = exports_dir(mirror_root).join(&filename);
         let trust_pki = &st.trust_pki;
         let signer = |manifest_bytes: &[u8]| -> anyhow::Result<PackSignature> {
@@ -1779,14 +1968,24 @@ fn handle_export_pack(
                 signed_at: unix_now(),
             })
         };
+        let is_live_flow = explicit_to_id.is_none();
         let cb = jid.map(|id| {
             let id_owned = id.to_string();
             move |p: PackProgress| {
+                let pct = if is_live_flow {
+                    (25 + ((p.percent as u16 * 75) / 100)).min(99) as u8
+                } else {
+                    p.percent
+                };
+                let mapped = PackProgress { percent: pct, ..p };
                 let msg = format!(
-                    "RPM ZIP 패킹 중 ({}/{}) · {}",
-                    p.done_items, p.total_items, p.current_item
+                    "{}RPM ZIP 패킹 중 ({}/{}) · {}",
+                    if is_live_flow { "2/2 단계 · " } else { "" },
+                    mapped.done_items,
+                    mapped.total_items,
+                    mapped.current_item
                 );
-                update_pack_job_progress(&id_owned, &p, Some(&msg));
+                update_pack_job_progress(&id_owned, &mapped, Some(&msg));
             }
         });
         let cb_ref: Option<&dyn Fn(PackProgress)> = cb.as_ref().map(|f| f as &dyn Fn(PackProgress));
@@ -1821,16 +2020,28 @@ fn handle_export_pack(
     };
 
     if is_async_query(query) {
-        let job_id = start_pack_job(
-            "repo_export",
-            "diffing",
-            &format!("리포 미러 ZIP 차분 계산 중 ({done_filename})..."),
-        );
+        let init_msg = if use_live {
+            if has_from {
+                "기준 스냅샷 대비 현재 NAS 미러 변경분 스캔 및 증분 ZIP 생성 시작..."
+            } else {
+                "현재 NAS 미러 베이스(Base) 스냅샷 및 ZIP 생성 시작..."
+            }
+        } else {
+            "리포 미러 ZIP 차분 계산 중..."
+        };
+        let job_id = start_pack_job("repo_export", "diffing", init_msg);
         let jid = job_id.clone();
         let st = Arc::clone(state);
         let actor = admin_actor.to_string();
         thread::spawn(move || match execute(&st, &actor, Some(&jid)) {
-            Ok(val) => finish_pack_job(&jid, val, &format!("리포 미러 ZIP 생성 완료: {done_filename}")),
+            Ok(val) => {
+                let zname = val
+                    .get("zip_filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pack.zip")
+                    .to_string();
+                finish_pack_job(&jid, val, &format!("리포 미러 ZIP 생성 완료: {zname}"));
+            }
             Err(e) => fail_pack_job(&jid, e),
         });
         send_serde_json(stream, 202, &json!({ "async": true, "job_id": job_id }));

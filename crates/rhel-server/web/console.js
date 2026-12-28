@@ -3114,7 +3114,7 @@ async function loadMirrorSnapshots() {
   if (fromSel) {
     const prevFrom = fromSel.value;
     fromSel.textContent = '';
-    fromSel.appendChild(domEl('option', { value: '', text: '(없음 — 전체 베이스 팩 생성)' }));
+    fromSel.appendChild(domEl('option', { value: '', text: '(없음 — 현재 미러 전체 Base ZIP 생성)' }));
     snaps.forEach(s => {
       const sz = formatPlannerBytes(s.total_blob_bytes || 0);
       fromSel.appendChild(domEl('option', {
@@ -3123,23 +3123,20 @@ async function loadMirrorSnapshots() {
       }));
     });
     if (prevFrom && snaps.some(s => s.snapshot_id === prevFrom)) fromSel.value = prevFrom;
-    else if (snaps.length >= 2) fromSel.value = snaps[1].snapshot_id;
+    else if (snaps.length >= 1) fromSel.value = snaps[0].snapshot_id;
   }
   if (toSel) {
     const prevTo = toSel.value;
     toSel.textContent = '';
-    if (snaps.length === 0) {
-      toSel.appendChild(domEl('option', { value: '', text: '스냅샷을 먼저 생성하세요' }));
-    } else {
-      snaps.forEach(s => {
-        const sz = formatPlannerBytes(s.total_blob_bytes || 0);
-        toSel.appendChild(domEl('option', {
-          value: s.snapshot_id,
-          text: `${s.snapshot_id} (${s.repo_count}리포 · ${s.total_unique_blobs} RPM · ${sz})${s.label ? ` — ${s.label}` : ''}`
-        }));
-      });
-      toSel.value = (prevTo && snaps.some(s => s.snapshot_id === prevTo)) ? prevTo : snaps[0].snapshot_id;
-    }
+    toSel.appendChild(domEl('option', { value: '__LIVE__', text: '현재 NAS 미러 상태 (기준 이후 변경분 자동 차분 · 권장)' }));
+    snaps.forEach(s => {
+      const sz = formatPlannerBytes(s.total_blob_bytes || 0);
+      toSel.appendChild(domEl('option', {
+        value: s.snapshot_id,
+        text: `[과거 스냅샷] ${s.snapshot_id} (${s.repo_count}리포 · ${s.total_unique_blobs} RPM · ${sz})${s.label ? ` — ${s.label}` : ''}`
+      }));
+    });
+    toSel.value = (prevTo && (prevTo === '__LIVE__' || snaps.some(s => s.snapshot_id === prevTo))) ? prevTo : '__LIVE__';
   }
 
   const expBox = byId('mirrorExportFilesList');
@@ -3586,17 +3583,15 @@ async function createMirrorSnapshot() {
 
 async function previewMirrorSnapshotDiff() {
   const fromId = (byId('mirrorExportFromSelect')?.value || '').trim() || null;
-  const toId = (byId('mirrorExportToSelect')?.value || '').trim();
-  if (!toId) {
-    notify('먼저 대상 스냅샷을 선택하세요.');
-    return;
-  }
+  const toId = (byId('mirrorExportToSelect')?.value || '__LIVE__').trim() || '__LIVE__';
+  const reposRaw = (byId('mirrorSnapReposInput')?.value || '').trim();
+  const repos = reposRaw ? reposRaw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean) : [];
   const st = byId('mirrorExportStatus');
-  if (st) st.textContent = '차분 계산 중...';
+  if (st) st.textContent = toId === '__LIVE__' ? '기준 스냅샷 대비 현재 NAS 미러 변경분 스캔 중...' : '스냅샷 간 차분 계산 중...';
   const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/diff', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ from_snapshot_id: fromId, to_snapshot_id: toId })
+    body: JSON.stringify({ from_snapshot_id: fromId, to_snapshot_id: toId, repos })
   });
   if (!res) return;
   const d = await res.json().catch(() => ({}));
@@ -3606,43 +3601,59 @@ async function previewMirrorSnapshotDiff() {
     notify(msg);
     return;
   }
-  const kindLabel = d.kind === 'incremental' ? `증분 (${d.base_snapshot_id} → ${d.target_snapshot_id})` : `베이스 (${d.target_snapshot_id})`;
-  const msg = `[미리보기 · ${kindLabel}] 변경 리포 ${(d.changed_repos || []).length}개 · 포함될 신규 RPM ${d.added_blobs_count}개 (${formatPlannerBytes(d.estimated_pack_bytes || 0)}) · 중복 생략 ${d.skipped_existing_blobs_count}개 (${formatPlannerBytes(d.saved_bytes || 0)} 절감)`;
+  const targetLabel = d.target_snapshot_id === 'LIVE' ? '현재 NAS 미러' : d.target_snapshot_id;
+  const kindLabel = d.kind === 'incremental' ? `증분 (${d.base_snapshot_id} → ${targetLabel})` : `베이스 (${targetLabel})`;
+  const noChange = d.kind === 'incremental' && (d.changed_repos || []).length === 0 && Number(d.added_blobs_count || 0) === 0 && Number(d.changed_extra_files || 0) === 0;
+  const msg = noChange
+    ? `[미리보기 · ${kindLabel}] 기준 스냅샷 이후 변경된 리포·RPM이 없습니다 (신규 변경 0건).`
+    : `[미리보기 · ${kindLabel}] 변경 리포 ${(d.changed_repos || []).length}개 · 포함될 신규 RPM ${d.added_blobs_count}개 (${formatPlannerBytes(d.estimated_pack_bytes || 0)}) · 중복 생략 ${d.skipped_existing_blobs_count}개 (${formatPlannerBytes(d.saved_bytes || 0)} 절감)`;
   if (st) st.textContent = msg;
   notify(msg);
 }
 
 async function exportMirrorPackZip() {
   const fromId = (byId('mirrorExportFromSelect')?.value || '').trim() || null;
-  const toId = (byId('mirrorExportToSelect')?.value || '').trim();
-  if (!toId) {
-    notify('먼저 대상 스냅샷을 선택하세요.');
-    return;
+  const toId = (byId('mirrorExportToSelect')?.value || '__LIVE__').trim() || '__LIVE__';
+  const label = (byId('mirrorSnapLabelInput')?.value || '').trim();
+  const reposRaw = (byId('mirrorSnapReposInput')?.value || '').trim();
+  const repos = reposRaw ? reposRaw.split(/[\s,]+/).map(s => s.trim()).filter(Boolean) : [];
+  const isBaseLive = !fromId && toId === '__LIVE__';
+  const bodyObj = {
+    from_snapshot_id: fromId,
+    to_snapshot_id: toId,
+    label,
+    repos
+  };
+  if (isBaseLive) {
+    bodyObj.include_keys = Boolean(byId('mirrorSnapIncludeKeys')?.checked);
+    bodyObj.include_security_feeds = Boolean(byId('mirrorSnapIncludeFeeds')?.checked);
+    bodyObj.include_runtimes = Boolean(byId('mirrorSnapIncludeRuntimes')?.checked);
   }
   const st = byId('mirrorExportStatus');
-  if (st) st.textContent = '서명된 Packed ZIP 파일 생성 중...';
+  const targetTxt = toId === '__LIVE__' ? '현재 NAS 미러' : toId;
+  if (st) st.textContent = fromId ? `기준(${fromId}) → ${targetTxt} 증분 ZIP 생성 중...` : `${targetTxt} 전체 베이스 ZIP 생성 중...`;
   renderProgressBox('mirrorExport', {
-    label: fromId ? `증분 리포 ZIP 생성 시작 (${fromId} → ${toId})...` : `베이스 리포 ZIP 생성 시작 (${toId})...`,
-    percent: 3, state: 'active', detail: '차분 계산 중', timeText: '0s'
+    label: fromId ? `증분 리포 ZIP 생성 시작 (${fromId} → ${targetTxt})...` : `베이스 리포 ZIP 생성 시작 (${targetTxt})...`,
+    percent: 3, state: 'active', detail: '현재 미러 변경분 스캔 및 차분 계산 중', timeText: '0s'
   });
   const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/export?async=1', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ from_snapshot_id: fromId, to_snapshot_id: toId })
+    body: JSON.stringify(bodyObj)
   });
   if (!res) return;
   let out = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg = 'ZIP 팩 생성 실패: ' + (out.error || res.status);
     if (st) st.textContent = msg;
-    renderProgressBox('mirrorExport', { label: 'ZIP 생성 실패', percent: 100, state: 'failed', detail: out.error || String(res.status), timeText: '' });
+    renderProgressBox('mirrorExport', { label: 'ZIP 생성 중단', percent: 100, state: 'failed', detail: out.error || String(res.status), timeText: '' });
     notify(msg);
     return;
   }
   if (out.async && out.job_id) {
     try { out = await pollMirrorPackJob(out.job_id, 'mirrorExport'); }
     catch (err) {
-      const msg = 'ZIP 팩 생성 실패: ' + (err.message || err);
+      const msg = String(err.message || err);
       if (st) st.textContent = msg;
       notify(msg);
       return;
@@ -3651,7 +3662,7 @@ async function exportMirrorPackZip() {
   const msg = `ZIP 팩 생성 완료: ${out.zip_filename} (${formatPlannerBytes(out.zip_bytes || 0)} · 신규 RPM ${out.included_blobs_count}개 · 중복 생략 ${out.skipped_existing_blobs_count}개 · Ed25519 서명됨)`;
   if (st) st.textContent = msg;
   notify(msg);
-  await loadMirrorSnapshots();
+  await loadMirrorVault();
 }
 
 function uploadZipWithProgress(url, file, onProgress) {
@@ -3805,9 +3816,11 @@ function formatAirgapImportSummary(out) {
 
 async function pinMirrorSnapshotForSite() {
   const site = (byId('mirrorPinSiteInput')?.value || '').trim();
-  const snapId = (byId('mirrorExportToSelect')?.value || '').trim();
+  const toVal = (byId('mirrorExportToSelect')?.value || '').trim();
+  const fromVal = (byId('mirrorExportFromSelect')?.value || '').trim();
+  const snapId = (toVal && toVal !== '__LIVE__') ? toVal : fromVal;
   if (!site || !snapId) {
-    notify('내부 사이트 이름과 대상 스냅샷(To)을 모두 선택하세요.');
+    notify('내부 사이트 이름과 고정할 스냅샷(From 또는 과거 To)을 선택하세요.');
     return;
   }
   const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/snapshots/pin', {
@@ -3837,7 +3850,7 @@ async function loadSecDbPackSnapshots() {
   if (fromSel) {
     const prev = fromSel.value;
     fromSel.textContent = '';
-    fromSel.appendChild(domEl('option', { value: '', text: '(없음 — 전체 Base Sec-DB ZIP)' }));
+    fromSel.appendChild(domEl('option', { value: '', text: '(없음 — 현재 활성 Sec-DB 전체 Base ZIP)' }));
     snaps.forEach(s => {
       fromSel.appendChild(domEl('option', {
         value: s.snapshot_id,
@@ -3845,22 +3858,19 @@ async function loadSecDbPackSnapshots() {
       }));
     });
     if (prev && snaps.some(s => s.snapshot_id === prev)) fromSel.value = prev;
-    else if (snaps.length >= 2) fromSel.value = snaps[1].snapshot_id;
+    else if (snaps.length >= 1) fromSel.value = snaps[0].snapshot_id;
   }
   if (toSel) {
     const prev = toSel.value;
     toSel.textContent = '';
-    if (snaps.length === 0) {
-      toSel.appendChild(domEl('option', { value: '', text: 'Sec-DB 스냅샷을 먼저 생성하세요' }));
-    } else {
-      snaps.forEach(s => {
-        toSel.appendChild(domEl('option', {
-          value: s.snapshot_id,
-          text: `${s.snapshot_id} (${formatPlannerBytes(s.zst_size || 0)} zst · SHA ${String(s.raw_sqlite_sha256 || '').slice(0, 8)})${s.label ? ` — ${s.label}` : ''}`
-        }));
-      });
-      toSel.value = (prev && snaps.some(s => s.snapshot_id === prev)) ? prev : snaps[0].snapshot_id;
-    }
+    toSel.appendChild(domEl('option', { value: '__LIVE__', text: '현재 활성 Sec-DB (기준 이후 변경분 자동 증분 · 권장)' }));
+    snaps.forEach(s => {
+      toSel.appendChild(domEl('option', {
+        value: s.snapshot_id,
+        text: `[과거 스냅샷] ${s.snapshot_id} (${formatPlannerBytes(s.zst_size || 0)} zst · SHA ${String(s.raw_sqlite_sha256 || '').slice(0, 8)})${s.label ? ` — ${s.label}` : ''}`
+      }));
+    });
+    toSel.value = (prev && (prev === '__LIVE__' || snaps.some(s => s.snapshot_id === prev))) ? prev : '__LIVE__';
   }
   state.mirrorVault = Object.assign(state.mirrorVault || { tab: 'exports' }, {
     secdbSnapshots: snaps,
@@ -3905,32 +3915,33 @@ async function createSecDbPackSnapshot() {
 
 async function exportSecDbPackZip() {
   const fromId = (byId('secdbExportFromSelect')?.value || '').trim() || null;
-  const toId = (byId('secdbExportToSelect')?.value || '').trim();
-  if (!toId) { notify('먼저 대상 Sec-DB 스냅샷을 선택하세요.'); return; }
+  const toId = (byId('secdbExportToSelect')?.value || '__LIVE__').trim() || '__LIVE__';
+  const label = (byId('secdbSnapLabelInput')?.value || '').trim();
+  const targetTxt = toId === '__LIVE__' ? '현재 활성 Sec-DB' : toId;
   const st = byId('secdbPackExportStatus');
-  if (st) st.textContent = fromId ? `Sec-DB zstd 바이너리 증분 ZIP 생성 중 (${fromId} → ${toId})...` : `Sec-DB 전체 Base ZIP 생성 중 (${toId})...`;
+  if (st) st.textContent = fromId ? `Sec-DB zstd 바이너리 증분 ZIP 생성 중 (${fromId} → ${targetTxt})...` : `Sec-DB 전체 Base ZIP 생성 중 (${targetTxt})...`;
   renderProgressBox('mirrorExport', {
-    label: fromId ? `Sec-DB zstd 증분 ZIP 생성 (${fromId} → ${toId})` : `Sec-DB Base ZIP 생성 (${toId})`,
+    label: fromId ? `Sec-DB zstd 증분 ZIP 생성 (${fromId} → ${targetTxt})` : `Sec-DB Base ZIP 생성 (${targetTxt})`,
     percent: 10, state: 'active', detail: '패키징 및 Ed25519 서명 진행 중', timeText: '0s'
   });
   const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/secdb/export?async=1', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ from_snapshot_id: fromId, to_snapshot_id: toId })
+    body: JSON.stringify({ from_snapshot_id: fromId, to_snapshot_id: toId, label })
   });
   if (!res) return;
   let out = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg = 'Sec-DB ZIP 생성 실패: ' + (out.error || res.status);
     if (st) st.textContent = msg;
-    renderProgressBox('mirrorExport', { label: 'Sec-DB ZIP 실패', percent: 100, state: 'failed', detail: out.error || String(res.status), timeText: '' });
+    renderProgressBox('mirrorExport', { label: 'Sec-DB ZIP 중단', percent: 100, state: 'failed', detail: out.error || String(res.status), timeText: '' });
     notify(msg);
     return;
   }
   if (out.async && out.job_id) {
     try { out = await pollMirrorPackJob(out.job_id, 'mirrorExport'); }
     catch (err) {
-      const msg = 'Sec-DB ZIP 생성 실패: ' + (err.message || err);
+      const msg = String(err.message || err);
       if (st) st.textContent = msg;
       notify(msg);
       return;
@@ -3940,7 +3951,7 @@ async function exportSecDbPackZip() {
   const msg = `Sec-DB ZIP 생성 완료: ${out.zip_filename} (${formatPlannerBytes(out.zip_bytes || 0)}${savedInfo} · Ed25519 서명됨)`;
   if (st) st.textContent = msg;
   notify(msg);
-  await loadMirrorSnapshots();
+  await loadMirrorVault();
 }
 
 async function exportReleasePackZip() {

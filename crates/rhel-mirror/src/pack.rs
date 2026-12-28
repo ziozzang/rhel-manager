@@ -746,8 +746,8 @@ pub fn create_snapshot(
     create_snapshot_with_progress(mirror_root, opts, None)
 }
 
-/// Captures an immutable snapshot manifest with optional live progress reporting.
-pub fn create_snapshot_with_progress(
+/// Builds an in-memory snapshot manifest of the current mirror state without writing to disk.
+pub fn build_live_snapshot_manifest(
     mirror_root: &Path,
     opts: &SnapshotOptions,
     progress: Option<&dyn Fn(PackProgress)>,
@@ -867,7 +867,7 @@ pub fn create_snapshot_with_progress(
 
     let mut manifest = MirrorSnapshotManifest {
         schema_version: PACK_SCHEMA_VERSION,
-        snapshot_id: snapshot_id.clone(),
+        snapshot_id,
         created_at: now,
         label: opts.label.trim().to_string(),
         parent_snapshot_id,
@@ -884,11 +884,29 @@ pub fn create_snapshot_with_progress(
     manifest.canonical_state_sha256 = compute_canonical_state_sha256(&manifest);
     let canonical = serde_json::to_vec(&manifest)?;
     manifest.manifest_sha256 = hex::encode(Sha256::digest(&canonical));
+    Ok(manifest)
+}
 
+/// Persists a computed snapshot manifest under `<mirror_root>/snapshots/<id>.json`.
+pub fn save_snapshot_manifest(
+    mirror_root: &Path,
+    manifest: &MirrorSnapshotManifest,
+) -> Result<PathBuf> {
     let dir = snapshots_dir(mirror_root);
     fs::create_dir_all(&dir)?;
-    let out_path = dir.join(format!("{snapshot_id}.json"));
-    write_atomic(&out_path, &serde_json::to_vec_pretty(&manifest)?)?;
+    let out_path = dir.join(format!("{}.json", manifest.snapshot_id));
+    write_atomic(&out_path, &serde_json::to_vec_pretty(manifest)?)?;
+    Ok(out_path)
+}
+
+/// Captures an immutable snapshot manifest with optional live progress reporting.
+pub fn create_snapshot_with_progress(
+    mirror_root: &Path,
+    opts: &SnapshotOptions,
+    progress: Option<&dyn Fn(PackProgress)>,
+) -> Result<MirrorSnapshotManifest> {
+    let manifest = build_live_snapshot_manifest(mirror_root, opts, progress)?;
+    save_snapshot_manifest(mirror_root, &manifest)?;
     Ok(manifest)
 }
 
@@ -902,23 +920,13 @@ fn collect_snapshot_blobs(snap: &MirrorSnapshotManifest) -> BTreeMap<String, u64
     blobs
 }
 
-/// Computes exact Base or Incremental delta statistics between two snapshots without writing a ZIP.
-pub fn diff_snapshots(
-    mirror_root: &Path,
-    from_snapshot_id: Option<&str>,
-    to_snapshot_id: &str,
-) -> Result<SnapshotDiff> {
-    let target = load_snapshot(mirror_root, to_snapshot_id)?;
-    let base = match from_snapshot_id {
-        Some(id) if !id.trim().is_empty() => Some(load_snapshot(mirror_root, id)?),
-        _ => None,
-    };
-
-    let base_blobs = base
-        .as_ref()
-        .map(collect_snapshot_blobs)
-        .unwrap_or_default();
-    let target_blobs = collect_snapshot_blobs(&target);
+/// Computes exact Base or Incremental delta statistics between two snapshot manifests.
+pub fn diff_manifests(
+    base: Option<&MirrorSnapshotManifest>,
+    target: &MirrorSnapshotManifest,
+) -> SnapshotDiff {
+    let base_blobs = base.map(collect_snapshot_blobs).unwrap_or_default();
+    let target_blobs = collect_snapshot_blobs(target);
 
     let mut added_blobs_count = 0usize;
     let mut added_blob_bytes = 0u64;
@@ -942,7 +950,7 @@ pub fn diff_snapshots(
     let mut removed_repo_paths = 0usize;
 
     for (rid, trepo) in &target.repos {
-        let brepo = base.as_ref().and_then(|b| b.repos.get(rid));
+        let brepo = base.and_then(|b| b.repos.get(rid));
         let repo_changed = match brepo {
             None => true,
             Some(br) => br.repodata != trepo.repodata || br.packages != trepo.packages,
@@ -982,31 +990,31 @@ pub fn diff_snapshots(
     };
     diff_extra(
         &target.keys,
-        base.as_ref().map(|b| &b.keys),
+        base.map(|b| &b.keys),
         &mut changed_extra_files,
         &mut extra_bytes,
     );
     diff_extra(
         &target.security_feeds,
-        base.as_ref().map(|b| &b.security_feeds),
+        base.map(|b| &b.security_feeds),
         &mut changed_extra_files,
         &mut extra_bytes,
     );
     diff_extra(
         &target.runtimes,
-        base.as_ref().map(|b| &b.runtimes),
+        base.map(|b| &b.runtimes),
         &mut changed_extra_files,
         &mut extra_bytes,
     );
 
-    Ok(SnapshotDiff {
+    SnapshotDiff {
         kind: if base.is_some() {
             "incremental".to_string()
         } else {
             "base".to_string()
         },
-        base_snapshot_id: base.map(|b| b.snapshot_id),
-        target_snapshot_id: target.snapshot_id,
+        base_snapshot_id: base.map(|b| b.snapshot_id.clone()),
+        target_snapshot_id: target.snapshot_id.clone(),
         changed_repos,
         unchanged_repos,
         added_blobs_count,
@@ -1019,7 +1027,69 @@ pub fn diff_snapshots(
         estimated_pack_bytes: added_blob_bytes
             .saturating_add(repodata_bytes)
             .saturating_add(extra_bytes),
-    })
+    }
+}
+
+/// Builds SnapshotOptions inheriting repo/extra scope from a base snapshot (or defaults for Base).
+pub fn snapshot_options_from_base(
+    base: Option<&MirrorSnapshotManifest>,
+    label: String,
+    repos_override: Vec<String>,
+) -> SnapshotOptions {
+    if let Some(b) = base {
+        let repos = if !repos_override.is_empty() {
+            repos_override
+        } else {
+            b.repos.keys().cloned().collect()
+        };
+        SnapshotOptions {
+            snapshot_id: None,
+            label,
+            repos,
+            include_keys: !b.keys.is_empty(),
+            include_security_feeds: !b.security_feeds.is_empty(),
+            include_runtimes: !b.runtimes.is_empty(),
+        }
+    } else {
+        SnapshotOptions {
+            snapshot_id: None,
+            label,
+            repos: repos_override,
+            include_keys: true,
+            include_security_feeds: false,
+            include_runtimes: false,
+        }
+    }
+}
+
+/// Computes exact Base or Incremental delta against the LIVE current mirror state without saving a snapshot.
+pub fn diff_against_live(
+    mirror_root: &Path,
+    from_snapshot_id: Option<&str>,
+    repos_override: Vec<String>,
+) -> Result<SnapshotDiff> {
+    let base = match from_snapshot_id {
+        Some(id) if !id.trim().is_empty() => Some(load_snapshot(mirror_root, id)?),
+        _ => None,
+    };
+    let opts = snapshot_options_from_base(base.as_ref(), String::new(), repos_override);
+    let mut live = build_live_snapshot_manifest(mirror_root, &opts, None)?;
+    live.snapshot_id = "LIVE".to_string();
+    Ok(diff_manifests(base.as_ref(), &live))
+}
+
+/// Computes exact Base or Incremental delta statistics between two snapshots without writing a ZIP.
+pub fn diff_snapshots(
+    mirror_root: &Path,
+    from_snapshot_id: Option<&str>,
+    to_snapshot_id: &str,
+) -> Result<SnapshotDiff> {
+    let target = load_snapshot(mirror_root, to_snapshot_id)?;
+    let base = match from_snapshot_id {
+        Some(id) if !id.trim().is_empty() => Some(load_snapshot(mirror_root, id)?),
+        _ => None,
+    };
+    Ok(diff_manifests(base.as_ref(), &target))
 }
 
 fn locate_source_blob(
