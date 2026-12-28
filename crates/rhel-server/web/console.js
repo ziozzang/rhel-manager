@@ -6264,6 +6264,10 @@ function domEl(tag, opts = {}, ...children) {
     if (typeof node.setAttribute === 'function') node.setAttribute('rel', String(opts.rel));
     else node.rel = String(opts.rel);
   }
+  if (opts.download !== undefined) {
+    if (typeof node.setAttribute === 'function') node.setAttribute('download', String(opts.download));
+    else node.download = String(opts.download);
+  }
   if (opts['aria-label'] && typeof node.setAttribute === 'function') {
     node.setAttribute('aria-label', String(opts['aria-label']));
   }
@@ -6271,6 +6275,16 @@ function domEl(tag, opts = {}, ...children) {
   if (opts.checked !== undefined) node.checked = Boolean(opts.checked);
   if (opts.value !== undefined) node.value = String(opts.value);
   if (opts.text !== undefined) node.textContent = String(opts.text);
+  for (const [k, v] of Object.entries(opts)) {
+    if (k.startsWith('data-') && v !== undefined && v !== null) {
+      if (typeof node.setAttribute === 'function') {
+        node.setAttribute(k, String(v));
+      } else {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        node.dataset[camel] = String(v);
+      }
+    }
+  }
   if (opts.dataset) {
     for (const [k, v] of Object.entries(opts.dataset)) {
       node.dataset[k] = v;
