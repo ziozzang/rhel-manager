@@ -16,8 +16,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rhel_mirror::pack::{
     create_snapshot, diff_snapshots, export_pack_zip, exports_dir, import_pack_zip,
-    list_export_packs, list_import_history, list_snapshots, validate_safe_id, ImportOptions,
-    PackSignature, SnapshotOptions,
+    list_export_packs, list_import_history, list_snapshot_pins, list_snapshots, set_snapshot_pin,
+    validate_safe_id, ImportOptions, PackSignature, SnapshotOptions,
+};
+use rhel_mirror::secdb_pack::{
+    create_secdb_snapshot, export_release_pack_zip, export_secdb_pack_zip,
+    import_release_pack_zip, import_secdb_pack_zip, inspect_pack_artifact_type,
+    list_secdb_snapshots, ARTIFACT_TYPE_RELEASE, ARTIFACT_TYPE_SECDB,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -145,8 +150,15 @@ pub(super) fn handle_mirror_ops_route(
         ("POST", ["sync", "run"]) => handle_sync_run(stream, body, admin_actor, state),
         ("GET", ["snapshots"]) => handle_list_snapshots(stream, state),
         ("POST", ["snapshots"]) => handle_create_snapshot(stream, body, admin_actor, state),
+        ("POST", ["snapshots", "pin"]) => handle_pin_snapshot(stream, body, admin_actor, state),
         ("POST", ["diff"]) => handle_diff_snapshots(stream, body, state),
         ("POST", ["export"]) => handle_export_pack(stream, body, admin_actor, state),
+        ("GET", ["secdb", "snapshots"]) => handle_list_secdb_snapshots(stream, state),
+        ("POST", ["secdb", "snapshots"]) => handle_create_secdb_snapshot(stream, body, admin_actor, state),
+        ("POST", ["secdb", "export"]) => handle_export_secdb_pack(stream, body, admin_actor, state),
+        ("POST", ["release", "export"]) => handle_export_release_pack(stream, body, admin_actor, state),
+        ("POST", ["db", "compact"]) => handle_compact_db(stream, admin_actor, state),
+        ("GET", ["backup", "state"]) => handle_backup_state(stream, admin_actor, state),
         ("GET", ["exports", filename]) => handle_download_export(stream, filename, state),
         ("POST", ["import"]) => handle_import_upload(stream, query, body, admin_actor, state),
         ("POST", ["import-path"]) => handle_import_path(stream, body, admin_actor, state),
@@ -394,6 +406,8 @@ fn handle_sync_run(
 fn handle_list_snapshots(stream: &mut TcpStream, state: &AppState) {
     let mirror_root = state.stream_gateway.mirror_root();
     let snaps = list_snapshots(mirror_root).unwrap_or_default();
+    let secdb_snaps = list_secdb_snapshots(mirror_root).unwrap_or_default();
+    let pins = list_snapshot_pins(mirror_root);
     let exports = list_export_packs(mirror_root);
     let imports = list_import_history(mirror_root);
 
@@ -426,6 +440,7 @@ fn handle_list_snapshots(stream: &mut TcpStream, state: &AppState) {
                 "runtimes_count": s.runtimes.len(),
                 "total_unique_blobs": s.total_unique_blobs,
                 "total_blob_bytes": s.total_blob_bytes,
+                "canonical_state_sha256": s.canonical_state_sha256,
                 "manifest_sha256": s.manifest_sha256,
             })
         })
@@ -436,12 +451,442 @@ fn handle_list_snapshots(stream: &mut TcpStream, state: &AppState) {
         200,
         &json!({
             "mirror_root": mirror_root.display().to_string(),
+            "deployment_mode": state.deployment_mode,
             "available_repos": available_repos,
             "snapshots": snap_summaries,
+            "secdb_snapshots": secdb_snaps,
+            "pins": pins,
             "exports": exports,
             "imports": imports,
         }),
     );
+}
+
+fn handle_pin_snapshot(
+    stream: &mut TcpStream,
+    body: &[u8],
+    admin_actor: &str,
+    state: &AppState,
+) {
+    #[derive(Deserialize)]
+    struct PinReq {
+        site_name: String,
+        snapshot_id: String,
+    }
+    let req: PinReq = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            send_error(stream, 400, &format!("invalid pin json: {e}"));
+            return;
+        }
+    };
+    let mirror_root = state.stream_gateway.mirror_root();
+    match set_snapshot_pin(mirror_root, &req.site_name, &req.snapshot_id) {
+        Ok(pins) => {
+            state.audit.record(
+                admin_actor,
+                "mirror_ops.snapshot.pin",
+                &req.site_name,
+                "ok",
+                &format!("snapshot_id={}", req.snapshot_id),
+            );
+            send_serde_json(stream, 200, &json!({ "pins": pins }));
+        }
+        Err(e) => send_error(stream, 400, &format!("pin snapshot failed: {e:#}")),
+    }
+}
+
+fn handle_list_secdb_snapshots(stream: &mut TcpStream, state: &AppState) {
+    let mirror_root = state.stream_gateway.mirror_root();
+    let snaps = list_secdb_snapshots(mirror_root).unwrap_or_default();
+    let active_path = state.secdb_path.read().unwrap().clone();
+    let active_sha = state.secdb_sha256.read().unwrap().clone();
+    send_serde_json(
+        stream,
+        200,
+        &json!({
+            "active_secdb_path": active_path,
+            "active_secdb_sha256": active_sha,
+            "snapshots": snaps,
+        }),
+    );
+}
+
+fn handle_create_secdb_snapshot(
+    stream: &mut TcpStream,
+    body: &[u8],
+    admin_actor: &str,
+    state: &AppState,
+) {
+    #[derive(Deserialize, Default)]
+    struct Req {
+        snapshot_id: Option<String>,
+        #[serde(default)]
+        label: String,
+        #[serde(default)]
+        source_path: String,
+    }
+    let req: Req = if body.is_empty() {
+        Req::default()
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(e) => {
+                send_error(stream, 400, &format!("invalid secdb snapshot json: {e}"));
+                return;
+            }
+        }
+    };
+    let source_path = if !req.source_path.trim().is_empty() {
+        PathBuf::from(req.source_path.trim())
+    } else {
+        // Prefer latest built SQLite Sec-DB (or active zst/sqlite file)
+        let active = PathBuf::from(state.secdb_path.read().unwrap().clone());
+        let zst_cand = active.with_file_name("rhel9-secdb.sqlite.zst");
+        if active.is_file()
+            && active
+                .extension()
+                .is_some_and(|e| e == "zst" || e == "sqlite" || e == "secdb")
+        {
+            active
+        } else if zst_cand.is_file() {
+            zst_cand
+        } else {
+            active
+        }
+    };
+    let mirror_root = state.stream_gateway.mirror_root();
+    let ver = jiff::Timestamp::now().to_string();
+    match create_secdb_snapshot(
+        mirror_root,
+        &source_path,
+        req.snapshot_id.as_deref(),
+        &req.label,
+        &ver,
+    ) {
+        Ok(snap) => {
+            state.audit.record(
+                admin_actor,
+                "mirror_ops.secdb.snapshot",
+                &snap.snapshot_id,
+                "ok",
+                &format!(
+                    "raw_sha256={} raw_bytes={} zst_bytes={}",
+                    snap.raw_sqlite_sha256, snap.raw_sqlite_size, snap.zst_size
+                ),
+            );
+            send_serde_json(stream, 201, &snap);
+        }
+        Err(e) => send_error(stream, 400, &format!("create Sec-DB snapshot failed: {e:#}")),
+    }
+}
+
+fn handle_export_secdb_pack(
+    stream: &mut TcpStream,
+    body: &[u8],
+    admin_actor: &str,
+    state: &AppState,
+) {
+    #[derive(Deserialize)]
+    struct Req {
+        #[serde(default)]
+        from_snapshot_id: Option<String>,
+        to_snapshot_id: String,
+    }
+    let req: Req = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => {
+            send_error(stream, 400, &format!("invalid secdb export json: {e}"));
+            return;
+        }
+    };
+    let to_id = match validate_safe_id(&req.to_snapshot_id) {
+        Ok(v) => v,
+        Err(e) => {
+            send_error(stream, 400, &format!("{e:#}"));
+            return;
+        }
+    };
+    let from_clean = match req.from_snapshot_id.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match validate_safe_id(raw) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                send_error(stream, 400, &format!("{e:#}"));
+                return;
+            }
+        },
+        _ => None,
+    };
+    let filename = if let Some(ref f) = from_clean {
+        format!("secdb-delta-{f}-to-{to_id}.zip")
+    } else {
+        format!("secdb-base-{to_id}.zip")
+    };
+    let mirror_root = state.stream_gateway.mirror_root();
+    let out_path = exports_dir(mirror_root).join(&filename);
+    let trust_pki = &state.trust_pki;
+    let signer = |manifest_bytes: &[u8]| -> anyhow::Result<PackSignature> {
+        let (key_id, pubkey_hex, manifest_sha256, signature_hex) = trust_pki
+            .sign_raw_bytes(manifest_bytes)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        Ok(PackSignature {
+            algorithm: "ed25519".to_string(),
+            key_id,
+            pubkey_hex,
+            manifest_sha256,
+            signature_hex,
+            signed_at: unix_now(),
+        })
+    };
+    match export_secdb_pack_zip(
+        mirror_root,
+        from_clean.as_deref(),
+        &to_id,
+        &out_path,
+        Some(signer),
+    ) {
+        Ok(rep) => {
+            state.audit.record(
+                admin_actor,
+                "mirror_ops.secdb.export",
+                &rep.pack_id,
+                "ok",
+                &format!(
+                    "kind={} payload={} saved={} zip_sha256={}",
+                    rep.kind, rep.payload_size, rep.saved_bytes, rep.zip_sha256
+                ),
+            );
+            let mut val = serde_json::to_value(&rep).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "download_url".to_string(),
+                    json!(format!("/api/v1/mirror-ops/exports/{}", rep.zip_filename)),
+                );
+            }
+            send_serde_json(stream, 200, &val);
+        }
+        Err(e) => send_error(stream, 400, &format!("Sec-DB ZIP export failed: {e:#}")),
+    }
+}
+
+fn handle_export_release_pack(
+    stream: &mut TcpStream,
+    body: &[u8],
+    admin_actor: &str,
+    state: &AppState,
+) {
+    #[derive(Deserialize, Default)]
+    struct Req {
+        #[serde(default)]
+        version: String,
+        #[serde(default)]
+        arch: String,
+    }
+    let req: Req = if body.is_empty() {
+        Req::default()
+    } else {
+        serde_json::from_slice(body).unwrap_or_default()
+    };
+    let version = if req.version.trim().is_empty() {
+        format!("0.6.0-{}", jiff::Timestamp::now().strftime("%Y%m%d"))
+    } else {
+        req.version.trim().to_string()
+    };
+    let arch = if req.arch.trim().is_empty() {
+        std::env::consts::ARCH.to_string()
+    } else {
+        req.arch.trim().to_string()
+    };
+    let bin_dir = crate::bootstrap::candidate_bin_dirs(state)
+        .into_iter()
+        .find(|d| d.join("rhel-sec-server").is_file() || d.join("rhel-sec-scanner-linux-x86_64").is_file())
+        .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let safe_ver = match validate_safe_id(&version) {
+        Ok(v) => v,
+        Err(e) => {
+            send_error(stream, 400, &format!("{e:#}"));
+            return;
+        }
+    };
+    let safe_arch = match validate_safe_id(&arch) {
+        Ok(v) => v,
+        Err(e) => {
+            send_error(stream, 400, &format!("{e:#}"));
+            return;
+        }
+    };
+    let filename = format!("release-{safe_ver}-linux-{safe_arch}.zip");
+    let out_path = exports_dir(state.stream_gateway.mirror_root()).join(&filename);
+    let trust_pki = &state.trust_pki;
+    let signer = |manifest_bytes: &[u8]| -> anyhow::Result<PackSignature> {
+        let (key_id, pubkey_hex, manifest_sha256, signature_hex) = trust_pki
+            .sign_raw_bytes(manifest_bytes)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        Ok(PackSignature {
+            algorithm: "ed25519".to_string(),
+            key_id,
+            pubkey_hex,
+            manifest_sha256,
+            signature_hex,
+            signed_at: unix_now(),
+        })
+    };
+    match export_release_pack_zip(&bin_dir, &safe_ver, &safe_arch, &out_path, Some(signer)) {
+        Ok(rep) => {
+            state.audit.record(
+                admin_actor,
+                "mirror_ops.release.export",
+                &rep.pack_id,
+                "ok",
+                &format!("binaries={:?} bytes={}", rep.binaries, rep.zip_bytes),
+            );
+            let mut val = serde_json::to_value(&rep).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "download_url".to_string(),
+                    json!(format!("/api/v1/mirror-ops/exports/{}", rep.zip_filename)),
+                );
+            }
+            send_serde_json(stream, 200, &val);
+        }
+        Err(e) => send_error(stream, 400, &format!("release ZIP export failed: {e:#}")),
+    }
+}
+
+fn handle_compact_db(stream: &mut TcpStream, admin_actor: &str, state: &AppState) {
+    let active_ids: Vec<String> = state
+        .auth
+        .list_agents()
+        .into_iter()
+        .map(|a| a.agent_id)
+        .collect();
+    match state.snapshots.purge_orphan_data(&active_ids) {
+        Ok((del_snaps, del_caches, retired)) => {
+            crate::agent_snapshots::remove_retired_paths(&state.scan_dir, &retired);
+            let compact_res = state.snapshots.compact_database();
+            if let Ok(mut cache) = state.fleet_summary_cache.write() {
+                let active_set: std::collections::HashSet<&str> =
+                    active_ids.iter().map(String::as_str).collect();
+                cache.retain(|k, _| active_set.contains(k.as_str()));
+            }
+            state.audit.record(
+                admin_actor,
+                "system.db.compact",
+                "control-web.sqlite",
+                "ok",
+                &format!("purged_snaps={del_snaps} purged_caches={del_caches}"),
+            );
+            send_serde_json(
+                stream,
+                200,
+                &json!({
+                    "ok": compact_res.is_ok(),
+                    "purged_snapshots": del_snaps,
+                    "purged_caches": del_caches,
+                    "purged_vuln_caches": del_caches,
+                    "compacted": compact_res.is_ok(),
+                    "vacuum_error": compact_res.err(),
+                }),
+            );
+        }
+        Err(e) => send_error(stream, 500, &format!("db compact failed: {e}")),
+    }
+}
+
+fn handle_backup_state(stream: &mut TcpStream, admin_actor: &str, state: &AppState) {
+    let ts = unix_now();
+    let Ok(tmp_dir) = tempfile::tempdir() else {
+        send_error(stream, 500, "create backup tempdir failed");
+        return;
+    };
+    let db_bak = tmp_dir.path().join("control-web.sqlite");
+    if let Err(e) = state.snapshots.backup_to_path(&db_bak) {
+        send_error(stream, 500, &format!("sqlite online backup failed: {e}"));
+        return;
+    }
+
+    let manifest_path = tmp_dir.path().join("backup-manifest.json");
+    let manifest = json!({
+        "product": "EL-Manager",
+        "created_at": ts,
+        "deployment_mode": state.deployment_mode,
+        "tls_enabled": state.tls_enabled,
+        "contents": ["control-web.sqlite", "config/repos.json", "config/updater.json", "config/alerts.json"],
+        "note": "Private signing keys and password hashes are intentionally excluded.",
+    });
+    let _ = fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
+    );
+
+    let mut entries: Vec<(String, PathBuf)> = vec![
+        ("backup-manifest.json".to_string(), manifest_path),
+        ("control-web.sqlite".to_string(), db_bak),
+    ];
+    if state.repo_config_path.is_file() {
+        entries.push((
+            "config/repos.json".to_string(),
+            state.repo_config_path.clone(),
+        ));
+    }
+    if state.updater_config_path.is_file() {
+        entries.push((
+            "config/updater.json".to_string(),
+            state.updater_config_path.clone(),
+        ));
+    }
+    let alerts_p = crate::alerts::config_path(&state.state_dir);
+    if alerts_p.is_file() {
+        entries.push(("config/alerts.json".to_string(), alerts_p));
+    }
+
+    let filename = format!("el-manager-state-backup-{ts}.zip");
+    let out_zip = tmp_dir.path().join(&filename);
+    let zip_len = match rhel_mirror::secdb_pack::pack_files_to_zip(&entries, &out_zip) {
+        Ok(n) => n,
+        Err(e) => {
+            send_error(stream, 500, &format!("pack backup zip failed: {e:#}"));
+            return;
+        }
+    };
+
+    state.audit.record(
+        admin_actor,
+        "system.backup.state",
+        &filename,
+        "ok",
+        &format!("bytes={zip_len} entries={}", entries.len()),
+    );
+
+    let Ok(mut f) = fs::File::open(&out_zip) else {
+        send_error(stream, 500, "open backup zip failed");
+        return;
+    };
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: application/zip\r\n\
+         Content-Disposition: attachment; filename=\"{filename}\"\r\n\
+         Content-Length: {zip_len}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n"
+    );
+    if stream.write_all(header.as_bytes()).is_err() {
+        return;
+    }
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = stream.flush();
 }
 
 fn handle_create_snapshot(
@@ -709,8 +1154,9 @@ fn run_verified_import(
     opts: &ImportOptions,
     admin_actor: &str,
     source_label: &str,
-) -> Result<rhel_mirror::pack::ImportReport, String> {
+) -> Result<Value, String> {
     let mirror_root = state.stream_gateway.mirror_root();
+    let artifact_type = inspect_pack_artifact_type(zip_path).map_err(|e| format!("{e:#}"))?;
     let verifier = |manifest_bytes: &[u8], sig: &PackSignature| -> anyhow::Result<()> {
         if !sig.algorithm.eq_ignore_ascii_case("ed25519") {
             anyhow::bail!("unsupported pack signature algorithm: {}", sig.algorithm);
@@ -722,27 +1168,109 @@ fn run_verified_import(
         )
         .map_err(|e| anyhow::anyhow!(e))
     };
-    let report = import_pack_zip(mirror_root, zip_path, opts, Some(verifier))
-        .map_err(|e| format!("{e:#}"))?;
-    let _ = state
-        .trust_pki
-        .sync_mirror_gpg_keys(mirror_root, admin_actor, false);
-    state.audit.record(
-        admin_actor,
-        "mirror_ops.pack.import",
-        &report.snapshot_id,
-        "ok",
-        &format!(
-            "source={} kind={} blobs_added={} blobs_reused={} repos={} sig={}",
-            source_label,
-            report.kind,
-            report.blobs_added,
-            report.blobs_reused,
-            report.repos_updated.len(),
-            report.signature_status
-        ),
-    );
-    Ok(report)
+
+    match artifact_type.as_str() {
+        ARTIFACT_TYPE_SECDB => {
+            let report = import_secdb_pack_zip(
+                mirror_root,
+                zip_path,
+                opts.require_signature,
+                Some(verifier),
+            )
+            .map_err(|e| format!("{e:#}"))?;
+
+            // Hot-reload active Sec-DB into Matcher immediately (preserving threat intel)!
+            let mut reloaded = false;
+            let zst_path = PathBuf::from(&report.zst_path);
+            if let Ok(mut new_matcher) = rhel_secdb::Matcher::load_from_file(&zst_path) {
+                let intel = state.matcher.read().unwrap().threat_intel().clone();
+                new_matcher.set_threat_intel(intel);
+                *state.matcher.write().unwrap() = new_matcher;
+                *state.secdb_path.write().unwrap() = report.zst_path.clone();
+                *state.secdb_sha256.write().unwrap() = report.zst_sha256.clone();
+                if let Ok(mut cache) = state.fleet_summary_cache.write() {
+                    cache.clear();
+                }
+                reloaded = true;
+            }
+            state.audit.record(
+                admin_actor,
+                "mirror_ops.secdb.import",
+                &report.snapshot_id,
+                "ok",
+                &format!(
+                    "source={} kind={} raw_sha256={} identity_verified={} hot_reloaded={} sig={}",
+                    source_label,
+                    report.kind,
+                    report.raw_sqlite_sha256,
+                    report.identity_verified,
+                    reloaded,
+                    report.signature_status
+                ),
+            );
+            let mut val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("hot_reloaded".to_string(), json!(reloaded));
+            }
+            Ok(val)
+        }
+        ARTIFACT_TYPE_RELEASE => {
+            let target_bin_dir = state
+                .agent_bin_dir
+                .clone()
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(Path::to_path_buf))
+                })
+                .unwrap_or_else(|| PathBuf::from("."));
+            let report = import_release_pack_zip(
+                &target_bin_dir,
+                zip_path,
+                opts.require_signature,
+                Some(verifier),
+            )
+            .map_err(|e| format!("{e:#}"))?;
+            state.audit.record(
+                admin_actor,
+                "mirror_ops.release.import",
+                &report.pack_id,
+                "ok",
+                &format!(
+                    "source={} installed={:?} staged={:?} sig={}",
+                    source_label,
+                    report.installed_binaries,
+                    report.staged_binaries,
+                    report.signature_status
+                ),
+            );
+            Ok(serde_json::to_value(&report).unwrap_or_else(|_| json!({})))
+        }
+        _ => {
+            let report = import_pack_zip(mirror_root, zip_path, opts, Some(verifier))
+                .map_err(|e| format!("{e:#}"))?;
+            let _ = state
+                .trust_pki
+                .sync_mirror_gpg_keys(mirror_root, admin_actor, false);
+            state.audit.record(
+                admin_actor,
+                "mirror_ops.pack.import",
+                &report.snapshot_id,
+                "ok",
+                &format!(
+                    "source={} kind={} blobs_added={} blobs_reused={} repos={} identity={} sig={}",
+                    source_label,
+                    report.kind,
+                    report.blobs_added,
+                    report.blobs_reused,
+                    report.repos_updated.len(),
+                    report.identity_verified,
+                    report.signature_status
+                ),
+            );
+            Ok(serde_json::to_value(&report).unwrap_or_else(|_| json!({})))
+        }
+    }
 }
 
 fn handle_import_upload(

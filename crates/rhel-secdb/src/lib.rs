@@ -22,6 +22,8 @@ use tempfile::TempDir;
 pub type PackageVerdictCache = RwLock<HashMap<(String, String), Vec<CveCheckResult>>>;
 pub type PackageFindingCache = RwLock<HashMap<(String, String), Vec<Finding>>>;
 pub type SecDBMatcher = Matcher;
+pub type UnmanagedCoord = (String, String, String);
+pub type UnmanagedHit = (String, String, String);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KevRecord {
@@ -688,6 +690,50 @@ impl Matcher {
                 }
                 if e.cwe.is_empty() && !kev.cwes.is_empty() {
                     e.cwe = kev.cwes.join(", ");
+                }
+            }
+        }
+        out
+    }
+
+    /// Evaluates a batch of unmanaged/non-RPM `(ecosystem, package, version)` coordinates
+    /// against offline OSV / GHSA / GoVulnDB / RustSec advisories in the loaded SQLite Sec-DB.
+    pub fn assess_unmanaged_batch(
+        &self,
+        coords: &[UnmanagedCoord],
+    ) -> HashMap<UnmanagedCoord, Vec<UnmanagedHit>> {
+        let mut out: HashMap<UnmanagedCoord, Vec<UnmanagedHit>> = HashMap::new();
+        let SecDbBackend::Sqlite { conn, .. } = &self.backend else {
+            return out;
+        };
+        let Ok(guard) = conn.lock() else {
+            return out;
+        };
+        for (eco_raw, pkg, ver) in coords {
+            if pkg.trim().is_empty() || ver.trim().is_empty() {
+                continue;
+            }
+            let key = (eco_raw.clone(), pkg.clone(), ver.clone());
+            if out.contains_key(&key) {
+                continue;
+            }
+            let eco = match eco_raw.trim().to_ascii_lowercase().as_str() {
+                "python" | "pypi" => rhel_secdb_core::unmanaged::Ecosystem::Pypi,
+                "npm" | "node" | "nodejs" => rhel_secdb_core::unmanaged::Ecosystem::Npm,
+                "golang" | "go" => rhel_secdb_core::unmanaged::Ecosystem::Go,
+                "rust" | "cargo" | "crates.io" => rhel_secdb_core::unmanaged::Ecosystem::Cargo,
+                "java" | "maven" => rhel_secdb_core::unmanaged::Ecosystem::Maven,
+                _ => continue,
+            };
+            if let Ok(matches) = rhel_secdb_core::unmanaged::assess(&guard, eco, pkg, ver) {
+                let mut hits = Vec::new();
+                for (adv, m) in matches {
+                    if m == rhel_secdb_core::unmanaged::Match::Affected {
+                        hits.push((adv.source, adv.advisory, adv.vulnerability));
+                    }
+                }
+                if !hits.is_empty() {
+                    out.insert(key, hits);
                 }
             }
         }

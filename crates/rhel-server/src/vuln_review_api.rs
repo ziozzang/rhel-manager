@@ -203,6 +203,7 @@ pub(super) fn handle_vulns_route(
 
     match (method, parts.as_slice()) {
         ("GET", ["fleet"]) => handle_get_fleet_cves(stream, query, state),
+        ("GET", ["non-rpm"]) => handle_get_fleet_non_rpm(stream, query, state),
         ("GET", ["cves", cve_id]) => handle_get_cve_dossier(stream, cve_id, state),
         ("GET", ["exceptions"]) => handle_list_exceptions(stream, state),
         ("POST", ["exceptions"]) => handle_create_exception(stream, body, admin_actor, state),
@@ -1706,6 +1707,299 @@ fn handle_get_cve_dossier(stream: &mut TcpStream, cve_id: &str, state: &AppState
                 "known_affected": dossier.affected_count,
                 "under_investigation": dossier.under_investigation_count,
             }
+        }),
+    );
+}
+
+fn handle_get_fleet_non_rpm(
+    stream: &mut TcpStream,
+    query: &BTreeMap<String, String>,
+    state: &AppState,
+) {
+    let eco_filter = query
+        .get("ecosystem")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "all");
+    let agent_filter = query
+        .get("agent_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let search_q = query
+        .get("q")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let vulnerable_only = query
+        .get("vulnerable_only")
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+
+    let agents: Vec<AgentRecord> = state
+        .auth
+        .list_agents()
+        .into_iter()
+        .filter(|a| !a.revoked)
+        .filter(|a| {
+            agent_filter
+                .as_deref()
+                .is_none_or(|af| a.agent_id == af)
+        })
+        .collect();
+
+    let mut hosts_scanned = 0usize;
+    let mut packages_total = 0usize;
+    let mut eco_totals: BTreeMap<String, usize> = BTreeMap::new();
+
+    struct HostHit {
+        agent_id: String,
+        hostname: String,
+        origin_file: String,
+        scanned_at: u64,
+    }
+    struct CoordGroup {
+        ecosystem: String,
+        name: String,
+        version: String,
+        purl: String,
+        hosts: Vec<HostHit>,
+    }
+
+    let mut groups: BTreeMap<(String, String, String), CoordGroup> = BTreeMap::new();
+    let mut all_coords: Vec<(String, String, String)> = Vec::new();
+    let mut seen_coords: HashSet<(String, String, String)> = HashSet::new();
+    let mut host_status_rows: Vec<Value> = Vec::new();
+
+    for agent in &agents {
+        let non_rpm_opt = state
+            .host_meta
+            .get_hardware_facts(&agent.agent_id)
+            .and_then(|r| r.hardware_facts.get("non_rpm_inventory").cloned())
+            .filter(|v| v.is_object())
+            .or_else(|| {
+                state
+                    .snapshots
+                    .latest_for_agent(&agent.agent_id)
+                    .and_then(|s| s.payload.get("non_rpm_inventory").cloned())
+                    .filter(|v| v.is_object())
+            });
+
+        let Some(inv) = non_rpm_opt else {
+            host_status_rows.push(json!({
+                "agent_id": agent.agent_id,
+                "hostname": agent.hostname,
+                "scanned": false,
+                "scanned_at": 0,
+                "package_count": 0,
+                "vulnerable_count": 0,
+            }));
+            continue;
+        };
+
+        let scanned_at = inv.get("scanned_at").and_then(Value::as_u64).unwrap_or(0);
+        if scanned_at > 0 {
+            hosts_scanned += 1;
+        }
+        let pkgs = inv
+            .get("packages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let host_pkg_count = inv
+            .get("total_count")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(pkgs.len());
+        packages_total += host_pkg_count;
+
+        for p in &pkgs {
+            let eco = p
+                .get("ecosystem")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .trim()
+                .to_ascii_lowercase();
+            let name = p
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let version = p
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            *eco_totals.entry(eco.clone()).or_insert(0) += 1;
+
+            let purl = p
+                .get("purl")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let origin_file = p
+                .get("origin_file")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+
+            let key = (eco.clone(), name.clone(), version.clone());
+            if seen_coords.insert(key.clone()) {
+                all_coords.push(key.clone());
+            }
+            let entry = groups.entry(key).or_insert_with(|| CoordGroup {
+                ecosystem: eco,
+                name,
+                version,
+                purl,
+                hosts: Vec::new(),
+            });
+            if !entry
+                .hosts
+                .iter()
+                .any(|h| h.agent_id == agent.agent_id && h.origin_file == origin_file)
+            {
+                entry.hosts.push(HostHit {
+                    agent_id: agent.agent_id.clone(),
+                    hostname: agent.hostname.clone(),
+                    origin_file,
+                    scanned_at,
+                });
+            }
+        }
+
+        host_status_rows.push(json!({
+            "agent_id": agent.agent_id,
+            "hostname": agent.hostname,
+            "scanned": scanned_at > 0,
+            "scanned_at": scanned_at,
+            "package_count": host_pkg_count,
+        }));
+    }
+
+    let vuln_map = state
+        .matcher
+        .read()
+        .map(|m| m.assess_unmanaged_batch(&all_coords))
+        .unwrap_or_default();
+
+    let mut vulnerable_packages = 0usize;
+    let mut vulnerable_host_ids: HashSet<String> = HashSet::new();
+    let mut items: Vec<(usize, usize, Value)> = Vec::new();
+
+    for (key, group) in groups {
+        let hits = vuln_map.get(&key).cloned().unwrap_or_default();
+        let is_vuln = !hits.is_empty();
+        if is_vuln {
+            vulnerable_packages += 1;
+            for h in &group.hosts {
+                vulnerable_host_ids.insert(h.agent_id.clone());
+            }
+        }
+        if vulnerable_only && !is_vuln {
+            continue;
+        }
+        if let Some(ref ef) = eco_filter {
+            if group.ecosystem != *ef {
+                continue;
+            }
+        }
+        if let Some(ref q) = search_q {
+            let name_hit = group.name.to_ascii_lowercase().contains(q);
+            let ver_hit = group.version.to_ascii_lowercase().contains(q);
+            let eco_hit = group.ecosystem.to_ascii_lowercase().contains(q);
+            let adv_hit = hits.iter().any(|(_, adv, vuln)| {
+                adv.to_ascii_lowercase().contains(q) || vuln.to_ascii_lowercase().contains(q)
+            });
+            let host_hit = group.hosts.iter().any(|h| {
+                h.hostname.to_ascii_lowercase().contains(q)
+                    || h.origin_file.to_ascii_lowercase().contains(q)
+            });
+            if !(name_hit || ver_hit || eco_hit || adv_hit || host_hit) {
+                continue;
+            }
+        }
+
+        let unique_host_count = group
+            .hosts
+            .iter()
+            .map(|h| h.agent_id.as_str())
+            .collect::<HashSet<_>>()
+            .len();
+        let advisories_json: Vec<Value> = hits
+            .iter()
+            .map(|(src, adv, vuln)| {
+                json!({
+                    "source": src,
+                    "advisory_id": adv,
+                    "vulnerability_id": vuln,
+                })
+            })
+            .collect();
+        let hosts_json: Vec<Value> = group
+            .hosts
+            .iter()
+            .map(|h| {
+                json!({
+                    "agent_id": h.agent_id,
+                    "hostname": h.hostname,
+                    "origin_file": h.origin_file,
+                    "scanned_at": h.scanned_at,
+                })
+            })
+            .collect();
+
+        items.push((
+            hits.len(),
+            unique_host_count,
+            json!({
+                "ecosystem": group.ecosystem,
+                "name": group.name,
+                "version": group.version,
+                "purl": group.purl,
+                "vulnerable": is_vuln,
+                "advisory_count": hits.len(),
+                "advisories": advisories_json,
+                "host_count": unique_host_count,
+                "hosts": hosts_json,
+            }),
+        ));
+    }
+
+    items.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| {
+                let na = a.2.get("name").and_then(Value::as_str).unwrap_or("");
+                let nb = b.2.get("name").and_then(Value::as_str).unwrap_or("");
+                na.cmp(nb)
+            })
+    });
+    let total_matched = items.len();
+    let limit = query
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(500)
+        .clamp(1, 2000);
+    let rows: Vec<Value> = items.into_iter().take(limit).map(|(_, _, v)| v).collect();
+
+    send_serde_json(
+        stream,
+        200,
+        &json!({
+            "summary": {
+                "hosts_total": agents.len(),
+                "hosts_scanned": hosts_scanned,
+                "packages_total": packages_total,
+                "unique_packages": all_coords.len(),
+                "vulnerable_packages": vulnerable_packages,
+                "vulnerable_hosts": vulnerable_host_ids.len(),
+                "ecosystems": eco_totals,
+            },
+            "hosts": host_status_rows,
+            "total": total_matched,
+            "items": rows,
         }),
     );
 }

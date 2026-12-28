@@ -22,6 +22,7 @@ pub mod metadata;
 pub mod pack;
 pub mod redhat;
 pub mod runtimes;
+pub mod secdb_pack;
 pub mod select;
 
 use std::collections::{BTreeMap, HashSet};

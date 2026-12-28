@@ -59,6 +59,8 @@ pub struct MirrorSnapshotManifest {
     pub total_unique_blobs: usize,
     pub total_blob_bytes: u64,
     #[serde(default)]
+    pub canonical_state_sha256: String,
+    #[serde(default)]
     pub manifest_sha256: String,
 }
 
@@ -102,9 +104,15 @@ pub struct SnapshotDiff {
     pub estimated_pack_bytes: u64,
 }
 
+fn default_repo_artifact_type() -> String {
+    "repo_mirror".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackManifest {
     pub schema_version: u32,
+    #[serde(default = "default_repo_artifact_type")]
+    pub artifact_type: String,
     pub kind: String, // "base" or "incremental"
     pub pack_id: String,
     pub created_at: u64,
@@ -174,6 +182,10 @@ pub struct ImportReport {
     pub base_snapshot_id: Option<String>,
     pub imported_at: u64,
     pub signature_status: String,
+    #[serde(default)]
+    pub identity_verified: bool,
+    #[serde(default)]
+    pub canonical_state_sha256: String,
     pub blobs_added: usize,
     pub blobs_reused: usize,
     pub bytes_extracted: u64,
@@ -262,6 +274,107 @@ pub fn exports_dir(mirror_root: &Path) -> PathBuf {
     mirror_root.join("exports")
 }
 
+pub fn compute_canonical_state_sha256(snap: &MirrorSnapshotManifest) -> String {
+    let mut h = Sha256::new();
+    for (rid, repo) in &snap.repos {
+        h.update(format!("repo:{rid}\n").as_bytes());
+        for (rel, dig) in &repo.repodata {
+            h.update(format!("repodata:{rel}:{}:{}\n", dig.sha256, dig.size).as_bytes());
+        }
+        for (rel, dig) in &repo.packages {
+            h.update(format!("pkg:{rel}:{}:{}\n", dig.sha256, dig.size).as_bytes());
+        }
+    }
+    for (rel, dig) in &snap.keys {
+        h.update(format!("key:{rel}:{}:{}\n", dig.sha256, dig.size).as_bytes());
+    }
+    for (rel, dig) in &snap.security_feeds {
+        h.update(format!("feed:{rel}:{}:{}\n", dig.sha256, dig.size).as_bytes());
+    }
+    for (rel, dig) in &snap.runtimes {
+        h.update(format!("runtime:{rel}:{}:{}\n", dig.sha256, dig.size).as_bytes());
+    }
+    hex::encode(h.finalize())
+}
+
+pub fn list_snapshot_pins(mirror_root: &Path) -> BTreeMap<String, String> {
+    let path = snapshots_dir(mirror_root).join("pins.json");
+    fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+pub fn set_snapshot_pin(mirror_root: &Path, site_name: &str, snapshot_id: &str) -> Result<BTreeMap<String, String>> {
+    let site = validate_safe_id(site_name)?;
+    let sid = validate_safe_id(snapshot_id)?;
+    let mut pins = list_snapshot_pins(mirror_root);
+    pins.insert(site, sid);
+    let dir = snapshots_dir(mirror_root);
+    fs::create_dir_all(&dir)?;
+    write_atomic(&dir.join("pins.json"), &serde_json::to_vec_pretty(&pins)?)?;
+    Ok(pins)
+}
+
+fn verify_imported_mirror_identity(
+    mirror_root: &Path,
+    expected: &MirrorSnapshotManifest,
+) -> Result<String> {
+    let mut h = Sha256::new();
+    for (rid, repo) in &expected.repos {
+        let rdir = mirror_root.join("repos").join(rid);
+        h.update(format!("repo:{rid}\n").as_bytes());
+        for rel in repo.repodata.keys() {
+            let dig = hash_file_sha256(&rdir.join("repodata").join(rel))?;
+            h.update(format!("repodata:{rel}:{}:{}\n", dig.sha256, dig.size).as_bytes());
+        }
+        for (rel, exp_dig) in &repo.packages {
+            let p = rdir.join(rel);
+            let md = fs::metadata(&p)
+                .with_context(|| format!("missing imported rpm {}", p.display()))?;
+            if md.len() != exp_dig.size {
+                bail!(
+                    "imported rpm size mismatch for {}/{}: expected {}, got {}",
+                    rid,
+                    rel,
+                    exp_dig.size,
+                    md.len()
+                );
+            }
+            // Every RPM was hard-linked/copied from verified CAS pool blob `exp_dig.sha256`.
+            let cas = pool_blob_path(mirror_root, &exp_dig.sha256);
+            if !cas.is_file() {
+                bail!("missing verified CAS blob {} for {}/{}", exp_dig.sha256, rid, rel);
+            }
+            h.update(format!("pkg:{rel}:{}:{}\n", exp_dig.sha256, md.len()).as_bytes());
+        }
+    }
+    for rel in expected.keys.keys() {
+        let dig = hash_file_sha256(&mirror_root.join("keys").join(rel))?;
+        h.update(format!("key:{rel}:{}:{}\n", dig.sha256, dig.size).as_bytes());
+    }
+    for rel in expected.security_feeds.keys() {
+        let dig = hash_file_sha256(&mirror_root.join("security-feeds").join(rel))?;
+        h.update(format!("feed:{rel}:{}:{}\n", dig.sha256, dig.size).as_bytes());
+    }
+    for rel in expected.runtimes.keys() {
+        let dig = hash_file_sha256(&mirror_root.join("runtimes").join(rel))?;
+        h.update(format!("runtime:{rel}:{}:{}\n", dig.sha256, dig.size).as_bytes());
+    }
+    let actual = hex::encode(h.finalize());
+    let expected_sha = if expected.canonical_state_sha256.is_empty() {
+        compute_canonical_state_sha256(expected)
+    } else {
+        expected.canonical_state_sha256.clone()
+    };
+    if !actual.eq_ignore_ascii_case(&expected_sha) {
+        bail!(
+            "imported mirror canonical state SHA-256 mismatch: expected {expected_sha}, got {actual}"
+        );
+    }
+    Ok(actual)
+}
+
 pub fn list_snapshots(mirror_root: &Path) -> Result<Vec<MirrorSnapshotManifest>> {
     let dir = snapshots_dir(mirror_root);
     if !dir.is_dir() {
@@ -271,7 +384,7 @@ pub fn list_snapshots(mirror_root: &Path) -> Result<Vec<MirrorSnapshotManifest>>
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".json") || name == "import-history.json" {
+        if !name.ends_with(".json") || name == "import-history.json" || name == "pins.json" {
             continue;
         }
         if let Ok(raw) = fs::read(entry.path()) {
@@ -555,8 +668,10 @@ pub fn create_snapshot(
         runtimes,
         total_unique_blobs,
         total_blob_bytes,
+        canonical_state_sha256: String::new(),
         manifest_sha256: String::new(),
     };
+    manifest.canonical_state_sha256 = compute_canonical_state_sha256(&manifest);
     let canonical = serde_json::to_vec(&manifest)?;
     manifest.manifest_sha256 = hex::encode(Sha256::digest(&canonical));
 
@@ -898,6 +1013,7 @@ where
 
     let manifest = PackManifest {
         schema_version: PACK_SCHEMA_VERSION,
+        artifact_type: "repo_mirror".to_string(),
         kind: kind.clone(),
         pack_id: pack_id.clone(),
         created_at: unix_now(),
@@ -1292,7 +1408,9 @@ where
         }
     }
 
-    // 7. Persist imported snapshot manifest & history receipt.
+    // 7. Verify post-import canonical mirror state SHA-256 identity before recording snapshot.
+    let canonical_state_sha256 = verify_imported_mirror_identity(mirror_root, &manifest.snapshot)?;
+
     let snap_dir = snapshots_dir(mirror_root);
     fs::create_dir_all(&snap_dir)?;
     write_atomic(
@@ -1307,6 +1425,8 @@ where
         base_snapshot_id: manifest.base_snapshot_id,
         imported_at: unix_now(),
         signature_status,
+        identity_verified: true,
+        canonical_state_sha256,
         blobs_added,
         blobs_reused,
         bytes_extracted,

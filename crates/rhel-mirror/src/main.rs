@@ -14,6 +14,11 @@ use rhel_mirror::pack::{
     create_snapshot, diff_snapshots, export_pack_zip, import_pack_zip, ImportOptions,
     PackSignature, SnapshotOptions,
 };
+use rhel_mirror::secdb_pack::{
+    create_secdb_snapshot, export_release_pack_zip, export_secdb_pack_zip,
+    import_release_pack_zip, import_secdb_pack_zip, inspect_pack_artifact_type,
+    ARTIFACT_TYPE_RELEASE, ARTIFACT_TYPE_SECDB,
+};
 use rhel_mirror::{run, MirrorConfig, RunOptions};
 
 #[derive(Parser)]
@@ -60,7 +65,7 @@ enum PackCmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Verify and atomically import a Base or Incremental packed `.zip` bundle.
+    /// Verify and atomically import any packed `.zip` bundle (auto-detects repo_mirror / secdb / release).
     Import {
         #[arg(long)]
         dest: PathBuf,
@@ -70,6 +75,44 @@ enum PackCmd {
         allow_missing_parent: bool,
         #[arg(long)]
         no_prune: bool,
+    },
+    /// Capture an immutable Sec-DB snapshot from a `.sqlite` or `.sqlite.zst` file.
+    #[command(name = "secdb-snapshot")]
+    SecdbSnapshot {
+        #[arg(long)]
+        dest: PathBuf,
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long, default_value = "")]
+        label: String,
+        #[arg(long, default_value = "")]
+        version: String,
+    },
+    /// Export a Base or Incremental (zstd binary patch) Sec-DB `.zip` pack from any past snapshot.
+    #[command(name = "secdb-export")]
+    SecdbExport {
+        #[arg(long)]
+        dest: PathBuf,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Export a Program Release `.zip` pack (server, scanner, mirror binaries).
+    #[command(name = "release-export")]
+    ReleaseExport {
+        #[arg(long)]
+        bin_dir: PathBuf,
+        #[arg(long)]
+        version: String,
+        #[arg(long, default_value = "x86_64")]
+        arch: String,
+        #[arg(long)]
+        out: PathBuf,
     },
 }
 
@@ -123,7 +166,15 @@ fn main() -> ExitCode {
 fn real_main() -> Result<bool> {
     if matches!(
         std::env::args().nth(1).as_deref(),
-        Some("snapshot" | "diff" | "export" | "import")
+        Some(
+            "snapshot"
+                | "diff"
+                | "export"
+                | "import"
+                | "secdb-snapshot"
+                | "secdb-export"
+                | "release-export"
+        )
     ) {
         let cli = PackCli::parse();
         match cli.cmd {
@@ -176,16 +227,82 @@ fn real_main() -> Result<bool> {
                 allow_missing_parent,
                 no_prune,
             } => {
-                let rep = import_pack_zip(
+                let kind = inspect_pack_artifact_type(&file)?;
+                match kind.as_str() {
+                    ARTIFACT_TYPE_SECDB => {
+                        let rep = import_secdb_pack_zip(
+                            &dest,
+                            &file,
+                            false,
+                            None::<fn(&[u8], &PackSignature) -> Result<()>>,
+                        )?;
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    }
+                    ARTIFACT_TYPE_RELEASE => {
+                        let rep = import_release_pack_zip(
+                            &dest,
+                            &file,
+                            false,
+                            None::<fn(&[u8], &PackSignature) -> Result<()>>,
+                        )?;
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    }
+                    _ => {
+                        let rep = import_pack_zip(
+                            &dest,
+                            &file,
+                            &ImportOptions {
+                                allow_missing_parent,
+                                prune_removed: !no_prune,
+                                require_signature: false,
+                                expected_pubkey_hex: None,
+                            },
+                            None::<fn(&[u8], &PackSignature) -> Result<()>>,
+                        )?;
+                        println!("{}", serde_json::to_string_pretty(&rep)?);
+                    }
+                }
+                return Ok(true);
+            }
+            PackCmd::SecdbSnapshot {
+                dest,
+                source,
+                id,
+                label,
+                version,
+            } => {
+                let snap = create_secdb_snapshot(&dest, &source, id.as_deref(), &label, &version)?;
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+                return Ok(true);
+            }
+            PackCmd::SecdbExport {
+                dest,
+                from,
+                to,
+                out,
+            } => {
+                let rep = export_secdb_pack_zip(
                     &dest,
-                    &file,
-                    &ImportOptions {
-                        allow_missing_parent,
-                        prune_removed: !no_prune,
-                        require_signature: false,
-                        expected_pubkey_hex: None,
-                    },
-                    None::<fn(&[u8], &PackSignature) -> Result<()>>,
+                    from.as_deref(),
+                    &to,
+                    &out,
+                    None::<fn(&[u8]) -> Result<PackSignature>>,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                return Ok(true);
+            }
+            PackCmd::ReleaseExport {
+                bin_dir,
+                version,
+                arch,
+                out,
+            } => {
+                let rep = export_release_pack_zip(
+                    &bin_dir,
+                    &version,
+                    &arch,
+                    &out,
+                    None::<fn(&[u8]) -> Result<PackSignature>>,
                 )?;
                 println!("{}", serde_json::to_string_pretty(&rep)?);
                 return Ok(true);
