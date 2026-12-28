@@ -2799,6 +2799,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             &sha[..16.min(sha.len())]
                         ),
                     );
+                    let rescan =
+                        vuln_review_api::reanalyze_all_inventories(&state, &admin_actor, "secdb.reload");
                     send_json(
                         &mut stream,
                         200,
@@ -2808,6 +2810,30 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             ("secdb_backend", JsonValue::String(kind)),
                             ("advisory_count", JsonValue::Number(cnt as f64)),
                             ("sha256", JsonValue::String(sha)),
+                            (
+                                "reanalyzed_hosts",
+                                JsonValue::Number(
+                                    rescan["reanalyzed_hosts"].as_u64().unwrap_or(0) as f64,
+                                ),
+                            ),
+                            (
+                                "total_findings",
+                                JsonValue::Number(
+                                    rescan["total_findings"].as_u64().unwrap_or(0) as f64,
+                                ),
+                            ),
+                            (
+                                "kev_findings",
+                                JsonValue::Number(
+                                    rescan["kev_findings"].as_u64().unwrap_or(0) as f64,
+                                ),
+                            ),
+                            (
+                                "rescan_ms",
+                                JsonValue::Number(
+                                    rescan["elapsed_ms"].as_u64().unwrap_or(0) as f64,
+                                ),
+                            ),
                         ]),
                     );
                 }
@@ -2841,6 +2867,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             &sha[..16.min(sha.len())]
                         ),
                     );
+                    let rescan =
+                        vuln_review_api::reanalyze_all_inventories(&state, &admin_actor, "secdb.upload");
                     send_json(
                         &mut stream,
                         200,
@@ -2854,6 +2882,30 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                             ("advisory_count", JsonValue::Number(cnt as f64)),
                             ("sha256", JsonValue::String(sha)),
                             ("saved_path", JsonValue::String(saved_path)),
+                            (
+                                "reanalyzed_hosts",
+                                JsonValue::Number(
+                                    rescan["reanalyzed_hosts"].as_u64().unwrap_or(0) as f64,
+                                ),
+                            ),
+                            (
+                                "total_findings",
+                                JsonValue::Number(
+                                    rescan["total_findings"].as_u64().unwrap_or(0) as f64,
+                                ),
+                            ),
+                            (
+                                "kev_findings",
+                                JsonValue::Number(
+                                    rescan["kev_findings"].as_u64().unwrap_or(0) as f64,
+                                ),
+                            ),
+                            (
+                                "rescan_ms",
+                                JsonValue::Number(
+                                    rescan["elapsed_ms"].as_u64().unwrap_or(0) as f64,
+                                ),
+                            ),
                         ]),
                     );
                 }
@@ -4541,6 +4593,11 @@ fn handle_secdb_job_action(
                             &digest[..16.min(digest.len())]
                         ),
                     );
+                    let rescan = vuln_review_api::reanalyze_all_inventories(
+                        state,
+                        admin_actor,
+                        "secdb.job.publish",
+                    );
                     send_json(
                         stream,
                         200,
@@ -4553,6 +4610,30 @@ fn handle_secdb_job_action(
                             ("sequence_number", JsonValue::Number(sequence as f64)),
                             ("source_artifact", JsonValue::String(artifact_name)),
                             ("package_artifact", JsonValue::String(package_name)),
+                            (
+                                "reanalyzed_hosts",
+                                JsonValue::Number(
+                                    rescan["reanalyzed_hosts"].as_u64().unwrap_or(0) as f64,
+                                ),
+                            ),
+                            (
+                                "total_findings",
+                                JsonValue::Number(
+                                    rescan["total_findings"].as_u64().unwrap_or(0) as f64,
+                                ),
+                            ),
+                            (
+                                "kev_findings",
+                                JsonValue::Number(
+                                    rescan["kev_findings"].as_u64().unwrap_or(0) as f64,
+                                ),
+                            ),
+                            (
+                                "rescan_ms",
+                                JsonValue::Number(
+                                    rescan["elapsed_ms"].as_u64().unwrap_or(0) as f64,
+                                ),
+                            ),
                         ]),
                     );
                 }

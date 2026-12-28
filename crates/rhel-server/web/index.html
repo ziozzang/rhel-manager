@@ -1069,7 +1069,10 @@
       <div class="card card-pad">
         <div class="card-title">
           <span>서명된 보안 자료 반입과 판본 관리</span>
-          <span class="pill" id="secdbBackendBadge">자료 확인 전</span>
+          <div class="toolbar-group">
+            <button type="button" class="sm" data-click="rescanAllInventoriesNow" title="현재 적용된 Sec-DB와 최신 KEV/EPSS 기준으로 등록된 모든 호스트 인벤토리를 즉시 재판정합니다">전사 인벤토리 즉시 재스캔</button>
+            <span class="pill" id="secdbBackendBadge">자료 확인 전</span>
+          </div>
         </div>
         <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
           <span id="secdbImportHint" role="status">반입 준비 상태 확인 중...</span> · <a href="/secdb">독립 보안 자료 페이지(/secdb)</a>

@@ -590,7 +590,14 @@ pub(super) fn handle(
             };
             publication.map(|(version,backend,count,digest,_)| {
                 state.audit.record(actor, action, "secdb", "ok", &digest);
-                serde_json::json!({"version": version, "backend": backend, "advisory_count": count, "active": digest})
+                let rescan = crate::vuln_review_api::reanalyze_all_inventories(state, actor, action);
+                serde_json::json!({
+                    "version": version,
+                    "backend": backend,
+                    "advisory_count": count,
+                    "active": digest,
+                    "rescan": rescan,
+                })
             })
         }
     };

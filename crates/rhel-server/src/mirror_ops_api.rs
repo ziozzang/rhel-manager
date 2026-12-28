@@ -2152,6 +2152,7 @@ fn run_verified_import(
                 );
             }
             let mut reloaded = false;
+            let mut rescan_val = Value::Null;
             let zst_path = PathBuf::from(&report.zst_path);
             if let Ok(mut new_matcher) = rhel_secdb::Matcher::load_from_file(&zst_path) {
                 let intel = state.matcher.read().unwrap().threat_intel().clone();
@@ -2159,10 +2160,12 @@ fn run_verified_import(
                 *state.matcher.write().unwrap() = new_matcher;
                 *state.secdb_path.write().unwrap() = report.zst_path.clone();
                 *state.secdb_sha256.write().unwrap() = report.zst_sha256.clone();
-                if let Ok(mut cache) = state.fleet_summary_cache.write() {
-                    cache.clear();
-                }
                 reloaded = true;
+                rescan_val = crate::vuln_review_api::reanalyze_all_inventories(
+                    state,
+                    admin_actor,
+                    "mirror_ops.secdb.import",
+                );
             }
             state.audit.record(
                 admin_actor,
@@ -2182,6 +2185,7 @@ fn run_verified_import(
             let mut val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("hot_reloaded".to_string(), json!(reloaded));
+                obj.insert("rescan".to_string(), rescan_val);
             }
             Ok(val)
         }

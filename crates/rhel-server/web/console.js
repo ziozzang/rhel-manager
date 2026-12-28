@@ -3803,7 +3803,7 @@ function formatAirgapImportSummary(out) {
   const idOk = out.identity_verified ? 'SHA-256 100% 동일성 검증 완료' : '무결성 검증됨';
   if (atype === 'secdb') {
     const shaShort = String(out.raw_sqlite_sha256 || '').slice(0, 12);
-    return `Sec-DB ZIP 반입 완료 [${out.kind}]: 스냅샷 ${out.snapshot_id} · ${idOk} (${shaShort}) · 무중단 핫리로드=${out.hot_reloaded ? '성공' : '대기'} · 서명 ${out.signature_status || '-'}`;
+    return `Sec-DB ZIP 반입 완료 [${out.kind}]: 스냅샷 ${out.snapshot_id} · ${idOk} (${shaShort}) · 무중단 핫리로드=${out.hot_reloaded ? '성공' : '대기'}${formatRescanSuffix(out)} · 서명 ${out.signature_status || '-'}`;
   }
   if (atype === 'release') {
     const inst = (out.installed_binaries || []).join(', ') || '없음';
@@ -6014,10 +6014,55 @@ async function cancelSecDbJob(id) {
   await refreshSecDbJobs();
 }
 
+function formatRescanSuffix(data) {
+  const rs = (data && data.rescan) ? data.rescan : data;
+  if (!rs || rs.reanalyzed_hosts == null) return '';
+  const ms = rs.elapsed_ms != null ? rs.elapsed_ms : rs.rescan_ms;
+  return ` · 전사 인벤토리 ${rs.reanalyzed_hosts}대 즉시 재스캔 (취약점 ${rs.total_findings || 0}건 · KEV ${rs.kev_findings || 0}건${ms != null ? ` · ${ms}ms` : ''})`;
+}
+
+async function refreshAllSecurityViewsAfterSecDb() {
+  state.fleetCves = null;
+  const tasks = [
+    refreshAll(state.currentScanId),
+    loadSecDbImportStatus(),
+    loadSecDbCatalog(),
+    loadSecDbPackSnapshots().catch(() => {})
+  ];
+  if (hasAccess('superadmin')) {
+    tasks.push(loadFleetCves().catch(() => {}));
+    if (state.fleetCveGroupMode === 'non-rpm') {
+      tasks.push(loadFleetNonRpm().catch(() => {}));
+    }
+  }
+  await Promise.all(tasks);
+}
+
+async function rescanAllInventoriesNow() {
+  const box = byId('secdbImportResult');
+  if (box) {
+    box.style.display = 'block';
+    box.textContent = '현재 적용된 Sec-DB 기준으로 전사 호스트 인벤토리를 즉시 재스캔하고 있습니다…';
+  }
+  const res = await maintenanceFetch('superadmin', '/api/v1/vulns/rescan-all', { method: 'POST' });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = '전사 인벤토리 재스캔 실패: ' + (out.error || res.status);
+    if (box) box.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const msg = `전사 인벤토리 재스캔 완료${formatRescanSuffix(out)}`;
+  if (box) box.textContent = msg;
+  notify(msg);
+  await refreshAllSecurityViewsAfterSecDb();
+}
+
 async function publishSecDbJob(id) {
   const box = byId('secdbImportResult');
   box.style.display = 'block';
-  box.textContent = id + ' 산출물에 서명하고 검증 후 반영하고 있습니다…';
+  box.textContent = id + ' 산출물에 서명·검증 후 반영 및 전사 인벤토리 재스캔 중…';
   const res = await maintenanceFetch('reload', secDbJobPath + '/' + encodeURIComponent(id) + '/publish', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -6030,9 +6075,10 @@ async function publishSecDbJob(id) {
     box.textContent = describeSecDbError(data?.error || ('HTTP ' + res.status));
     return;
   }
-  box.textContent = `서명·검증 후 반영 완료 · 판본 ${data.version} (순번 #${data.sequence_number}, 패키지 ${data.package_artifact})`;
-  notify('보안 자료 서명 및 반영 완료');
-  await Promise.all([refreshAll(state.currentScanId), refreshSecDbJobs(), loadSecDbImportStatus(), loadSecDbCatalog()]);
+  const suffix = formatRescanSuffix(data);
+  box.textContent = `서명·검증 후 반영 완료 · 판본 ${data.version} (순번 #${data.sequence_number}, 패키지 ${data.package_artifact})${suffix}`;
+  notify('보안 자료 반영 및 전사 인벤토리 재스캔 완료' + suffix);
+  await Promise.all([refreshSecDbJobs(), refreshAllSecurityViewsAfterSecDb()]);
 }
 
 async function deleteSecDbJob(id) {
@@ -6132,11 +6178,11 @@ async function importSecDbPackage() {
     let result = null;
     try { result = await res.json(); } catch { /* ignore */ }
     box.textContent = res.ok
-      ? `검증 후 반영됨 · ${result.version} (${result.backend}, ${result.advisory_count}건)`
+      ? `검증 후 반영됨 · ${result.version} (${result.backend}, ${result.advisory_count}건)${formatRescanSuffix(result)}`
       : describeSecDbError(result?.error || ('HTTP ' + res.status));
     if (res.ok) {
-      notify('서명된 보안 자료를 반영했습니다.');
-      await Promise.all([refreshAll(state.currentScanId), loadSecDbImportStatus(), loadSecDbCatalog()]);
+      notify('서명된 보안 자료 반영 및 전사 재스캔 완료' + formatRescanSuffix(result));
+      await refreshAllSecurityViewsAfterSecDb();
     }
   } catch {
     box.textContent = '반입 결과를 확인하지 못했습니다. 서버 연결을 확인하세요.';
@@ -6160,11 +6206,11 @@ async function refreshSecDbPackage() {
     let result = null;
     try { result = await res.json(); } catch { /* ignore */ }
     box.textContent = res.ok
-      ? `다시 읽기 완료 · ${result.version} (${result.backend}, ${result.advisory_count}건)`
+      ? `다시 읽기 완료 · ${result.version} (${result.backend}, ${result.advisory_count}건)${formatRescanSuffix(result)}`
       : describeSecDbError(result?.error || ('HTTP ' + res.status));
     if (res.ok) {
-      notify('서버 디렉터리의 보안 자료를 반영했습니다.');
-      await Promise.all([refreshAll(state.currentScanId), loadSecDbImportStatus(), loadSecDbCatalog()]);
+      notify('보안 자료 다시 읽기 및 전사 재스캔 완료' + formatRescanSuffix(result));
+      await refreshAllSecurityViewsAfterSecDb();
     }
   } catch {
     box.textContent = '다시 읽기 결과를 확인하지 못했습니다.';
@@ -6186,11 +6232,11 @@ async function switchSecDbEdition() {
   let result = null;
   try { result = await res.json(); } catch { /* ignore */ }
   box.textContent = res.ok
-    ? `판본 전환 완료 · ${result.version} (${result.backend}, ${result.advisory_count}건)`
+    ? `판본 전환 완료 · ${result.version} (${result.backend}, ${result.advisory_count}건)${formatRescanSuffix(result)}`
     : describeSecDbError(result?.error || ('HTTP ' + res.status));
   if (res.ok) {
-    notify('선택한 보안 자료 판본으로 전환했습니다.');
-    await Promise.all([refreshAll(state.currentScanId), loadSecDbCatalog()]);
+    notify('보안 자료 판본 전환 및 전사 재스캔 완료' + formatRescanSuffix(result));
+    await refreshAllSecurityViewsAfterSecDb();
   }
 }
 
@@ -6248,9 +6294,12 @@ async function importSecDb(mode) {
     let result = null;
     try { result = await res.json(); } catch { /* ignore */ }
     box.textContent = res.ok
-      ? '검증 후 반영됨 · ' + result.secdb_version
+      ? `검증 후 반영됨 · ${result.secdb_version}${formatRescanSuffix(result)}`
       : describeSecDbError(result?.error || ('HTTP ' + res.status));
-    if (res.ok) await Promise.all([refreshAll(state.currentScanId), loadSecDbImportStatus(), loadSecDbCatalog()]);
+    if (res.ok) {
+      notify('보안 자료 반영 및 전사 재스캔 완료' + formatRescanSuffix(result));
+      await refreshAllSecurityViewsAfterSecDb();
+    }
   } catch {
     box.textContent = '반입 결과를 확인하지 못했습니다. 서버 연결과 매니페스트 형식을 확인하세요.';
   }
@@ -13182,7 +13231,7 @@ const consoleActions = new Map(Object.entries({
   searchFileOwners,
   loginSession, logoutSession, openLoginModal,
   startSecDbJob, refreshSecDbJobs, showSecDbLog, downloadSecDbArtifact, publishSecDbJob, cancelSecDbJob, deleteSecDbJob,
-  importSecDb, importSecDbPackage, refreshSecDbPackage, switchSecDbEdition, exportSecDbEdition, updateSecDbCollectForm,
+  importSecDb, importSecDbPackage, refreshSecDbPackage, switchSecDbEdition, exportSecDbEdition, rescanAllInventoriesNow, updateSecDbCollectForm,
   assignHostAdmin,
   selectHostProfile,
   reloadSelectedHostProfile,

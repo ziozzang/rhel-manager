@@ -140,6 +140,103 @@ fn get_or_analyze_standalone_scan(state: &AppState, scan: &HostScan) -> ScanSumm
     summary
 }
 
+/// Immediately refreshes ThreatIntel (KEV/EPSS from mirror if present), invalidates cached
+/// vulnerability summaries, and re-analyzes EVERY registered host's latest `rpmdb` snapshot
+/// plus all standalone scans against the newly active Sec-DB.
+pub(super) fn reanalyze_all_inventories(state: &AppState, actor: &str, trigger: &str) -> Value {
+    let started = std::time::Instant::now();
+
+    // Refresh KEV/EPSS overlay from mirror_root if available so freshly mirrored feeds take effect too.
+    let fresh_intel =
+        rhel_secdb::ThreatIntelOverlay::from_mirror_root(state.stream_gateway.mirror_root());
+    if !fresh_intel.kev.is_empty() || !fresh_intel.epss.is_empty() {
+        if let Ok(mut matcher) = state.matcher.write() {
+            matcher.set_threat_intel(fresh_intel);
+        }
+    }
+
+    if let Ok(mut guard) = state.fleet_summary_cache.write() {
+        guard.clear();
+    }
+
+    let agents: Vec<AgentRecord> = state
+        .auth
+        .list_agents()
+        .into_iter()
+        .filter(|a| !a.revoked)
+        .collect();
+
+    let mut reanalyzed_hosts = 0usize;
+    let mut total_findings = 0usize;
+    let mut kev_findings = 0usize;
+    let mut critical_findings = 0usize;
+
+    for agent in &agents {
+        let Some(snap) = state.snapshots.latest_for_agent(&agent.agent_id) else {
+            continue;
+        };
+        let scan = agent_snapshots::host_scan_from_snapshot(&snap);
+        let summary = state.matcher.read().unwrap().analyze(&scan);
+        reanalyzed_hosts += 1;
+        total_findings += summary.findings.len();
+        kev_findings += summary.findings.iter().filter(|f| f.has_kev).count();
+        critical_findings += summary
+            .findings
+            .iter()
+            .filter(|f| f.severity.eq_ignore_ascii_case("critical"))
+            .count();
+        cache_agent_summary(state, &agent.agent_id, &snap.snapshot_id, &summary);
+    }
+
+    let standalone_scans: Vec<HostScan> = state
+        .scans
+        .read()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
+    let mut reanalyzed_scans = 0usize;
+    for scan in &standalone_scans {
+        let summary = get_or_analyze_standalone_scan(state, scan);
+        reanalyzed_scans += 1;
+        total_findings += summary.findings.len();
+        kev_findings += summary.findings.iter().filter(|f| f.has_kev).count();
+        critical_findings += summary
+            .findings
+            .iter()
+            .filter(|f| f.severity.eq_ignore_ascii_case("critical"))
+            .count();
+    }
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let secdb_ver = state.matcher.read().map(|m| m.version.clone()).unwrap_or_default();
+    let secdb_sha = state.secdb_sha256.read().map(|s| s.clone()).unwrap_or_default();
+
+    state.audit.record(
+        actor,
+        "secdb.rescan_all",
+        trigger,
+        "ok",
+        &format!(
+            "hosts={reanalyzed_hosts} scans={reanalyzed_scans} findings={total_findings} kev={kev_findings} critical={critical_findings} elapsed_ms={elapsed_ms}"
+        ),
+    );
+
+    json!({
+        "reanalyzed_hosts": reanalyzed_hosts,
+        "reanalyzed_scans": reanalyzed_scans,
+        "total_findings": total_findings,
+        "kev_findings": kev_findings,
+        "critical_findings": critical_findings,
+        "elapsed_ms": elapsed_ms,
+        "secdb_version": secdb_ver,
+        "secdb_sha256": secdb_sha,
+    })
+}
+
+fn handle_rescan_all_inventories(stream: &mut TcpStream, admin_actor: &str, state: &AppState) {
+    let report = reanalyze_all_inventories(state, admin_actor, "manual_api");
+    send_serde_json(stream, 200, &report);
+}
+
 fn send_serde_json<T: serde::Serialize>(stream: &mut TcpStream, status: u16, value: &T) {
     let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
     send_response(
@@ -204,6 +301,7 @@ pub(super) fn handle_vulns_route(
     match (method, parts.as_slice()) {
         ("GET", ["fleet"]) => handle_get_fleet_cves(stream, query, state),
         ("GET", ["non-rpm"]) => handle_get_fleet_non_rpm(stream, query, state),
+        ("POST", ["rescan-all"]) => handle_rescan_all_inventories(stream, admin_actor, state),
         ("GET", ["cves", cve_id]) => handle_get_cve_dossier(stream, cve_id, state),
         ("GET", ["exceptions"]) => handle_list_exceptions(stream, state),
         ("POST", ["exceptions"]) => handle_create_exception(stream, body, admin_actor, state),
