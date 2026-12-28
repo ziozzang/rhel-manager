@@ -413,6 +413,172 @@ pub fn list_snapshots(mirror_root: &Path) -> Result<Vec<MirrorSnapshotManifest>>
     Ok(out)
 }
 
+pub fn delete_snapshot(mirror_root: &Path, snapshot_id: &str, force: bool) -> Result<bool> {
+    let id = validate_safe_id(snapshot_id)?;
+    let mut pins = list_snapshot_pins(mirror_root);
+    let pinned_sites: Vec<String> = pins
+        .iter()
+        .filter(|(_, sid)| sid.as_str() == id)
+        .map(|(site, _)| site.clone())
+        .collect();
+    if !pinned_sites.is_empty() && !force {
+        bail!(
+            "snapshot '{id}' is pinned by site(s) [{}]; unpin or pass force=true to delete",
+            pinned_sites.join(", ")
+        );
+    }
+    let path = snapshots_dir(mirror_root).join(format!("{id}.json"));
+    if !path.is_file() {
+        return Ok(false);
+    }
+    fs::remove_file(&path).with_context(|| format!("remove snapshot {}", path.display()))?;
+    if !pinned_sites.is_empty() {
+        for site in pinned_sites {
+            pins.remove(&site);
+        }
+        let pins_path = snapshots_dir(mirror_root).join("pins.json");
+        let bytes = serde_json::to_vec_pretty(&pins)?;
+        let _ = write_atomic(&pins_path, &bytes);
+    }
+    Ok(true)
+}
+
+pub fn delete_export_pack(mirror_root: &Path, filename: &str) -> Result<Option<u64>> {
+    if !filename.ends_with(".zip") {
+        bail!("only .zip export files can be deleted");
+    }
+    let stem = filename.trim_end_matches(".zip");
+    validate_safe_id(stem)?;
+    let path = exports_dir(mirror_root).join(filename);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let sz = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    fs::remove_file(&path).with_context(|| format!("remove export {}", path.display()))?;
+    Ok(Some(sz))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalMirrorRepoInfo {
+    pub repo_id: String,
+    pub path: String,
+    pub rpm_count: usize,
+    pub total_bytes: u64,
+    pub published_at: String,
+    pub upstream_repomd_sha256: String,
+    pub has_repodata: bool,
+}
+
+pub fn list_local_mirror_repos(mirror_root: &Path) -> Vec<LocalMirrorRepoInfo> {
+    let repos_dir = mirror_root.join("repos");
+    if !repos_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(&repos_dir) {
+        for ent in entries.flatten() {
+            let repo_id = ent.file_name().to_string_lossy().into_owned();
+            if repo_id.starts_with('.') || validate_safe_id(&repo_id).is_err() {
+                continue;
+            }
+            let rpath = ent.path();
+            if !rpath.is_dir() {
+                continue;
+            }
+            let has_repodata = rpath.join("repodata/repomd.xml").is_file();
+            let state_dir = mirror_root.join("state");
+            let pub_path = state_dir.join(format!("{repo_id}.published.json"));
+            let rep_path = state_dir.join(format!("{repo_id}.report.json"));
+            let ver_path = state_dir.join(format!("{repo_id}.verified.json"));
+
+            let mut rpm_count = 0usize;
+            let mut total_bytes = 0u64;
+            let mut published_at = String::new();
+            let mut upstream_repomd_sha256 = String::new();
+
+            if let Ok(raw) = fs::read(&ver_path) {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                    if let Some(files_obj) = v.get("files").and_then(|f| f.as_object()) {
+                        rpm_count = files_obj.len();
+                    }
+                }
+            }
+            if let Ok(raw) = fs::read(&pub_path) {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                    if rpm_count == 0 {
+                        if let Some(files) = v.get("files").and_then(|f| f.as_array()) {
+                            rpm_count = files.len();
+                        }
+                    }
+                    upstream_repomd_sha256 = v
+                        .get("upstream_repomd_sha256")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    published_at = v
+                        .get("published_at")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                }
+            }
+            if let Ok(raw) = fs::read(&rep_path) {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                    if published_at.is_empty() {
+                        published_at = v
+                            .get("finished_at")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                    }
+                    if rpm_count == 0 {
+                        rpm_count = v
+                            .get("selected_packages")
+                            .and_then(|n| n.as_u64())
+                            .unwrap_or(0) as usize;
+                    }
+                    if total_bytes == 0 {
+                        total_bytes = v
+                            .get("selected_bytes")
+                            .and_then(|n| n.as_u64())
+                            .unwrap_or(0);
+                    }
+                }
+            }
+
+            out.push(LocalMirrorRepoInfo {
+                repo_id,
+                path: rpath.display().to_string(),
+                rpm_count,
+                total_bytes,
+                published_at,
+                upstream_repomd_sha256,
+                has_repodata,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
+    out
+}
+
+pub fn delete_local_mirror_repo(mirror_root: &Path, repo_id: &str) -> Result<bool> {
+    let id = validate_safe_id(repo_id)?;
+    let rpath = mirror_root.join("repos").join(&id);
+    let existed = rpath.exists();
+    if rpath.is_dir() {
+        fs::remove_dir_all(&rpath)
+            .with_context(|| format!("remove local mirror repo {}", rpath.display()))?;
+    }
+    let state_dir = mirror_root.join("state");
+    for suffix in ["published.json", "report.json", "verified.json", "packages.txt"] {
+        let p = state_dir.join(format!("{id}.{suffix}"));
+        if p.is_file() {
+            let _ = fs::remove_file(&p);
+        }
+    }
+    Ok(existed)
+}
+
 pub fn load_snapshot(mirror_root: &Path, snapshot_id: &str) -> Result<MirrorSnapshotManifest> {
     let id = validate_safe_id(snapshot_id)?;
     let path = snapshots_dir(mirror_root).join(format!("{id}.json"));
@@ -1643,15 +1809,22 @@ pub fn list_export_packs(mirror_root: &Path) -> Vec<serde_json::Value> {
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let kind = if name.starts_with("delta-") {
-                "incremental"
+            let (artifact_type, kind) = if name.starts_with("release-") {
+                ("release", "release")
+            } else if name.starts_with("secdb-delta-") {
+                ("secdb", "incremental")
+            } else if name.starts_with("secdb-") {
+                ("secdb", "base")
+            } else if name.starts_with("delta-") {
+                ("repo_mirror", "incremental")
             } else if name.starts_with("base-") {
-                "base"
+                ("repo_mirror", "base")
             } else {
-                "pack"
+                ("repo_mirror", "pack")
             };
             rows.push(serde_json::json!({
                 "filename": name,
+                "artifact_type": artifact_type,
                 "kind": kind,
                 "size_bytes": md.len(),
                 "modified_at": mtime,

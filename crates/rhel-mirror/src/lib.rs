@@ -927,7 +927,7 @@ fn link_or_copy(src: &Path, dst: &Path) -> Result<bool> {
 }
 
 /// Removes pool files that no repository links to any more (link count 1).
-fn gc_pool(pool: &Path) -> Result<usize> {
+pub fn gc_pool(pool: &Path) -> Result<usize> {
     use std::os::unix::fs::MetadataExt;
     if !pool.exists() {
         return Ok(0);

@@ -799,6 +799,98 @@
       </div>
     </div>
 
+    <div class="card card-pad" id="mirrorImagesVaultCard">
+      <div class="card-title">
+        <span>미러 이미지 보관함 (반출 ZIP · 스냅샷 · 로컬 NAS 미러 조회 · 다운로드 · 삭제)</span>
+        <div class="toolbar-group">
+          <span id="mirrorVaultSummaryBadge" class="pill pill-muted">조회 대기</span>
+          <button type="button" class="sm" data-click="loadMirrorVault">보관함 새로고침</button>
+        </div>
+      </div>
+      <div class="toolbar" style="margin-bottom:8px;">
+        <div class="toolbar-group">
+          <button type="button" class="sm primary" id="vaultTabExportsBtn" data-click="setMirrorVaultTab" data-args='["exports"]'>반출 ZIP 이미지 <span id="vaultCountExports" class="pill pill-muted" style="margin-left:4px;">0</span></button>
+          <button type="button" class="sm" id="vaultTabRepoSnapsBtn" data-click="setMirrorVaultTab" data-args='["repo_snaps"]'>리포 스냅샷 <span id="vaultCountRepoSnaps" class="pill pill-muted" style="margin-left:4px;">0</span></button>
+          <button type="button" class="sm" id="vaultTabSecDbSnapsBtn" data-click="setMirrorVaultTab" data-args='["secdb_snaps"]'>Sec-DB 스냅샷 <span id="vaultCountSecDbSnaps" class="pill pill-muted" style="margin-left:4px;">0</span></button>
+          <button type="button" class="sm" id="vaultTabLocalReposBtn" data-click="setMirrorVaultTab" data-args='["local_repos"]'>로컬 NAS 미러 리포 <span id="vaultCountLocalRepos" class="pill pill-muted" style="margin-left:4px;">0</span></button>
+        </div>
+        <div class="toolbar-group">
+          <select id="vaultTypeFilter" aria-label="ZIP 유형 필터" data-change="renderMirrorVault">
+            <option value="all">전체 유형</option>
+            <option value="repo_mirror">리포 미러</option>
+            <option value="secdb">Sec-DB</option>
+            <option value="release">프로그램 릴리스</option>
+          </select>
+          <input type="search" id="vaultSearchInput" aria-label="이미지·스냅샷·리포 검색" placeholder="파일명 · 스냅샷 · 리포 검색" data-input="renderMirrorVault" style="width:210px;" />
+          <button type="button" class="sm" id="vaultGcPoolBtn" data-click="gcLocalMirrorPool" title="삭제된 리포에서 더 이상 참조하지 않는 CAS RPM 블롭을 정리해 NAS 공간을 회수합니다" hidden>미사용 CAS 풀 정리(GC)</button>
+        </div>
+      </div>
+
+      <div id="vaultExportsWrap" class="table-scroll" style="max-height:320px;" tabindex="0"><table>
+        <thead>
+          <tr>
+            <th>유형</th>
+            <th>ZIP 이미지 파일명</th>
+            <th>크기</th>
+            <th>생성 시각</th>
+            <th>다운로드 · 삭제</th>
+          </tr>
+        </thead>
+        <tbody id="vaultExportsBody">
+          <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:16px;">생성된 반출 ZIP 이미지가 없습니다.</td></tr>
+        </tbody>
+      </table></div>
+
+      <div id="vaultRepoSnapsWrap" class="table-scroll" style="max-height:320px;" tabindex="0" hidden><table>
+        <thead>
+          <tr>
+            <th>스냅샷 ID / 설명</th>
+            <th>리포 · RPM 수</th>
+            <th>용량</th>
+            <th>동일성 SHA-256 / 고정 사이트</th>
+            <th>생성 시각</th>
+            <th>받기 · 조회 · 삭제</th>
+          </tr>
+        </thead>
+        <tbody id="vaultRepoSnapsBody">
+          <tr><td colspan="6" style="text-align:center;color:var(--muted);padding:16px;">보관된 리포 스냅샷이 없습니다.</td></tr>
+        </tbody>
+      </table></div>
+
+      <div id="vaultSecDbSnapsWrap" class="table-scroll" style="max-height:320px;" tabindex="0" hidden><table>
+        <thead>
+          <tr>
+            <th>Sec-DB 스냅샷 ID / 설명</th>
+            <th>원본 / zstd 크기</th>
+            <th>원본 SQLite SHA-256</th>
+            <th>상태</th>
+            <th>생성 시각</th>
+            <th>받기 · 삭제</th>
+          </tr>
+        </thead>
+        <tbody id="vaultSecDbSnapsBody">
+          <tr><td colspan="6" style="text-align:center;color:var(--muted);padding:16px;">보관된 Sec-DB 스냅샷이 없습니다.</td></tr>
+        </tbody>
+      </table></div>
+
+      <div id="vaultLocalReposWrap" class="table-scroll" style="max-height:320px;" tabindex="0" hidden><table>
+        <thead>
+          <tr>
+            <th>로컬 미러 Repo ID</th>
+            <th>보유 RPM 수</th>
+            <th>용량</th>
+            <th>최근 갱신 / repomd SHA-256</th>
+            <th>스냅샷 · 삭제</th>
+          </tr>
+        </thead>
+        <tbody id="vaultLocalReposBody">
+          <tr><td colspan="5" style="text-align:center;color:var(--muted);padding:16px;">NAS 미러 저장소가 없습니다.</td></tr>
+        </tbody>
+      </table></div>
+
+      <pre id="vaultInspectBox" class="code-box" style="max-height:220px;overflow:auto;margin-top:8px;white-space:pre-wrap;text-align:left;" hidden></pre>
+    </div>
+
     <div class="card">
       <div class="card-pad" style="padding-bottom:6px;">
         <div class="card-title">

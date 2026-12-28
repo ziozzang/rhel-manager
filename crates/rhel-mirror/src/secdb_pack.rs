@@ -351,6 +351,26 @@ pub fn secdb_snapshot_zst_path(mirror_root: &Path, snapshot_id: &str) -> Result<
         .join("secdb.sqlite.zst"))
 }
 
+/// Deletes a stored Sec-DB snapshot directory `<mirror_root>/secdb-snapshots/<id>/` and returns freed bytes.
+pub fn delete_secdb_snapshot(mirror_root: &Path, snapshot_id: &str) -> Result<Option<u64>> {
+    let id = validate_safe_id(snapshot_id)?;
+    let dir = secdb_snapshots_dir(mirror_root).join(&id);
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let mut freed = 0u64;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for ent in entries.flatten() {
+            if let Ok(md) = ent.metadata() {
+                freed = freed.saturating_add(md.len());
+            }
+        }
+    }
+    fs::remove_dir_all(&dir)
+        .with_context(|| format!("remove secdb snapshot {}", dir.display()))?;
+    Ok(Some(freed))
+}
+
 /// Captures an immutable Sec-DB snapshot from either a `.sqlite` or `.sqlite.zst` file.
 pub fn create_secdb_snapshot(
     mirror_root: &Path,

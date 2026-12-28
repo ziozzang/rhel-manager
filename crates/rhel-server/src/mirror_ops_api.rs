@@ -16,15 +16,16 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rhel_mirror::pack::{
-    create_snapshot_with_progress, diff_snapshots, export_pack_zip_with_progress, exports_dir,
-    import_pack_zip_with_progress, list_export_packs, list_import_history, list_snapshot_pins,
-    list_snapshots, set_snapshot_pin, validate_safe_id, ImportOptions, PackProgress, PackSignature,
-    SnapshotOptions,
+    create_snapshot_with_progress, delete_export_pack, delete_local_mirror_repo, delete_snapshot,
+    diff_snapshots, export_pack_zip_with_progress, exports_dir, import_pack_zip_with_progress,
+    list_export_packs, list_import_history, list_local_mirror_repos, list_snapshot_pins,
+    list_snapshots, load_snapshot, set_snapshot_pin, validate_safe_id, ImportOptions,
+    PackProgress, PackSignature, SnapshotOptions,
 };
 use rhel_mirror::secdb_pack::{
-    create_secdb_snapshot, export_release_pack_zip, export_secdb_pack_zip,
+    create_secdb_snapshot, delete_secdb_snapshot, export_release_pack_zip, export_secdb_pack_zip,
     import_release_pack_zip, import_secdb_pack_zip, inspect_pack_artifact_type,
-    list_secdb_snapshots, ARTIFACT_TYPE_RELEASE, ARTIFACT_TYPE_SECDB,
+    list_secdb_snapshots, secdb_snapshot_zst_path, ARTIFACT_TYPE_RELEASE, ARTIFACT_TYPE_SECDB,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -413,11 +414,18 @@ pub(super) fn handle_mirror_ops_route(
         ("GET", ["snapshots"]) => handle_list_snapshots(stream, state),
         ("POST", ["snapshots"]) => handle_create_snapshot(stream, query, body, admin_actor, state),
         ("POST", ["snapshots", "pin"]) => handle_pin_snapshot(stream, body, admin_actor, state),
+        ("GET", ["snapshots", snap_id]) => handle_get_snapshot_detail(stream, snap_id, state),
+        ("DELETE", ["snapshots", snap_id]) => {
+            handle_delete_snapshot(stream, query, snap_id, admin_actor, state)
+        }
         ("POST", ["diff"]) => handle_diff_snapshots(stream, body, state),
         ("POST", ["export"]) => handle_export_pack(stream, query, body, admin_actor, state),
         ("GET", ["secdb", "snapshots"]) => handle_list_secdb_snapshots(stream, state),
         ("POST", ["secdb", "snapshots"]) => {
             handle_create_secdb_snapshot(stream, query, body, admin_actor, state)
+        }
+        ("DELETE", ["secdb", "snapshots", snap_id]) => {
+            handle_delete_secdb_snapshot(stream, snap_id, admin_actor, state)
         }
         ("POST", ["secdb", "export"]) => {
             handle_export_secdb_pack(stream, query, body, admin_actor, state)
@@ -425,9 +433,18 @@ pub(super) fn handle_mirror_ops_route(
         ("POST", ["release", "export"]) => {
             handle_export_release_pack(stream, query, body, admin_actor, state)
         }
+        ("GET", ["local-repos"]) => handle_list_local_mirror_repos(stream, state),
+        ("POST", ["local-repos", "gc"]) => handle_gc_local_mirror_pool(stream, admin_actor, state),
+        ("DELETE", ["local-repos", repo_id]) => {
+            handle_delete_local_mirror_repo(stream, repo_id, admin_actor, state)
+        }
         ("POST", ["db", "compact"]) => handle_compact_db(stream, admin_actor, state),
         ("GET", ["backup", "state"]) => handle_backup_state(stream, admin_actor, state),
+        ("GET", ["exports"]) => handle_list_exports(stream, state),
         ("GET", ["exports", filename]) => handle_download_export(stream, filename, state),
+        ("DELETE", ["exports", filename]) => {
+            handle_delete_export(stream, filename, admin_actor, state)
+        }
         ("POST", ["import"]) => handle_import_upload(stream, query, body, admin_actor, state),
         ("POST", ["import-path"]) => handle_import_path(stream, query, body, admin_actor, state),
         _ => send_error(stream, 404, "unknown mirror-ops endpoint"),
@@ -462,6 +479,215 @@ fn handle_get_pack_job(stream: &mut TcpStream, job_id: &str) {
         job.elapsed_secs = unix_now().saturating_sub(job.started_at);
     }
     send_serde_json(stream, 200, &job);
+}
+
+fn handle_list_exports(stream: &mut TcpStream, state: &AppState) {
+    let mirror_root = state.stream_gateway.mirror_root();
+    let exports = list_export_packs(mirror_root);
+    let total_bytes: u64 = exports
+        .iter()
+        .map(|e| e.get("size_bytes").and_then(Value::as_u64).unwrap_or(0))
+        .sum();
+    send_serde_json(
+        stream,
+        200,
+        &json!({
+            "count": exports.len(),
+            "total_bytes": total_bytes,
+            "exports": exports,
+        }),
+    );
+}
+
+fn handle_delete_export(
+    stream: &mut TcpStream,
+    filename: &str,
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let mirror_root = state.stream_gateway.mirror_root();
+    match delete_export_pack(mirror_root, filename) {
+        Ok(Some(freed_bytes)) => {
+            state.audit.record(
+                admin_actor,
+                "mirror_ops.export.delete",
+                filename,
+                "ok",
+                &format!("freed_bytes={freed_bytes}"),
+            );
+            send_serde_json(
+                stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "deleted": filename,
+                    "freed_bytes": freed_bytes,
+                }),
+            );
+        }
+        Ok(None) => send_error(stream, 404, "export pack not found"),
+        Err(e) => send_error(stream, 400, &format!("delete export pack failed: {e:#}")),
+    }
+}
+
+fn handle_get_snapshot_detail(stream: &mut TcpStream, snap_id: &str, state: &AppState) {
+    let mirror_root = state.stream_gateway.mirror_root();
+    match load_snapshot(mirror_root, snap_id) {
+        Ok(snap) => send_serde_json(stream, 200, &snap),
+        Err(e) => send_error(stream, 404, &format!("snapshot not found: {e:#}")),
+    }
+}
+
+fn handle_delete_snapshot(
+    stream: &mut TcpStream,
+    query: &BTreeMap<String, String>,
+    snap_id: &str,
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let force = query
+        .get("force")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mirror_root = state.stream_gateway.mirror_root();
+    match delete_snapshot(mirror_root, snap_id, force) {
+        Ok(true) => {
+            state.audit.record(
+                admin_actor,
+                "mirror_ops.snapshot.delete",
+                snap_id,
+                "ok",
+                &format!("force={force}"),
+            );
+            send_serde_json(
+                stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "deleted": snap_id,
+                    "force": force,
+                }),
+            );
+        }
+        Ok(false) => send_error(stream, 404, "snapshot not found"),
+        Err(e) => send_error(stream, 400, &format!("delete snapshot failed: {e:#}")),
+    }
+}
+
+fn handle_delete_secdb_snapshot(
+    stream: &mut TcpStream,
+    snap_id: &str,
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let mirror_root = state.stream_gateway.mirror_root();
+    if let Ok(zst_p) = secdb_snapshot_zst_path(mirror_root, snap_id) {
+        let active_p = PathBuf::from(state.secdb_path.read().unwrap().clone());
+        let same = active_p == zst_p
+            || (fs::canonicalize(&active_p).ok() == fs::canonicalize(&zst_p).ok()
+                && zst_p.exists());
+        if same {
+            send_error(
+                stream,
+                409,
+                "cannot delete Sec-DB snapshot currently loaded as active Sec-DB",
+            );
+            return;
+        }
+    }
+    match delete_secdb_snapshot(mirror_root, snap_id) {
+        Ok(Some(freed_bytes)) => {
+            state.audit.record(
+                admin_actor,
+                "mirror_ops.secdb.snapshot.delete",
+                snap_id,
+                "ok",
+                &format!("freed_bytes={freed_bytes}"),
+            );
+            send_serde_json(
+                stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "deleted": snap_id,
+                    "freed_bytes": freed_bytes,
+                }),
+            );
+        }
+        Ok(None) => send_error(stream, 404, "Sec-DB snapshot not found"),
+        Err(e) => send_error(stream, 400, &format!("delete Sec-DB snapshot failed: {e:#}")),
+    }
+}
+
+fn handle_list_local_mirror_repos(stream: &mut TcpStream, state: &AppState) {
+    let mirror_root = state.stream_gateway.mirror_root();
+    let repos = list_local_mirror_repos(mirror_root);
+    let total_rpms: usize = repos.iter().map(|r| r.rpm_count).sum();
+    let total_bytes: u64 = repos.iter().map(|r| r.total_bytes).sum();
+    send_serde_json(
+        stream,
+        200,
+        &json!({
+            "mirror_root": mirror_root.display().to_string(),
+            "count": repos.len(),
+            "total_rpms": total_rpms,
+            "total_bytes": total_bytes,
+            "repos": repos,
+        }),
+    );
+}
+
+fn handle_delete_local_mirror_repo(
+    stream: &mut TcpStream,
+    repo_id: &str,
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let mirror_root = state.stream_gateway.mirror_root();
+    match delete_local_mirror_repo(mirror_root, repo_id) {
+        Ok(true) => {
+            state.audit.record(
+                admin_actor,
+                "mirror_ops.local_repo.delete",
+                repo_id,
+                "ok",
+                "removed local mirrored repo directory and state files",
+            );
+            send_serde_json(
+                stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "deleted": repo_id,
+                }),
+            );
+        }
+        Ok(false) => send_error(stream, 404, "local mirrored repository not found"),
+        Err(e) => send_error(stream, 400, &format!("delete local mirror repo failed: {e:#}")),
+    }
+}
+
+fn handle_gc_local_mirror_pool(stream: &mut TcpStream, admin_actor: &str, state: &AppState) {
+    let pool_dir = state.stream_gateway.mirror_root().join("pool");
+    match rhel_mirror::gc_pool(&pool_dir) {
+        Ok(removed) => {
+            state.audit.record(
+                admin_actor,
+                "mirror_ops.local_repo.gc",
+                "pool",
+                "ok",
+                &format!("removed_unreferenced_blobs={removed}"),
+            );
+            send_serde_json(
+                stream,
+                200,
+                &json!({
+                    "ok": true,
+                    "removed_blobs": removed,
+                }),
+            );
+        }
+        Err(e) => send_error(stream, 500, &format!("CAS pool GC failed: {e:#}")),
+    }
 }
 
 fn handle_sync_status(stream: &mut TcpStream, state: &AppState) {
