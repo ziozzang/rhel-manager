@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rhel_core::json::{self, obj, JsonValue};
 
 pub const BINARY_CHANGES_DISABLED: &str = "binary changes require the local signed-release CLI";
-const MAX_RELEASE_ASSET: usize = 128 << 20;
+const MAX_RELEASE_ASSET: usize = 512 << 20;
 pub const CURRENT_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_UPDATER_CONFIG_PATH: &str = "data/config/updater.json";
 pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";

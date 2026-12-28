@@ -369,6 +369,24 @@ function updateSessionUi() {
   if (loginUser && !loginUser.value && state.session?.default_username) {
     loginUser.value = state.session.default_username;
   }
+  const depMode = String(state.session?.deployment_mode || 'combined').toLowerCase();
+  const depBadge = byId('deploymentModeBadge');
+  if (depBadge) {
+    if (depMode === 'external') {
+      depBadge.textContent = '외부망 Producer';
+      depBadge.className = 'pill pill-dep';
+    } else if (depMode === 'internal') {
+      depBadge.textContent = '내부망 Air-Gap';
+      depBadge.className = 'pill pill-safe';
+    } else {
+      depBadge.textContent = '통합 모드';
+      depBadge.className = 'pill pill-muted';
+    }
+  }
+  const remoteSyncCard = byId('mirrorRemoteSyncCard');
+  if (remoteSyncCard) remoteSyncCard.hidden = (depMode === 'internal');
+  const remoteRepoBtn = byId('repoModeRemoteBtn');
+  if (remoteRepoBtn) remoteRepoBtn.hidden = (depMode === 'internal');
 }
 
 function openLoginModal() {
@@ -574,7 +592,7 @@ async function switchTab(name) {
   });
   byId('workflowSteps').hidden = !stage;
   byId('pageLocation').textContent = stage
-    ? ('패치 운영 워크플로우 · ' + stage + ' / 4')
+    ? ('패치 운영 워크플로우 · ' + stage + ' / 5')
     : (panel.dataset?.section || '관리');
   byId('pageDescription').textContent = panel.dataset.description;
   byId('hostContext').hidden = !['vuln', 'graph', 'rollout', 'hosts'].includes(name);
@@ -584,7 +602,7 @@ async function switchTab(name) {
   if (name === 'repo') {
     if (hasAccess('reload')) await loadRepoSources();
     if (hasAccess('superadmin')) {
-      await Promise.all([loadMirrorSyncStatus(), loadMirrorSnapshots()]);
+      await Promise.all([loadMirrorSyncStatus(), loadMirrorSnapshots(), loadSecDbPackSnapshots()]);
     }
   }
   if (name === 'graph') renderGraph();
@@ -605,7 +623,7 @@ async function switchTab(name) {
   if (name === 'audit') await loadAudit();
   if (name === 'trust') await loadTrustSummary();
   if (name === 'fleet-cve') await loadFleetCves();
-  if (name === 'system' && hasAccess('superadmin')) await loadSystemStatus();
+  if (name === 'system' && hasAccess('superadmin')) await Promise.all([loadSystemStatus(), loadAlertWebhookConfig()]);
 }
 
 document.querySelectorAll('[data-tab]').forEach(tab => {
@@ -2986,6 +3004,14 @@ async function loadMirrorSnapshots() {
   const snaps = Array.isArray(data.snapshots) ? data.snapshots : [];
   const exportsList = Array.isArray(data.exports) ? data.exports : [];
   const importsList = Array.isArray(data.imports) ? data.imports : [];
+  const pinsObj = (data.site_pins && typeof data.site_pins === 'object') ? data.site_pins : {};
+  const pinsEl = byId('mirrorPinsSummary');
+  if (pinsEl) {
+    const entries = Object.entries(pinsObj);
+    pinsEl.textContent = entries.length > 0
+      ? '고정 사이트: ' + entries.map(([k, v]) => `${k}=${v}`).join(' · ')
+      : '등록된 사이트 기준점 없음';
+  }
 
   const badge = byId('mirrorSnapCountBadge');
   if (badge) {
@@ -3032,11 +3058,16 @@ async function loadMirrorSnapshots() {
     if (exportsList.length === 0) {
       expBox.textContent = '생성된 ZIP 파일이 없습니다.';
     } else {
-      exportsList.slice(0, 12).forEach(f => {
+      exportsList.slice(0, 15).forEach(f => {
+        const fn = String(f.filename || '');
+        const isSecDb = fn.startsWith('secdb-');
+        const isRelease = fn.startsWith('release-');
+        const pillText = isRelease ? '릴리스' : (isSecDb ? (fn.includes('delta') ? 'Sec-DB 증분' : 'Sec-DB 베이스') : (f.kind === 'incremental' ? '리포 증분' : '리포 베이스'));
+        const pillCls = isRelease ? 'pill pill-important' : ((f.kind === 'incremental' || fn.includes('delta')) ? 'pill pill-dep' : 'pill pill-safe');
         const row = domEl('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid var(--border);' },
           domEl('div', {},
-            domEl('span', { className: f.kind === 'incremental' ? 'pill pill-dep' : 'pill pill-safe', text: f.kind === 'incremental' ? '증분' : '베이스' }),
-            domEl('span', { className: 'mono', style: 'margin-left:6px;font-size:11.5px;', text: f.filename || '' }),
+            domEl('span', { className: pillCls, text: pillText }),
+            domEl('span', { className: 'mono', style: 'margin-left:6px;font-size:11.5px;', text: fn }),
             domEl('span', { style: 'margin-left:6px;color:var(--muted);font-size:11px;', text: formatPlannerBytes(f.size_bytes || 0) })
           ),
           domEl('a', {
@@ -3189,11 +3220,11 @@ async function importMirrorPackUpload() {
     notify(msg);
     return;
   }
-  const msg = `ZIP 반입 완료 [${out.kind}]: 스냅샷 ${out.snapshot_id} · 신규 블롭 ${out.blobs_added}개 (재사용 ${out.blobs_reused}개) · 갱신 리포 ${(out.repos_updated || []).length}개 · 서명 ${out.signature_status}`;
+  const msg = formatAirgapImportSummary(out);
   if (st) st.textContent = msg;
   notify(msg);
   if (fileInput) fileInput.value = '';
-  await Promise.all([loadMirrorSnapshots(), loadRepoSources().catch(() => {})]);
+  await Promise.all([loadMirrorSnapshots(), loadSecDbPackSnapshots(), loadRepoSources().catch(() => {}), loadFleetCves().catch(() => {})]);
 }
 
 async function importMirrorPackFromPath() {
@@ -3223,10 +3254,159 @@ async function importMirrorPackFromPath() {
     notify(msg);
     return;
   }
-  const msg = `ZIP 반입 완료 [${out.kind}]: 스냅샷 ${out.snapshot_id} · 신규 블롭 ${out.blobs_added}개 (재사용 ${out.blobs_reused}개) · 갱신 리포 ${(out.repos_updated || []).length}개 · 서명 ${out.signature_status}`;
+  const msg = formatAirgapImportSummary(out);
   if (st) st.textContent = msg;
   notify(msg);
-  await Promise.all([loadMirrorSnapshots(), loadRepoSources().catch(() => {})]);
+  await Promise.all([loadMirrorSnapshots(), loadSecDbPackSnapshots(), loadRepoSources().catch(() => {}), loadFleetCves().catch(() => {})]);
+}
+
+function formatAirgapImportSummary(out) {
+  const atype = String(out.artifact_type || 'repo_mirror');
+  const idOk = out.identity_verified ? 'SHA-256 100% 동일성 검증 완료' : '무결성 검증됨';
+  if (atype === 'secdb') {
+    const shaShort = String(out.raw_sqlite_sha256 || '').slice(0, 12);
+    return `Sec-DB ZIP 반입 완료 [${out.kind}]: 스냅샷 ${out.snapshot_id} · ${idOk} (${shaShort}) · 무중단 핫리로드=${out.hot_reloaded ? '성공' : '대기'} · 서명 ${out.signature_status || '-'}`;
+  }
+  if (atype === 'release') {
+    const inst = (out.installed_binaries || []).join(', ') || '없음';
+    const stg = (out.staged_binaries || []).join(', ') || '없음';
+    return `프로그램 릴리스 ZIP 반입 완료 (v${out.version || '-'}): 즉시 적용=[${inst}] · 스테이징=[${stg}] · 서명 ${out.signature_status || '-'}`;
+  }
+  const canonShort = String(out.canonical_state_sha256 || '').slice(0, 12);
+  return `리포 미러 ZIP 반입 완료 [${out.kind}]: 스냅샷 ${out.snapshot_id} · 신규 블롭 ${out.blobs_added}개 (재사용 ${out.blobs_reused}개) · 갱신 리포 ${(out.repos_updated || []).length}개 · ${idOk}${canonShort ? ` (${canonShort})` : ''} · 서명 ${out.signature_status || '-'}`;
+}
+
+async function pinMirrorSnapshotForSite() {
+  const site = (byId('mirrorPinSiteInput')?.value || '').trim();
+  const snapId = (byId('mirrorExportToSelect')?.value || '').trim();
+  if (!site || !snapId) {
+    notify('내부 사이트 이름과 대상 스냅샷(To)을 모두 선택하세요.');
+    return;
+  }
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/snapshots/pin', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ site, snapshot_id: snapId })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) { notify('사이트 기준점 고정 실패: ' + (out.error || res.status)); return; }
+  notify(`내부 사이트 [${site}]의 기준 스냅샷을 ${snapId}로 고정했습니다.`);
+  await loadMirrorSnapshots();
+}
+
+async function loadSecDbPackSnapshots() {
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/secdb/snapshots', { cache: 'no-store' });
+  if (!res || !res.ok) return;
+  const data = await res.json().catch(() => ({}));
+  const snaps = Array.isArray(data.snapshots) ? data.snapshots : [];
+  const infoEl = byId('secdbPackActiveInfo');
+  if (infoEl) {
+    const shaShort = String(data.active_secdb_sha256 || '').slice(0, 12);
+    infoEl.textContent = `활성 Sec-DB: ${data.active_secdb_path || '-'} (SHA-256 ${shaShort || '-'}) · 보관 스냅샷 ${snaps.length}개`;
+  }
+  const fromSel = byId('secdbExportFromSelect');
+  const toSel = byId('secdbExportToSelect');
+  if (fromSel) {
+    const prev = fromSel.value;
+    fromSel.textContent = '';
+    fromSel.appendChild(domEl('option', { value: '', text: '(없음 — 전체 Base Sec-DB ZIP)' }));
+    snaps.forEach(s => {
+      fromSel.appendChild(domEl('option', {
+        value: s.snapshot_id,
+        text: `${s.snapshot_id} (${formatPlannerBytes(s.zst_size || 0)} zst · SHA ${String(s.raw_sqlite_sha256 || '').slice(0, 8)})${s.label ? ` — ${s.label}` : ''}`
+      }));
+    });
+    if (prev && snaps.some(s => s.snapshot_id === prev)) fromSel.value = prev;
+    else if (snaps.length >= 2) fromSel.value = snaps[1].snapshot_id;
+  }
+  if (toSel) {
+    const prev = toSel.value;
+    toSel.textContent = '';
+    if (snaps.length === 0) {
+      toSel.appendChild(domEl('option', { value: '', text: 'Sec-DB 스냅샷을 먼저 생성하세요' }));
+    } else {
+      snaps.forEach(s => {
+        toSel.appendChild(domEl('option', {
+          value: s.snapshot_id,
+          text: `${s.snapshot_id} (${formatPlannerBytes(s.zst_size || 0)} zst · SHA ${String(s.raw_sqlite_sha256 || '').slice(0, 8)})${s.label ? ` — ${s.label}` : ''}`
+        }));
+      });
+      toSel.value = (prev && snaps.some(s => s.snapshot_id === prev)) ? prev : snaps[0].snapshot_id;
+    }
+  }
+}
+
+async function createSecDbPackSnapshot() {
+  const label = (byId('secdbSnapLabelInput')?.value || '').trim();
+  const st = byId('secdbPackExportStatus');
+  if (st) st.textContent = '현재 활성 Sec-DB의 압축·원본 SHA-256 스냅샷을 생성하는 중...';
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/secdb/snapshots', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ label })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = 'Sec-DB 스냅샷 생성 실패: ' + (out.error || res.status);
+    if (st) st.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const msg = `Sec-DB 스냅샷 생성 완료: ${out.snapshot_id} (원본 ${formatPlannerBytes(out.raw_sqlite_size || 0)} · zstd ${formatPlannerBytes(out.zst_size || 0)} · SHA-256 ${String(out.raw_sqlite_sha256 || '').slice(0, 12)})`;
+  if (st) st.textContent = msg;
+  notify(msg);
+  await loadSecDbPackSnapshots();
+}
+
+async function exportSecDbPackZip() {
+  const fromId = (byId('secdbExportFromSelect')?.value || '').trim() || null;
+  const toId = (byId('secdbExportToSelect')?.value || '').trim();
+  if (!toId) { notify('먼저 대상 Sec-DB 스냅샷을 선택하세요.'); return; }
+  const st = byId('secdbPackExportStatus');
+  if (st) st.textContent = fromId ? `Sec-DB zstd 바이너리 증분 ZIP 생성 중 (${fromId} → ${toId})...` : `Sec-DB 전체 Base ZIP 생성 중 (${toId})...`;
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/secdb/export', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from_snapshot_id: fromId, to_snapshot_id: toId })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = 'Sec-DB ZIP 생성 실패: ' + (out.error || res.status);
+    if (st) st.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const savedInfo = out.saved_bytes > 0 ? ` · ${formatPlannerBytes(out.saved_bytes)} 절감` : '';
+  const msg = `Sec-DB ZIP 생성 완료: ${out.zip_filename} (${formatPlannerBytes(out.zip_bytes || 0)}${savedInfo} · Ed25519 서명됨)`;
+  if (st) st.textContent = msg;
+  notify(msg);
+  await loadMirrorSnapshots();
+}
+
+async function exportReleasePackZip() {
+  const version = (byId('releasePackVersionInput')?.value || '').trim();
+  const st = byId('releasePackExportStatus');
+  if (st) st.textContent = '서버 · 에이전트 · 미러 바이너리 릴리스 ZIP 생성 중...';
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/release/export', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ version })
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = '릴리스 ZIP 생성 실패: ' + (out.error || res.status);
+    if (st) st.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const msg = `프로그램 릴리스 ZIP 생성 완료: ${out.zip_filename} (${formatPlannerBytes(out.zip_bytes || 0)} · 포함 바이너리 ${(out.binaries || []).join(', ')})`;
+  if (st) st.textContent = msg;
+  notify(msg);
+  await loadMirrorSnapshots();
 }
 
 async function saveRepoServerSettings() {
@@ -3776,9 +3956,22 @@ function renderAgentsTable() {
   const selectedCluster = state.selectedHostClusterIds instanceof Set ? state.selectedHostClusterIds : new Set();
   tbody.innerHTML = rows.map(agt => {
     const checkedAttr = selectedCluster.has(agt.agent_id) ? 'checked' : '';
+    const live = String(agt.liveness || (agt.revoked ? 'revoked' : 'online'));
+    const agoSecs = agt.last_seen_ago_secs != null ? Number(agt.last_seen_ago_secs) : null;
+    const agoTxt = agoSecs == null
+      ? ''
+      : (agoSecs < 60 ? `${agoSecs}초 전` : (agoSecs < 3600 ? `${Math.floor(agoSecs / 60)}분 전` : `${Math.floor(agoSecs / 3600)}시간 전`));
     const statusBadge = agt.revoked
       ? '<span class="pill pill-kev">토큰 회수됨</span>'
-      : '<span class="pill pill-safe">정상 연결</span>';
+      : live === 'online'
+        ? `<span class="pill pill-safe" title="최근 하트비트: ${escapeHtml(agoTxt || '방금')}">온라인${agoTxt ? ` (${escapeHtml(agoTxt)})` : ''}</span>`
+        : live === 'degraded'
+          ? `<span class="pill pill-important" title="하트비트 지연: ${escapeHtml(agoTxt)}">지연 (${escapeHtml(agoTxt || '-')})</span>`
+          : `<span class="pill pill-critical" title="응답 없음: ${escapeHtml(agoTxt || '미수신')}">오프라인${agoTxt ? ` (${escapeHtml(agoTxt)})` : ''}</span>`;
+    const osFam = String(agt.os_family || '').toUpperCase();
+    const osFamBadge = osFam && osFam !== 'UNKNOWN'
+      ? ` <span class="pill pill-muted" style="font-size:10.5px;">${escapeHtml(osFam)}</span>`
+      : '';
     const rootBadge = agt.root_capable
       ? '<span class="pill pill-dep">root 패치 가능</span>'
       : '<span class="pill pill-muted">비루트(스캔 전용)</span>';
@@ -3856,7 +4049,7 @@ function renderAgentsTable() {
     return `<tr>
       <td><input type="checkbox" aria-label="${escapeHtml(agt.hostname)} 선택" data-change="toggleHostClusterSelect" data-args="${agtArgs}" ${checkedAttr} /></td>
       <td data-click="selectHostProfile" data-args="${agtArgs}" style="cursor:pointer;"><button type="button" class="entity-link" data-click="selectHostProfile" data-args="${agtArgs}">${escapeHtml(agt.hostname)}</button>${hostInfoIcon}${critPill}${groupPill}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.agent_id)}</div>${ownerTagsLine}</td>
-      <td>${escapeHtml(agt.os_name || '')} ${escapeHtml(agt.os_version || '')}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.arch || '')}</div>${kernelLine}${hwLine}</td>
+      <td>${escapeHtml(agt.os_name || '')} ${escapeHtml(agt.os_version || '')}${osFamBadge}<div class="mono" style="color:var(--muted);">${escapeHtml(agt.arch || '')}</div>${kernelLine}${hwLine}</td>
       <td>${statusBadge} ${rootBadge}${modeLabel}${binBadge}${telemetryLine}</td>
       <td>${rebootBadge}${pendingSvcs}</td>
       <td>
@@ -4836,6 +5029,86 @@ async function loadSystemStatus() {
   renderSystemStatus(sys);
 }
 
+async function compactSystemDb() {
+  const box = byId('sysOpsResultBox');
+  if (box) { box.style.display = 'block'; box.textContent = '고아 스냅샷/캐시 정리 및 SQLite VACUUM 실행 중...'; }
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/db/compact', { method: 'POST' });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = 'DB 정리 실패: ' + (out.error || res.status);
+    if (box) box.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const msg = `DB 정리 및 VACUUM 완료: 삭제된 고아 스냅샷 ${out.purged_snapshots || 0}건 · 캐시 ${out.purged_caches || 0}건 · 압축 성공=${out.compacted ? '예' : '아니오'}`;
+  if (box) box.textContent = msg;
+  notify(msg);
+}
+
+function downloadStateBackup() {
+  window.location.href = '/api/v1/mirror-ops/backup/state';
+}
+
+async function loadAlertWebhookConfig() {
+  const res = await maintenanceFetch('superadmin', '/api/v1/system/alerts/config', { cache: 'no-store' });
+  if (!res || !res.ok) return;
+  const cfg = await res.json().catch(() => ({}));
+  const urlEl = byId('alertWebhookUrl');
+  const failEl = byId('alertOnJobFail');
+  const kevEl = byId('alertOnKev');
+  const offEl = byId('alertOnOffline');
+  const badge = byId('alertWebhookBadge');
+  if (urlEl) urlEl.value = cfg.webhook_url || '';
+  if (failEl) failEl.checked = cfg.on_job_failure !== false;
+  if (kevEl) kevEl.checked = cfg.on_kev_detected !== false;
+  if (offEl) offEl.checked = Boolean(cfg.on_agent_offline);
+  if (badge) {
+    badge.textContent = cfg.webhook_url ? '활성화됨' : '미설정';
+    badge.className = cfg.webhook_url ? 'pill pill-safe' : 'pill pill-muted';
+  }
+}
+
+async function saveAlertWebhookConfig() {
+  const payload = {
+    webhook_url: (byId('alertWebhookUrl')?.value || '').trim(),
+    on_job_failure: Boolean(byId('alertOnJobFail')?.checked),
+    on_kev_detected: Boolean(byId('alertOnKev')?.checked),
+    on_agent_offline: Boolean(byId('alertOnOffline')?.checked)
+  };
+  const res = await maintenanceFetch('superadmin', '/api/v1/system/alerts/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  const st = byId('alertWebhookResult');
+  if (!res.ok) {
+    const msg = '알림 설정 저장 실패: ' + (out.error || res.status);
+    if (st) st.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const msg = payload.webhook_url ? '운영 알림 웹훅 설정이 저장되었습니다.' : '운영 알림 웹훅이 비활성화되었습니다.';
+  if (st) st.textContent = msg;
+  notify(msg);
+  await loadAlertWebhookConfig();
+}
+
+async function testAlertWebhook() {
+  const st = byId('alertWebhookResult');
+  if (st) st.textContent = '테스트 알림 발송 중...';
+  const res = await maintenanceFetch('superadmin', '/api/v1/system/alerts/test', { method: 'POST' });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  const msg = res.ok
+    ? `테스트 알림 발송 성공 (HTTP ${out.status || 200})`
+    : '테스트 알림 발송 실패: ' + (out.error || res.status);
+  if (st) st.textContent = msg;
+  notify(msg);
+}
+
 function renderSystemStatus(sys) {
   const p = sys.privilege || {};
   const u = sys.updater || {};
@@ -5648,8 +5921,121 @@ function renderFleetCves() {
 const FLEET_SEV_RANK = { critical: 4, important: 3, moderate: 2, low: 1 };
 
 function setFleetCveGroupMode(mode) {
-  state.fleetCveGroupMode = mode === 'cve' ? 'cve' : 'package';
+  state.fleetCveGroupMode = (mode === 'cve' || mode === 'non-rpm') ? mode : 'package';
+  if (state.fleetCveGroupMode === 'non-rpm') {
+    const pkgWrap = byId('fleetPkgGroupedWrap');
+    const cveWrap = byId('fleetCveTableWrap');
+    const nrWrap = byId('fleetNonRpmWrap');
+    const pkgBtn = byId('fleetViewPkgBtn');
+    const cveBtn = byId('fleetViewCveBtn');
+    const nrBtn = byId('fleetViewNonRpmBtn');
+    if (pkgWrap) pkgWrap.hidden = true;
+    if (cveWrap) cveWrap.hidden = true;
+    if (nrWrap) nrWrap.hidden = false;
+    if (pkgBtn) pkgBtn.className = 'sm';
+    if (cveBtn) cveBtn.className = 'sm';
+    if (nrBtn) nrBtn.className = 'sm primary';
+    loadFleetNonRpm().catch(reportRequestError);
+    return;
+  }
   renderFleetCves();
+}
+
+async function loadFleetNonRpm() {
+  const tbody = byId('fleetNonRpmBody');
+  const sumEl = byId('fleetNonRpmSummary');
+  if (!tbody) return;
+  const eco = byId('fleetNonRpmEcoFilter')?.value || 'all';
+  const vulnOnly = Boolean(byId('fleetNonRpmVulnOnly')?.checked);
+  const q = (byId('fleetNonRpmSearch')?.value || '').trim();
+  const qs = new URLSearchParams();
+  if (eco && eco !== 'all') qs.set('ecosystem', eco);
+  if (vulnOnly) qs.set('vulnerable_only', 'true');
+  if (q) qs.set('q', q);
+  const res = await maintenanceFetch('superadmin', `/api/v1/vulns/non-rpm?${qs.toString()}`, { cache: 'no-store' });
+  if (!res) return;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    tbody.textContent = '';
+    const tr = domEl('tr');
+    const td = domEl('td', { text: '비-RPM 취약점 조회 실패: ' + (data.error || res.status) });
+    td.colSpan = 4;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  const s = data.summary || {};
+  const ecos = Object.entries(s.ecosystems || {}).map(([k, v]) => `${k}:${v}`).join(' · ');
+  if (sumEl) {
+    sumEl.textContent = `스캔 호스트 ${s.hosts_scanned || 0}/${s.hosts_total || 0}대 · 탐지 비-RPM 패키지 ${s.packages_total || 0}건 (고유 ${s.unique_packages || 0}종) · 취약 패키지 ${s.vulnerable_packages || 0}종 (${s.vulnerable_hosts || 0}대 영향)${ecos ? ` · 생태계 [${ecos}]` : ''}`;
+  }
+  const cntBadge = byId('fleetGroupCountBadge');
+  if (cntBadge && state.fleetCveGroupMode === 'non-rpm') {
+    cntBadge.textContent = `비-RPM ${data.total || 0}종 · 취약 ${s.vulnerable_packages || 0}종`;
+  }
+  const items = Array.isArray(data.items) ? data.items : [];
+  tbody.textContent = '';
+  if (items.length === 0) {
+    const tr = domEl('tr');
+    const td = domEl('td', {
+      style: 'text-align:center;color:var(--muted);padding:20px;',
+      text: s.hosts_scanned === 0
+        ? '아직 비-RPM 심층 스캔 결과가 없습니다. 우측 상단의 [전체 서버 Non-RPM 심층 스캔 요청]을 눌러 수집하세요.'
+        : '조건에 해당하는 비-RPM 소프트웨어가 없습니다.'
+    });
+    td.colSpan = 4;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  items.forEach(item => {
+    const advs = Array.isArray(item.advisories) ? item.advisories : [];
+    const hosts = Array.isArray(item.hosts) ? item.hosts : [];
+    const tr = domEl('tr');
+    tr.appendChild(domEl('td', {}, domEl('span', { className: 'pill pill-dep', text: item.ecosystem || '-' })));
+    tr.appendChild(domEl('td', {},
+      domEl('strong', { className: 'mono', text: item.name || '-' }),
+      domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);', text: item.version || '-' })
+    ));
+    const advTd = domEl('td');
+    if (advs.length === 0) {
+      advTd.appendChild(domEl('span', { className: 'pill pill-safe', text: '오프라인 OSV 이상 없음' }));
+    } else {
+      advTd.appendChild(domEl('span', { className: 'pill pill-critical', text: `취약 ${advs.length}건` }));
+      const listDiv = domEl('div', { style: 'margin-top:4px;display:flex;flex-wrap:wrap;gap:4px;' });
+      advs.slice(0, 6).forEach(a => {
+        listDiv.appendChild(domEl('span', {
+          className: 'pill pill-important mono',
+          style: 'font-size:10.5px;',
+          text: `${a.vulnerability_id || a.advisory_id} (${a.source})`
+        }));
+      });
+      if (advs.length > 6) listDiv.appendChild(domEl('span', { style: 'font-size:11px;color:var(--muted);', text: `+${advs.length - 6}건` }));
+      advTd.appendChild(listDiv);
+    }
+    tr.appendChild(advTd);
+    const hostTd = domEl('td');
+    hostTd.appendChild(domEl('strong', { text: `${item.host_count || hosts.length}대` }));
+    hosts.slice(0, 4).forEach(h => {
+      hostTd.appendChild(domEl('div', {
+        className: 'mono',
+        style: 'font-size:11px;color:var(--muted);margin-top:2px;',
+        text: `${h.hostname || h.agent_id}${h.origin_file ? ` · ${h.origin_file}` : ''}`
+      }));
+    });
+    if (hosts.length > 4) hostTd.appendChild(domEl('div', { style: 'font-size:11px;color:var(--muted);', text: `외 ${hosts.length - 4}건` }));
+    tr.appendChild(hostTd);
+    tbody.appendChild(tr);
+  });
+}
+
+async function triggerFleetDeepNonRpmScan() {
+  const activeIds = (state.agents || []).filter(a => !a.revoked).map(a => a.agent_id);
+  if (activeIds.length === 0) {
+    notify('등록된 활성 호스트가 없습니다.');
+    return;
+  }
+  await forceRefreshHosts(activeIds, 'deep');
 }
 
 function toggleFleetPkgExpand(pkgName) {
@@ -5998,12 +6384,16 @@ function renderFleetPkgGrouped(filteredItems) {
   const mode = state.fleetCveGroupMode || 'package';
   const pkgWrap = byId('fleetPkgGroupedWrap');
   const cveWrap = byId('fleetCveTableWrap');
+  const nrWrap = byId('fleetNonRpmWrap');
   const pkgBtn = byId('fleetViewPkgBtn');
   const cveBtn = byId('fleetViewCveBtn');
+  const nrBtn = byId('fleetViewNonRpmBtn');
   if (pkgWrap) pkgWrap.hidden = mode !== 'package';
   if (cveWrap) cveWrap.hidden = mode !== 'cve';
+  if (nrWrap) nrWrap.hidden = mode !== 'non-rpm';
   if (pkgBtn) pkgBtn.className = mode === 'package' ? 'sm primary' : 'sm';
   if (cveBtn) cveBtn.className = mode === 'cve' ? 'sm primary' : 'sm';
+  if (nrBtn) nrBtn.className = mode === 'non-rpm' ? 'sm primary' : 'sm';
 
   const groups = groupFleetItemsByPackage(filteredItems);
   const cntBadge = byId('fleetGroupCountBadge');
@@ -12297,6 +12687,18 @@ const consoleActions = new Map(Object.entries({
   exportMirrorPackZip,
   importMirrorPackUpload,
   importMirrorPackFromPath,
+  pinMirrorSnapshotForSite,
+  loadSecDbPackSnapshots,
+  createSecDbPackSnapshot,
+  exportSecDbPackZip,
+  exportReleasePackZip,
+  loadFleetNonRpm,
+  triggerFleetDeepNonRpmScan,
+  compactSystemDb,
+  downloadStateBackup,
+  loadAlertWebhookConfig,
+  saveAlertWebhookConfig,
+  testAlertWebhook,
   setRepoRegisterMode,
   discoverOfflineMirror,
   importOfflineMirror,

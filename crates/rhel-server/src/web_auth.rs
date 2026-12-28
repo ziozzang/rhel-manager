@@ -122,12 +122,20 @@ impl WebAuth {
     }
 }
 
-pub(super) fn session_cookie_header(token: &str) -> String {
-    format!("{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/")
+pub(super) fn session_cookie_header(token: &str, secure: bool) -> String {
+    if secure {
+        format!("{COOKIE_NAME}={token}; HttpOnly; Secure; SameSite=Strict; Path=/")
+    } else {
+        format!("{COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/")
+    }
 }
 
-pub(super) fn clear_cookie_header() -> String {
-    format!("{COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+pub(super) fn clear_cookie_header(secure: bool) -> String {
+    if secure {
+        format!("{COOKIE_NAME}=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0")
+    } else {
+        format!("{COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+    }
 }
 
 fn extract_cookie<'a>(header: &'a str, name: &str) -> Option<&'a str> {

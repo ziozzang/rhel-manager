@@ -1,4 +1,5 @@
 mod agent_snapshots;
+mod alerts;
 mod bootstrap;
 mod host_meta_api;
 mod http_limits;
@@ -13,6 +14,7 @@ mod secdb_import;
 mod secdb_jobs;
 mod standalone_analysis;
 mod stream_delivery;
+mod tls_proxy;
 mod trust_pki;
 mod trust_pki_api;
 mod vuln_review_api;
@@ -114,9 +116,12 @@ struct AppState {
     rollouts: RolloutManager,
     audit: AuditLog,
     scan_dir: PathBuf,
+    state_dir: PathBuf,
     records: scan_storage::ScanStorage,
     agent_bin_dir: Option<PathBuf>,
     addr: String,
+    deployment_mode: String,
+    tls_enabled: bool,
     pid_file: PathBuf,
     log_file: PathBuf,
     privilege: PrivilegeStatus,
@@ -345,6 +350,11 @@ impl AppState {
             ("arch", JsonValue::String(env::consts::ARCH.to_string())),
             ("pid", JsonValue::Number(std::process::id() as f64)),
             ("addr", JsonValue::String(self.addr.clone())),
+            (
+                "deployment_mode",
+                JsonValue::String(self.deployment_mode.clone()),
+            ),
+            ("tls_enabled", JsonValue::Bool(self.tls_enabled)),
             (
                 "pid_file",
                 JsonValue::String(self.pid_file.to_string_lossy().to_string()),
@@ -693,6 +703,17 @@ fn main() {
     let mut secdb_path = "data/sec-db/rhel9-sec-db.json".to_string();
     let mut repo_dir = "data/repos".to_string();
     let mut mirror_root_env = env::var("RHEL_MIRROR_ROOT").unwrap_or_default();
+    let mut deployment_mode = env::var("EL_MANAGER_MODE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "external" | "internal" | "combined"))
+        .unwrap_or_else(|| "combined".to_string());
+    let mut tls_cert_path = env::var_os("EL_MANAGER_TLS_CERT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut tls_key_path = env::var_os("EL_MANAGER_TLS_KEY")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let mut repo_config_path =
         env::var("RHEL_REPO_CONFIG").unwrap_or_else(|_| "data/config/repos.json".to_string());
     let mut updater_config_path =
@@ -766,6 +787,24 @@ fn main() {
             }
             "--mirror-root" if i + 1 < args.len() => {
                 mirror_root_env = args[i + 1].clone();
+                i += 2;
+            }
+            "--mode" if i + 1 < args.len() => {
+                let m = args[i + 1].trim().to_ascii_lowercase();
+                if matches!(m.as_str(), "external" | "internal" | "combined") {
+                    deployment_mode = m;
+                } else {
+                    eprintln!("[server] invalid --mode '{m}' (expected external|internal|combined)");
+                    std::process::exit(2);
+                }
+                i += 2;
+            }
+            "--tls-cert" if i + 1 < args.len() => {
+                tls_cert_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--tls-key" if i + 1 < args.len() => {
+                tls_key_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--repo-config" if i + 1 < args.len() => {
@@ -1567,6 +1606,22 @@ fn main() {
         ],
     };
 
+    let tls_config = match (tls_cert_path.as_deref(), tls_key_path.as_deref()) {
+        (Some(cert), Some(key)) => match tls_proxy::load_tls_server_config(cert, key) {
+            Ok(cfg) => Some(cfg),
+            Err(e) => {
+                eprintln!("[server] TLS configuration error: {e}");
+                std::process::exit(1);
+            }
+        },
+        (Some(_), None) | (None, Some(_)) => {
+            eprintln!("[server] both --tls-cert and --tls-key must be specified together");
+            std::process::exit(1);
+        }
+        (None, None) => None,
+    };
+    let tls_enabled = tls_config.is_some();
+
     let state = Arc::new(AppState {
         limits,
         scans: RwLock::new(scans),
@@ -1607,18 +1662,70 @@ fn main() {
         rollouts: RolloutManager::new(),
         audit,
         scan_dir: PathBuf::from(scan_dir),
+        state_dir: state_dir.to_path_buf(),
         records,
         agent_bin_dir,
         addr: addr.clone(),
+        deployment_mode,
+        tls_enabled,
         pid_file: pid_path.clone(),
         log_file: log_path,
         privilege,
     });
 
-    let listener = bind_with_retry(&addr, DEFAULT_BIND_RETRY_MS).unwrap_or_else(|e| {
+    // Startup DB hygiene: purge snapshots & vuln cache belonging to removed agents and compact if needed.
+    {
+        let active_ids: Vec<String> = state
+            .auth
+            .list_agents()
+            .into_iter()
+            .map(|a| a.agent_id)
+            .collect();
+        match state.snapshots.purge_orphan_data(&active_ids) {
+            Ok((del_snaps, del_caches, retired_paths)) => {
+                if !retired_paths.is_empty() {
+                    agent_snapshots::remove_retired_paths(&state.scan_dir, &retired_paths);
+                }
+                if del_snaps > 0 || del_caches > 0 {
+                    eprintln!(
+                        "[server] startup DB cleanup: purged {del_snaps} orphan/excess snapshots, {del_caches} vuln cache rows"
+                    );
+                }
+                if del_snaps + del_caches >= 50 {
+                    match state.snapshots.compact_database() {
+                        Ok(()) => eprintln!("[server] SQLite WAL checkpoint & VACUUM completed"),
+                        Err(e) => eprintln!("[server] SQLite compact warning: {e}"),
+                    }
+                }
+            }
+            Err(e) => eprintln!("[server] startup DB cleanup warning: {e}"),
+        }
+    }
+
+    let public_listener = bind_with_retry(&addr, DEFAULT_BIND_RETRY_MS).unwrap_or_else(|e| {
         eprintln!("[server] {}", e);
         std::process::exit(1);
     });
+    let listener = if let Some(tls_cfg) = tls_config {
+        let internal_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| {
+            eprintln!("[server] bind internal loopback for TLS proxy: {e}");
+            std::process::exit(1);
+        });
+        let backend_addr = internal_listener.local_addr().unwrap_or_else(|e| {
+            eprintln!("[server] loopback local_addr: {e}");
+            std::process::exit(1);
+        });
+        tls_proxy::spawn_tls_front_proxy(
+            public_listener,
+            backend_addr,
+            tls_cfg,
+            state.limits.connections,
+        );
+        println!("[server] native HTTPS/TLS 1.2/1.3 enabled on https://{addr}");
+        internal_listener
+    } else {
+        public_listener
+    };
     let (pid_rec, _pid_guard) = write_pid_file(&pid_path, &addr, CURRENT_SERVER_VERSION)
         .unwrap_or_else(|e| {
             eprintln!(
@@ -2122,6 +2229,88 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
     };
 
     match (method, path) {
+        ("GET", "/healthz") => {
+            send_json(
+                &mut stream,
+                200,
+                &obj(vec![
+                    ("status", JsonValue::String("ok".to_string())),
+                    ("version", JsonValue::String(CURRENT_SERVER_VERSION.to_string())),
+                    ("deployment_mode", JsonValue::String(state.deployment_mode.clone())),
+                    ("tls_enabled", JsonValue::Bool(state.tls_enabled)),
+                ]),
+            );
+        }
+        ("GET", "/readyz") => {
+            let agents_cnt = state.auth.list_agents().len();
+            let secdb_ok = !state.secdb_path.read().unwrap().is_empty();
+            send_json(
+                &mut stream,
+                if secdb_ok { 200 } else { 503 },
+                &obj(vec![
+                    ("ready", JsonValue::Bool(secdb_ok)),
+                    ("agents", JsonValue::Number(agents_cnt as f64)),
+                    ("deployment_mode", JsonValue::String(state.deployment_mode.clone())),
+                    ("tls_enabled", JsonValue::Bool(state.tls_enabled)),
+                ]),
+            );
+        }
+        ("GET", "/metrics") => {
+            let now = unix_now();
+            let agents = state.auth.list_agents();
+            let mut online = 0usize;
+            let mut degraded = 0usize;
+            let mut offline = 0usize;
+            for a in &agents {
+                if a.revoked {
+                    continue;
+                }
+                if a.last_seen == 0 {
+                    offline += 1;
+                } else {
+                    let ago = now.saturating_sub(a.last_seen);
+                    if ago <= 120 {
+                        online += 1;
+                    } else if ago <= 600 {
+                        degraded += 1;
+                    } else {
+                        offline += 1;
+                    }
+                }
+            }
+            let jobs = state.node_ops.list_jobs(None).unwrap_or_default();
+            let running_jobs = jobs
+                .iter()
+                .filter(|j| {
+                    matches!(
+                        j.status.as_str(),
+                        "queued" | "dispatched" | "streaming" | "applying" | "configuring" | "verifying"
+                    )
+                })
+                .count();
+            let failed_jobs = jobs
+                .iter()
+                .filter(|j| matches!(j.status.as_str(), "failed" | "rejected"))
+                .count();
+            let metrics_txt = format!(
+                "# HELP el_manager_agents_total Enrolled agents by liveness state\n\
+                 # TYPE el_manager_agents_total gauge\n\
+                 el_manager_agents_total{{state=\"online\"}} {online}\n\
+                 el_manager_agents_total{{state=\"degraded\"}} {degraded}\n\
+                 el_manager_agents_total{{state=\"offline\"}} {offline}\n\
+                 # HELP el_manager_node_jobs_total Recent node jobs by state\n\
+                 # TYPE el_manager_node_jobs_total gauge\n\
+                 el_manager_node_jobs_total{{state=\"running\"}} {running_jobs}\n\
+                 el_manager_node_jobs_total{{state=\"failed\"}} {failed_jobs}\n"
+            );
+            send_response(
+                &mut stream,
+                200,
+                "text/plain; version=0.0.4; charset=utf-8",
+                metrics_txt.as_bytes(),
+                None,
+            );
+        }
         ("GET", "/install.sh") => {
             bootstrap::handle_install_sh(&mut stream, req_headers.get("host").map(String::as_str));
         }
@@ -2187,6 +2376,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         "password_login_enabled",
                         JsonValue::Bool(state.web_auth.enabled()),
                     ),
+                    (
+                        "deployment_mode",
+                        JsonValue::String(state.deployment_mode.clone()),
+                    ),
                 ]),
             );
         }
@@ -2231,7 +2424,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                         "application/json; charset=utf-8",
                         payload.to_json_pretty().as_bytes(),
                         None,
-                        Some(&web_auth::session_cookie_header(&token)),
+                        Some(&web_auth::session_cookie_header(&token, state.tls_enabled)),
                     );
                 }
                 Err(reason) => {
@@ -2269,7 +2462,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
                 "application/json; charset=utf-8",
                 payload.to_json_pretty().as_bytes(),
                 None,
-                Some(&web_auth::clear_cookie_header()),
+                Some(&web_auth::clear_cookie_header(state.tls_enabled)),
             );
         }
         ("GET", "/api/v1/health") => {
@@ -2372,6 +2565,84 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) {
         // --- System Daemon Lifecycle & Self-Upgrade Endpoints ---
         ("GET", "/api/v1/system/status") => {
             send_json(&mut stream, 200, &state.get_system_status_view());
+        }
+        ("GET", "/api/v1/system/alerts/config") => {
+            let cfg = alerts::load_config(&state.state_dir);
+            let bytes = serde_json::to_vec(&cfg).unwrap_or_else(|_| b"{}".to_vec());
+            send_response(
+                &mut stream,
+                200,
+                "application/json; charset=utf-8",
+                &bytes,
+                None,
+            );
+        }
+        ("POST", "/api/v1/system/alerts/config") => {
+            match serde_json::from_slice::<alerts::AlertWebhookConfig>(&body) {
+                Ok(cfg) => match alerts::save_config(&state.state_dir, &cfg) {
+                    Ok(()) => {
+                        state.audit.record(
+                            &admin_actor,
+                            "system.alerts.config",
+                            "alerts.json",
+                            "ok",
+                            &format!(
+                                "enabled={}, on_job_failure={}, on_kev={}, on_offline={}",
+                                !cfg.webhook_url.trim().is_empty(),
+                                cfg.on_job_failure,
+                                cfg.on_kev_detected,
+                                cfg.on_agent_offline
+                            ),
+                        );
+                        let bytes = serde_json::to_vec(&cfg).unwrap_or_else(|_| b"{}".to_vec());
+                        send_response(
+                            &mut stream,
+                            200,
+                            "application/json; charset=utf-8",
+                            &bytes,
+                            None,
+                        );
+                    }
+                    Err(e) => send_error(&mut stream, 400, &e),
+                },
+                Err(e) => send_error(&mut stream, 400, &format!("invalid alert config json: {e}")),
+            }
+        }
+        ("POST", "/api/v1/system/alerts/test") => {
+            let cfg = alerts::load_config(&state.state_dir);
+            match alerts::send_webhook_sync(
+                &cfg,
+                "test",
+                "EL-Manager 운영 알림 웹훅 연결 테스트",
+                &serde_json::json!({
+                    "actor": admin_actor,
+                    "deployment_mode": state.deployment_mode,
+                    "addr": state.addr,
+                }),
+            ) {
+                Ok(code) => {
+                    state.audit.record(
+                        &admin_actor,
+                        "system.alerts.test",
+                        "webhook",
+                        "ok",
+                        &format!("http_status={code}"),
+                    );
+                    let bytes = serde_json::to_vec(&serde_json::json!({
+                        "ok": true,
+                        "status": code,
+                    }))
+                    .unwrap_or_else(|_| b"{}".to_vec());
+                    send_response(
+                        &mut stream,
+                        200,
+                        "application/json; charset=utf-8",
+                        &bytes,
+                        None,
+                    );
+                }
+                Err(e) => send_error(&mut stream, 400, &e),
+            }
         }
         ("GET", "/api/v1/system/update/config") => {
             let cfg = state.updater_config.read().unwrap().clone();
@@ -5045,11 +5316,14 @@ fn handle_agent_action(
     if (method == "DELETE" && action.is_empty()) || (method == "POST" && action == "remove") {
         let remove_scans = query
             .get("remove_scans")
-            .map(|v| v == "true")
-            .unwrap_or(false);
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true);
         match state.auth.remove_agent(agent_id) {
             Ok(removed) => {
                 let _ = state.host_meta.remove_agent(agent_id);
+                if let Ok(mut cache) = state.fleet_summary_cache.write() {
+                    cache.remove(agent_id);
+                }
                 if remove_scans {
                     if let Ok(retired) = state.snapshots.remove_for_agent(agent_id) {
                         agent_snapshots::remove_agent_artifacts(
@@ -5960,7 +6234,10 @@ mod tests {
             records: scan_storage::ScanStorage::open(&scan_dir).unwrap(),
             agent_bin_dir: None,
             scan_dir,
+            state_dir: tmp.to_path_buf(),
             addr: "127.0.0.1:0".to_string(),
+            deployment_mode: "combined".to_string(),
+            tls_enabled: false,
             pid_file: tmp.join("rhel-sec-server.pid"),
             log_file: tmp.join("rhel-sec-server.log"),
             privilege: current_privilege_status(false),

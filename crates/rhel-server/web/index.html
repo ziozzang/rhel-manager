@@ -429,7 +429,7 @@
 </aside>
 <main id="workspace" tabindex="-1">
   <header class="topbar">
-    <span class="product-line">EL-Manager · Enterprise Linux 운영 콘솔</span>
+    <span class="product-line">EL-Manager · Enterprise Linux 운영 콘솔 <span id="deploymentModeBadge" class="pill pill-muted" style="margin-left:6px;font-size:11px;">통합 모드</span></span>
     <div class="toolbar-group">
       <button type="button" id="globalBucketBtn" data-click="openPatchBucketModal" title="여러 화면에서 담은 패치·업그레이드 대상을 하나의 배치 작업으로 검토하고 실행합니다">배치 버킷 <span id="globalBucketBadge" class="pill pill-muted">0</span></button>
       <button data-click="refreshWorkspace">새로고침</button>
@@ -450,15 +450,16 @@
     </div>
   </header>
   <div class="page-head">
-    <div id="pageLocation">패치 운영 워크플로우 · 1 / 4</div>
+    <div id="pageLocation">패치 운영 워크플로우 · 2 / 5</div>
     <h1 id="pageTitle" tabindex="-1">전체 보안 현황</h1>
-    <p id="pageDescription">전사 서버의 보안 취약점(CVE·KEV·EPSS)을 우선순위로 파악하고 예외 승인 또는 일괄 패치를 실행합니다.</p>
+    <p id="pageDescription">전사 서버의 보안 취약점(CVE·KEV·EPSS) 및 비-RPM 소프트웨어(OSV)를 우선순위로 파악하고 예외 승인 또는 일괄 패치를 실행합니다.</p>
   </div>
   <ol class="stepper" aria-label="패치 운영 단계" id="workflowSteps">
-        <li><button data-step="1" data-click="switchTab" data-args='["fleet-cve"]' aria-current="step"><span>01</span> 전체 보안 현황</button></li>
-        <li><button data-step="2" data-click="switchTab" data-args='["vuln"]'><span>02</span> 호스트 정밀 판정</button></li>
-        <li><button data-step="3" data-click="switchTab" data-args='["pkg-ops"]'><span>03</span> 패키지 · OS 작업</button></li>
-        <li><button data-step="4" data-click="switchTab" data-args='["rollout"]'><span>04</span> 배포 · 승인 · 이력</button></li>
+        <li><button data-step="1" data-click="switchTab" data-args='["hosts"]'><span>01</span> 실시간 인벤토리</button></li>
+        <li><button data-step="2" data-click="switchTab" data-args='["fleet-cve"]' aria-current="step"><span>02</span> 전사 보안 · Non-RPM</button></li>
+        <li><button data-step="3" data-click="switchTab" data-args='["vuln"]'><span>03</span> 호스트 판정 · 영향도</button></li>
+        <li><button data-step="4" data-click="switchTab" data-args='["pkg-ops"]'><span>04</span> 패치 플랜 · OS 작업</button></li>
+        <li><button data-step="5" data-click="switchTab" data-args='["rollout"]'><span>05</span> 서명 배포 · 감사</button></li>
   </ol>
 
   <div class="host-context" id="hostContext" hidden>
@@ -616,55 +617,100 @@
 
     <div class="card card-pad" id="mirrorAirgapPackCard">
       <div class="card-title">
-        <span>에어갭 미러 스냅샷 · 베이스 / 증분(Incremental) ZIP 익스포트 &amp; 파일 반입</span>
+        <span>망분리 통합 반출 · 반입 센터 (리포 미러 · Sec-DB · 프로그램 릴리스 Base / 증분 ZIP)</span>
         <div class="toolbar-group">
           <span id="mirrorSnapCountBadge" class="pill pill-muted">스냅샷 0개</span>
-          <button type="button" class="sm" data-click="loadMirrorSnapshots">스냅샷 · 팩 새로고침</button>
+          <button type="button" class="sm" data-click="loadMirrorSnapshots">전체 스냅샷 · 팩 새로고침</button>
         </div>
       </div>
       <div class="grid-2" style="gap:12px;">
         <div style="border:1px solid var(--border);border-radius:8px;padding:12px;background:var(--panel-alt);">
-          <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;">① 미러 스냅샷 고정 &amp; 베이스 / 증분 ZIP 익스포트</div>
-          <div class="form-row">
-            <input type="text" id="mirrorSnapLabelInput" aria-label="스냅샷 설명" placeholder="스냅샷 설명 (예: 2026-12 정기 베이스)" style="flex:1;" />
-            <input type="text" id="mirrorSnapReposInput" aria-label="특정 리포 ID (비우면 전체)" placeholder="특정 리포만 (쉼표 구분, 비우면 전체)" style="flex:1;" />
-          </div>
-          <div class="form-row">
-            <label><input type="checkbox" id="mirrorSnapIncludeKeys" checked /> GPG 키 포함</label>
-            <label><input type="checkbox" id="mirrorSnapIncludeFeeds" /> 보안 피드 포함</label>
-            <label><input type="checkbox" id="mirrorSnapIncludeRuntimes" /> 언어 런타임 포함</label>
-            <button type="button" class="sm primary" data-click="createMirrorSnapshot">현재 미러 스냅샷 생성</button>
-          </div>
-          <div style="border-top:1px solid var(--border);margin:10px 0;padding-top:10px;">
-            <div style="font-size:12px;font-weight:700;margin-bottom:6px;">베이스(Base) / 증분(Incremental) Packed ZIP 생성</div>
-            <div class="form-row">
-              <label style="flex:1;">기준 스냅샷 (비우면 전체 베이스)
-                <select id="mirrorExportFromSelect" style="width:100%;margin-top:4px;"><option value="">(없음 — 전체 베이스 팩 생성)</option></select>
-              </label>
-              <label style="flex:1;">대상 스냅샷 (To)
-                <select id="mirrorExportToSelect" style="width:100%;margin-top:4px;"><option value="">스냅샷을 먼저 생성하세요</option></select>
-              </label>
+          <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;">① 외부망 반출: 스냅샷 고정 · 임의 과거 시점(S_k → S_n) Base/증분 ZIP 생성</div>
+
+          <details open style="margin-bottom:8px;">
+            <summary style="font-size:12px;font-weight:700;cursor:pointer;padding:4px 0;">A. RPM 리포지터리 미러 스냅샷 · Base / 증분 ZIP &amp; 사이트별 스냅샷 고정(Pin)</summary>
+            <div style="padding-top:6px;">
+              <div class="form-row">
+                <input type="text" id="mirrorSnapLabelInput" aria-label="스냅샷 설명" placeholder="스냅샷 설명 (예: 2026-12 정기 베이스)" style="flex:1;" />
+                <input type="text" id="mirrorSnapReposInput" aria-label="특정 리포 ID (비우면 전체)" placeholder="특정 리포만 (쉼표 구분, 비우면 전체)" style="flex:1;" />
+              </div>
+              <div class="form-row">
+                <label><input type="checkbox" id="mirrorSnapIncludeKeys" checked /> GPG 키 포함</label>
+                <label><input type="checkbox" id="mirrorSnapIncludeFeeds" /> 보안 피드 포함</label>
+                <label><input type="checkbox" id="mirrorSnapIncludeRuntimes" /> 언어 런타임 포함</label>
+                <button type="button" class="sm primary" data-click="createMirrorSnapshot">현재 미러 스냅샷 생성</button>
+              </div>
+              <div style="border-top:1px solid var(--border);margin:8px 0;padding-top:8px;">
+                <div class="form-row">
+                  <label style="flex:1;">기준 스냅샷 From (비우면 Base, 과거 시점 선택 시 재증분)
+                    <select id="mirrorExportFromSelect" style="width:100%;margin-top:4px;"><option value="">(없음 — 전체 베이스 팩 생성)</option></select>
+                  </label>
+                  <label style="flex:1;">대상 스냅샷 To
+                    <select id="mirrorExportToSelect" style="width:100%;margin-top:4px;"><option value="">스냅샷을 먼저 생성하세요</option></select>
+                  </label>
+                </div>
+                <div class="form-row">
+                  <button type="button" class="sm" data-click="previewMirrorSnapshotDiff">차분 미리보기 (용량 계산)</button>
+                  <button type="button" class="sm primary" data-click="exportMirrorPackZip">리포 미러 ZIP 생성</button>
+                </div>
+                <div class="form-row" style="margin-top:6px;padding-top:6px;border-top:1px dashed var(--border);">
+                  <input type="text" id="mirrorPinSiteInput" aria-label="내부 사이트 이름" placeholder="내부 사이트 이름 (예: site-prod-a)" style="width:170px;" />
+                  <button type="button" class="sm" data-click="pinMirrorSnapshotForSite" title="선택한 대상 스냅샷(To)을 이 내부 사이트의 현재 반입 기준점으로 기록합니다">대상 스냅샷 사이트 고정(Pin)</button>
+                  <span id="mirrorPinsSummary" style="font-size:11px;color:var(--muted);"></span>
+                </div>
+                <div id="mirrorExportStatus" class="status-banner" style="margin-top:6px;"></div>
+              </div>
             </div>
-            <div class="form-row">
-              <button type="button" class="sm" data-click="previewMirrorSnapshotDiff">차분 미리보기 (용량 계산)</button>
-              <button type="button" class="sm primary" data-click="exportMirrorPackZip">서명된 ZIP 팩 생성</button>
+          </details>
+
+          <details style="margin-bottom:8px;border-top:1px solid var(--border);padding-top:6px;">
+            <summary style="font-size:12px;font-weight:700;cursor:pointer;padding:4px 0;">B. 보안 데이터베이스(Sec-DB) 스냅샷 · zstd 바이너리 증분 ZIP (100% SHA-256 동일성 보장)</summary>
+            <div style="padding-top:6px;">
+              <div id="secdbPackActiveInfo" style="font-size:11.5px;color:var(--muted);margin-bottom:6px;">활성 Sec-DB 확인 중...</div>
+              <div class="form-row">
+                <input type="text" id="secdbSnapLabelInput" aria-label="Sec-DB 스냅샷 설명" placeholder="Sec-DB 스냅샷 설명 (예: 2026-12-28 정기)" style="flex:1;" />
+                <button type="button" class="sm primary" data-click="createSecDbPackSnapshot">현재 Sec-DB 스냅샷 고정</button>
+              </div>
+              <div class="form-row" style="margin-top:6px;">
+                <label style="flex:1;">기준 Sec-DB From (비우면 전체 Base, 과거 선택 시 재증분)
+                  <select id="secdbExportFromSelect" style="width:100%;margin-top:4px;"><option value="">(없음 — 전체 Base Sec-DB ZIP)</option></select>
+                </label>
+                <label style="flex:1;">대상 Sec-DB To
+                  <select id="secdbExportToSelect" style="width:100%;margin-top:4px;"><option value="">Sec-DB 스냅샷을 먼저 생성하세요</option></select>
+                </label>
+              </div>
+              <div class="form-row">
+                <button type="button" class="sm primary" data-click="exportSecDbPackZip">서명된 Sec-DB ZIP 생성</button>
+              </div>
+              <div id="secdbPackExportStatus" class="status-banner" style="margin-top:6px;"></div>
             </div>
-            <div id="mirrorExportStatus" class="status-banner" style="margin-top:6px;"></div>
-          </div>
-          <div style="margin-top:8px;">
-            <div style="font-size:12px;font-weight:700;margin-bottom:4px;">생성된 ZIP 반출 파일 목록</div>
+          </details>
+
+          <details style="margin-bottom:8px;border-top:1px solid var(--border);padding-top:6px;">
+            <summary style="font-size:12px;font-weight:700;cursor:pointer;padding:4px 0;">C. 프로그램 릴리스 바이너리 ZIP 반출 (서버 · 에이전트 · 미러 CLI 일괄 패키징)</summary>
+            <div style="padding-top:6px;">
+              <div class="form-row">
+                <input type="text" id="releasePackVersionInput" aria-label="릴리스 버전 태그" placeholder="릴리스 버전 (비우면 자동 생성, 예: 0.6.1)" style="flex:1;" />
+                <button type="button" class="sm primary" data-click="exportReleasePackZip">서명된 프로그램 릴리스 ZIP 생성</button>
+              </div>
+              <div id="releasePackExportStatus" class="status-banner" style="margin-top:6px;"></div>
+            </div>
+          </details>
+
+          <div style="margin-top:8px;border-top:1px solid var(--border);padding-top:8px;">
+            <div style="font-size:12px;font-weight:700;margin-bottom:4px;">생성된 ZIP 반출 파일 목록 (리포 · Sec-DB · 릴리스)</div>
             <div id="mirrorExportFilesList" style="font-size:12px;color:var(--muted);">생성된 ZIP 파일이 없습니다.</div>
           </div>
         </div>
 
         <div style="border:1px solid var(--border);border-radius:8px;padding:12px;">
-          <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;">② 폐쇄망 Packed ZIP 파일 반입 (Import)</div>
+          <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;">② 내부망 통합 에어갭 ZIP 반입 센터 (자동 유형 감지 · 100% 동일성 검증)</div>
           <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
-            베이스 또는 증분 <code>.zip</code> 팩을 업로드하거나 서버의 외장 디스크/NAS 경로에서 직접 반입합니다. SHA-256 무결성, Ed25519 서명, 부모 스냅샷 연속성 검증을 통과해야만 원자적으로 반영됩니다.
+            <strong>리포 미러 ZIP</strong>, <strong>Sec-DB Base/증분 ZIP</strong>, <strong>프로그램 릴리스 ZIP</strong> 중 어떤 파일이든 하나로 반입합니다. <code>PACK_MANIFEST.json</code>으로 유형을 자동 판별하고 Ed25519 서명과 <strong>100% SHA-256 동일성</strong>을 검증한 뒤, Sec-DB는 즉시 무중단 핫리로드하고 에이전트 바이너리는 전사 배포 준비 상태로 반영합니다.
           </div>
           <div class="form-row">
             <label class="upload" style="min-height:32px;padding:5px 12px;font-size:12px;">
-              ZIP 팩 파일 선택
+              통합 ZIP 팩 파일 선택
               <input type="file" id="mirrorImportZipFile" accept=".zip,application/zip" aria-label="반입할 ZIP 팩 파일" />
             </label>
             <button type="button" class="sm primary" data-click="importMirrorPackUpload">선택한 ZIP 파일 반입</button>
@@ -680,7 +726,7 @@
           <div id="mirrorImportStatus" class="status-banner" style="margin-top:6px;"></div>
           <div style="border-top:1px solid var(--border);margin-top:10px;padding-top:8px;">
             <div style="font-size:12px;font-weight:700;margin-bottom:4px;">스냅샷 · 반입 이력</div>
-            <div id="mirrorSnapshotsTableBox" style="max-height:200px;overflow:auto;font-size:12px;color:var(--muted);">스냅샷 없음</div>
+            <div id="mirrorSnapshotsTableBox" style="max-height:220px;overflow:auto;font-size:12px;color:var(--muted);">스냅샷 없음</div>
           </div>
         </div>
       </div>
@@ -913,7 +959,7 @@
     </div>
   </section>
 
-  <section id="tab-vuln" class="tab-panel" data-section="보안 · 취약점 대응" data-description="선택한 호스트의 설치 패키지 버전과 보안 공지를 대조하고 패치 대상을 선별합니다." data-stage="2" hidden>
+  <section id="tab-vuln" class="tab-panel" data-section="보안 · 취약점 대응" data-description="선택한 호스트의 설치 패키지 버전과 보안 공지를 대조하고 패치 대상을 선별합니다." data-stage="3" hidden>
   <div class="kpi-grid">
     <div class="kpi">
       <div class="kpi-label">현재 호스트 패키지</div>
@@ -1012,7 +1058,7 @@
     </div>
   </section>
 
-  <section id="tab-fleet-cve" class="tab-panel" data-section="보안 · 취약점 대응" data-description="전사 서버의 보안 취약점(CVE·KEV·EPSS)을 우선순위로 파악하고 예외 승인 또는 일괄 패치를 실행합니다." data-stage="1">
+  <section id="tab-fleet-cve" class="tab-panel" data-section="보안 · 취약점 대응" data-description="전사 서버의 보안 취약점(CVE·KEV·EPSS) 및 비-RPM 소프트웨어(OSV)를 우선순위로 파악하고 예외 승인 또는 일괄 패치를 실행합니다." data-stage="2">
     <div class="metric-strip">
       <div><span>활성 CVE (예외 제외)</span><strong id="fleetActiveCves">—</strong><span id="fleetActiveSub">전체 — · 예외 —</span></div>
       <div><span>CISA KEV 악용 CVE</span><strong id="fleetKevCves" style="color:var(--kev);">—</strong><span id="fleetIntelSub">KEV 피드 — · EPSS —</span></div>
@@ -1087,8 +1133,40 @@
           <div class="toolbar-group">
             <button type="button" class="sm primary" id="fleetViewPkgBtn" data-click="setFleetCveGroupMode" data-args='["package"]'>패키지별 묶음 보기</button>
             <button type="button" class="sm" id="fleetViewCveBtn" data-click="setFleetCveGroupMode" data-args='["cve"]'>CVE별 개별 보기</button>
+            <button type="button" class="sm" id="fleetViewNonRpmBtn" data-click="setFleetCveGroupMode" data-args='["non-rpm"]'>비-RPM · OSV 소프트웨어 검토</button>
           </div>
         </div>
+      </div>
+
+      <div id="fleetNonRpmWrap" class="card-pad" hidden>
+        <div class="form-row" style="margin-bottom:8px;">
+          <select id="fleetNonRpmEcoFilter" aria-label="비-RPM 생태계 필터" data-change="loadFleetNonRpm">
+            <option value="all">전체 생태계 (Python · Node · Go · Rust · Java)</option>
+            <option value="python">Python (PyPI)</option>
+            <option value="npm">Node.js (npm)</option>
+            <option value="golang">Go (golang)</option>
+            <option value="rust">Rust (Cargo)</option>
+            <option value="java">Java (Maven/JAR)</option>
+          </select>
+          <label><input type="checkbox" id="fleetNonRpmVulnOnly" data-change="loadFleetNonRpm" /> 취약한 패키지만</label>
+          <input type="text" id="fleetNonRpmSearch" aria-label="비-RPM 패키지 / OSV / 호스트 검색" placeholder="패키지명 · OSV/GHSA · 호스트 · 경로 검색" style="flex:1;" data-enter="loadFleetNonRpm" />
+          <button type="button" class="sm" data-click="loadFleetNonRpm">조회</button>
+          <button type="button" class="sm primary" data-click="triggerFleetDeepNonRpmScan" title="등록된 모든 활성 서버에 비-RPM 심층 파일시스템 스캔을 요청합니다">전체 서버 Non-RPM 심층 스캔 요청</button>
+        </div>
+        <div id="fleetNonRpmSummary" class="status-banner" style="margin-bottom:8px;">비-RPM 소프트웨어(Python/Node/Go/Rust/Java)를 오프라인 Sec-DB(OSV·GHSA·GoVulnDB·RustSec)와 대조합니다.</div>
+        <div class="table-scroll" tabindex="0"><table>
+          <thead>
+            <tr>
+              <th>생태계</th>
+              <th>패키지 · 버전</th>
+              <th>오프라인 OSV / GHSA 취약점 판정</th>
+              <th>탐지 서버 · 설치 경로</th>
+            </tr>
+          </thead>
+          <tbody id="fleetNonRpmBody">
+            <tr><td colspan="4" style="text-align:center;color:var(--muted);padding:20px;">[비-RPM · OSV 소프트웨어 검토] 조회 중...</td></tr>
+          </tbody>
+        </table></div>
       </div>
 
       <div id="fleetPkgGroupedWrap" class="table-scroll" tabindex="0"><table>
@@ -1163,7 +1241,7 @@
     </div>
   </section>
 
-  <section id="tab-graph" class="tab-panel" data-section="보안 · 취약점 대응" data-description="호스트 스캔 또는 미러 기준으로 패키지의 의존성 구조와 패치·제거 시 역방향 영향도를 분석합니다." data-stage="2" hidden>
+  <section id="tab-graph" class="tab-panel" data-section="보안 · 취약점 대응" data-description="호스트 스캔 또는 미러 기준으로 패키지의 의존성 구조와 패치·제거 시 역방향 영향도를 분석합니다." data-stage="3" hidden>
     <div class="card card-pad" style="margin-bottom:12px;">
       <div class="card-title">
         <span>독립 패키지 빌드·영향도 분석 (스캔 무관 · 퍼지 검색)</span>
@@ -1281,7 +1359,7 @@
     </div>
   </section>
 
-  <section id="tab-rollout" class="tab-panel" data-section="패키지 · 패치 실행" data-description="자동 패치 승인 대기열을 검토하고, Ed25519 서명 기반 스트림 배포 로그와 오프라인 번들을 관리합니다." data-stage="4" hidden>
+  <section id="tab-rollout" class="tab-panel" data-section="패키지 · 패치 실행" data-description="자동 패치 승인 대기열을 검토하고, Ed25519 서명 기반 스트림 배포 로그와 오프라인 번들을 관리합니다." data-stage="5" hidden>
     <div class="card card-pad" id="plannerApprovalCard">
       <div class="card-title">
         <span>자동 패치 vs 승인 대기열 (서버 모의 계산)</span>
@@ -1579,7 +1657,7 @@
     </div>
   </section>
 
-  <section id="tab-pkg-ops" class="tab-panel" data-section="패키지 · 패치 실행" data-description="단일 또는 다중 서버의 RHEL 판올림, 신규 패키지 설치, 업그레이드 및 안전 제거 작업을 구성·실행합니다." data-stage="3" hidden>
+  <section id="tab-pkg-ops" class="tab-panel" data-section="패키지 · 패치 실행" data-description="단일 또는 다중 서버의 RHEL 판올림, 신규 패키지 설치, 업그레이드 및 안전 제거 작업을 구성·실행합니다." data-stage="4" hidden>
     <div class="card card-pad" id="fleetUpdatesCard">
       <div class="card-title">
         <div>
@@ -1847,7 +1925,7 @@
     </details>
   </section>
 
-  <section id="tab-hosts" class="tab-panel" data-section="자산 · 호스트" data-description="관리 대상 서버를 1줄 명령으로 등록하고 하드웨어·담당자 메타데이터 및 에이전트 버전을 관리합니다." hidden>
+  <section id="tab-hosts" class="tab-panel" data-section="자산 · 호스트" data-description="관리 대상 서버를 1줄 명령으로 등록하고 실시간 연결 상태·하드웨어·담당자 메타데이터 및 에이전트 버전을 관리합니다." data-stage="1" hidden>
     <div class="grid-2">
       <div class="card card-pad">
         <div class="card-title">호스트 직접 등록 & 에이전트 토큰 발급</div>
@@ -2295,6 +2373,47 @@ make stop      # 실행 중 서버 안전 종료</div>
           </div>
           <div id="updResultBox" class="code-box" style="display:none;margin-top:6px;"></div>
         </div>
+      </div>
+    </div>
+
+    <div class="grid-2" style="margin-top:12px;">
+      <div class="card card-pad">
+        <div class="card-title">
+          <span>데이터베이스 유지보수 · 상태 백업 · 프로메테우스 관측</span>
+          <span class="pill pill-muted">Production Ops</span>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+          삭제된 호스트의 잔여 스냅샷과 취약점 캐시를 정리하고 SQLite DB를 압축(<code>VACUUM</code>)하거나, 제어 DB·PKI 공개 정보·설정을 백업 아카이브로 내려받습니다.
+        </div>
+        <div class="form-row">
+          <button type="button" class="primary" data-click="compactSystemDb">고아 데이터 정리 · DB 압축 (VACUUM)</button>
+          <button type="button" data-click="downloadStateBackup">제어 DB · 설정 백업 ZIP 다운로드</button>
+        </div>
+        <div style="font-size:11.5px;color:var(--muted);margin-top:8px;">
+          무인증 모니터링 엔드포인트: <a href="/healthz" target="_blank" rel="noopener">/healthz</a> · <a href="/readyz" target="_blank" rel="noopener">/readyz</a> · <a href="/metrics" target="_blank" rel="noopener">/metrics</a>
+        </div>
+        <div id="sysOpsResultBox" class="code-box" style="display:none;margin-top:8px;"></div>
+      </div>
+
+      <div class="card card-pad">
+        <div class="card-title">
+          <span>운영 알림 웹훅 (Slack / Teams / 사내 Webhook)</span>
+          <span id="alertWebhookBadge" class="pill pill-muted">미설정</span>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+          패치 배치 실패, CISA KEV 악용 취약점 발견, 또는 호스트 오프라인 감지 시 지정된 사내 웹훅 URL로 JSON 알림을 자동 발송합니다.
+        </div>
+        <div class="form-row">
+          <input type="text" id="alertWebhookUrl" aria-label="웹훅 URL" placeholder="https://hooks.internal/services/... (비우면 비활성화)" style="flex:1;" />
+        </div>
+        <div class="form-row">
+          <label><input type="checkbox" id="alertOnJobFail" checked /> 패치 실행 실패</label>
+          <label><input type="checkbox" id="alertOnKev" checked /> 신규 KEV 감지</label>
+          <label><input type="checkbox" id="alertOnOffline" /> 호스트 오프라인</label>
+          <button type="button" class="primary" data-click="saveAlertWebhookConfig">알림 설정 저장</button>
+          <button type="button" data-click="testAlertWebhook">테스트 알림 발송</button>
+        </div>
+        <div id="alertWebhookResult" class="status-banner" style="margin-top:6px;"></div>
       </div>
     </div>
   </section>
