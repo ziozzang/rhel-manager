@@ -3146,16 +3146,16 @@ async function loadMirrorSnapshots() {
       expBox.textContent = '생성된 ZIP 파일이 없습니다.';
     } else {
       exportsList.slice(0, 15).forEach(f => {
+        const meta = describeZipPack(f);
         const fn = String(f.filename || '');
-        const isSecDb = fn.startsWith('secdb-');
-        const isRelease = fn.startsWith('release-');
-        const pillText = isRelease ? '릴리스' : (isSecDb ? (fn.includes('delta') ? 'Sec-DB 증분' : 'Sec-DB 베이스') : (f.kind === 'incremental' ? '리포 증분' : '리포 베이스'));
-        const pillCls = isRelease ? 'pill pill-important' : ((f.kind === 'incremental' || fn.includes('delta')) ? 'pill pill-dep' : 'pill pill-safe');
+        const src = String(f.source || 'exports');
         const row = domEl('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid var(--border);' },
           domEl('div', {},
-            domEl('span', { className: pillCls, text: pillText }),
+            domEl('span', { className: meta.pillCls, text: meta.label }),
+            src === 'imports' ? domEl('span', { className: 'pill pill-important', style: 'margin-left:4px;', text: '드롭인' }) : '',
             domEl('span', { className: 'mono', style: 'margin-left:6px;font-size:11.5px;', text: fn }),
-            domEl('span', { style: 'margin-left:6px;color:var(--muted);font-size:11px;', text: formatPlannerBytes(f.size_bytes || 0) })
+            domEl('span', { style: 'margin-left:6px;color:var(--muted);font-size:11px;', text: formatPlannerBytes(f.size_bytes || 0) }),
+            meta.chainText ? domEl('div', { className: 'mono', style: 'font-size:10.5px;color:var(--muted);margin-top:2px;', text: meta.chainText }) : ''
           ),
           domEl('div', { className: 'toolbar-group' },
             domEl('a', {
@@ -3165,16 +3165,63 @@ async function loadMirrorSnapshots() {
               download: fn,
               text: '다운로드'
             }),
+            meta.canApply ? domEl('button', {
+              type: 'button',
+              className: 'sm',
+              text: meta.isIncremental ? '증분 적용' : '적용(반입)',
+              'data-click': 'applyMirrorExportPack',
+              'data-args': JSON.stringify([fn, src])
+            }) : '',
             domEl('button', {
               type: 'button',
               className: 'sm danger',
               text: '삭제',
               'data-click': 'deleteMirrorExportPack',
-              'data-args': JSON.stringify([fn])
+              'data-args': JSON.stringify([fn, src])
             })
           )
         );
         expBox.appendChild(row);
+      });
+    }
+  }
+
+  const dropinPathEl = byId('mirrorDropinDirPath');
+  if (dropinPathEl) {
+    const impDir = data.imports_dir || (data.mirror_root ? `${data.mirror_root}/imports` : '');
+    const expDir = data.exports_dir || (data.mirror_root ? `${data.mirror_root}/exports` : '');
+    dropinPathEl.textContent = impDir
+      ? `드롭인 폴더: ${impDir} (또는 ${expDir}) — .zip을 넣으면 Base/증분 자동 인식`
+      : '드롭인 폴더에 .zip 파일을 복사해 넣으면 자동 인식합니다.';
+  }
+  const dropinBox = byId('mirrorDropinPacksBox');
+  if (dropinBox) {
+    dropinBox.textContent = '';
+    if (exportsList.length === 0) {
+      dropinBox.textContent = '드롭인/반출 폴더에 인식된 .zip 파일이 없습니다.';
+    } else {
+      exportsList.slice(0, 12).forEach(f => {
+        const meta = describeZipPack(f);
+        const fn = String(f.filename || '');
+        const src = String(f.source || 'exports');
+        dropinBox.appendChild(domEl('div', { style: 'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;border-bottom:1px solid var(--border);' },
+          domEl('div', {},
+            domEl('span', { className: meta.pillCls, text: meta.label }),
+            domEl('span', { className: src === 'imports' ? 'pill pill-important' : 'pill pill-muted', style: 'margin-left:4px;', text: src === 'imports' ? 'imports/' : 'exports/' }),
+            f.signed ? domEl('span', { className: 'pill pill-safe', style: 'margin-left:4px;', text: '서명됨' }) : '',
+            domEl('div', { className: 'mono', style: 'font-size:11px;margin-top:2px;', text: `${fn} (${formatPlannerBytes(f.size_bytes || 0)})` }),
+            meta.chainText ? domEl('div', { className: 'mono', style: 'font-size:10.5px;color:var(--muted);', text: meta.chainText }) : ''
+          ),
+          domEl('div', { className: 'toolbar-group' },
+            meta.canApply ? domEl('button', {
+              type: 'button',
+              className: 'sm primary',
+              text: meta.isIncremental ? '증분 적용' : '적용(반입)',
+              'data-click': 'applyMirrorExportPack',
+              'data-args': JSON.stringify([fn, src])
+            }) : domEl('span', { className: 'pill pill-muted', text: meta.statusText })
+          )
+        ));
       });
     }
   }
@@ -3187,8 +3234,9 @@ async function loadMirrorSnapshots() {
     } else {
       snaps.slice(0, 10).forEach(s => {
         snapBox.appendChild(domEl('div', { style: 'padding:4px 0;border-bottom:1px solid var(--border);' },
+          domEl('span', { className: s.parent_snapshot_id ? 'pill pill-dep' : 'pill pill-safe', style: 'margin-right:6px;', text: s.parent_snapshot_id ? '증분 기준점' : '베이스' }),
           domEl('strong', { className: 'mono', text: s.snapshot_id }),
-          domEl('span', { style: 'margin-left:6px;color:var(--muted);', text: `리포 ${s.repo_count} · RPM ${s.total_unique_blobs} (${formatPlannerBytes(s.total_blob_bytes || 0)})${s.label ? ` · ${s.label}` : ''}` })
+          domEl('span', { style: 'margin-left:6px;color:var(--muted);', text: `리포 ${s.repo_count} · RPM ${s.total_unique_blobs} (${formatPlannerBytes(s.total_blob_bytes || 0)})${s.parent_snapshot_id ? ` · 부모 ${s.parent_snapshot_id}` : ''}${s.label ? ` · ${s.label}` : ''}` })
         ));
       });
       if (importsList.length > 0) {
@@ -3203,9 +3251,62 @@ async function loadMirrorSnapshots() {
     snapshots: snaps,
     exports: exportsList,
     sitePins: pinsObj,
-    mirrorRoot: data.mirror_root || ''
+    activeDeployed: data.active_deployed_snapshot || null,
+    mirrorRoot: data.mirror_root || '',
+    importsDir: data.imports_dir || '',
+    exportsDir: data.exports_dir || ''
   });
   renderMirrorVault();
+}
+
+function describeZipPack(f) {
+  const fn = String(f.filename || '');
+  const at = String(f.artifact_type || (fn.startsWith('release-') ? 'release' : (fn.startsWith('secdb-') ? 'secdb' : 'repo_mirror')));
+  const kind = String(f.kind || (fn.includes('delta') ? 'incremental' : (at === 'release' ? 'release' : 'base')));
+  const isIncremental = kind === 'incremental';
+  const valid = f.valid !== false;
+  let label = 'ZIP 팩';
+  let pillCls = 'pill pill-muted';
+  if (!valid) {
+    label = f.status === 'incomplete_or_not_zip' ? '복사/생성 중 (미완성)' : '미인식 ZIP';
+    pillCls = 'pill pill-important';
+  } else if (at === 'release') {
+    label = '프로그램 릴리스';
+    pillCls = 'pill pill-important';
+  } else if (at === 'secdb') {
+    label = isIncremental ? 'Sec-DB 증분' : 'Sec-DB 베이스';
+    pillCls = isIncremental ? 'pill pill-dep' : 'pill pill-safe';
+  } else if (at === 'repo_mirror') {
+    label = isIncremental ? '리포 증분' : '리포 베이스';
+    pillCls = isIncremental ? 'pill pill-dep' : 'pill pill-safe';
+  }
+  let chainText = '';
+  if (valid && isIncremental && f.base_snapshot_id && f.snapshot_id) {
+    chainText = `증분: ${f.base_snapshot_id} → ${f.snapshot_id}`;
+  } else if (valid && f.snapshot_id) {
+    chainText = `스냅샷: ${f.snapshot_id}`;
+  }
+  let detailText = '';
+  if (valid && at === 'repo_mirror') {
+    const parts = [];
+    if (f.changed_repos_count) parts.push(`리포 ${f.changed_repos_count}개`);
+    if (f.included_blobs_count !== undefined && f.included_blobs_count !== null) parts.push(`RPM ${Number(f.included_blobs_count).toLocaleString()}개`);
+    if (isIncremental && f.saved_bytes) parts.push(`${formatPlannerBytes(f.saved_bytes)} 절감`);
+    detailText = parts.join(' · ');
+  }
+  const statusText = !valid ? (f.status || '미완성') : '적용 가능';
+  return {
+    artifactType: at,
+    kind,
+    isIncremental,
+    valid,
+    label,
+    pillCls,
+    chainText,
+    detailText,
+    statusText,
+    canApply: valid && (at === 'repo_mirror' || at === 'secdb' || at === 'release')
+  };
 }
 
 async function loadMirrorVault() {
@@ -3273,37 +3374,63 @@ function renderMirrorVault() {
   const q = (byId('vaultSearchInput')?.value || '').trim().toLowerCase();
   const typeFilter = byId('vaultTypeFilter')?.value || 'all';
 
-  // 1. Exported ZIP images
+  // 1. Exported & drop-in ZIP images
+  const hintEl = byId('vaultDropinHint');
+  if (hintEl) {
+    const impDir = v.importsDir || (v.mirrorRoot ? `${v.mirrorRoot}/imports` : '');
+    const expDir = v.exportsDir || (v.mirrorRoot ? `${v.mirrorRoot}/exports` : '');
+    hintEl.textContent = impDir
+      ? `드롭인 자동 인식 폴더: ${impDir} (외부 반입용) · ${expDir} (반출 생성용) — 어떤 파일명의 .zip이든 복사해 넣으면 PACK_MANIFEST.json으로 베이스/증분 및 리포/Sec-DB를 자동 판별합니다.`
+      : '드롭인 폴더에 .zip 파일을 복사해 넣으면 베이스/증분 및 서명을 자동 인식합니다.';
+  }
   const expBody = byId('vaultExportsBody');
   if (expBody) {
     expBody.textContent = '';
     const filtered = exportsList.filter(f => {
       const fn = String(f.filename || '');
-      const at = String(f.artifact_type || (fn.startsWith('release-') ? 'release' : (fn.startsWith('secdb-') ? 'secdb' : 'repo_mirror')));
-      if (typeFilter !== 'all' && at !== typeFilter) return false;
-      if (q && !fn.toLowerCase().includes(q) && !at.toLowerCase().includes(q)) return false;
+      const meta = describeZipPack(f);
+      if (typeFilter !== 'all' && meta.artifactType !== typeFilter) return false;
+      if (q && !fn.toLowerCase().includes(q)
+        && !meta.artifactType.toLowerCase().includes(q)
+        && !meta.label.toLowerCase().includes(q)
+        && !String(f.snapshot_id || '').toLowerCase().includes(q)
+        && !String(f.base_snapshot_id || '').toLowerCase().includes(q)) return false;
       return true;
     });
     if (filtered.length === 0) {
       const tr = domEl('tr');
-      const td = domEl('td', { style: 'text-align:center;color:var(--muted);padding:16px;', text: '표시할 반출 ZIP 이미지가 없습니다.' });
+      const td = domEl('td', { style: 'text-align:center;color:var(--muted);padding:16px;', text: '표시할 반출·드롭인 ZIP 이미지가 없습니다.' });
       td.colSpan = 5; tr.appendChild(td); expBody.appendChild(tr);
     } else {
       filtered.forEach(f => {
         const fn = String(f.filename || '');
-        const isSecDb = fn.startsWith('secdb-');
-        const isRelease = fn.startsWith('release-');
-        const label = isRelease ? '프로그램 릴리스' : (isSecDb ? (fn.includes('delta') ? 'Sec-DB 증분' : 'Sec-DB 베이스') : (f.kind === 'incremental' ? '리포 증분' : '리포 베이스'));
-        const cls = isRelease ? 'pill pill-important' : ((f.kind === 'incremental' || fn.includes('delta')) ? 'pill pill-dep' : 'pill pill-safe');
+        const src = String(f.source || 'exports');
+        const meta = describeZipPack(f);
+        const typeCell = domEl('td', {},
+          domEl('div', { style: 'display:flex;gap:4px;flex-wrap:wrap;align-items:center;' },
+            domEl('span', { className: meta.pillCls, text: meta.label }),
+            domEl('span', { className: src === 'imports' ? 'pill pill-important' : 'pill pill-muted', text: src === 'imports' ? '드롭인(imports)' : '반출(exports)' }),
+            f.signed ? domEl('span', { className: 'pill pill-safe', text: '서명됨' }) : ''
+          )
+        );
+        const nameCell = domEl('td', {},
+          domEl('div', { className: 'mono', style: 'font-weight:600;', text: fn }),
+          meta.chainText ? domEl('div', { className: 'mono', style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: meta.chainText }) : ''
+        );
+        const sizeCell = domEl('td', {},
+          domEl('div', { className: 'mono', text: formatPlannerBytes(f.size_bytes || 0) }),
+          meta.detailText ? domEl('div', { style: 'font-size:11px;color:var(--muted);margin-top:2px;', text: meta.detailText }) : ''
+        );
         const tr = domEl('tr', {},
-          domEl('td', {}, domEl('span', { className: cls, text: label })),
-          domEl('td', { className: 'mono', text: fn }),
-          domEl('td', { className: 'mono', text: formatPlannerBytes(f.size_bytes || 0) }),
+          typeCell,
+          nameCell,
+          sizeCell,
           domEl('td', { className: 'mono', text: f.modified_at ? formatUnixLocalTime(f.modified_at) : '-' }),
           domEl('td', {},
             domEl('div', { className: 'toolbar-group' },
               domEl('a', { className: 'sm primary', style: 'text-decoration:none;padding:4px 9px;border-radius:4px;', href: f.download_url || '#', download: fn, text: '다운로드' }),
-              domEl('button', { type: 'button', className: 'sm danger', text: '삭제', 'data-click': 'deleteMirrorExportPack', 'data-args': JSON.stringify([fn]) })
+              meta.canApply ? domEl('button', { type: 'button', className: 'sm', text: meta.isIncremental ? '증분 적용' : '적용(반입)', title: '이 Base 또는 증분 ZIP을 현재 로컬 미러/Sec-DB에 바로 적용해 검증합니다', 'data-click': 'applyMirrorExportPack', 'data-args': JSON.stringify([fn, src]) }) : '',
+              domEl('button', { type: 'button', className: 'sm danger', text: '삭제', 'data-click': 'deleteMirrorExportPack', 'data-args': JSON.stringify([fn, src]) })
             )
           )
         );
@@ -3332,17 +3459,26 @@ function renderMirrorVault() {
       const td = domEl('td', { style: 'text-align:center;color:var(--muted);padding:16px;', text: '보관된 리포 스냅샷이 없습니다.' });
       td.colSpan = 6; tr.appendChild(td); rsBody.appendChild(tr);
     } else {
+      const activeDepId = (v.activeDeployed && v.activeDeployed.snapshot_id) || '';
       filtered.forEach(s => {
         const sid = String(s.snapshot_id || '');
         const pSites = pinBySnap[sid] || [];
+        const isDeployed = activeDepId && activeDepId === sid;
         const shaCell = domEl('td');
         shaCell.appendChild(domEl('div', { className: 'mono', style: 'font-size:11px;', text: String(s.canonical_state_sha256 || s.manifest_sha256 || '-').slice(0, 16) }));
+        if (isDeployed) {
+          shaCell.appendChild(domEl('span', { className: 'pill pill-safe', style: 'margin-top:3px;margin-right:4px;', text: '현재 배포됨' }));
+        }
         if (pSites.length > 0) {
           shaCell.appendChild(domEl('span', { className: 'pill pill-dep', style: 'margin-top:3px;', text: `고정: ${pSites.join(', ')}` }));
         }
         const tr = domEl('tr', {},
           domEl('td', {},
-            domEl('strong', { className: 'mono', text: sid }),
+            domEl('div', { style: 'display:flex;align-items:center;gap:5px;flex-wrap:wrap;' },
+              domEl('span', { className: s.parent_snapshot_id ? 'pill pill-dep' : 'pill pill-safe', text: s.parent_snapshot_id ? '증분' : '베이스' }),
+              domEl('strong', { className: 'mono', text: sid })
+            ),
+            s.parent_snapshot_id ? domEl('div', { className: 'mono', style: 'font-size:10.5px;color:var(--muted);margin-top:2px;', text: `기준(부모): ${s.parent_snapshot_id}` }) : '',
             s.label ? domEl('div', { style: 'font-size:11px;color:var(--muted);', text: s.label }) : ''
           ),
           domEl('td', { text: `리포 ${s.repo_count || 0}개 · RPM ${(s.total_unique_blobs || 0).toLocaleString()}개` }),
@@ -3351,8 +3487,9 @@ function renderMirrorVault() {
           domEl('td', { className: 'mono', text: s.created_at ? formatUnixLocalTime(s.created_at) : '-' }),
           domEl('td', {},
             domEl('div', { className: 'toolbar-group' },
+              domEl('button', { type: 'button', className: 'sm primary', text: '배포(롤백)', title: '로컬 미러 저장소를 이 스냅샷 상태로 복원·배포하고 SHA-256 동일성을 검증합니다', 'data-click': 'deployMirrorSnapshot', 'data-args': JSON.stringify([sid]) }),
               domEl('button', { type: 'button', className: 'sm', text: '상세', 'data-click': 'inspectMirrorSnapshot', 'data-args': JSON.stringify([sid]) }),
-              domEl('button', { type: 'button', className: 'sm primary', text: 'Base ZIP 생성', 'data-click': 'quickExportMirrorSnapshot', 'data-args': JSON.stringify([sid]) }),
+              domEl('button', { type: 'button', className: 'sm', text: 'Base ZIP', 'data-click': 'quickExportMirrorSnapshot', 'data-args': JSON.stringify([sid]) }),
               domEl('button', { type: 'button', className: 'sm danger', text: '삭제', 'data-click': 'deleteMirrorSnapshot', 'data-args': JSON.stringify([sid, pSites.length > 0]) })
             )
           )
@@ -3381,7 +3518,11 @@ function renderMirrorVault() {
         const isActive = activeSecDbPath.includes(sid);
         const tr = domEl('tr', {},
           domEl('td', {},
-            domEl('strong', { className: 'mono', text: sid }),
+            domEl('div', { style: 'display:flex;align-items:center;gap:5px;flex-wrap:wrap;' },
+              domEl('span', { className: s.parent_snapshot_id ? 'pill pill-dep' : 'pill pill-safe', text: s.parent_snapshot_id ? '증분' : '베이스' }),
+              domEl('strong', { className: 'mono', text: sid })
+            ),
+            s.parent_snapshot_id ? domEl('div', { className: 'mono', style: 'font-size:10.5px;color:var(--muted);margin-top:2px;', text: `기준(부모): ${s.parent_snapshot_id}` }) : '',
             s.label ? domEl('div', { style: 'font-size:11px;color:var(--muted);', text: s.label }) : ''
           ),
           domEl('td', { className: 'mono', text: `${formatPlannerBytes(s.raw_sqlite_size || 0)} / ${formatPlannerBytes(s.zst_size || 0)} zst` }),
@@ -3390,7 +3531,8 @@ function renderMirrorVault() {
           domEl('td', { className: 'mono', text: s.created_at ? formatUnixLocalTime(s.created_at) : '-' }),
           domEl('td', {},
             domEl('div', { className: 'toolbar-group' },
-              domEl('button', { type: 'button', className: 'sm primary', text: 'Base ZIP 생성', 'data-click': 'quickExportSecDbSnapshot', 'data-args': JSON.stringify([sid]) }),
+              domEl('button', { type: 'button', className: 'sm primary', text: '배포(롤백)', disabled: isActive, title: '이 Sec-DB 스냅샷으로 즉시 전환(롤백)하고 전사 인벤토리를 재스캔합니다', 'data-click': 'deploySecDbSnapshot', 'data-args': JSON.stringify([sid]) }),
+              domEl('button', { type: 'button', className: 'sm', text: 'Base ZIP', 'data-click': 'quickExportSecDbSnapshot', 'data-args': JSON.stringify([sid]) }),
               domEl('button', { type: 'button', className: 'sm danger', text: '삭제', disabled: isActive, 'data-click': 'deleteSecDbSnapshot', 'data-args': JSON.stringify([sid]) })
             )
           )
@@ -3436,9 +3578,112 @@ function renderMirrorVault() {
   }
 }
 
-async function deleteMirrorExportPack(filename) {
-  if (!confirm(`반출 ZIP 이미지 [${filename}]을(를) 영구 삭제할까요?`)) return;
-  const res = await maintenanceFetch('superadmin', `/api/v1/mirror-ops/exports/${encodeURIComponent(filename)}`, { method: 'DELETE' });
+async function deployMirrorSnapshot(snapId) {
+  if (!confirm(`로컬 NAS 미러를 스냅샷 [${snapId}] 상태로 배포(롤백)할까요?\n(배포 후 해당 스냅샷 기준의 증분 ZIP을 바로 적용해 테스트할 수 있습니다)`)) return;
+  const st = byId('mirrorImportStatus');
+  if (st) st.textContent = `스냅샷 [${snapId}] 배포(롤백) 진행 중...`;
+  renderProgressBox('mirrorImport', {
+    label: `리포 스냅샷 [${snapId}] 배포(롤백) 중...`,
+    percent: 5, state: 'active', detail: 'CAS 블롭 및 repodata 복원 중', timeText: '0s'
+  });
+  const res = await maintenanceFetch('superadmin', `/api/v1/mirror-ops/snapshots/${encodeURIComponent(snapId)}/deploy?async=1`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prune_removed: true })
+  });
+  if (!res) return;
+  let out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = '스냅샷 배포(롤백) 실패: ' + (out.error || res.status);
+    if (st) st.textContent = msg;
+    renderProgressBox('mirrorImport', { label: '스냅샷 배포 실패', percent: 100, state: 'failed', detail: out.error || String(res.status), timeText: '' });
+    notify(msg);
+    return;
+  }
+  if (out.async && out.job_id) {
+    try { out = await pollMirrorPackJob(out.job_id, 'mirrorImport'); }
+    catch (err) {
+      const msg = '스냅샷 배포(롤백) 실패: ' + (err.message || err);
+      if (st) st.textContent = msg;
+      notify(msg);
+      return;
+    }
+  }
+  const shaShort = String(out.canonical_state_sha256 || '').slice(0, 12);
+  const msg = `스냅샷 [${snapId}] 배포(롤백) 완료: 리포 ${(out.repos_deployed || []).length}개 · RPM ${out.rpms_linked || 0}개 · 구버전 정리 ${out.removed_files_pruned || 0}개 · SHA-256 100% 검증 (${shaShort})`;
+  if (st) st.textContent = msg;
+  notify(msg);
+  await Promise.all([loadMirrorVault(), loadRepoSources().catch(() => {})]);
+}
+
+async function deploySecDbSnapshot(snapId) {
+  if (!confirm(`보안 데이터베이스를 Sec-DB 스냅샷 [${snapId}]으로 즉시 전환(롤백)하고 전사 인벤토리를 재스캔할까요?`)) return;
+  const st = byId('mirrorImportStatus');
+  if (st) st.textContent = `Sec-DB 스냅샷 [${snapId}] 전환 및 전사 재스캔 중...`;
+  const res = await maintenanceFetch('superadmin', `/api/v1/mirror-ops/secdb/snapshots/${encodeURIComponent(snapId)}/deploy`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  });
+  if (!res) return;
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = 'Sec-DB 스냅샷 배포 실패: ' + (out.error || res.status);
+    if (st) st.textContent = msg;
+    notify(msg);
+    return;
+  }
+  const msg = `Sec-DB 스냅샷 [${snapId}] 배포 완료 (${out.version || '-'})${formatRescanSuffix(out)}`;
+  if (st) st.textContent = msg;
+  notify(msg);
+  await Promise.all([loadMirrorVault(), refreshAllSecurityViewsAfterSecDb()]);
+}
+
+async function applyMirrorExportPack(filename, source) {
+  const requireSig = Boolean(byId('mirrorImportRequireSig')?.checked);
+  const prune = Boolean(byId('mirrorImportPrune')?.checked);
+  const srcLabel = source === 'imports' ? '드롭인(imports)' : '반출(exports)';
+  if (!confirm(`${srcLabel} ZIP 이미지 [${filename}]을(를) 현재 서버에 바로 적용(반입)할까요?\n(매니페스트로 베이스/증분 및 리포/Sec-DB를 자동 판별하여 검증 후 적용합니다)`)) return;
+  const st = byId('mirrorImportStatus');
+  if (st) st.textContent = `ZIP [${filename}] 검증 및 적용 중...`;
+  renderProgressBox('mirrorImport', {
+    label: `ZIP [${filename}] 무결성 검증 · 적용 시작...`,
+    percent: 5, state: 'active', detail: '매니페스트 판별 및 서명 검증 중', timeText: '0s'
+  });
+  const qs = source ? `async=1&source=${encodeURIComponent(source)}` : 'async=1';
+  const res = await maintenanceFetch('superadmin', `/api/v1/mirror-ops/exports/${encodeURIComponent(filename)}/apply?${qs}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ require_signature: requireSig, prune_removed: prune })
+  });
+  if (!res) return;
+  let out = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = 'ZIP 적용 실패: ' + (out.error || res.status);
+    if (st) st.textContent = msg;
+    renderProgressBox('mirrorImport', { label: 'ZIP 적용 실패', percent: 100, state: 'failed', detail: out.error || String(res.status), timeText: '' });
+    notify(msg);
+    return;
+  }
+  if (out.async && out.job_id) {
+    try { out = await pollMirrorPackJob(out.job_id, 'mirrorImport'); }
+    catch (err) {
+      const msg = 'ZIP 적용 실패: ' + (err.message || err);
+      if (st) st.textContent = msg;
+      notify(msg);
+      return;
+    }
+  }
+  const msg = formatAirgapImportSummary(out);
+  if (st) st.textContent = msg;
+  notify(msg);
+  await Promise.all([loadMirrorVault(), loadRepoSources().catch(() => {}), refreshAllSecurityViewsAfterSecDb()]);
+}
+
+async function deleteMirrorExportPack(filename, source) {
+  if (!confirm(`ZIP 이미지 [${filename}]을(를) 영구 삭제할까요?`)) return;
+  const qs = source ? `?source=${encodeURIComponent(source)}` : '';
+  const res = await maintenanceFetch('superadmin', `/api/v1/mirror-ops/exports/${encodeURIComponent(filename)}${qs}`, { method: 'DELETE' });
   if (!res) return;
   const out = await res.json().catch(() => ({}));
   if (!res.ok) { notify('ZIP 삭제 실패: ' + (out.error || res.status)); return; }
@@ -13415,6 +13660,9 @@ const consoleActions = new Map(Object.entries({
   setMirrorVaultTab,
   renderMirrorVault,
   deleteMirrorExportPack,
+  deployMirrorSnapshot,
+  deploySecDbSnapshot,
+  applyMirrorExportPack,
   inspectMirrorSnapshot,
   quickExportMirrorSnapshot,
   deleteMirrorSnapshot,

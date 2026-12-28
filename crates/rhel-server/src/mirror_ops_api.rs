@@ -16,12 +16,14 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rhel_mirror::pack::{
-    build_live_snapshot_manifest, create_snapshot_with_progress, delete_export_pack,
-    delete_local_mirror_repo, delete_snapshot, diff_against_live, diff_manifests, diff_snapshots,
-    export_pack_zip_with_progress, exports_dir, import_pack_zip_with_progress, list_export_packs,
+    build_live_snapshot_manifest, create_snapshot_with_progress, delete_export_pack_in,
+    delete_local_mirror_repo, delete_snapshot, deploy_snapshot_with_progress, diff_against_live,
+    diff_manifests, diff_snapshots, export_pack_zip_with_progress, exports_dir,
+    get_active_deployed_snapshot, import_pack_zip_with_progress, imports_dir, list_export_packs,
     list_import_history, list_local_mirror_repos, list_snapshot_pins, list_snapshots,
-    load_snapshot, save_snapshot_manifest, set_snapshot_pin, snapshot_options_from_base,
-    validate_safe_id, ImportOptions, PackProgress, PackSignature, SnapshotOptions,
+    load_snapshot, resolve_pack_file, save_snapshot_manifest, set_snapshot_pin,
+    snapshot_options_from_base, validate_safe_id, ImportOptions, PackProgress, PackSignature,
+    SnapshotOptions,
 };
 use rhel_mirror::secdb_pack::{
     create_secdb_snapshot, delete_secdb_snapshot, export_release_pack_zip, export_secdb_pack_zip,
@@ -417,6 +419,9 @@ pub(super) fn handle_mirror_ops_route(
         ("POST", ["snapshots"]) => handle_create_snapshot(stream, query, body, admin_actor, state),
         ("POST", ["snapshots", "pin"]) => handle_pin_snapshot(stream, body, admin_actor, state),
         ("GET", ["snapshots", snap_id]) => handle_get_snapshot_detail(stream, snap_id, state),
+        ("POST", ["snapshots", snap_id, "deploy"]) => {
+            handle_deploy_snapshot(stream, query, body, snap_id, admin_actor, state)
+        }
         ("DELETE", ["snapshots", snap_id]) => {
             handle_delete_snapshot(stream, query, snap_id, admin_actor, state)
         }
@@ -425,6 +430,9 @@ pub(super) fn handle_mirror_ops_route(
         ("GET", ["secdb", "snapshots"]) => handle_list_secdb_snapshots(stream, state),
         ("POST", ["secdb", "snapshots"]) => {
             handle_create_secdb_snapshot(stream, query, body, admin_actor, state)
+        }
+        ("POST", ["secdb", "snapshots", snap_id, "deploy"]) => {
+            handle_deploy_secdb_snapshot(stream, snap_id, admin_actor, state)
         }
         ("DELETE", ["secdb", "snapshots", snap_id]) => {
             handle_delete_secdb_snapshot(stream, snap_id, admin_actor, state)
@@ -443,9 +451,12 @@ pub(super) fn handle_mirror_ops_route(
         ("POST", ["db", "compact"]) => handle_compact_db(stream, admin_actor, state),
         ("GET", ["backup", "state"]) => handle_backup_state(stream, admin_actor, state),
         ("GET", ["exports"]) => handle_list_exports(stream, state),
-        ("GET", ["exports", filename]) => handle_download_export(stream, filename, state),
+        ("GET", ["exports", filename]) => handle_download_export(stream, query, filename, state),
+        ("POST", ["exports", filename, "apply"]) => {
+            handle_apply_export_pack(stream, query, body, filename, admin_actor, state)
+        }
         ("DELETE", ["exports", filename]) => {
-            handle_delete_export(stream, filename, admin_actor, state)
+            handle_delete_export(stream, query, filename, admin_actor, state)
         }
         ("POST", ["import"]) => handle_import_upload(stream, query, body, admin_actor, state),
         ("POST", ["import-path"]) => handle_import_path(stream, query, body, admin_actor, state),
@@ -494,6 +505,8 @@ fn handle_list_exports(stream: &mut TcpStream, state: &AppState) {
         stream,
         200,
         &json!({
+            "imports_dir": imports_dir(mirror_root).display().to_string(),
+            "exports_dir": exports_dir(mirror_root).display().to_string(),
             "count": exports.len(),
             "total_bytes": total_bytes,
             "exports": exports,
@@ -503,19 +516,21 @@ fn handle_list_exports(stream: &mut TcpStream, state: &AppState) {
 
 fn handle_delete_export(
     stream: &mut TcpStream,
+    query: &BTreeMap<String, String>,
     filename: &str,
     admin_actor: &str,
     state: &AppState,
 ) {
     let mirror_root = state.stream_gateway.mirror_root();
-    match delete_export_pack(mirror_root, filename) {
+    let source = query.get("source").map(String::as_str);
+    match delete_export_pack_in(mirror_root, source, filename) {
         Ok(Some(freed_bytes)) => {
             state.audit.record(
                 admin_actor,
                 "mirror_ops.export.delete",
                 filename,
                 "ok",
-                &format!("freed_bytes={freed_bytes}"),
+                &format!("source={:?} freed_bytes={freed_bytes}", source),
             );
             send_serde_json(
                 stream,
@@ -527,8 +542,8 @@ fn handle_delete_export(
                 }),
             );
         }
-        Ok(None) => send_error(stream, 404, "export pack not found"),
-        Err(e) => send_error(stream, 400, &format!("delete export pack failed: {e:#}")),
+        Ok(None) => send_error(stream, 404, "export/import pack not found"),
+        Err(e) => send_error(stream, 400, &format!("delete pack failed: {e:#}")),
     }
 }
 
@@ -537,6 +552,254 @@ fn handle_get_snapshot_detail(stream: &mut TcpStream, snap_id: &str, state: &App
     match load_snapshot(mirror_root, snap_id) {
         Ok(snap) => send_serde_json(stream, 200, &snap),
         Err(e) => send_error(stream, 404, &format!("snapshot not found: {e:#}")),
+    }
+}
+
+fn handle_deploy_snapshot(
+    stream: &mut TcpStream,
+    query: &BTreeMap<String, String>,
+    body: &[u8],
+    snap_id: &str,
+    admin_actor: &str,
+    state: &Arc<AppState>,
+) {
+    #[derive(Deserialize)]
+    struct DeployReq {
+        #[serde(default = "default_true_deploy")]
+        prune_removed: bool,
+    }
+    fn default_true_deploy() -> bool {
+        true
+    }
+    let req: DeployReq = if body.is_empty() {
+        DeployReq {
+            prune_removed: true,
+        }
+    } else {
+        serde_json::from_slice(body).unwrap_or(DeployReq {
+            prune_removed: true,
+        })
+    };
+    let clean_id = match validate_safe_id(snap_id) {
+        Ok(v) => v,
+        Err(e) => {
+            send_error(stream, 400, &format!("{e:#}"));
+            return;
+        }
+    };
+    let prune_removed = req.prune_removed;
+    let sid_for_msg = clean_id.clone();
+
+    let execute = move |st: &AppState, actor: &str, jid: Option<&str>| -> Result<Value, String> {
+        let mirror_root = st.stream_gateway.mirror_root();
+        let cb = jid.map(|id| {
+            let id_owned = id.to_string();
+            move |p: PackProgress| {
+                let msg = format!(
+                    "스냅샷 배포(롤백) 중 ({}/{}) · {}",
+                    p.done_items, p.total_items, p.current_item
+                );
+                update_pack_job_progress(&id_owned, &p, Some(&msg));
+            }
+        });
+        let cb_ref: Option<&dyn Fn(PackProgress)> = cb.as_ref().map(|f| f as &dyn Fn(PackProgress));
+
+        let rep = deploy_snapshot_with_progress(mirror_root, &clean_id, prune_removed, cb_ref)
+            .map_err(|e| format!("deploy snapshot failed: {e:#}"))?;
+        let _ = st
+            .trust_pki
+            .sync_mirror_gpg_keys(mirror_root, actor, false);
+        let _ = st.reload_repos(None, None);
+        st.audit.record(
+            actor,
+            "mirror_ops.snapshot.deploy",
+            &rep.snapshot_id,
+            "ok",
+            &format!(
+                "repos={} rpms_linked={} pruned={} sha256={}",
+                rep.repos_deployed.len(),
+                rep.rpms_linked,
+                rep.removed_files_pruned,
+                &rep.canonical_state_sha256[..16.min(rep.canonical_state_sha256.len())]
+            ),
+        );
+        Ok(serde_json::to_value(&rep).unwrap_or_else(|_| json!({})))
+    };
+
+    if is_async_query(query) {
+        let job_id = start_pack_job(
+            "repo_deploy",
+            "deploying_repos",
+            &format!("리포 스냅샷 [{sid_for_msg}] 배포(롤백) 시작..."),
+        );
+        let jid = job_id.clone();
+        let st = Arc::clone(state);
+        let actor = admin_actor.to_string();
+        thread::spawn(move || match execute(&st, &actor, Some(&jid)) {
+            Ok(val) => finish_pack_job(
+                &jid,
+                val,
+                &format!("스냅샷 [{sid_for_msg}] 배포(롤백) 및 SHA-256 동일성 검증 완료"),
+            ),
+            Err(e) => fail_pack_job(&jid, e),
+        });
+        send_serde_json(stream, 202, &json!({ "async": true, "job_id": job_id }));
+        return;
+    }
+
+    match execute(state, admin_actor, None) {
+        Ok(val) => send_serde_json(stream, 200, &val),
+        Err(e) => send_error(stream, 400, &e),
+    }
+}
+
+fn handle_deploy_secdb_snapshot(
+    stream: &mut TcpStream,
+    snap_id: &str,
+    admin_actor: &str,
+    state: &AppState,
+) {
+    let mirror_root = state.stream_gateway.mirror_root();
+    let snap = match load_secdb_snapshot(mirror_root, snap_id) {
+        Ok(s) => s,
+        Err(e) => {
+            send_error(stream, 404, &format!("Sec-DB snapshot not found: {e:#}"));
+            return;
+        }
+    };
+    let zst_path = match secdb_snapshot_zst_path(mirror_root, &snap.snapshot_id) {
+        Ok(p) if p.is_file() => p,
+        _ => {
+            send_error(stream, 404, "Sec-DB snapshot archive file missing");
+            return;
+        }
+    };
+    let mut new_matcher = match rhel_secdb::Matcher::load_from_file(&zst_path) {
+        Ok(m) => m,
+        Err(e) => {
+            send_error(stream, 500, &format!("load Sec-DB snapshot failed: {e}"));
+            return;
+        }
+    };
+    let intel = state.matcher.read().unwrap().threat_intel().clone();
+    new_matcher.set_threat_intel(intel);
+    let ver = new_matcher.version.clone();
+    let advisories = new_matcher.advisory_count;
+    *state.matcher.write().unwrap() = new_matcher;
+    *state.secdb_path.write().unwrap() = zst_path.display().to_string();
+    *state.secdb_sha256.write().unwrap() = snap.zst_sha256.clone();
+
+    let rescan = crate::vuln_review_api::reanalyze_all_inventories(
+        state,
+        admin_actor,
+        "mirror_ops.secdb.snapshot.deploy",
+    );
+    state.audit.record(
+        admin_actor,
+        "mirror_ops.secdb.snapshot.deploy",
+        &snap.snapshot_id,
+        "ok",
+        &format!("version={ver} raw_sha256={}", snap.raw_sqlite_sha256),
+    );
+    send_serde_json(
+        stream,
+        200,
+        &json!({
+            "ok": true,
+            "snapshot_id": snap.snapshot_id,
+            "version": ver,
+            "advisory_count": advisories,
+            "raw_sqlite_sha256": snap.raw_sqlite_sha256,
+            "hot_reloaded": true,
+            "rescan": rescan,
+        }),
+    );
+}
+
+fn handle_apply_export_pack(
+    stream: &mut TcpStream,
+    query: &BTreeMap<String, String>,
+    body: &[u8],
+    filename: &str,
+    admin_actor: &str,
+    state: &Arc<AppState>,
+) {
+    let mirror_root = state.stream_gateway.mirror_root();
+    let source_q = query.get("source").map(String::as_str);
+    let (source_dir, zip_path) = match resolve_pack_file(mirror_root, source_q, filename) {
+        Ok(Some(found)) => found,
+        Ok(None) => {
+            send_error(stream, 404, "ZIP pack file not found in imports/ or exports/");
+            return;
+        }
+        Err(e) => {
+            send_error(stream, 400, &format!("{e:#}"));
+            return;
+        }
+    };
+
+    #[derive(Deserialize)]
+    struct ApplyReq {
+        #[serde(default)]
+        allow_missing_parent: bool,
+        #[serde(default = "default_true_apply")]
+        prune_removed: bool,
+        #[serde(default)]
+        require_signature: bool,
+    }
+    fn default_true_apply() -> bool {
+        true
+    }
+    let req: ApplyReq = if body.is_empty() {
+        ApplyReq {
+            allow_missing_parent: false,
+            prune_removed: true,
+            require_signature: false,
+        }
+    } else {
+        serde_json::from_slice(body).unwrap_or(ApplyReq {
+            allow_missing_parent: false,
+            prune_removed: true,
+            require_signature: false,
+        })
+    };
+    let opts = ImportOptions {
+        allow_missing_parent: req.allow_missing_parent,
+        prune_removed: req.prune_removed,
+        require_signature: req.require_signature,
+        expected_pubkey_hex: None,
+    };
+    let label = format!("{source_dir}/{filename}");
+
+    if is_async_query(query) {
+        let job_id = start_pack_job(
+            "pack_import",
+            "inspecting",
+            &format!("반출 ZIP [{filename}] 검증 및 적용 시작..."),
+        );
+        let jid = job_id.clone();
+        let st = Arc::clone(state);
+        let actor = admin_actor.to_string();
+        let fname_owned = filename.to_string();
+        thread::spawn(move || {
+            match run_verified_import(&st, &zip_path, &opts, &actor, &label, Some(&jid)) {
+                Ok(report) => {
+                    let _ = st.reload_repos(None, None);
+                    finish_pack_job(&jid, report, &format!("ZIP [{fname_owned}] 적용 완료"));
+                }
+                Err(msg) => fail_pack_job(&jid, format!("ZIP 적용 실패: {msg}")),
+            }
+        });
+        send_serde_json(stream, 202, &json!({ "async": true, "job_id": job_id }));
+        return;
+    }
+
+    match run_verified_import(state, &zip_path, &opts, admin_actor, &label, None) {
+        Ok(report) => {
+            let _ = state.reload_repos(None, None);
+            send_serde_json(stream, 200, &report);
+        }
+        Err(msg) => send_error(stream, 400, &format!("ZIP pack apply failed: {msg}")),
     }
 }
 
@@ -975,12 +1238,16 @@ fn handle_list_snapshots(stream: &mut TcpStream, state: &AppState) {
         })
         .collect();
 
+    let active_deployed = get_active_deployed_snapshot(mirror_root);
     send_serde_json(
         stream,
         200,
         &json!({
             "mirror_root": mirror_root.display().to_string(),
+            "imports_dir": imports_dir(mirror_root).display().to_string(),
+            "exports_dir": exports_dir(mirror_root).display().to_string(),
             "deployment_mode": state.deployment_mode,
+            "active_deployed_snapshot": active_deployed,
             "available_repos": available_repos,
             "snapshots": snap_summaries,
             "secdb_snapshots": secdb_snaps,
@@ -2054,17 +2321,24 @@ fn handle_export_pack(
     }
 }
 
-fn handle_download_export(stream: &mut TcpStream, filename: &str, state: &AppState) {
-    if !filename.ends_with(".zip") {
-        send_error(stream, 400, "only .zip pack downloads are permitted");
-        return;
-    }
-    let stem = filename.trim_end_matches(".zip");
-    if validate_safe_id(stem).is_err() {
-        send_error(stream, 400, "invalid export pack filename");
-        return;
-    }
-    let path = exports_dir(state.stream_gateway.mirror_root()).join(filename);
+fn handle_download_export(
+    stream: &mut TcpStream,
+    query: &BTreeMap<String, String>,
+    filename: &str,
+    state: &AppState,
+) {
+    let source = query.get("source").map(String::as_str);
+    let path = match resolve_pack_file(state.stream_gateway.mirror_root(), source, filename) {
+        Ok(Some((_, p))) => p,
+        Ok(None) => {
+            send_error(stream, 404, "ZIP pack not found");
+            return;
+        }
+        Err(e) => {
+            send_error(stream, 400, &format!("{e:#}"));
+            return;
+        }
+    };
     let Ok(mut f) = File::open(&path) else {
         send_error(stream, 404, "export pack not found");
         return;

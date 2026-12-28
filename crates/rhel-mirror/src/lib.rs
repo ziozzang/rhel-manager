@@ -926,12 +926,19 @@ fn link_or_copy(src: &Path, dst: &Path) -> Result<bool> {
     Ok(copied)
 }
 
-/// Removes pool files that no repository links to any more (link count 1).
+/// Removes pool files that no repository links to any more (link count 1)
+/// AND that are not referenced by any stored snapshot manifest under `<dest>/snapshots/*.json`.
+/// Also cleans up unreferenced archived repodata files under `<dest>/snapshots/meta/`.
 pub fn gc_pool(pool: &Path) -> Result<usize> {
     use std::os::unix::fs::MetadataExt;
     if !pool.exists() {
         return Ok(0);
     }
+    let (protected_rpms, protected_meta) = pool
+        .parent()
+        .map(pack::collect_all_snapshot_referenced_hashes)
+        .unwrap_or_default();
+
     let mut n = 0;
     let mut stack = vec![pool.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -942,6 +949,14 @@ pub fn gc_pool(pool: &Path) -> Result<usize> {
                 stack.push(ent.path());
             } else if ft.is_file() {
                 let p = ent.path();
+                if p.extension().map(|e| e == "rpm") != Some(true) {
+                    continue;
+                }
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    if protected_rpms.contains(&stem.to_ascii_lowercase()) {
+                        continue;
+                    }
+                }
                 let meta = fs::metadata(&p)?;
                 // A file another run has just downloaded sits in the pool for a
                 // moment before it is linked into its repository; leave young
@@ -951,9 +966,39 @@ pub fn gc_pool(pool: &Path) -> Result<usize> {
                     .ok()
                     .and_then(|t| t.elapsed().ok())
                     .is_none_or(|age| age < std::time::Duration::from_secs(3600));
-                if p.extension().map(|e| e == "rpm") == Some(true) && meta.nlink() == 1 && !young {
+                if meta.nlink() == 1 && !young {
                     fs::remove_file(&p)?;
                     n += 1;
+                }
+            }
+        }
+    }
+
+    // Also prune orphaned repodata meta blobs no longer referenced by any stored snapshot.
+    if let Some(mirror_root) = pool.parent() {
+        let meta_root = mirror_root.join("snapshots").join("meta");
+        if meta_root.is_dir() {
+            let mut mstack = vec![meta_root];
+            while let Some(d) = mstack.pop() {
+                let Ok(rd) = fs::read_dir(&d) else { continue };
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        mstack.push(p);
+                    } else if p.is_file() {
+                        let fname = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                        if protected_meta.contains(&fname) {
+                            continue;
+                        }
+                        let young = fs::metadata(&p)
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.elapsed().ok())
+                            .is_none_or(|age| age < std::time::Duration::from_secs(3600));
+                        if !young {
+                            let _ = fs::remove_file(&p);
+                        }
+                    }
                 }
             }
         }

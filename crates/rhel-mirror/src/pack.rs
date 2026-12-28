@@ -186,6 +186,17 @@ impl Default for ImportOptions {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeploySnapshotReport {
+    pub snapshot_id: String,
+    pub deployed_at: u64,
+    pub repos_deployed: Vec<String>,
+    pub rpms_linked: usize,
+    pub removed_files_pruned: usize,
+    pub canonical_state_sha256: String,
+    pub identity_verified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportReport {
     pub kind: String,
     pub pack_id: String,
@@ -281,8 +292,86 @@ fn snapshots_dir(mirror_root: &Path) -> PathBuf {
     mirror_root.join("snapshots")
 }
 
+pub fn validate_safe_zip_filename(filename: &str) -> Result<String> {
+    let s = filename.trim();
+    if !s.ends_with(".zip") {
+        bail!("only .zip pack filenames are allowed: {s:?}");
+    }
+    let stem = s.trim_end_matches(".zip");
+    if stem.is_empty() || stem.len() > 180 {
+        bail!("invalid zip filename length: {s:?}");
+    }
+    if stem == "." || stem == ".." || stem.contains("..") {
+        bail!("disallowed path segments in zip filename: {s:?}");
+    }
+    if !stem
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        bail!("zip filename contains disallowed characters: {s:?}");
+    }
+    Ok(s.to_string())
+}
+
 pub fn exports_dir(mirror_root: &Path) -> PathBuf {
     mirror_root.join("exports")
+}
+
+/// Drop-in directory where operators can copy air-gap `.zip` bundles (Base or Incremental,
+/// Repo Mirror or Sec-DB or Release) to be automatically discovered and applied.
+pub fn imports_dir(mirror_root: &Path) -> PathBuf {
+    mirror_root.join("imports")
+}
+
+/// Resolves a `.zip` pack file safely inside `imports/` or `exports/`.
+pub fn resolve_pack_file(
+    mirror_root: &Path,
+    source: Option<&str>,
+    filename: &str,
+) -> Result<Option<(String, PathBuf)>> {
+    let safe_name = validate_safe_zip_filename(filename)?;
+    let candidates: Vec<(&str, PathBuf)> = match source.map(str::trim) {
+        Some("imports") => vec![("imports", imports_dir(mirror_root).join(&safe_name))],
+        Some("exports") => vec![("exports", exports_dir(mirror_root).join(&safe_name))],
+        _ => vec![
+            ("imports", imports_dir(mirror_root).join(&safe_name)),
+            ("exports", exports_dir(mirror_root).join(&safe_name)),
+        ],
+    };
+    for (src, path) in candidates {
+        if path.is_file() {
+            return Ok(Some((src.to_string(), path)));
+        }
+    }
+    Ok(None)
+}
+
+/// Collects all lowercase SHA-256 digests referenced by any stored snapshot manifest
+/// under `<mirror_root>/snapshots/*.json`: `(rpm_blob_sha256s, repodata_meta_sha256s)`.
+/// Used by `gc_pool` so mirror pruning never deletes CAS blobs required for snapshot rollback.
+pub fn collect_all_snapshot_referenced_hashes(
+    mirror_root: &Path,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut rpm_hashes = BTreeSet::new();
+    let mut meta_hashes = BTreeSet::new();
+    let Ok(snaps) = list_snapshots(mirror_root) else {
+        return (rpm_hashes, meta_hashes);
+    };
+    for snap in snaps {
+        for repo in snap.repos.values() {
+            for dig in repo.packages.values() {
+                if is_valid_sha256(&dig.sha256) {
+                    rpm_hashes.insert(dig.sha256.to_ascii_lowercase());
+                }
+            }
+            for dig in repo.repodata.values() {
+                if is_valid_sha256(&dig.sha256) {
+                    meta_hashes.insert(dig.sha256.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    (rpm_hashes, meta_hashes)
 }
 
 pub fn compute_canonical_state_sha256(snap: &MirrorSnapshotManifest) -> String {
@@ -444,17 +533,19 @@ pub fn delete_snapshot(mirror_root: &Path, snapshot_id: &str, force: bool) -> Re
 }
 
 pub fn delete_export_pack(mirror_root: &Path, filename: &str) -> Result<Option<u64>> {
-    if !filename.ends_with(".zip") {
-        bail!("only .zip export files can be deleted");
-    }
-    let stem = filename.trim_end_matches(".zip");
-    validate_safe_id(stem)?;
-    let path = exports_dir(mirror_root).join(filename);
-    if !path.is_file() {
+    delete_export_pack_in(mirror_root, None, filename)
+}
+
+pub fn delete_export_pack_in(
+    mirror_root: &Path,
+    source: Option<&str>,
+    filename: &str,
+) -> Result<Option<u64>> {
+    let Some((_, path)) = resolve_pack_file(mirror_root, source, filename)? else {
         return Ok(None);
-    }
+    };
     let sz = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    fs::remove_file(&path).with_context(|| format!("remove export {}", path.display()))?;
+    fs::remove_file(&path).with_context(|| format!("remove pack {}", path.display()))?;
     Ok(Some(sz))
 }
 
@@ -887,16 +978,313 @@ pub fn build_live_snapshot_manifest(
     Ok(manifest)
 }
 
-/// Persists a computed snapshot manifest under `<mirror_root>/snapshots/<id>.json`.
+fn snapshot_meta_blob_path(mirror_root: &Path, sha256: &str) -> PathBuf {
+    let prefix = if sha256.len() >= 2 { &sha256[..2] } else { "00" };
+    snapshots_dir(mirror_root)
+        .join("meta")
+        .join(prefix)
+        .join(sha256)
+}
+
+fn copy_immutable_file(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dst.with_extension("meta.part");
+    fs::copy(src, &tmp)?;
+    fs::rename(&tmp, dst)?;
+    Ok(())
+}
+
+fn archive_snapshot_artifacts(mirror_root: &Path, manifest: &MirrorSnapshotManifest) {
+    let repos_root = mirror_root.join("repos");
+    for (rid, repo) in &manifest.repos {
+        let rdir = repos_root.join(rid);
+        for (rel, dig) in &repo.repodata {
+            if !is_valid_sha256(&dig.sha256) {
+                continue;
+            }
+            let dst = snapshot_meta_blob_path(mirror_root, &dig.sha256);
+            if !dst.is_file() {
+                let src = rdir.join("repodata").join(rel);
+                if src.is_file() {
+                    // Always copy (never hard-link) repodata into meta CAS so in-place
+                    // rewrites of repomd.xml can never corrupt archived snapshots.
+                    let _ = copy_immutable_file(&src, &dst);
+                }
+            }
+        }
+        for (rel, dig) in &repo.packages {
+            if !is_valid_sha256(&dig.sha256) {
+                continue;
+            }
+            let cas = pool_blob_path(mirror_root, &dig.sha256);
+            if !cas.is_file() {
+                let src = rdir.join(rel);
+                if src.is_file() {
+                    let _ = link_or_copy(&src, &cas);
+                }
+            }
+        }
+    }
+}
+
+pub fn get_active_deployed_snapshot(mirror_root: &Path) -> Option<serde_json::Value> {
+    let p = snapshots_dir(mirror_root).join("active-deployed.json");
+    fs::read(&p)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+fn record_active_deployed_snapshot(
+    mirror_root: &Path,
+    snapshot_id: &str,
+    canonical_state_sha256: &str,
+    repos: &[String],
+) -> Result<()> {
+    let dir = snapshots_dir(mirror_root);
+    fs::create_dir_all(&dir)?;
+    let val = serde_json::json!({
+        "snapshot_id": snapshot_id,
+        "deployed_at": unix_now(),
+        "canonical_state_sha256": canonical_state_sha256,
+        "repos_deployed": repos,
+    });
+    write_atomic(&dir.join("active-deployed.json"), &serde_json::to_vec_pretty(&val)?)
+}
+
+/// Persists a computed snapshot manifest under `<mirror_root>/snapshots/<id>.json`
+/// and archives its repodata & RPM blobs into CAS so the snapshot can be deployed/rolled back anytime.
 pub fn save_snapshot_manifest(
     mirror_root: &Path,
     manifest: &MirrorSnapshotManifest,
 ) -> Result<PathBuf> {
+    archive_snapshot_artifacts(mirror_root, manifest);
     let dir = snapshots_dir(mirror_root);
     fs::create_dir_all(&dir)?;
     let out_path = dir.join(format!("{}.json", manifest.snapshot_id));
     write_atomic(&out_path, &serde_json::to_vec_pretty(manifest)?)?;
     Ok(out_path)
+}
+
+/// Deploys (restores / rolls back) a stored snapshot manifest onto `<mirror_root>/repos/*`,
+/// verifying 100% `canonical_state_sha256` identity so operators can roll back and test
+/// applying incremental ZIPs directly on external or internal servers.
+pub fn deploy_snapshot_with_progress(
+    mirror_root: &Path,
+    snapshot_id: &str,
+    prune_removed: bool,
+    progress: Option<&dyn Fn(PackProgress)>,
+) -> Result<DeploySnapshotReport> {
+    let snap = load_snapshot(mirror_root, snapshot_id)?;
+    let total_repos = snap.repos.len();
+
+    // 1. Pre-flight check: verify every required RPM blob and repodata file is available before mutating!
+    for (rid, repo) in &snap.repos {
+        validate_safe_id(rid)?;
+        let rdir = mirror_root.join("repos").join(rid);
+        for (rel, dig) in &repo.packages {
+            let cas = pool_blob_path(mirror_root, &dig.sha256);
+            let live = rdir.join(rel);
+            if !cas.is_file() && !live.is_file() {
+                bail!(
+                    "cannot deploy snapshot '{}': missing RPM blob {} for {}/{} (이전 미러 동기화 GC에서 정리된 과거 스냅샷일 수 있습니다. 해당 Base ZIP을 먼저 반입하거나, 새로 스냅샷을 생성하면 이후 GC에서 자동 보호됩니다)",
+                    snap.snapshot_id,
+                    dig.sha256,
+                    rid,
+                    rel
+                );
+            }
+        }
+        for (rel, dig) in &repo.repodata {
+            let archived = snapshot_meta_blob_path(mirror_root, &dig.sha256);
+            let live = rdir.join("repodata").join(rel);
+            let live_ok = live.is_file()
+                && hash_file_sha256(&live)
+                    .map(|d| d.sha256.eq_ignore_ascii_case(&dig.sha256))
+                    .unwrap_or(false);
+            if !archived.is_file() && !live_ok {
+                bail!(
+                    "cannot deploy snapshot '{}': archived repodata {}/{} (sha256={}) not found; re-snapshot or import Base ZIP first",
+                    snap.snapshot_id,
+                    rid,
+                    rel,
+                    &dig.sha256[..12.min(dig.sha256.len())]
+                );
+            }
+        }
+    }
+
+    // 2. Apply each repository atomically.
+    let state_dir = mirror_root.join("state");
+    fs::create_dir_all(&state_dir)?;
+    let mut repos_deployed = Vec::new();
+    let mut rpms_linked = 0usize;
+    let mut removed_files_pruned = 0usize;
+
+    for (idx, (rid, repo)) in snap.repos.iter().enumerate() {
+        if let Some(cb) = progress {
+            let pct = (10 + ((idx * 75).checked_div(total_repos).unwrap_or(75))).min(85) as u8;
+            cb(PackProgress {
+                stage: "deploying_repos".to_string(),
+                current_item: rid.clone(),
+                done_items: idx,
+                total_items: total_repos,
+                done_bytes: 0,
+                total_bytes: 0,
+                percent: pct,
+            });
+        }
+
+        let repo_dir = mirror_root.join("repos").join(rid);
+        fs::create_dir_all(&repo_dir)?;
+
+        let mut keep_rel_paths = BTreeSet::new();
+        for (rel, dig) in &repo.packages {
+            let safe_rel = validate_safe_rel_path(rel)?;
+            let cas = pool_blob_path(mirror_root, &dig.sha256);
+            let dst = repo_dir.join(&safe_rel);
+            if !cas.is_file() && dst.is_file() {
+                link_or_copy(&dst, &cas)?;
+            }
+            if !cas.is_file() {
+                bail!("CAS blob {} missing for {}/{}", dig.sha256, rid, rel);
+            }
+            link_or_copy(&cas, &dst)?;
+            keep_rel_paths.insert(rel.clone());
+            rpms_linked += 1;
+        }
+
+        if prune_removed {
+            let mut stack = vec![(repo_dir.clone(), String::new())];
+            while let Some((dir, sub)) = stack.pop() {
+                for ent in fs::read_dir(&dir)?.flatten() {
+                    let fname = ent.file_name().to_string_lossy().into_owned();
+                    if fname == "repodata" || fname.starts_with("repodata.") {
+                        continue;
+                    }
+                    let p = ent.path();
+                    let rel = if sub.is_empty() {
+                        fname.clone()
+                    } else {
+                        format!("{sub}/{fname}")
+                    };
+                    if p.is_dir() {
+                        stack.push((p, rel));
+                    } else if p.is_file()
+                        && fname.ends_with(".rpm")
+                        && !keep_rel_paths.contains(&rel)
+                        && fs::remove_file(&p).is_ok()
+                    {
+                        removed_files_pruned += 1;
+                    }
+                }
+            }
+        }
+
+        // Stage repodata into `repodata.deploy.new`, verify SHA-256, then atomically swap.
+        let stage_repodata = repo_dir.join("repodata.deploy.new");
+        if stage_repodata.exists() {
+            let _ = fs::remove_dir_all(&stage_repodata);
+        }
+        fs::create_dir_all(&stage_repodata)?;
+        for (rel, dig) in &repo.repodata {
+            let safe_rel = validate_safe_rel_path(rel)?;
+            let archived = snapshot_meta_blob_path(mirror_root, &dig.sha256);
+            let src = if archived.is_file() {
+                archived
+            } else {
+                repo_dir.join("repodata").join(&safe_rel)
+            };
+            let dst = stage_repodata.join(&safe_rel);
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&src, &dst)?;
+            let actual = hash_file_sha256(&dst)?;
+            if !actual.sha256.eq_ignore_ascii_case(&dig.sha256) {
+                let _ = fs::remove_dir_all(&stage_repodata);
+                bail!(
+                    "repodata SHA-256 mismatch during deploy for {}/{}: expected {}, got {}",
+                    rid,
+                    rel,
+                    dig.sha256,
+                    actual.sha256
+                );
+            }
+        }
+        let live_repodata = repo_dir.join("repodata");
+        let old_repodata = repo_dir.join("repodata.deploy.old");
+        if old_repodata.exists() {
+            let _ = fs::remove_dir_all(&old_repodata);
+        }
+        if live_repodata.exists() {
+            fs::rename(&live_repodata, &old_repodata)?;
+        }
+        fs::rename(&stage_repodata, &live_repodata)?;
+        if old_repodata.exists() {
+            let _ = fs::remove_dir_all(&old_repodata);
+        }
+
+        // Rewrite state files (`packages.txt`, `verified.json`, `published.json`).
+        let mut pkg_lines = String::new();
+        let mut verified_map = serde_json::Map::new();
+        for (rel, dig) in &repo.packages {
+            pkg_lines.push_str(&format!("sha256:{}  {}  {}\n", dig.sha256, dig.size, rel));
+            verified_map.insert(
+                rel.clone(),
+                serde_json::Value::String(format!("sha256:{}", dig.sha256)),
+            );
+        }
+        write_atomic(
+            &state_dir.join(format!("{rid}.packages.txt")),
+            pkg_lines.as_bytes(),
+        )?;
+        write_atomic(
+            &state_dir.join(format!("{rid}.verified.json")),
+            &serde_json::to_vec(&serde_json::json!({ "files": verified_map }))?,
+        )?;
+        let pub_meta = serde_json::json!({
+            "upstream_repomd_sha256": repo.upstream_repomd_sha256,
+            "deployed_snapshot_id": snap.snapshot_id,
+            "published_at": jiff::Timestamp::now().to_string(),
+        });
+        write_atomic(
+            &state_dir.join(format!("{rid}.published.json")),
+            &serde_json::to_vec_pretty(&pub_meta)?,
+        )?;
+        repos_deployed.push(rid.clone());
+    }
+
+    if let Some(cb) = progress {
+        cb(PackProgress {
+            stage: "verifying_identity".to_string(),
+            current_item: "디스크 SHA-256 동일성 검증".to_string(),
+            done_items: total_repos,
+            total_items: total_repos,
+            done_bytes: 0,
+            total_bytes: 0,
+            percent: 92,
+        });
+    }
+
+    let canonical_state_sha256 = verify_imported_mirror_identity(mirror_root, &snap)?;
+    record_active_deployed_snapshot(
+        mirror_root,
+        &snap.snapshot_id,
+        &canonical_state_sha256,
+        &repos_deployed,
+    )?;
+
+    Ok(DeploySnapshotReport {
+        snapshot_id: snap.snapshot_id,
+        deployed_at: unix_now(),
+        repos_deployed,
+        rpms_linked,
+        removed_files_pruned,
+        canonical_state_sha256,
+        identity_verified: true,
+    })
 }
 
 /// Captures an immutable snapshot manifest with optional live progress reporting.
@@ -1301,12 +1689,17 @@ where
     }
     for rid in &changed_repos {
         if let Some(trepo) = target.repos.get(rid) {
-            for rel in trepo.repodata.keys() {
-                let src = mirror_root.join("repos").join(rid).join("repodata").join(rel);
-                if !src.is_file() {
+            for (rel, exp_dig) in &trepo.repodata {
+                let live_src = mirror_root.join("repos").join(rid).join("repodata").join(rel);
+                let archived_src = snapshot_meta_blob_path(mirror_root, &exp_dig.sha256);
+                let src = if archived_src.is_file() {
+                    archived_src
+                } else if live_src.is_file() {
+                    live_src
+                } else {
                     let _ = fs::remove_file(&tmp_path);
-                    bail!("missing repodata file {}", src.display());
-                }
+                    bail!("missing repodata file {}", live_src.display());
+                };
                 let entry = format!("repos/{rid}/repodata/{rel}");
                 let compress = !(rel.ends_with(".gz") || rel.ends_with(".zst") || rel.ends_with(".xz"));
                 let dig = write_zip_file_stream(&mut zw, &entry, &src, compress)?;
@@ -1782,18 +2175,28 @@ where
             let _ = fs::remove_dir_all(&old_repodata);
         }
 
-        // Write `state/<rid>.packages.txt` and `state/<rid>.published.json`.
+        // Write `state/<rid>.packages.txt`, `state/<rid>.verified.json`, and `state/<rid>.published.json`.
         let mut pkg_lines = String::new();
+        let mut verified_map = serde_json::Map::new();
         for (rel, dig) in &repo.packages {
             pkg_lines.push_str(&format!("sha256:{}  {}  {}\n", dig.sha256, dig.size, rel));
+            verified_map.insert(
+                rel.clone(),
+                serde_json::Value::String(format!("sha256:{}", dig.sha256)),
+            );
         }
         write_atomic(
             &state_dir.join(format!("{rid}.packages.txt")),
             pkg_lines.as_bytes(),
         )?;
+        write_atomic(
+            &state_dir.join(format!("{rid}.verified.json")),
+            &serde_json::to_vec(&serde_json::json!({ "files": verified_map }))?,
+        )?;
         let pub_meta = serde_json::json!({
             "upstream_repomd_sha256": repo.upstream_repomd_sha256,
             "imported_snapshot_id": manifest.snapshot_id,
+            "published_at": jiff::Timestamp::now().to_string(),
             "imported_at": unix_now(),
         });
         write_atomic(
@@ -1830,12 +2233,12 @@ where
 
     // 7. Verify post-import canonical mirror state SHA-256 identity before recording snapshot.
     let canonical_state_sha256 = verify_imported_mirror_identity(mirror_root, &manifest.snapshot)?;
-
-    let snap_dir = snapshots_dir(mirror_root);
-    fs::create_dir_all(&snap_dir)?;
-    write_atomic(
-        &snap_dir.join(format!("{}.json", manifest.snapshot_id)),
-        &serde_json::to_vec_pretty(&manifest.snapshot)?,
+    save_snapshot_manifest(mirror_root, &manifest.snapshot)?;
+    record_active_deployed_snapshot(
+        mirror_root,
+        &manifest.snapshot_id,
+        &canonical_state_sha256,
+        &repos_updated,
     )?;
 
     let report = ImportReport {
@@ -1860,45 +2263,180 @@ where
     Ok(report)
 }
 
+/// Inspects a `.zip` pack file's `PACK_MANIFEST.json` and `PACK_SIGNATURE.json`
+/// without extracting any payload blobs, accurately identifying Base vs Incremental
+/// packs regardless of filename.
+pub fn inspect_zip_pack(zip_path: &Path) -> serde_json::Value {
+    let fallback = |status: &str| {
+        serde_json::json!({
+            "valid": false,
+            "status": status,
+            "artifact_type": "unknown",
+            "kind": "unknown",
+            "signed": false,
+        })
+    };
+    let Ok(file) = File::open(zip_path) else {
+        return fallback("unreadable");
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return fallback("incomplete_or_not_zip");
+    };
+    let signed = archive.by_name(PACK_SIGNATURE_ENTRY).is_ok();
+    let manifest_bytes = match archive.by_name(PACK_MANIFEST_ENTRY) {
+        Ok(mf) => {
+            let mut buf = Vec::new();
+            if mf.take(32 << 20).read_to_end(&mut buf).is_err() {
+                return fallback("manifest_read_error");
+            }
+            buf
+        }
+        Err(_) => return fallback("missing_manifest"),
+    };
+    let Ok(mv) = serde_json::from_slice::<serde_json::Value>(&manifest_bytes) else {
+        return fallback("invalid_manifest_json");
+    };
+    let artifact_type = mv
+        .get("artifact_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("repo_mirror")
+        .to_string();
+    let kind = mv
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or(if artifact_type == "release" {
+            "release"
+        } else {
+            "base"
+        })
+        .to_string();
+    let pack_id = mv
+        .get("pack_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let snapshot_id = mv
+        .get("snapshot_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let base_snapshot_id = mv
+        .get("base_snapshot_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let changed_repos_count = mv
+        .get("changed_repos")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let included_blobs_count = mv
+        .get("included_blobs")
+        .and_then(|v| v.as_object())
+        .map(|o| o.len())
+        .unwrap_or(0);
+    let saved_bytes = mv
+        .get("saved_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let version = mv
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    serde_json::json!({
+        "valid": true,
+        "status": "ready",
+        "artifact_type": artifact_type,
+        "kind": kind,
+        "pack_id": pack_id,
+        "snapshot_id": snapshot_id,
+        "base_snapshot_id": base_snapshot_id,
+        "changed_repos_count": changed_repos_count,
+        "included_blobs_count": included_blobs_count,
+        "saved_bytes": saved_bytes,
+        "version": version,
+        "signed": signed,
+    })
+}
+
 pub fn list_export_packs(mirror_root: &Path) -> Vec<serde_json::Value> {
-    let dir = exports_dir(mirror_root);
-    if !dir.is_dir() {
-        return Vec::new();
-    }
+    let imp_dir = imports_dir(mirror_root);
+    let exp_dir = exports_dir(mirror_root);
+    let _ = fs::create_dir_all(&imp_dir);
+    let _ = fs::create_dir_all(&exp_dir);
+
     let mut rows = Vec::new();
-    if let Ok(entries) = fs::read_dir(&dir) {
+    for (source, dir) in [("imports", &imp_dir), ("exports", &exp_dir)] {
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
         for ent in entries.flatten() {
             let name = ent.file_name().to_string_lossy().into_owned();
-            if !name.ends_with(".zip") {
+            if name.starts_with('.') || !name.ends_with(".zip") {
                 continue;
             }
+            let path = ent.path();
             let Ok(md) = ent.metadata() else { continue };
+            if !md.is_file() {
+                continue;
+            }
             let mtime = md
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let (artifact_type, kind) = if name.starts_with("release-") {
-                ("release", "release")
-            } else if name.starts_with("secdb-delta-") {
-                ("secdb", "incremental")
-            } else if name.starts_with("secdb-") {
-                ("secdb", "base")
-            } else if name.starts_with("delta-") {
-                ("repo_mirror", "incremental")
-            } else if name.starts_with("base-") {
-                ("repo_mirror", "base")
-            } else {
-                ("repo_mirror", "pack")
-            };
+
+            let meta = inspect_zip_pack(&path);
+            let valid = meta.get("valid").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut artifact_type = meta
+                .get("artifact_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let mut kind = meta
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            if !valid {
+                let (at_fb, k_fb) = if name.starts_with("release-") {
+                    ("release", "release")
+                } else if name.starts_with("secdb-delta-") {
+                    ("secdb", "incremental")
+                } else if name.starts_with("secdb-") {
+                    ("secdb", "base")
+                } else if name.starts_with("delta-") {
+                    ("repo_mirror", "incremental")
+                } else if name.starts_with("base-") {
+                    ("repo_mirror", "base")
+                } else {
+                    ("unknown", "unknown")
+                };
+                artifact_type = at_fb.to_string();
+                kind = k_fb.to_string();
+            }
+
             rows.push(serde_json::json!({
                 "filename": name,
+                "source": source,
+                "full_path": path.display().to_string(),
+                "valid": valid,
+                "status": meta.get("status").and_then(|v| v.as_str()).unwrap_or("ready"),
                 "artifact_type": artifact_type,
                 "kind": kind,
+                "pack_id": meta.get("pack_id").and_then(|v| v.as_str()).unwrap_or(""),
+                "snapshot_id": meta.get("snapshot_id").cloned().unwrap_or(serde_json::Value::Null),
+                "base_snapshot_id": meta.get("base_snapshot_id").cloned().unwrap_or(serde_json::Value::Null),
+                "changed_repos_count": meta.get("changed_repos_count").and_then(|v| v.as_u64()).unwrap_or(0),
+                "included_blobs_count": meta.get("included_blobs_count").and_then(|v| v.as_u64()).unwrap_or(0),
+                "saved_bytes": meta.get("saved_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+                "signed": meta.get("signed").and_then(|v| v.as_bool()).unwrap_or(false),
                 "size_bytes": md.len(),
                 "modified_at": mtime,
-                "download_url": format!("/api/v1/mirror-ops/exports/{}", name),
+                "download_url": format!("/api/v1/mirror-ops/exports/{}?source={}", name, source),
             }));
         }
     }
@@ -2058,5 +2596,144 @@ mod tests {
             fs::read(dst.path().join("repos/test-baseos/repodata/repomd.xml")).unwrap(),
             b"<repomd>v2</repomd>"
         );
+    }
+
+    #[test]
+    fn snapshot_deploy_rollback_and_incremental_reapply_preserves_exact_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let xfer = tempfile::tempdir().unwrap();
+
+        // 1. State S1
+        write_synthetic_repo(
+            root.path(),
+            "repo-a",
+            &[("pkg-1.0.rpm", b"v1-aaa"), ("pkg-old.rpm", b"old-bbb")],
+            b"<repomd>s1</repomd>",
+        );
+        let s1 = create_snapshot(
+            root.path(),
+            &SnapshotOptions {
+                snapshot_id: Some("s1".into()),
+                include_keys: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 2. Advance live mirror to S2 and export delta(s1 -> s2)
+        fs::remove_file(root.path().join("repos/repo-a/pkg-old.rpm")).unwrap();
+        write_synthetic_repo(
+            root.path(),
+            "repo-a",
+            &[("pkg-1.0.rpm", b"v1-aaa"), ("pkg-2.0.rpm", b"v2-ccc")],
+            b"<repomd>s2</repomd>",
+        );
+        let s2 = create_snapshot(
+            root.path(),
+            &SnapshotOptions {
+                snapshot_id: Some("s2".into()),
+                include_keys: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let delta_zip = xfer.path().join("delta-s1-to-s2.zip");
+        export_pack_zip(
+            root.path(),
+            Some("s1"),
+            "s2",
+            &delta_zip,
+            None::<fn(&[u8]) -> Result<PackSignature>>,
+        )
+        .unwrap();
+
+        // 3. Roll back / deploy S1 directly on the same server!
+        let dep = deploy_snapshot_with_progress(root.path(), "s1", true, None).unwrap();
+        assert!(dep.identity_verified);
+        assert_eq!(dep.canonical_state_sha256, s1.canonical_state_sha256);
+        assert!(root.path().join("repos/repo-a/pkg-old.rpm").is_file());
+        assert!(!root.path().join("repos/repo-a/pkg-2.0.rpm").exists());
+        assert_eq!(
+            fs::read(root.path().join("repos/repo-a/repodata/repomd.xml")).unwrap(),
+            b"<repomd>s1</repomd>"
+        );
+
+        // 4. Now apply delta-s1-to-s2.zip on top of rolled-back S1 -> must match S2 100%!
+        let imp = import_pack_zip(
+            root.path(),
+            &delta_zip,
+            &ImportOptions::default(),
+            None::<fn(&[u8], &PackSignature) -> Result<()>>,
+        )
+        .unwrap();
+        assert!(imp.identity_verified);
+        assert_eq!(imp.canonical_state_sha256, s2.canonical_state_sha256);
+        assert!(root.path().join("repos/repo-a/pkg-2.0.rpm").is_file());
+        assert!(!root.path().join("repos/repo-a/pkg-old.rpm").exists());
+        assert_eq!(
+            fs::read(root.path().join("repos/repo-a/repodata/repomd.xml")).unwrap(),
+            b"<repomd>s2</repomd>"
+        );
+
+        // 5. Drop-in ZIP auto-discovery in `imports/` with an arbitrary custom filename
+        //    must still inspect PACK_MANIFEST.json and accurately identify incremental kind!
+        let dropin_dir = imports_dir(root.path());
+        fs::create_dir_all(&dropin_dir).unwrap();
+        let renamed_delta = dropin_dir.join("airgap-transfer-patch-01.zip");
+        fs::copy(&delta_zip, &renamed_delta).unwrap();
+        let listed = list_export_packs(root.path());
+        let found = listed
+            .iter()
+            .find(|v| v["filename"].as_str() == Some("airgap-transfer-patch-01.zip"))
+            .expect("drop-in ZIP should be auto-discovered");
+        assert_eq!(found["source"].as_str(), Some("imports"));
+        assert_eq!(found["artifact_type"].as_str(), Some("repo_mirror"));
+        assert_eq!(found["kind"].as_str(), Some("incremental"));
+        assert_eq!(found["base_snapshot_id"].as_str(), Some("s1"));
+        assert_eq!(found["snapshot_id"].as_str(), Some("s2"));
+        assert_eq!(found["valid"].as_bool(), Some(true));
+        assert_eq!(found["included_blobs_count"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn gc_pool_protects_blobs_referenced_by_stored_snapshots() {
+        let root = tempfile::tempdir().unwrap();
+        write_synthetic_repo(
+            root.path(),
+            "repo-a",
+            &[("old-1.0.rpm", b"OLD-RPM-BYTES"), ("new-2.0.rpm", b"NEW-RPM-BYTES")],
+            b"<repomd>s1</repomd>",
+        );
+        let s1 = create_snapshot(
+            root.path(),
+            &SnapshotOptions {
+                snapshot_id: Some("snap-keep".into()),
+                include_keys: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let old_sha = s1.repos["repo-a"].packages["old-1.0.rpm"].sha256.clone();
+        let old_cas = pool_blob_path(root.path(), &old_sha);
+
+        // Simulate mirror sync pruning old-1.0.rpm from live repo (nlink drops to 1)
+        // and backdate CAS blob mtime so it is not skipped as "young".
+        fs::remove_file(root.path().join("repos/repo-a/old-1.0.rpm")).unwrap();
+        let old_time = SystemTime::now() - std::time::Duration::from_secs(7200);
+        File::options()
+            .write(true)
+            .open(&old_cas)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        // Snapshot still references old_sha -> gc_pool MUST NOT delete it!
+        assert_eq!(crate::gc_pool(&root.path().join("pool")).unwrap(), 0);
+        assert!(old_cas.is_file());
+
+        // Once the snapshot is deleted -> gc_pool reclaims the orphaned blob!
+        assert!(delete_snapshot(root.path(), "snap-keep", true).unwrap());
+        assert_eq!(crate::gc_pool(&root.path().join("pool")).unwrap(), 1);
+        assert!(!old_cas.exists());
     }
 }
