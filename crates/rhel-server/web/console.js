@@ -2923,6 +2923,65 @@ async function registerOfflineSingleMirror() {
 
 let mirrorSyncPollTimer = null;
 
+function renderProgressBox(prefix, opts) {
+  const box = byId(prefix + 'ProgressBox');
+  if (!box) return;
+  if (opts.hidden) { box.hidden = true; return; }
+  box.hidden = false;
+  const pct = Math.max(0, Math.min(100, Math.round(Number(opts.percent || 0))));
+  const labelEl = byId(prefix + 'ProgressLabel');
+  const pctEl = byId(prefix + 'ProgressPct');
+  const fillEl = byId(prefix + 'ProgressFill');
+  const detailEl = byId(prefix + 'ProgressDetail');
+  const timeEl = byId(prefix + 'ProgressTime');
+  if (labelEl) labelEl.textContent = opts.label || '';
+  if (pctEl) pctEl.textContent = `${pct}%`;
+  if (fillEl) {
+    fillEl.style.width = `${pct}%`;
+    fillEl.className = 'progress-fill ' + (opts.state === 'done' ? 'done' : (opts.state === 'failed' ? 'failed' : 'active'));
+  }
+  if (detailEl) detailEl.textContent = opts.detail || '';
+  if (timeEl) timeEl.textContent = opts.timeText || '';
+}
+
+function formatElapsedSecs(secs) {
+  const s = Math.max(0, Math.floor(Number(secs || 0)));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}m ${rem}s`;
+}
+
+async function pollMirrorPackJob(jobId, prefix, mapPercent) {
+  const startedMs = Date.now();
+  while (true) {
+    const res = await maintenanceFetch('superadmin', `/api/v1/mirror-ops/jobs/${encodeURIComponent(jobId)}`, { cache: 'no-store' });
+    if (!res || !res.ok) {
+      renderProgressBox(prefix, { label: '작업 상태 조회 실패', percent: 100, state: 'failed', detail: `HTTP ${res ? res.status : '-'}`, timeText: formatElapsedSecs((Date.now() - startedMs) / 1000) });
+      throw new Error('pack job poll failed');
+    }
+    const job = await res.json().catch(() => ({}));
+    const rawPct = Number(job.percent || 0);
+    const pct = typeof mapPercent === 'function' ? mapPercent(rawPct) : rawPct;
+    const itemInfo = job.total_items > 0 ? `항목 ${job.done_items || 0}/${job.total_items}` : '';
+    const byteInfo = job.total_bytes > 0 ? `${formatPlannerBytes(job.done_bytes || 0)} / ${formatPlannerBytes(job.total_bytes)}` : '';
+    const curInfo = job.current_item ? `현재: ${job.current_item}` : '';
+    const detail = [itemInfo, byteInfo, curInfo].filter(Boolean).join(' · ') || (job.stage || '-');
+    const elapsed = formatElapsedSecs(job.elapsed_secs != null ? job.elapsed_secs : (Date.now() - startedMs) / 1000);
+
+    if (job.status === 'done') {
+      renderProgressBox(prefix, { label: job.message || '완료됨', percent: 100, state: 'done', detail, timeText: elapsed });
+      return job.result || {};
+    }
+    if (job.status === 'failed') {
+      renderProgressBox(prefix, { label: '작업 실패', percent: pct || 100, state: 'failed', detail: job.error || job.message || '오류', timeText: elapsed });
+      throw new Error(job.error || job.message || 'pack job failed');
+    }
+    renderProgressBox(prefix, { label: job.message || '진행 중...', percent: pct, state: 'active', detail, timeText: elapsed });
+    await new Promise(r => setTimeout(r, 700));
+  }
+}
+
 async function loadMirrorSyncStatus() {
   clearTimeout(mirrorSyncPollTimer);
   const badge = byId('mirrorSyncStateBadge');
@@ -2938,22 +2997,53 @@ async function loadMirrorSyncStatus() {
   }
   const data = await res.json().catch(() => ({}));
   const st = data.sync || {};
+  const prog = data.progress || {};
   if (st.running) {
     badge.textContent = `동기화 진행 중 (${st.group || 'all'}${st.dry_run ? ' · Dry-Run' : ''})`;
     badge.className = 'pill pill-dep';
     if (runBtn) runBtn.disabled = true;
-    mirrorSyncPollTimer = setTimeout(() => { loadMirrorSyncStatus().catch(() => {}); }, 3000);
+    const grpLabel = prog.current_group ? `[${prog.current_group}] ` : '';
+    const repoLabel = prog.current_repo ? `${prog.current_repo} 동기화 중...` : '원격 저장소 메타데이터 확인 중...';
+    const itemTxt = prog.total_items > 0
+      ? `리포/피드 ${prog.completed_items || 0} / ${prog.total_items} (그룹 ${prog.completed_groups || 0}/${prog.total_groups || 1})`
+      : `그룹 ${prog.completed_groups || 0}/${prog.total_groups || 1}`;
+    const dlTxt = Number(prog.downloaded_files || 0) > 0
+      ? ` · 신규 다운로드 ${prog.downloaded_files}건 (${formatPlannerBytes(prog.downloaded_bytes || 0)})`
+      : ' · 변경분 점검 중';
+    renderProgressBox('mirrorSync', {
+      label: `${grpLabel}${repoLabel}`,
+      percent: prog.percent || 2,
+      state: 'active',
+      detail: `${itemTxt}${dlTxt}`,
+      timeText: formatElapsedSecs(prog.elapsed_secs || 0)
+    });
+    mirrorSyncPollTimer = setTimeout(() => { loadMirrorSyncStatus().catch(() => {}); }, 1500);
   } else {
     if (runBtn) runBtn.disabled = false;
     if (st.last_exit_code === 0) {
       badge.textContent = `최근 실행 성공 (${formatUnixLocalTime(st.finished_at)})`;
       badge.className = 'pill pill-safe';
+      renderProgressBox('mirrorSync', {
+        label: `원격 → 로컬 미러 증분 동기화 완료 (${st.group || 'all'})`,
+        percent: 100,
+        state: 'done',
+        detail: `리포/피드 ${prog.completed_items || prog.total_items || 0}/${prog.total_items || 0} 완료 · 신규 다운로드 ${prog.downloaded_files || 0}건 (${formatPlannerBytes(prog.downloaded_bytes || 0)})`,
+        timeText: formatElapsedSecs(prog.elapsed_secs || 0)
+      });
     } else if (st.last_exit_code != null) {
       badge.textContent = `최근 실행 오류 (exit=${st.last_exit_code})`;
       badge.className = 'pill pill-critical';
+      renderProgressBox('mirrorSync', {
+        label: `원격 → 로컬 미러 동기화 오류 (exit=${st.last_exit_code})`,
+        percent: prog.percent || 100,
+        state: 'failed',
+        detail: st.last_error || '아래 로그를 확인하세요.',
+        timeText: formatElapsedSecs(prog.elapsed_secs || 0)
+      });
     } else {
       badge.textContent = '대기 중 (자동 타이머 연동)';
       badge.className = 'pill pill-safe';
+      renderProgressBox('mirrorSync', { hidden: true });
     }
   }
   const auto = data.last_auto_summary;
@@ -3114,7 +3204,8 @@ async function createMirrorSnapshot() {
   const includeRuntimes = Boolean(byId('mirrorSnapIncludeRuntimes')?.checked);
   const st = byId('mirrorExportStatus');
   if (st) st.textContent = '현재 미러 스냅샷 매니페스트 생성 중...';
-  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/snapshots', {
+  renderProgressBox('mirrorExport', { label: '미러 리포 스냅샷 스캔 시작...', percent: 3, state: 'active', detail: '스냅샷 매니페스트 구성 중', timeText: '0s' });
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/snapshots?async=1', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -3126,12 +3217,22 @@ async function createMirrorSnapshot() {
     })
   });
   if (!res) return;
-  const out = await res.json().catch(() => ({}));
+  let out = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg = '스냅샷 생성 실패: ' + (out.error || res.status);
     if (st) st.textContent = msg;
+    renderProgressBox('mirrorExport', { label: '스냅샷 생성 실패', percent: 100, state: 'failed', detail: out.error || String(res.status), timeText: '' });
     notify(msg);
     return;
+  }
+  if (out.async && out.job_id) {
+    try { out = await pollMirrorPackJob(out.job_id, 'mirrorExport'); }
+    catch (err) {
+      const msg = '스냅샷 생성 실패: ' + (err.message || err);
+      if (st) st.textContent = msg;
+      notify(msg);
+      return;
+    }
   }
   const msg = `스냅샷 생성 완료: ${out.snapshot_id} (리포 ${out.repo_count}개 · 고유 RPM ${out.total_unique_blobs}개 · ${formatPlannerBytes(out.total_blob_bytes || 0)})`;
   if (st) st.textContent = msg;
@@ -3175,24 +3276,62 @@ async function exportMirrorPackZip() {
     return;
   }
   const st = byId('mirrorExportStatus');
-  if (st) st.textContent = '서명된 Packed ZIP 파일 생성 중... (용량에 따라 수 초~수 분 소요)';
-  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/export', {
+  if (st) st.textContent = '서명된 Packed ZIP 파일 생성 중...';
+  renderProgressBox('mirrorExport', {
+    label: fromId ? `증분 리포 ZIP 생성 시작 (${fromId} → ${toId})...` : `베이스 리포 ZIP 생성 시작 (${toId})...`,
+    percent: 3, state: 'active', detail: '차분 계산 중', timeText: '0s'
+  });
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/export?async=1', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ from_snapshot_id: fromId, to_snapshot_id: toId })
   });
   if (!res) return;
-  const out = await res.json().catch(() => ({}));
+  let out = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg = 'ZIP 팩 생성 실패: ' + (out.error || res.status);
     if (st) st.textContent = msg;
+    renderProgressBox('mirrorExport', { label: 'ZIP 생성 실패', percent: 100, state: 'failed', detail: out.error || String(res.status), timeText: '' });
     notify(msg);
     return;
+  }
+  if (out.async && out.job_id) {
+    try { out = await pollMirrorPackJob(out.job_id, 'mirrorExport'); }
+    catch (err) {
+      const msg = 'ZIP 팩 생성 실패: ' + (err.message || err);
+      if (st) st.textContent = msg;
+      notify(msg);
+      return;
+    }
   }
   const msg = `ZIP 팩 생성 완료: ${out.zip_filename} (${formatPlannerBytes(out.zip_bytes || 0)} · 신규 RPM ${out.included_blobs_count}개 · 중복 생략 ${out.skipped_existing_blobs_count}개 · Ed25519 서명됨)`;
   if (st) st.textContent = msg;
   notify(msg);
   await loadMirrorSnapshots();
+}
+
+function uploadZipWithProgress(url, file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('Content-Type', 'application/zip');
+    xhr.setRequestHeader('X-Requested-With', 'rhel-console');
+    const tok = getToken('superadmin');
+    if (tok) xhr.setRequestHeader('Authorization', 'Bearer ' + tok);
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && typeof onProgress === 'function') {
+        onProgress(ev.loaded, ev.total);
+      }
+    };
+    xhr.onload = () => {
+      let json = {};
+      try { json = JSON.parse(xhr.responseText || '{}'); } catch { /* ignore */ }
+      resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, data: json });
+    };
+    xhr.onerror = () => reject(new Error('네트워크 업로드 오류'));
+    xhr.send(file);
+  });
 }
 
 async function importMirrorPackUpload() {
@@ -3206,19 +3345,49 @@ async function importMirrorPackUpload() {
   const prune = Boolean(byId('mirrorImportPrune')?.checked);
   const st = byId('mirrorImportStatus');
   if (st) st.textContent = `${file.name} (${formatPlannerBytes(file.size)}) 업로드 및 무결성 검증·반입 중...`;
-  const qs = `require_signature=${requireSig ? '1' : '0'}&prune_removed=${prune ? '1' : '0'}`;
-  const res = await maintenanceFetch('superadmin', `/api/v1/mirror-ops/import?${qs}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/zip' },
-    body: file
+  const startedMs = Date.now();
+  renderProgressBox('mirrorImport', {
+    label: `1/2 단계 · ZIP 업로드 중 (${file.name})...`,
+    percent: 2, state: 'active',
+    detail: `0 B / ${formatPlannerBytes(file.size)}`, timeText: '0s'
   });
-  if (!res) return;
-  const out = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const msg = 'ZIP 반입 실패: ' + (out.error || res.status);
+  const qs = `async=1&require_signature=${requireSig ? '1' : '0'}&prune_removed=${prune ? '1' : '0'}`;
+  let up;
+  try {
+    up = await uploadZipWithProgress(`/api/v1/mirror-ops/import?${qs}`, file, (loaded, total) => {
+      const upPct = total > 0 ? Math.round((loaded * 45) / total) : 20;
+      renderProgressBox('mirrorImport', {
+        label: `1/2 단계 · ZIP 업로드 중 (${file.name})`,
+        percent: Math.max(2, Math.min(45, upPct)),
+        state: 'active',
+        detail: `${formatPlannerBytes(loaded)} / ${formatPlannerBytes(total)}`,
+        timeText: formatElapsedSecs((Date.now() - startedMs) / 1000)
+      });
+    });
+  } catch (err) {
+    const msg = 'ZIP 업로드 실패: ' + (err.message || err);
     if (st) st.textContent = msg;
+    renderProgressBox('mirrorImport', { label: '업로드 실패', percent: 100, state: 'failed', detail: msg, timeText: '' });
     notify(msg);
     return;
+  }
+  let out = up.data || {};
+  if (!up.ok) {
+    const msg = 'ZIP 반입 실패: ' + (out.error || up.status);
+    if (st) st.textContent = msg;
+    renderProgressBox('mirrorImport', { label: 'ZIP 반입 실패', percent: 100, state: 'failed', detail: out.error || String(up.status), timeText: '' });
+    notify(msg);
+    return;
+  }
+  if (out.async && out.job_id) {
+    try {
+      out = await pollMirrorPackJob(out.job_id, 'mirrorImport', (p) => 45 + Math.round((p * 55) / 100));
+    } catch (err) {
+      const msg = 'ZIP 반입 실패: ' + (err.message || err);
+      if (st) st.textContent = msg;
+      notify(msg);
+      return;
+    }
   }
   const msg = formatAirgapImportSummary(out);
   if (st) st.textContent = msg;
@@ -3237,7 +3406,11 @@ async function importMirrorPackFromPath() {
   const prune = Boolean(byId('mirrorImportPrune')?.checked);
   const st = byId('mirrorImportStatus');
   if (st) st.textContent = `${zipPath} 무결성 검증 및 반입 중...`;
-  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/import-path', {
+  renderProgressBox('mirrorImport', {
+    label: `경로 ZIP 검증 · 반입 시작 (${zipPath})...`,
+    percent: 4, state: 'active', detail: '매니페스트 확인 중', timeText: '0s'
+  });
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/import-path?async=1', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -3247,12 +3420,22 @@ async function importMirrorPackFromPath() {
     })
   });
   if (!res) return;
-  const out = await res.json().catch(() => ({}));
+  let out = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg = '경로 ZIP 반입 실패: ' + (out.error || res.status);
     if (st) st.textContent = msg;
+    renderProgressBox('mirrorImport', { label: '경로 ZIP 반입 실패', percent: 100, state: 'failed', detail: out.error || String(res.status), timeText: '' });
     notify(msg);
     return;
+  }
+  if (out.async && out.job_id) {
+    try { out = await pollMirrorPackJob(out.job_id, 'mirrorImport'); }
+    catch (err) {
+      const msg = '경로 ZIP 반입 실패: ' + (err.message || err);
+      if (st) st.textContent = msg;
+      notify(msg);
+      return;
+    }
   }
   const msg = formatAirgapImportSummary(out);
   if (st) st.textContent = msg;
@@ -3341,18 +3524,29 @@ async function createSecDbPackSnapshot() {
   const label = (byId('secdbSnapLabelInput')?.value || '').trim();
   const st = byId('secdbPackExportStatus');
   if (st) st.textContent = '현재 활성 Sec-DB의 압축·원본 SHA-256 스냅샷을 생성하는 중...';
-  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/secdb/snapshots', {
+  renderProgressBox('mirrorExport', { label: 'Sec-DB 스냅샷 생성 및 SHA-256 계산 중...', percent: 10, state: 'active', detail: '원본 SQLite 스트리밍 해시 검증', timeText: '0s' });
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/secdb/snapshots?async=1', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ label })
   });
   if (!res) return;
-  const out = await res.json().catch(() => ({}));
+  let out = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg = 'Sec-DB 스냅샷 생성 실패: ' + (out.error || res.status);
     if (st) st.textContent = msg;
+    renderProgressBox('mirrorExport', { label: 'Sec-DB 스냅샷 실패', percent: 100, state: 'failed', detail: out.error || String(res.status), timeText: '' });
     notify(msg);
     return;
+  }
+  if (out.async && out.job_id) {
+    try { out = await pollMirrorPackJob(out.job_id, 'mirrorExport'); }
+    catch (err) {
+      const msg = 'Sec-DB 스냅샷 생성 실패: ' + (err.message || err);
+      if (st) st.textContent = msg;
+      notify(msg);
+      return;
+    }
   }
   const msg = `Sec-DB 스냅샷 생성 완료: ${out.snapshot_id} (원본 ${formatPlannerBytes(out.raw_sqlite_size || 0)} · zstd ${formatPlannerBytes(out.zst_size || 0)} · SHA-256 ${String(out.raw_sqlite_sha256 || '').slice(0, 12)})`;
   if (st) st.textContent = msg;
@@ -3366,18 +3560,32 @@ async function exportSecDbPackZip() {
   if (!toId) { notify('먼저 대상 Sec-DB 스냅샷을 선택하세요.'); return; }
   const st = byId('secdbPackExportStatus');
   if (st) st.textContent = fromId ? `Sec-DB zstd 바이너리 증분 ZIP 생성 중 (${fromId} → ${toId})...` : `Sec-DB 전체 Base ZIP 생성 중 (${toId})...`;
-  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/secdb/export', {
+  renderProgressBox('mirrorExport', {
+    label: fromId ? `Sec-DB zstd 증분 ZIP 생성 (${fromId} → ${toId})` : `Sec-DB Base ZIP 생성 (${toId})`,
+    percent: 10, state: 'active', detail: '패키징 및 Ed25519 서명 진행 중', timeText: '0s'
+  });
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/secdb/export?async=1', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ from_snapshot_id: fromId, to_snapshot_id: toId })
   });
   if (!res) return;
-  const out = await res.json().catch(() => ({}));
+  let out = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg = 'Sec-DB ZIP 생성 실패: ' + (out.error || res.status);
     if (st) st.textContent = msg;
+    renderProgressBox('mirrorExport', { label: 'Sec-DB ZIP 실패', percent: 100, state: 'failed', detail: out.error || String(res.status), timeText: '' });
     notify(msg);
     return;
+  }
+  if (out.async && out.job_id) {
+    try { out = await pollMirrorPackJob(out.job_id, 'mirrorExport'); }
+    catch (err) {
+      const msg = 'Sec-DB ZIP 생성 실패: ' + (err.message || err);
+      if (st) st.textContent = msg;
+      notify(msg);
+      return;
+    }
   }
   const savedInfo = out.saved_bytes > 0 ? ` · ${formatPlannerBytes(out.saved_bytes)} 절감` : '';
   const msg = `Sec-DB ZIP 생성 완료: ${out.zip_filename} (${formatPlannerBytes(out.zip_bytes || 0)}${savedInfo} · Ed25519 서명됨)`;
@@ -3390,18 +3598,29 @@ async function exportReleasePackZip() {
   const version = (byId('releasePackVersionInput')?.value || '').trim();
   const st = byId('releasePackExportStatus');
   if (st) st.textContent = '서버 · 에이전트 · 미러 바이너리 릴리스 ZIP 생성 중...';
-  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/release/export', {
+  renderProgressBox('mirrorExport', { label: '프로그램 릴리스 ZIP 생성 중...', percent: 15, state: 'active', detail: '바이너리 해시 · 서명 중', timeText: '0s' });
+  const res = await maintenanceFetch('superadmin', '/api/v1/mirror-ops/release/export?async=1', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ version })
   });
   if (!res) return;
-  const out = await res.json().catch(() => ({}));
+  let out = await res.json().catch(() => ({}));
   if (!res.ok) {
     const msg = '릴리스 ZIP 생성 실패: ' + (out.error || res.status);
     if (st) st.textContent = msg;
+    renderProgressBox('mirrorExport', { label: '릴리스 ZIP 실패', percent: 100, state: 'failed', detail: out.error || String(res.status), timeText: '' });
     notify(msg);
     return;
+  }
+  if (out.async && out.job_id) {
+    try { out = await pollMirrorPackJob(out.job_id, 'mirrorExport'); }
+    catch (err) {
+      const msg = '릴리스 ZIP 생성 실패: ' + (err.message || err);
+      if (st) st.textContent = msg;
+      notify(msg);
+      return;
+    }
   }
   const msg = `프로그램 릴리스 ZIP 생성 완료: ${out.zip_filename} (${formatPlannerBytes(out.zip_bytes || 0)} · 포함 바이너리 ${(out.binaries || []).join(', ')})`;
   if (st) st.textContent = msg;
@@ -3496,7 +3715,13 @@ async function syncExternalRepo() {
 }
 
 async function syncSingleRepo(repoId) {
-  notify(`${repoId} 동기화 진행 중...`);
+  const startedMs = Date.now();
+  renderProgressBox('repoIndex', {
+    label: `[1/1] ${repoId} 메타데이터 · 의존성 증분 색인 중...`,
+    percent: 25, state: 'active',
+    detail: 'repomd.xml · primary.xml 변경 여부 점검',
+    timeText: '0s'
+  });
   const res = await maintenanceFetch('reload', '/api/v1/repocache/sync', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -3504,23 +3729,94 @@ async function syncSingleRepo(repoId) {
   });
   if (!res) return;
   const data = await res.json();
-  if (!res.ok) { alert('동기화 실패: ' + (data.error || '')); return; }
+  const elapsed = formatElapsedSecs((Date.now() - startedMs) / 1000);
+  if (!res.ok) {
+    renderProgressBox('repoIndex', { label: `${repoId} 동기화 실패`, percent: 100, state: 'failed', detail: data.error || String(res.status), timeText: elapsed });
+    alert('동기화 실패: ' + (data.error || ''));
+    return;
+  }
   const synced = (data.synced_repos || [])[0] || {};
+  renderProgressBox('repoIndex', {
+    label: `${repoId} 증분 색인 완료`,
+    percent: 100, state: 'done',
+    detail: `패키지 ${synced.pkg_count || 0}개 · ${synced.cache_hit ? '변경 없음(캐시 재사용)' : '신규 색인 반영'}`,
+    timeText: elapsed
+  });
   notify(`${repoId} 동기화 완료 (${synced.pkg_count || 0} pkgs, cache_hit=${synced.cache_hit})`);
   await Promise.all([refreshAll(state.currentScanId), loadRepoSources()]);
 }
 
 async function syncAllEnabledRepos() {
-  notify('모든 활성 리포지토리 증분 동기화 진행 중...');
-  const res = await maintenanceFetch('reload', '/api/v1/repocache/sync', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ force: false })
-  });
-  if (!res) return;
-  const data = await res.json();
-  if (!res.ok) { alert('일괄 동기화 실패: ' + (data.error || '')); return; }
-  notify(`활성 리포 ${(data.synced_repos||[]).length}개 동기화 완료`);
+  const enabledRepos = (Array.isArray(state.repoSources) ? state.repoSources : [])
+    .filter(r => r && r.enabled)
+    .map(r => r.repo_id);
+  const startedMs = Date.now();
+  if (enabledRepos.length === 0) {
+    renderProgressBox('repoIndex', { label: '모든 활성 리포지터리 일괄 증분 동기화 중...', percent: 25, state: 'active', detail: '활성 저장소 목록 확인 중', timeText: '0s' });
+    const res = await maintenanceFetch('reload', '/api/v1/repocache/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force: false })
+    });
+    if (!res) return;
+    const data = await res.json();
+    const elapsed = formatElapsedSecs((Date.now() - startedMs) / 1000);
+    if (!res.ok) {
+      renderProgressBox('repoIndex', { label: '일괄 동기화 실패', percent: 100, state: 'failed', detail: data.error || String(res.status), timeText: elapsed });
+      alert('일괄 동기화 실패: ' + (data.error || ''));
+      return;
+    }
+    renderProgressBox('repoIndex', { label: `활성 리포 ${(data.synced_repos || []).length}개 증분 동기화 완료`, percent: 100, state: 'done', detail: '색인 최신화 완료', timeText: elapsed });
+    notify(`활성 리포 ${(data.synced_repos || []).length}개 동기화 완료`);
+    await Promise.all([refreshAll(state.currentScanId), loadRepoSources()]);
+    return;
+  }
+
+  let totalPkgs = 0;
+  let cacheHits = 0;
+  let updatedCount = 0;
+  const failedRepos = [];
+  for (let i = 0; i < enabledRepos.length; i++) {
+    const rid = enabledRepos[i];
+    const pct = Math.max(3, Math.round((i * 100) / enabledRepos.length));
+    renderProgressBox('repoIndex', {
+      label: `[${i + 1}/${enabledRepos.length}] ${rid} 증분 색인 중...`,
+      percent: pct, state: 'active',
+      detail: `누적 패키지 ${totalPkgs.toLocaleString()}개 · 갱신 ${updatedCount}개 · 캐시 유지 ${cacheHits}개`,
+      timeText: formatElapsedSecs((Date.now() - startedMs) / 1000)
+    });
+    const res = await maintenanceFetch('reload', '/api/v1/repocache/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force: false, repo_ids: [rid] })
+    });
+    if (!res || !res.ok) {
+      failedRepos.push(rid);
+      continue;
+    }
+    const data = await res.json().catch(() => ({}));
+    const synced = (data.synced_repos || [])[0] || {};
+    totalPkgs += Number(synced.pkg_count || 0);
+    if (synced.cache_hit) cacheHits += 1;
+    else updatedCount += 1;
+  }
+  const elapsed = formatElapsedSecs((Date.now() - startedMs) / 1000);
+  if (failedRepos.length > 0) {
+    renderProgressBox('repoIndex', {
+      label: `활성 리포 동기화 완료 (일부 오류 ${failedRepos.length}건)`,
+      percent: 100, state: 'failed',
+      detail: `성공 ${enabledRepos.length - failedRepos.length}/${enabledRepos.length} · 실패: ${failedRepos.join(', ')}`,
+      timeText: elapsed
+    });
+  } else {
+    renderProgressBox('repoIndex', {
+      label: `활성 리포 ${enabledRepos.length}개 증분 색인 완료`,
+      percent: 100, state: 'done',
+      detail: `총 패키지 ${totalPkgs.toLocaleString()}개 · 갱신 ${updatedCount}개 · 변경 없음(캐시) ${cacheHits}개`,
+      timeText: elapsed
+    });
+  }
+  notify(`활성 리포 ${enabledRepos.length - failedRepos.length}/${enabledRepos.length}개 동기화 완료`);
   await Promise.all([refreshAll(state.currentScanId), loadRepoSources()]);
 }
 

@@ -322,13 +322,80 @@ pub fn run(cfg: &MirrorConfig, opts: &RunOptions) -> Result<Vec<RepoReport>> {
     }
     let mut reports = Vec::new();
     let mut rh: Option<redhat::CdnCredentials> = None;
-    for repo in &cfg.repos {
-        if !opts.only.is_empty() && !opts.only.iter().any(|o| o == &repo.id) {
-            continue;
+
+    let active_repos: Vec<_> = cfg
+        .repos
+        .iter()
+        .filter(|repo| {
+            if !opts.only.is_empty() {
+                opts.only.iter().any(|o| o == &repo.id)
+            } else {
+                repo.enabled
+            }
+        })
+        .collect();
+    let active_feeds: Vec<_> = cfg
+        .feeds
+        .iter()
+        .filter(|feed| {
+            if !opts.only.is_empty() {
+                opts.only.iter().any(|o| o == &feed.id)
+            } else {
+                feed.enabled
+            }
+        })
+        .collect();
+    let active_runtimes: Vec<_> = cfg
+        .runtimes
+        .iter()
+        .filter(|rt| {
+            if !opts.only.is_empty() {
+                opts.only.iter().any(|o| o == &rt.id)
+            } else {
+                rt.enabled
+            }
+        })
+        .collect();
+
+    let total_units = active_repos.len() + active_feeds.len() + active_runtimes.len();
+    let mut done_units = 0usize;
+    let mut cum_dl_files = 0usize;
+    let mut cum_dl_bytes = 0u64;
+
+    let emit_progress = |done: usize,
+                         total: usize,
+                         current: &str,
+                         status: &str,
+                         dl_files: usize,
+                         dl_bytes: u64,
+                         unchanged: bool,
+                         failed: bool| {
+        if !opts.quiet {
+            let line = serde_json::json!({
+                "done": done,
+                "total": total,
+                "current": current,
+                "status": status,
+                "downloaded_files": dl_files,
+                "downloaded_bytes": dl_bytes,
+                "unchanged": unchanged,
+                "failed": failed,
+            });
+            eprintln!("[PROGRESS] {line}");
         }
-        if opts.only.is_empty() && !repo.enabled {
-            continue;
-        }
+    };
+
+    for repo in active_repos {
+        emit_progress(
+            done_units,
+            total_units,
+            &repo.id,
+            "running",
+            cum_dl_files,
+            cum_dl_bytes,
+            false,
+            false,
+        );
         let started = Instant::now();
         let mut rep = client_for(cfg, repo, &client, &mut rh, opts)
             .and_then(|c| mirror_repo(cfg, repo, &c, opts))
@@ -347,15 +414,32 @@ pub fn run(cfg: &MirrorConfig, opts: &RunOptions) -> Result<Vec<RepoReport>> {
                 .join(format!("{}.report.json", repo.id));
             write_atomic(&path, serde_json::to_string_pretty(&rep)?.as_bytes())?;
         }
+        done_units += 1;
+        cum_dl_files += rep.downloaded_files;
+        cum_dl_bytes = cum_dl_bytes.saturating_add(rep.downloaded_bytes);
+        emit_progress(
+            done_units,
+            total_units,
+            &repo.id,
+            "done",
+            cum_dl_files,
+            cum_dl_bytes,
+            rep.unchanged,
+            !rep.failed.is_empty(),
+        );
         reports.push(rep);
     }
-    for feed in &cfg.feeds {
-        if !opts.only.is_empty() && !opts.only.iter().any(|o| o == &feed.id) {
-            continue;
-        }
-        if opts.only.is_empty() && !feed.enabled {
-            continue;
-        }
+    for feed in active_feeds {
+        emit_progress(
+            done_units,
+            total_units,
+            &feed.id,
+            "running",
+            cum_dl_files,
+            cum_dl_bytes,
+            false,
+            false,
+        );
         let rep =
             feeds::mirror_feed(&cfg.dest, feed, &client, opts).unwrap_or_else(|e| RepoReport {
                 id: feed.id.clone(),
@@ -364,15 +448,32 @@ pub fn run(cfg: &MirrorConfig, opts: &RunOptions) -> Result<Vec<RepoReport>> {
                 finished_at: now_rfc3339(),
                 ..Default::default()
             });
+        done_units += 1;
+        cum_dl_files += rep.downloaded_files;
+        cum_dl_bytes = cum_dl_bytes.saturating_add(rep.downloaded_bytes);
+        emit_progress(
+            done_units,
+            total_units,
+            &feed.id,
+            "done",
+            cum_dl_files,
+            cum_dl_bytes,
+            rep.unchanged,
+            !rep.failed.is_empty(),
+        );
         reports.push(rep);
     }
-    for rt in &cfg.runtimes {
-        if !opts.only.is_empty() && !opts.only.iter().any(|o| o == &rt.id) {
-            continue;
-        }
-        if opts.only.is_empty() && !rt.enabled {
-            continue;
-        }
+    for rt in active_runtimes {
+        emit_progress(
+            done_units,
+            total_units,
+            &rt.id,
+            "running",
+            cum_dl_files,
+            cum_dl_bytes,
+            false,
+            false,
+        );
         let rep =
             runtimes::mirror_runtime(&cfg.dest, rt, &client, opts).unwrap_or_else(|e| RepoReport {
                 id: rt.id.clone(),
@@ -381,6 +482,19 @@ pub fn run(cfg: &MirrorConfig, opts: &RunOptions) -> Result<Vec<RepoReport>> {
                 finished_at: now_rfc3339(),
                 ..Default::default()
             });
+        done_units += 1;
+        cum_dl_files += rep.downloaded_files;
+        cum_dl_bytes = cum_dl_bytes.saturating_add(rep.downloaded_bytes);
+        emit_progress(
+            done_units,
+            total_units,
+            &rt.id,
+            "done",
+            cum_dl_files,
+            cum_dl_bytes,
+            rep.unchanged,
+            !rep.failed.is_empty(),
+        );
         reports.push(rep);
     }
     let pruned_any = opts.prune

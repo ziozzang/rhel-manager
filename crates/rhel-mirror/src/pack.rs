@@ -87,6 +87,17 @@ impl Default for SnapshotOptions {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PackProgress {
+    pub stage: String,
+    pub current_item: String,
+    pub done_items: usize,
+    pub total_items: usize,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotDiff {
     pub kind: String, // "base" or "incremental"
@@ -566,6 +577,15 @@ pub fn create_snapshot(
     mirror_root: &Path,
     opts: &SnapshotOptions,
 ) -> Result<MirrorSnapshotManifest> {
+    create_snapshot_with_progress(mirror_root, opts, None)
+}
+
+/// Captures an immutable snapshot manifest with optional live progress reporting.
+pub fn create_snapshot_with_progress(
+    mirror_root: &Path,
+    opts: &SnapshotOptions,
+    progress: Option<&dyn Fn(PackProgress)>,
+) -> Result<MirrorSnapshotManifest> {
     let existing = list_snapshots(mirror_root)?;
     let (parent_snapshot_id, next_seq) = match existing.first() {
         Some(prev) => (Some(prev.snapshot_id.clone()), prev.sequence_number + 1),
@@ -615,8 +635,21 @@ pub fn create_snapshot(
 
     let mut repos_map = BTreeMap::new();
     let mut unique_blobs: BTreeMap<String, u64> = BTreeMap::new();
+    let total_repos = selected_repos.len();
 
-    for repo_id in selected_repos {
+    for (idx, repo_id) in selected_repos.into_iter().enumerate() {
+        if let Some(cb) = progress {
+            let pct = (idx * 85).checked_div(total_repos).unwrap_or(50).min(85) as u8;
+            cb(PackProgress {
+                stage: "scanning_repos".to_string(),
+                current_item: repo_id.clone(),
+                done_items: idx,
+                total_items: total_repos,
+                done_bytes: 0,
+                total_bytes: 0,
+                percent: pct,
+            });
+        }
         let repo_dir = repos_root.join(&repo_id);
         let repodata_dir = repo_dir.join("repodata");
         let repodata = collect_tree_digests(&repodata_dir, "")?;
@@ -634,6 +667,17 @@ pub fn create_snapshot(
                 packages,
             },
         );
+    }
+    if let Some(cb) = progress {
+        cb(PackProgress {
+            stage: "finalizing_manifest".to_string(),
+            current_item: "keys/feeds/runtimes".to_string(),
+            done_items: total_repos,
+            total_items: total_repos,
+            done_bytes: 0,
+            total_bytes: 0,
+            percent: 90,
+        });
     }
 
     let keys = if opts.include_keys {
@@ -880,6 +924,28 @@ pub fn export_pack_zip<F>(
 where
     F: FnOnce(&[u8]) -> Result<PackSignature>,
 {
+    export_pack_zip_with_progress(
+        mirror_root,
+        from_snapshot_id,
+        to_snapshot_id,
+        out_zip_path,
+        signer,
+        None,
+    )
+}
+
+/// Exports Base/Incremental packed `.zip` archive with live progress reporting.
+pub fn export_pack_zip_with_progress<F>(
+    mirror_root: &Path,
+    from_snapshot_id: Option<&str>,
+    to_snapshot_id: &str,
+    out_zip_path: &Path,
+    signer: Option<F>,
+    progress: Option<&dyn Fn(PackProgress)>,
+) -> Result<ExportReport>
+where
+    F: FnOnce(&[u8]) -> Result<PackSignature>,
+{
     let target = load_snapshot(mirror_root, to_snapshot_id)?;
     let base = match from_snapshot_id {
         Some(id) if !id.trim().is_empty() => Some(load_snapshot(mirror_root, id)?),
@@ -927,7 +993,21 @@ where
     let mut included_files: BTreeMap<String, FileDigest> = BTreeMap::new();
 
     // 1. Pack new CAS RPM blobs (Stored — RPMs are already compressed).
-    for (sha, expected_size) in &blobs_to_pack {
+    let total_blobs = blobs_to_pack.len();
+    let total_blob_bytes: u64 = blobs_to_pack.values().copied().sum();
+    let mut done_blob_bytes = 0u64;
+    if let Some(cb) = progress {
+        cb(PackProgress {
+            stage: "packing_blobs".to_string(),
+            current_item: format!("RPM 블롭 {total_blobs}개 패킹 시작"),
+            done_items: 0,
+            total_items: total_blobs,
+            done_bytes: 0,
+            total_bytes: total_blob_bytes,
+            percent: 5,
+        });
+    }
+    for (idx, (sha, expected_size)) in blobs_to_pack.iter().enumerate() {
         let src = locate_source_blob(mirror_root, sha, &target)
             .ok_or_else(|| anyhow!("missing source RPM blob sha256={sha} in mirror"))?;
         let entry = pool_blob_rel(sha);
@@ -941,11 +1021,48 @@ where
                 dig.sha256
             );
         }
-        included_blobs.insert(sha.clone(), dig.size.max(*expected_size));
+        let sz = dig.size.max(*expected_size);
+        done_blob_bytes = done_blob_bytes.saturating_add(sz);
+        included_blobs.insert(sha.clone(), sz);
         included_files.insert(entry, dig);
+        if let Some(cb) = progress {
+            let pct = done_blob_bytes
+                .saturating_mul(80)
+                .checked_div(total_blob_bytes)
+                .map(|v| (5 + v) as u8)
+                .or_else(|| {
+                    ((idx + 1) * 80)
+                        .checked_div(total_blobs)
+                        .map(|v| (5 + v) as u8)
+                })
+                .unwrap_or(85);
+            cb(PackProgress {
+                stage: "packing_blobs".to_string(),
+                current_item: src
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| sha[..12.min(sha.len())].to_string()),
+                done_items: idx + 1,
+                total_items: total_blobs,
+                done_bytes: done_blob_bytes,
+                total_bytes: total_blob_bytes,
+                percent: pct.min(85),
+            });
+        }
     }
 
     // 2. Pack repodata for all changed repositories.
+    if let Some(cb) = progress {
+        cb(PackProgress {
+            stage: "packing_metadata".to_string(),
+            current_item: format!("변경 리포 {}개 메타데이터 패킹", changed_repos.len()),
+            done_items: total_blobs,
+            total_items: total_blobs,
+            done_bytes: done_blob_bytes,
+            total_bytes: total_blob_bytes,
+            percent: 88,
+        });
+    }
     for rid in &changed_repos {
         if let Some(trepo) = target.repos.get(rid) {
             for rel in trepo.repodata.keys() {
@@ -1144,6 +1261,20 @@ pub fn import_pack_zip<V>(
 where
     V: FnOnce(&[u8], &PackSignature) -> Result<()>,
 {
+    import_pack_zip_with_progress(mirror_root, zip_path, opts, verifier, None)
+}
+
+/// Imports a Base or Incremental packed `.zip` bundle with live progress reporting.
+pub fn import_pack_zip_with_progress<V>(
+    mirror_root: &Path,
+    zip_path: &Path,
+    opts: &ImportOptions,
+    verifier: Option<V>,
+    progress: Option<&dyn Fn(PackProgress)>,
+) -> Result<ImportReport>
+where
+    V: FnOnce(&[u8], &PackSignature) -> Result<()>,
+{
     let file = File::open(zip_path).with_context(|| format!("open {}", zip_path.display()))?;
     let mut archive = ZipArchive::new(file).context("open ZIP archive")?;
 
@@ -1249,27 +1380,80 @@ where
     let mut blobs_added = 0usize;
     let mut blobs_reused = 0usize;
     let mut bytes_extracted = 0u64;
+    let total_blobs = manifest.included_blobs.len();
+    let total_bytes: u64 = manifest.included_blobs.values().copied().sum();
+    let mut done_bytes = 0u64;
 
-    for sha in manifest.included_blobs.keys() {
+    if let Some(cb) = progress {
+        cb(PackProgress {
+            stage: "extracting_blobs".to_string(),
+            current_item: format!("RPM 블롭 {total_blobs}개 무결성 검증·반입 중"),
+            done_items: 0,
+            total_items: total_blobs,
+            done_bytes: 0,
+            total_bytes,
+            percent: 15,
+        });
+    }
+
+    for (idx, (sha, exp_sz)) in manifest.included_blobs.iter().enumerate() {
         if !is_valid_sha256(sha) {
             bail!("invalid sha256 in pack manifest: {sha}");
         }
         let dst = pool_blob_path(mirror_root, sha);
+        let mut reused = false;
         if dst.is_file() {
             if let Ok(existing) = hash_file_sha256(&dst) {
                 if existing.sha256.eq_ignore_ascii_case(sha) {
                     blobs_reused += 1;
-                    continue;
+                    done_bytes = done_bytes.saturating_add(*exp_sz);
+                    reused = true;
                 }
             }
         }
-        let entry_name = pool_blob_rel(sha);
-        let mut ent = archive
-            .by_name(&entry_name)
-            .with_context(|| format!("missing blob {entry_name} in ZIP"))?;
-        let n = extract_verified_entry(&mut ent, &dst, sha)?;
-        blobs_added += 1;
-        bytes_extracted = bytes_extracted.saturating_add(n);
+        if !reused {
+            let entry_name = pool_blob_rel(sha);
+            let mut ent = archive
+                .by_name(&entry_name)
+                .with_context(|| format!("missing blob {entry_name} in ZIP"))?;
+            let n = extract_verified_entry(&mut ent, &dst, sha)?;
+            blobs_added += 1;
+            bytes_extracted = bytes_extracted.saturating_add(n);
+            done_bytes = done_bytes.saturating_add(n);
+        }
+        if let Some(cb) = progress {
+            let pct = done_bytes
+                .saturating_mul(65)
+                .checked_div(total_bytes)
+                .map(|v| (15 + v) as u8)
+                .or_else(|| {
+                    ((idx + 1) * 65)
+                        .checked_div(total_blobs)
+                        .map(|v| (15 + v) as u8)
+                })
+                .unwrap_or(80);
+            cb(PackProgress {
+                stage: "extracting_blobs".to_string(),
+                current_item: sha[..12.min(sha.len())].to_string(),
+                done_items: idx + 1,
+                total_items: total_blobs,
+                done_bytes,
+                total_bytes,
+                percent: pct.min(80),
+            });
+        }
+    }
+
+    if let Some(cb) = progress {
+        cb(PackProgress {
+            stage: "applying_repos".to_string(),
+            current_item: "리포지터리 원자적 교체 및 SHA-256 동일성 검증".to_string(),
+            done_items: total_blobs,
+            total_items: total_blobs,
+            done_bytes,
+            total_bytes,
+            percent: 85,
+        });
     }
 
     // 5. Update changed repositories atomically (link RPMs from CAS -> swap repodata last -> update state).

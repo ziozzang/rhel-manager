@@ -278,6 +278,39 @@
   .expand-sub-title { font-size: 12px; font-weight: 700; color: var(--text); margin: 10px 0 5px; }
   .expand-sub-title:first-of-type { margin-top: 4px; }
   .has-tip { text-decoration: underline dotted var(--edge); text-underline-offset: 3px; cursor: help; }
+  .progress-box {
+    margin-top: 8px; padding: 9px 11px;
+    border: 1px solid var(--border); border-radius: 7px;
+    background: var(--panel-alt);
+  }
+  .progress-head {
+    display: flex; justify-content: space-between; align-items: center;
+    gap: 8px; font-size: 12px; font-weight: 600; margin-bottom: 6px;
+  }
+  .progress-pct { font-variant-numeric: tabular-nums; font-family: var(--mono); color: var(--accent); }
+  .progress-track {
+    width: 100%; height: 9px; border-radius: 999px;
+    background: var(--border); overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%; width: 0%; border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent), #0ea5e9);
+    transition: width 0.25s ease;
+  }
+  .progress-fill.done { background: var(--safe, #15803d); }
+  .progress-fill.failed { background: var(--crit, #b91c1c); }
+  .progress-fill.active {
+    background-size: 200% 100%;
+    animation: elProgressShimmer 1.6s linear infinite;
+  }
+  @keyframes elProgressShimmer {
+    0% { background-position: 200% 0; }
+    100% { background-position: 0% 0; }
+  }
+  .progress-sub {
+    margin-top: 5px; font-size: 11.5px; color: var(--muted);
+    display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
   .entity-link {
     display: inline; padding: 0; margin: 0; min-height: 0; border: 0;
     background: transparent; color: var(--link); font: inherit; font-weight: 600;
@@ -612,6 +645,17 @@
         <label title="업스트림에서 사라진 구버전 패키지를 정리합니다"><input type="checkbox" id="mirrorSyncPruneChk" /> 미사용 파일 정리 (Prune)</label>
         <button type="button" class="sm primary" id="mirrorSyncRunBtn" data-click="runRemoteMirrorSync">원격 → 로컬 미러 동기화 실행</button>
       </div>
+      <div id="mirrorSyncProgressBox" class="progress-box" hidden>
+        <div class="progress-head">
+          <span id="mirrorSyncProgressLabel">원격 → 로컬 미러 증분 동기화 준비 중...</span>
+          <span id="mirrorSyncProgressPct" class="progress-pct">0%</span>
+        </div>
+        <div class="progress-track"><div id="mirrorSyncProgressFill" class="progress-fill active" style="width:0%;"></div></div>
+        <div class="progress-sub">
+          <span id="mirrorSyncProgressDetail">-</span>
+          <span id="mirrorSyncProgressTime" class="mono">0s</span>
+        </div>
+      </div>
       <pre id="mirrorSyncLogBox" class="code-box" style="max-height:180px;overflow:auto;margin-top:8px;white-space:pre-wrap;text-align:left;" hidden></pre>
     </div>
 
@@ -697,6 +741,18 @@
             </div>
           </details>
 
+          <div id="mirrorExportProgressBox" class="progress-box" hidden>
+            <div class="progress-head">
+              <span id="mirrorExportProgressLabel">스냅샷 / ZIP 반출 작업 진행 중...</span>
+              <span id="mirrorExportProgressPct" class="progress-pct">0%</span>
+            </div>
+            <div class="progress-track"><div id="mirrorExportProgressFill" class="progress-fill active" style="width:0%;"></div></div>
+            <div class="progress-sub">
+              <span id="mirrorExportProgressDetail">-</span>
+              <span id="mirrorExportProgressTime" class="mono">0s</span>
+            </div>
+          </div>
+
           <div style="margin-top:8px;border-top:1px solid var(--border);padding-top:8px;">
             <div style="font-size:12px;font-weight:700;margin-bottom:4px;">생성된 ZIP 반출 파일 목록 (리포 · Sec-DB · 릴리스)</div>
             <div id="mirrorExportFilesList" style="font-size:12px;color:var(--muted);">생성된 ZIP 파일이 없습니다.</div>
@@ -723,6 +779,17 @@
             <label title="PACK_SIGNATURE.json의 Ed25519 서명이 반드시 있어야 반입을 허용합니다"><input type="checkbox" id="mirrorImportRequireSig" /> Ed25519 서명 필수</label>
             <label title="새 스냅샷 목록에 없는 구버전 RPM 링크를 정리합니다"><input type="checkbox" id="mirrorImportPrune" checked /> 구버전 링크 정리</label>
           </div>
+          <div id="mirrorImportProgressBox" class="progress-box" hidden>
+            <div class="progress-head">
+              <span id="mirrorImportProgressLabel">ZIP 반입 진행 중...</span>
+              <span id="mirrorImportProgressPct" class="progress-pct">0%</span>
+            </div>
+            <div class="progress-track"><div id="mirrorImportProgressFill" class="progress-fill active" style="width:0%;"></div></div>
+            <div class="progress-sub">
+              <span id="mirrorImportProgressDetail">-</span>
+              <span id="mirrorImportProgressTime" class="mono">0s</span>
+            </div>
+          </div>
           <div id="mirrorImportStatus" class="status-banner" style="margin-top:6px;"></div>
           <div style="border-top:1px solid var(--border);margin-top:10px;padding-top:8px;">
             <div style="font-size:12px;font-weight:700;margin-bottom:4px;">스냅샷 · 반입 이력</div>
@@ -737,6 +804,17 @@
         <div class="card-title">
           <span>등록된 저장소 · 미러</span>
           <div class="toolbar-group"><button data-click="loadRepoSources">목록 조회</button><button data-click="reloadLocalRepos">색인 다시 만들기</button><button class="primary" data-click="syncAllEnabledRepos">활성 저장소 동기화</button></div>
+        </div>
+        <div id="repoIndexProgressBox" class="progress-box" hidden style="margin-bottom:6px;">
+          <div class="progress-head">
+            <span id="repoIndexProgressLabel">저장소 색인 증분 동기화 진행 중...</span>
+            <span id="repoIndexProgressPct" class="progress-pct">0%</span>
+          </div>
+          <div class="progress-track"><div id="repoIndexProgressFill" class="progress-fill active" style="width:0%;"></div></div>
+          <div class="progress-sub">
+            <span id="repoIndexProgressDetail">-</span>
+            <span id="repoIndexProgressTime" class="mono">0s</span>
+          </div>
         </div>
       </div>
       <div class="list-tools" data-list="repoSourcesBody"><input type="search" aria-label="저장소 검색" placeholder="저장소 검색"><select aria-label="저장소 정렬"><option value="">기본 순서</option><option value="asc">저장소 ID 오름차순</option><option value="desc">저장소 ID 내림차순</option></select></div>

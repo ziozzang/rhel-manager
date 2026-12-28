@@ -10,14 +10,16 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rhel_mirror::pack::{
-    create_snapshot, diff_snapshots, export_pack_zip, exports_dir, import_pack_zip,
-    list_export_packs, list_import_history, list_snapshot_pins, list_snapshots, set_snapshot_pin,
-    validate_safe_id, ImportOptions, PackSignature, SnapshotOptions,
+    create_snapshot_with_progress, diff_snapshots, export_pack_zip_with_progress, exports_dir,
+    import_pack_zip_with_progress, list_export_packs, list_import_history, list_snapshot_pins,
+    list_snapshots, set_snapshot_pin, validate_safe_id, ImportOptions, PackProgress, PackSignature,
+    SnapshotOptions,
 };
 use rhel_mirror::secdb_pack::{
     create_secdb_snapshot, export_release_pack_zip, export_secdb_pack_zip,
@@ -44,6 +46,264 @@ struct MirrorSyncState {
 fn sync_state() -> &'static Mutex<MirrorSyncState> {
     static STATE: OnceLock<Mutex<MirrorSyncState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(MirrorSyncState::default()))
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PackJobRecord {
+    job_id: String,
+    kind: String,
+    status: String, // "running" | "done" | "failed"
+    stage: String,
+    message: String,
+    current_item: String,
+    done_items: usize,
+    total_items: usize,
+    done_bytes: u64,
+    total_bytes: u64,
+    percent: u8,
+    started_at: u64,
+    finished_at: u64,
+    elapsed_secs: u64,
+    result: Option<Value>,
+    error: Option<String>,
+}
+
+fn pack_jobs() -> &'static Mutex<BTreeMap<String, PackJobRecord>> {
+    static JOBS: OnceLock<Mutex<BTreeMap<String, PackJobRecord>>> = OnceLock::new();
+    JOBS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn next_pack_job_id() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("mjob-{}-{n:04}", unix_now())
+}
+
+fn is_async_query(query: &BTreeMap<String, String>) -> bool {
+    query
+        .get("async")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn start_pack_job(kind: &str, stage: &str, message: &str) -> String {
+    let id = next_pack_job_id();
+    let now = unix_now();
+    let rec = PackJobRecord {
+        job_id: id.clone(),
+        kind: kind.to_string(),
+        status: "running".to_string(),
+        stage: stage.to_string(),
+        message: message.to_string(),
+        current_item: String::new(),
+        done_items: 0,
+        total_items: 0,
+        done_bytes: 0,
+        total_bytes: 0,
+        percent: 2,
+        started_at: now,
+        finished_at: 0,
+        elapsed_secs: 0,
+        result: None,
+        error: None,
+    };
+    if let Ok(mut map) = pack_jobs().lock() {
+        while map.len() >= 32 {
+            if let Some(oldest) = map.keys().next().cloned() {
+                map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        map.insert(id.clone(), rec);
+    }
+    id
+}
+
+fn update_pack_job_progress(job_id: &str, p: &PackProgress, message: Option<&str>) {
+    if let Ok(mut map) = pack_jobs().lock() {
+        if let Some(rec) = map.get_mut(job_id) {
+            rec.stage = p.stage.clone();
+            rec.current_item = p.current_item.clone();
+            rec.done_items = p.done_items;
+            rec.total_items = p.total_items;
+            rec.done_bytes = p.done_bytes;
+            rec.total_bytes = p.total_bytes;
+            rec.percent = p.percent.min(99);
+            rec.elapsed_secs = unix_now().saturating_sub(rec.started_at);
+            if let Some(m) = message {
+                rec.message = m.to_string();
+            }
+        }
+    }
+}
+
+fn update_pack_job_stage(job_id: &str, stage: &str, message: &str, percent: u8) {
+    if let Ok(mut map) = pack_jobs().lock() {
+        if let Some(rec) = map.get_mut(job_id) {
+            rec.stage = stage.to_string();
+            rec.message = message.to_string();
+            rec.percent = percent.min(99);
+            rec.elapsed_secs = unix_now().saturating_sub(rec.started_at);
+        }
+    }
+}
+
+fn finish_pack_job(job_id: &str, result: Value, message: &str) {
+    if let Ok(mut map) = pack_jobs().lock() {
+        if let Some(rec) = map.get_mut(job_id) {
+            let now = unix_now();
+            rec.status = "done".to_string();
+            rec.stage = "done".to_string();
+            rec.message = message.to_string();
+            rec.percent = 100;
+            rec.finished_at = now;
+            rec.elapsed_secs = now.saturating_sub(rec.started_at);
+            rec.result = Some(result);
+        }
+    }
+}
+
+fn fail_pack_job(job_id: &str, err: String) {
+    if let Ok(mut map) = pack_jobs().lock() {
+        if let Some(rec) = map.get_mut(job_id) {
+            let now = unix_now();
+            rec.status = "failed".to_string();
+            rec.stage = "failed".to_string();
+            rec.message = err.clone();
+            rec.finished_at = now;
+            rec.elapsed_secs = now.saturating_sub(rec.started_at);
+            rec.error = Some(err);
+        }
+    }
+}
+
+fn count_enabled_items_in_config(cfg_path: &Path) -> usize {
+    let Ok(raw) = fs::read(cfg_path) else {
+        return 0;
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+        return 0;
+    };
+    let mut n = 0usize;
+    for key in ["repos", "feeds", "runtimes"] {
+        if let Some(arr) = v.get(key).and_then(Value::as_array) {
+            for item in arr {
+                let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                if enabled {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+fn compute_sync_progress(st: &MirrorSyncState, cfg_dir: Option<&Path>) -> Value {
+    let groups: Vec<&str> = match st.group.as_str() {
+        "" | "all" => vec!["security-feeds", "runtimes", "public", "subscription"],
+        other => vec![other],
+    };
+    let mut group_totals: BTreeMap<String, usize> = BTreeMap::new();
+    let mut grand_total = 0usize;
+    if let Some(cd) = cfg_dir {
+        for g in &groups {
+            let cnt = count_enabled_items_in_config(&cd.join(format!("mirror-rhel9-{g}.json")));
+            group_totals.insert((*g).to_string(), cnt);
+            grand_total += cnt;
+        }
+    }
+
+    let mut current_group = groups.first().copied().unwrap_or("").to_string();
+    let mut completed_groups = 0usize;
+    let mut group_done: BTreeMap<String, usize> = BTreeMap::new();
+    let mut current_repo = String::new();
+    let mut cur_status = String::new();
+    let mut dl_files = 0usize;
+    let mut dl_bytes = 0u64;
+    let mut group_dl_files: BTreeMap<String, usize> = BTreeMap::new();
+    let mut group_dl_bytes: BTreeMap<String, u64> = BTreeMap::new();
+
+    if !st.log_path.is_empty() {
+        if let Ok(raw) = fs::read_to_string(&st.log_path) {
+            for line in raw.lines() {
+                if let Some(idx) = line.find("--- syncing ") {
+                    let rest = &line[idx + 12..];
+                    if let Some(g) = rest.split_whitespace().next() {
+                        current_group = g.to_string();
+                    }
+                } else if line.contains(" OK ---") || line.contains(" FAILED (") {
+                    completed_groups += 1;
+                    if let Some(&tot) = group_totals.get(&current_group) {
+                        group_done.insert(current_group.clone(), tot);
+                    }
+                } else if let Some(pos) = line.find("[PROGRESS] ") {
+                    let jstr = &line[pos + 11..];
+                    if let Ok(v) = serde_json::from_str::<Value>(jstr) {
+                        let d = v.get("done").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let t = v.get("total").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        if t > 0 {
+                            let prev = group_totals.insert(current_group.clone(), t).unwrap_or(0);
+                            grand_total = grand_total.saturating_sub(prev) + t;
+                        }
+                        group_done.insert(current_group.clone(), d);
+                        if let Some(c) = v.get("current").and_then(Value::as_str) {
+                            current_repo = c.to_string();
+                        }
+                        if let Some(s) = v.get("status").and_then(Value::as_str) {
+                            cur_status = s.to_string();
+                        }
+                        let gf = v.get("downloaded_files").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let gb = v.get("downloaded_bytes").and_then(Value::as_u64).unwrap_or(0);
+                        group_dl_files.insert(current_group.clone(), gf);
+                        group_dl_bytes.insert(current_group.clone(), gb);
+                    }
+                }
+            }
+        }
+    }
+
+    let completed_items: usize = group_done.values().sum();
+    for v in group_dl_files.values() {
+        dl_files += *v;
+    }
+    for v in group_dl_bytes.values() {
+        dl_bytes = dl_bytes.saturating_add(*v);
+    }
+
+    let now = unix_now();
+    let elapsed_secs = if st.started_at > 0 {
+        let end = if st.running { now } else { st.finished_at.max(st.started_at) };
+        end.saturating_sub(st.started_at)
+    } else {
+        0
+    };
+
+    let percent: u8 = if !st.running && st.finished_at > 0 && st.last_exit_code == Some(0) {
+        100
+    } else if let Some(v) = (completed_items * 100).checked_div(grand_total) {
+        let raw = v.min(99) as u8;
+        if st.running && raw == 0 { 2 } else { raw }
+    } else if let Some(v) = (completed_groups * 100).checked_div(groups.len()) {
+        let raw = v.min(99) as u8;
+        if st.running && raw == 0 { 2 } else { raw }
+    } else {
+        0
+    };
+
+    json!({
+        "running": st.running,
+        "current_group": current_group,
+        "current_repo": current_repo,
+        "current_status": cur_status,
+        "completed_groups": completed_groups.min(groups.len()),
+        "total_groups": groups.len(),
+        "completed_items": completed_items.min(grand_total.max(completed_items)),
+        "total_items": grand_total,
+        "downloaded_files": dl_files,
+        "downloaded_bytes": dl_bytes,
+        "elapsed_secs": elapsed_secs,
+        "percent": percent,
+    })
 }
 
 fn unix_now() -> u64 {
@@ -134,7 +394,7 @@ pub(super) fn handle_mirror_ops_route(
     query: &BTreeMap<String, String>,
     body: &[u8],
     admin_actor: &str,
-    state: &AppState,
+    state: &Arc<AppState>,
 ) {
     let trimmed = path
         .trim_start_matches("/api/v1/mirror-ops/")
@@ -148,22 +408,60 @@ pub(super) fn handle_mirror_ops_route(
     match (method, parts.as_slice()) {
         ("GET", ["sync", "status"]) => handle_sync_status(stream, state),
         ("POST", ["sync", "run"]) => handle_sync_run(stream, body, admin_actor, state),
+        ("GET", ["jobs"]) => handle_list_pack_jobs(stream),
+        ("GET", ["jobs", job_id]) => handle_get_pack_job(stream, job_id),
         ("GET", ["snapshots"]) => handle_list_snapshots(stream, state),
-        ("POST", ["snapshots"]) => handle_create_snapshot(stream, body, admin_actor, state),
+        ("POST", ["snapshots"]) => handle_create_snapshot(stream, query, body, admin_actor, state),
         ("POST", ["snapshots", "pin"]) => handle_pin_snapshot(stream, body, admin_actor, state),
         ("POST", ["diff"]) => handle_diff_snapshots(stream, body, state),
-        ("POST", ["export"]) => handle_export_pack(stream, body, admin_actor, state),
+        ("POST", ["export"]) => handle_export_pack(stream, query, body, admin_actor, state),
         ("GET", ["secdb", "snapshots"]) => handle_list_secdb_snapshots(stream, state),
-        ("POST", ["secdb", "snapshots"]) => handle_create_secdb_snapshot(stream, body, admin_actor, state),
-        ("POST", ["secdb", "export"]) => handle_export_secdb_pack(stream, body, admin_actor, state),
-        ("POST", ["release", "export"]) => handle_export_release_pack(stream, body, admin_actor, state),
+        ("POST", ["secdb", "snapshots"]) => {
+            handle_create_secdb_snapshot(stream, query, body, admin_actor, state)
+        }
+        ("POST", ["secdb", "export"]) => {
+            handle_export_secdb_pack(stream, query, body, admin_actor, state)
+        }
+        ("POST", ["release", "export"]) => {
+            handle_export_release_pack(stream, query, body, admin_actor, state)
+        }
         ("POST", ["db", "compact"]) => handle_compact_db(stream, admin_actor, state),
         ("GET", ["backup", "state"]) => handle_backup_state(stream, admin_actor, state),
         ("GET", ["exports", filename]) => handle_download_export(stream, filename, state),
         ("POST", ["import"]) => handle_import_upload(stream, query, body, admin_actor, state),
-        ("POST", ["import-path"]) => handle_import_path(stream, body, admin_actor, state),
+        ("POST", ["import-path"]) => handle_import_path(stream, query, body, admin_actor, state),
         _ => send_error(stream, 404, "unknown mirror-ops endpoint"),
     }
+}
+
+fn handle_list_pack_jobs(stream: &mut TcpStream) {
+    let mut jobs: Vec<PackJobRecord> = pack_jobs()
+        .lock()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
+    let now = unix_now();
+    for j in &mut jobs {
+        if j.status == "running" {
+            j.elapsed_secs = now.saturating_sub(j.started_at);
+        }
+    }
+    jobs.sort_by_key(|a| std::cmp::Reverse(a.started_at));
+    send_serde_json(stream, 200, &json!({ "jobs": jobs }));
+}
+
+fn handle_get_pack_job(stream: &mut TcpStream, job_id: &str) {
+    let found = pack_jobs()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(job_id).cloned());
+    let Some(mut job) = found else {
+        send_error(stream, 404, "pack job not found");
+        return;
+    };
+    if job.status == "running" {
+        job.elapsed_secs = unix_now().saturating_sub(job.started_at);
+    }
+    send_serde_json(stream, 200, &job);
 }
 
 fn handle_sync_status(stream: &mut TcpStream, state: &AppState) {
@@ -203,6 +501,8 @@ fn handle_sync_status(stream: &mut TcpStream, state: &AppState) {
         newest.map(|(_, p)| tail_lines(&p, 60)).unwrap_or_default()
     };
 
+    let cfg_dir = find_mirror_config_dir();
+    let progress = compute_sync_progress(&st, cfg_dir.as_deref());
     send_serde_json(
         stream,
         200,
@@ -210,6 +510,7 @@ fn handle_sync_status(stream: &mut TcpStream, state: &AppState) {
             "mirror_root": mirror_root.display().to_string(),
             "mirror_bin_available": find_mirror_binary(state).is_some(),
             "sync": st,
+            "progress": progress,
             "last_auto_summary": last_auto_summary,
             "log_tail": log_tail,
         }),
@@ -514,9 +815,10 @@ fn handle_list_secdb_snapshots(stream: &mut TcpStream, state: &AppState) {
 
 fn handle_create_secdb_snapshot(
     stream: &mut TcpStream,
+    query: &BTreeMap<String, String>,
     body: &[u8],
     admin_actor: &str,
-    state: &AppState,
+    state: &Arc<AppState>,
 ) {
     #[derive(Deserialize, Default)]
     struct Req {
@@ -540,7 +842,6 @@ fn handle_create_secdb_snapshot(
     let source_path = if !req.source_path.trim().is_empty() {
         PathBuf::from(req.source_path.trim())
     } else {
-        // Prefer latest built SQLite Sec-DB (or active zst/sqlite file)
         let active = PathBuf::from(state.secdb_path.read().unwrap().clone());
         let zst_cand = active.with_file_name("rhel9-secdb.sqlite.zst");
         if active.is_file()
@@ -555,37 +856,119 @@ fn handle_create_secdb_snapshot(
             active
         }
     };
-    let mirror_root = state.stream_gateway.mirror_root();
-    let ver = jiff::Timestamp::now().to_string();
-    match create_secdb_snapshot(
-        mirror_root,
-        &source_path,
-        req.snapshot_id.as_deref(),
-        &req.label,
-        &ver,
-    ) {
-        Ok(snap) => {
-            state.audit.record(
-                admin_actor,
-                "mirror_ops.secdb.snapshot",
-                &snap.snapshot_id,
-                "ok",
-                &format!(
-                    "raw_sha256={} raw_bytes={} zst_bytes={}",
-                    snap.raw_sqlite_sha256, snap.raw_sqlite_size, snap.zst_size
-                ),
+
+    let run_fn = |st: &AppState, actor: &str, job_id: Option<&str>| -> Result<Value, String> {
+        let mirror_root = st.stream_gateway.mirror_root();
+        let ver = jiff::Timestamp::now().to_string();
+        if let Some(jid) = job_id {
+            let src_sz = fs::metadata(&source_path).map(|m| m.len()).unwrap_or(0);
+            update_pack_job_progress(
+                jid,
+                &PackProgress {
+                    stage: "hashing_secdb".to_string(),
+                    current_item: source_path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    done_items: 0,
+                    total_items: 1,
+                    done_bytes: 0,
+                    total_bytes: src_sz,
+                    percent: 25,
+                },
+                Some("활성 Sec-DB 압축·원본 SQLite SHA-256 스냅샷 생성 중..."),
             );
-            send_serde_json(stream, 201, &snap);
         }
-        Err(e) => send_error(stream, 400, &format!("create Sec-DB snapshot failed: {e:#}")),
+        let snap = create_secdb_snapshot(
+            mirror_root,
+            &source_path,
+            req.snapshot_id.as_deref(),
+            &req.label,
+            &ver,
+        )
+        .map_err(|e| format!("create Sec-DB snapshot failed: {e:#}"))?;
+        st.audit.record(
+            actor,
+            "mirror_ops.secdb.snapshot",
+            &snap.snapshot_id,
+            "ok",
+            &format!(
+                "raw_sha256={} raw_bytes={} zst_bytes={}",
+                snap.raw_sqlite_sha256, snap.raw_sqlite_size, snap.zst_size
+            ),
+        );
+        Ok(serde_json::to_value(&snap).unwrap_or_else(|_| json!({})))
+    };
+
+    if is_async_query(query) {
+        let job_id = start_pack_job(
+            "secdb_snapshot",
+            "preparing",
+            "Sec-DB 스냅샷 생성 준비 중...",
+        );
+        let jid = job_id.clone();
+        let st = Arc::clone(state);
+        let actor = admin_actor.to_string();
+        let snap_id = req.snapshot_id.clone();
+        let label = req.label.clone();
+        thread::spawn(move || {
+            let mirror_root = st.stream_gateway.mirror_root();
+            let ver = jiff::Timestamp::now().to_string();
+            let src_sz = fs::metadata(&source_path).map(|m| m.len()).unwrap_or(0);
+            update_pack_job_progress(
+                &jid,
+                &PackProgress {
+                    stage: "hashing_secdb".to_string(),
+                    current_item: source_path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    done_items: 0,
+                    total_items: 1,
+                    done_bytes: 0,
+                    total_bytes: src_sz,
+                    percent: 30,
+                },
+                Some("활성 Sec-DB 압축·원본 SQLite SHA-256 계산 중..."),
+            );
+            match create_secdb_snapshot(mirror_root, &source_path, snap_id.as_deref(), &label, &ver) {
+                Ok(snap) => {
+                    st.audit.record(
+                        &actor,
+                        "mirror_ops.secdb.snapshot",
+                        &snap.snapshot_id,
+                        "ok",
+                        &format!(
+                            "raw_sha256={} raw_bytes={} zst_bytes={}",
+                            snap.raw_sqlite_sha256, snap.raw_sqlite_size, snap.zst_size
+                        ),
+                    );
+                    let msg = format!("Sec-DB 스냅샷 생성 완료: {}", snap.snapshot_id);
+                    finish_pack_job(
+                        &jid,
+                        serde_json::to_value(&snap).unwrap_or_else(|_| json!({})),
+                        &msg,
+                    );
+                }
+                Err(e) => fail_pack_job(&jid, format!("create Sec-DB snapshot failed: {e:#}")),
+            }
+        });
+        send_serde_json(stream, 202, &json!({ "async": true, "job_id": job_id }));
+        return;
+    }
+
+    match run_fn(state, admin_actor, None) {
+        Ok(val) => send_serde_json(stream, 201, &val),
+        Err(e) => send_error(stream, 400, &e),
     }
 }
 
 fn handle_export_secdb_pack(
     stream: &mut TcpStream,
+    query: &BTreeMap<String, String>,
     body: &[u8],
     admin_actor: &str,
-    state: &AppState,
+    state: &Arc<AppState>,
 ) {
     #[derive(Deserialize)]
     struct Req {
@@ -622,58 +1005,90 @@ fn handle_export_secdb_pack(
     } else {
         format!("secdb-base-{to_id}.zip")
     };
-    let mirror_root = state.stream_gateway.mirror_root();
-    let out_path = exports_dir(mirror_root).join(&filename);
-    let trust_pki = &state.trust_pki;
-    let signer = |manifest_bytes: &[u8]| -> anyhow::Result<PackSignature> {
-        let (key_id, pubkey_hex, manifest_sha256, signature_hex) = trust_pki
-            .sign_raw_bytes(manifest_bytes)
-            .map_err(|e| anyhow::anyhow!(e))?;
-        Ok(PackSignature {
-            algorithm: "ed25519".to_string(),
-            key_id,
-            pubkey_hex,
-            manifest_sha256,
-            signature_hex,
-            signed_at: unix_now(),
-        })
-    };
-    match export_secdb_pack_zip(
-        mirror_root,
-        from_clean.as_deref(),
-        &to_id,
-        &out_path,
-        Some(signer),
-    ) {
-        Ok(rep) => {
-            state.audit.record(
-                admin_actor,
-                "mirror_ops.secdb.export",
-                &rep.pack_id,
-                "ok",
-                &format!(
-                    "kind={} payload={} saved={} zip_sha256={}",
-                    rep.kind, rep.payload_size, rep.saved_bytes, rep.zip_sha256
-                ),
-            );
-            let mut val = serde_json::to_value(&rep).unwrap_or_else(|_| json!({}));
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert(
-                    "download_url".to_string(),
-                    json!(format!("/api/v1/mirror-ops/exports/{}", rep.zip_filename)),
-                );
-            }
-            send_serde_json(stream, 200, &val);
+
+    let done_filename = filename.clone();
+    let execute = move |st: &AppState, actor: &str, jid: Option<&str>| -> Result<Value, String> {
+        let mirror_root = st.stream_gateway.mirror_root();
+        let out_path = exports_dir(mirror_root).join(&filename);
+        if let Some(id) = jid {
+            let msg = if from_clean.is_some() {
+                format!("Sec-DB zstd 바이너리 증분 패치 생성 및 ZIP 패키징 중 ({filename})...")
+            } else {
+                format!("Sec-DB Base ZIP 패키징 및 Ed25519 서명 중 ({filename})...")
+            };
+            update_pack_job_stage(id, "packing_secdb", &msg, 35);
         }
-        Err(e) => send_error(stream, 400, &format!("Sec-DB ZIP export failed: {e:#}")),
+        let trust_pki = &st.trust_pki;
+        let signer = |manifest_bytes: &[u8]| -> anyhow::Result<PackSignature> {
+            let (key_id, pubkey_hex, manifest_sha256, signature_hex) = trust_pki
+                .sign_raw_bytes(manifest_bytes)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            Ok(PackSignature {
+                algorithm: "ed25519".to_string(),
+                key_id,
+                pubkey_hex,
+                manifest_sha256,
+                signature_hex,
+                signed_at: unix_now(),
+            })
+        };
+        let rep = export_secdb_pack_zip(
+            mirror_root,
+            from_clean.as_deref(),
+            &to_id,
+            &out_path,
+            Some(signer),
+        )
+        .map_err(|e| format!("Sec-DB ZIP export failed: {e:#}"))?;
+        st.audit.record(
+            actor,
+            "mirror_ops.secdb.export",
+            &rep.pack_id,
+            "ok",
+            &format!(
+                "kind={} payload={} saved={} zip_sha256={}",
+                rep.kind, rep.payload_size, rep.saved_bytes, rep.zip_sha256
+            ),
+        );
+        let mut val = serde_json::to_value(&rep).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "download_url".to_string(),
+                json!(format!("/api/v1/mirror-ops/exports/{}", rep.zip_filename)),
+            );
+        }
+        Ok(val)
+    };
+
+    if is_async_query(query) {
+        let job_id = start_pack_job(
+            "secdb_export",
+            "preparing",
+            &format!("Sec-DB ZIP 반출 준비 중 ({done_filename})..."),
+        );
+        let jid = job_id.clone();
+        let st = Arc::clone(state);
+        let actor = admin_actor.to_string();
+        thread::spawn(move || match execute(&st, &actor, Some(&jid)) {
+            Ok(val) => finish_pack_job(&jid, val, &format!("Sec-DB ZIP 생성 완료: {done_filename}")),
+            Err(e) => fail_pack_job(&jid, e),
+        });
+        send_serde_json(stream, 202, &json!({ "async": true, "job_id": job_id }));
+        return;
+    }
+
+    match execute(state, admin_actor, None) {
+        Ok(val) => send_serde_json(stream, 200, &val),
+        Err(e) => send_error(stream, 400, &e),
     }
 }
 
 fn handle_export_release_pack(
     stream: &mut TcpStream,
+    query: &BTreeMap<String, String>,
     body: &[u8],
     admin_actor: &str,
-    state: &AppState,
+    state: &Arc<AppState>,
 ) {
     #[derive(Deserialize, Default)]
     struct Req {
@@ -697,11 +1112,6 @@ fn handle_export_release_pack(
     } else {
         req.arch.trim().to_string()
     };
-    let bin_dir = crate::bootstrap::candidate_bin_dirs(state)
-        .into_iter()
-        .find(|d| d.join("rhel-sec-server").is_file() || d.join("rhel-sec-scanner-linux-x86_64").is_file())
-        .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
-        .unwrap_or_else(|| PathBuf::from("."));
     let safe_ver = match validate_safe_id(&version) {
         Ok(v) => v,
         Err(e) => {
@@ -717,40 +1127,78 @@ fn handle_export_release_pack(
         }
     };
     let filename = format!("release-{safe_ver}-linux-{safe_arch}.zip");
-    let out_path = exports_dir(state.stream_gateway.mirror_root()).join(&filename);
-    let trust_pki = &state.trust_pki;
-    let signer = |manifest_bytes: &[u8]| -> anyhow::Result<PackSignature> {
-        let (key_id, pubkey_hex, manifest_sha256, signature_hex) = trust_pki
-            .sign_raw_bytes(manifest_bytes)
-            .map_err(|e| anyhow::anyhow!(e))?;
-        Ok(PackSignature {
-            algorithm: "ed25519".to_string(),
-            key_id,
-            pubkey_hex,
-            manifest_sha256,
-            signature_hex,
-            signed_at: unix_now(),
-        })
-    };
-    match export_release_pack_zip(&bin_dir, &safe_ver, &safe_arch, &out_path, Some(signer)) {
-        Ok(rep) => {
-            state.audit.record(
-                admin_actor,
-                "mirror_ops.release.export",
-                &rep.pack_id,
-                "ok",
-                &format!("binaries={:?} bytes={}", rep.binaries, rep.zip_bytes),
+
+    let done_filename = filename.clone();
+    let execute = move |st: &AppState, actor: &str, jid: Option<&str>| -> Result<Value, String> {
+        let bin_dir = crate::bootstrap::candidate_bin_dirs(st)
+            .into_iter()
+            .find(|d| {
+                d.join("rhel-sec-server").is_file() || d.join("rhel-sec-scanner-linux-x86_64").is_file()
+            })
+            .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let out_path = exports_dir(st.stream_gateway.mirror_root()).join(&filename);
+        if let Some(id) = jid {
+            update_pack_job_stage(
+                id,
+                "packing_release",
+                &format!("바이너리 해시·압축 및 Ed25519 서명 중 ({filename})..."),
+                40,
             );
-            let mut val = serde_json::to_value(&rep).unwrap_or_else(|_| json!({}));
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert(
-                    "download_url".to_string(),
-                    json!(format!("/api/v1/mirror-ops/exports/{}", rep.zip_filename)),
-                );
-            }
-            send_serde_json(stream, 200, &val);
         }
-        Err(e) => send_error(stream, 400, &format!("release ZIP export failed: {e:#}")),
+        let trust_pki = &st.trust_pki;
+        let signer = |manifest_bytes: &[u8]| -> anyhow::Result<PackSignature> {
+            let (key_id, pubkey_hex, manifest_sha256, signature_hex) = trust_pki
+                .sign_raw_bytes(manifest_bytes)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            Ok(PackSignature {
+                algorithm: "ed25519".to_string(),
+                key_id,
+                pubkey_hex,
+                manifest_sha256,
+                signature_hex,
+                signed_at: unix_now(),
+            })
+        };
+        let rep = export_release_pack_zip(&bin_dir, &safe_ver, &safe_arch, &out_path, Some(signer))
+            .map_err(|e| format!("release ZIP export failed: {e:#}"))?;
+        st.audit.record(
+            actor,
+            "mirror_ops.release.export",
+            &rep.pack_id,
+            "ok",
+            &format!("binaries={:?} bytes={}", rep.binaries, rep.zip_bytes),
+        );
+        let mut val = serde_json::to_value(&rep).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "download_url".to_string(),
+                json!(format!("/api/v1/mirror-ops/exports/{}", rep.zip_filename)),
+            );
+        }
+        Ok(val)
+    };
+
+    if is_async_query(query) {
+        let job_id = start_pack_job(
+            "release_export",
+            "preparing",
+            &format!("프로그램 릴리스 ZIP 생성 준비 중 ({done_filename})..."),
+        );
+        let jid = job_id.clone();
+        let st = Arc::clone(state);
+        let actor = admin_actor.to_string();
+        thread::spawn(move || match execute(&st, &actor, Some(&jid)) {
+            Ok(val) => finish_pack_job(&jid, val, &format!("프로그램 릴리스 ZIP 생성 완료: {done_filename}")),
+            Err(e) => fail_pack_job(&jid, e),
+        });
+        send_serde_json(stream, 202, &json!({ "async": true, "job_id": job_id }));
+        return;
+    }
+
+    match execute(state, admin_actor, None) {
+        Ok(val) => send_serde_json(stream, 200, &val),
+        Err(e) => send_error(stream, 400, &e),
     }
 }
 
@@ -891,9 +1339,10 @@ fn handle_backup_state(stream: &mut TcpStream, admin_actor: &str, state: &AppSta
 
 fn handle_create_snapshot(
     stream: &mut TcpStream,
+    query: &BTreeMap<String, String>,
     body: &[u8],
     admin_actor: &str,
-    state: &AppState,
+    state: &Arc<AppState>,
 ) {
     #[derive(Deserialize, Default)]
     struct CreateSnapReq {
@@ -925,52 +1374,83 @@ fn handle_create_snapshot(
         }
     };
 
-    let mirror_root = state.stream_gateway.mirror_root();
-    match create_snapshot(
-        mirror_root,
-        &SnapshotOptions {
-            snapshot_id: req.snapshot_id,
-            label: req.label,
-            repos: req.repos,
-            include_keys: req.include_keys,
-            include_security_feeds: req.include_security_feeds,
-            include_runtimes: req.include_runtimes,
-        },
-    ) {
-        Ok(snap) => {
-            state.audit.record(
-                admin_actor,
-                "mirror_ops.snapshot.create",
-                &snap.snapshot_id,
-                "ok",
-                &format!(
-                    "repos={} blobs={} bytes={}",
-                    snap.repos.len(),
-                    snap.total_unique_blobs,
-                    snap.total_blob_bytes
-                ),
-            );
-            send_serde_json(
-                stream,
-                201,
-                &json!({
-                    "snapshot_id": snap.snapshot_id,
-                    "created_at": snap.created_at,
-                    "label": snap.label,
-                    "parent_snapshot_id": snap.parent_snapshot_id,
-                    "sequence_number": snap.sequence_number,
-                    "repo_count": snap.repos.len(),
-                    "repos": snap.repos.keys().cloned().collect::<Vec<_>>(),
-                    "keys_count": snap.keys.len(),
-                    "security_feeds_count": snap.security_feeds.len(),
-                    "runtimes_count": snap.runtimes.len(),
-                    "total_unique_blobs": snap.total_unique_blobs,
-                    "total_blob_bytes": snap.total_blob_bytes,
-                    "manifest_sha256": snap.manifest_sha256,
-                }),
-            );
-        }
-        Err(e) => send_error(stream, 400, &format!("create snapshot failed: {e:#}")),
+    let snap_opts = SnapshotOptions {
+        snapshot_id: req.snapshot_id,
+        label: req.label,
+        repos: req.repos,
+        include_keys: req.include_keys,
+        include_security_feeds: req.include_security_feeds,
+        include_runtimes: req.include_runtimes,
+    };
+
+    let execute = move |st: &AppState, actor: &str, jid: Option<&str>| -> Result<Value, String> {
+        let mirror_root = st.stream_gateway.mirror_root();
+        let cb = jid.map(|id| {
+            let id_owned = id.to_string();
+            move |p: PackProgress| {
+                let msg = format!(
+                    "리포 스냅샷 스캔 중 ({}/{}): {}",
+                    p.done_items, p.total_items, p.current_item
+                );
+                update_pack_job_progress(&id_owned, &p, Some(&msg));
+            }
+        });
+        let cb_ref: Option<&dyn Fn(PackProgress)> = cb.as_ref().map(|f| f as &dyn Fn(PackProgress));
+        let snap = create_snapshot_with_progress(mirror_root, &snap_opts, cb_ref)
+            .map_err(|e| format!("create snapshot failed: {e:#}"))?;
+        st.audit.record(
+            actor,
+            "mirror_ops.snapshot.create",
+            &snap.snapshot_id,
+            "ok",
+            &format!(
+                "repos={} blobs={} bytes={}",
+                snap.repos.len(),
+                snap.total_unique_blobs,
+                snap.total_blob_bytes
+            ),
+        );
+        Ok(json!({
+            "snapshot_id": snap.snapshot_id,
+            "created_at": snap.created_at,
+            "label": snap.label,
+            "parent_snapshot_id": snap.parent_snapshot_id,
+            "sequence_number": snap.sequence_number,
+            "repo_count": snap.repos.len(),
+            "repos": snap.repos.keys().cloned().collect::<Vec<_>>(),
+            "keys_count": snap.keys.len(),
+            "security_feeds_count": snap.security_feeds.len(),
+            "runtimes_count": snap.runtimes.len(),
+            "total_unique_blobs": snap.total_unique_blobs,
+            "total_blob_bytes": snap.total_blob_bytes,
+            "canonical_state_sha256": snap.canonical_state_sha256,
+            "manifest_sha256": snap.manifest_sha256,
+        }))
+    };
+
+    if is_async_query(query) {
+        let job_id = start_pack_job("repo_snapshot", "scanning_repos", "미러 리포 스냅샷 생성 시작...");
+        let jid = job_id.clone();
+        let st = Arc::clone(state);
+        let actor = admin_actor.to_string();
+        thread::spawn(move || match execute(&st, &actor, Some(&jid)) {
+            Ok(val) => {
+                let sid = val
+                    .get("snapshot_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                finish_pack_job(&jid, val, &format!("미러 스냅샷 생성 완료: {sid}"));
+            }
+            Err(e) => fail_pack_job(&jid, e),
+        });
+        send_serde_json(stream, 202, &json!({ "async": true, "job_id": job_id }));
+        return;
+    }
+
+    match execute(state, admin_actor, None) {
+        Ok(val) => send_serde_json(stream, 201, &val),
+        Err(e) => send_error(stream, 400, &e),
     }
 }
 
@@ -1001,9 +1481,10 @@ fn handle_diff_snapshots(stream: &mut TcpStream, body: &[u8], state: &AppState) 
 
 fn handle_export_pack(
     stream: &mut TcpStream,
+    query: &BTreeMap<String, String>,
     body: &[u8],
     admin_actor: &str,
-    state: &AppState,
+    state: &Arc<AppState>,
 ) {
     #[derive(Deserialize)]
     struct ExportReq {
@@ -1054,51 +1535,85 @@ fn handle_export_pack(
         format!("base-{to_id}.zip")
     };
 
-    let mirror_root = state.stream_gateway.mirror_root();
-    let out_path = exports_dir(mirror_root).join(&filename);
-    let trust_pki = &state.trust_pki;
-    let signer = |manifest_bytes: &[u8]| -> anyhow::Result<PackSignature> {
-        let (key_id, pubkey_hex, manifest_sha256, signature_hex) = trust_pki
-            .sign_raw_bytes(manifest_bytes)
-            .map_err(|e| anyhow::anyhow!(e))?;
-        Ok(PackSignature {
-            algorithm: "ed25519".to_string(),
-            key_id,
-            pubkey_hex,
-            manifest_sha256,
-            signature_hex,
-            signed_at: unix_now(),
-        })
+    let done_filename = filename.clone();
+    let execute = move |st: &AppState, actor: &str, jid: Option<&str>| -> Result<Value, String> {
+        let mirror_root = st.stream_gateway.mirror_root();
+        let out_path = exports_dir(mirror_root).join(&filename);
+        let trust_pki = &st.trust_pki;
+        let signer = |manifest_bytes: &[u8]| -> anyhow::Result<PackSignature> {
+            let (key_id, pubkey_hex, manifest_sha256, signature_hex) = trust_pki
+                .sign_raw_bytes(manifest_bytes)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            Ok(PackSignature {
+                algorithm: "ed25519".to_string(),
+                key_id,
+                pubkey_hex,
+                manifest_sha256,
+                signature_hex,
+                signed_at: unix_now(),
+            })
+        };
+        let cb = jid.map(|id| {
+            let id_owned = id.to_string();
+            move |p: PackProgress| {
+                let msg = format!(
+                    "RPM ZIP 패킹 중 ({}/{}) · {}",
+                    p.done_items, p.total_items, p.current_item
+                );
+                update_pack_job_progress(&id_owned, &p, Some(&msg));
+            }
+        });
+        let cb_ref: Option<&dyn Fn(PackProgress)> = cb.as_ref().map(|f| f as &dyn Fn(PackProgress));
+
+        let rep = export_pack_zip_with_progress(
+            mirror_root,
+            from_clean.as_deref(),
+            &to_id,
+            &out_path,
+            Some(signer),
+            cb_ref,
+        )
+        .map_err(|e| format!("export ZIP pack failed: {e:#}"))?;
+        st.audit.record(
+            actor,
+            "mirror_ops.pack.export",
+            &rep.pack_id,
+            "ok",
+            &format!(
+                "kind={} blobs={} zip_bytes={} sha256={}",
+                rep.kind, rep.included_blobs_count, rep.zip_bytes, rep.zip_sha256
+            ),
+        );
+        let mut val = serde_json::to_value(&rep).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "download_url".to_string(),
+                json!(format!("/api/v1/mirror-ops/exports/{}", rep.zip_filename)),
+            );
+        }
+        Ok(val)
     };
 
-    match export_pack_zip(
-        mirror_root,
-        from_clean.as_deref(),
-        &to_id,
-        &out_path,
-        Some(signer),
-    ) {
-        Ok(rep) => {
-            state.audit.record(
-                admin_actor,
-                "mirror_ops.pack.export",
-                &rep.pack_id,
-                "ok",
-                &format!(
-                    "kind={} blobs={} zip_bytes={} sha256={}",
-                    rep.kind, rep.included_blobs_count, rep.zip_bytes, rep.zip_sha256
-                ),
-            );
-            let mut val = serde_json::to_value(&rep).unwrap_or_else(|_| json!({}));
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert(
-                    "download_url".to_string(),
-                    json!(format!("/api/v1/mirror-ops/exports/{}", rep.zip_filename)),
-                );
-            }
-            send_serde_json(stream, 200, &val);
-        }
-        Err(e) => send_error(stream, 400, &format!("export ZIP pack failed: {e:#}")),
+    if is_async_query(query) {
+        let job_id = start_pack_job(
+            "repo_export",
+            "diffing",
+            &format!("리포 미러 ZIP 차분 계산 중 ({done_filename})..."),
+        );
+        let jid = job_id.clone();
+        let st = Arc::clone(state);
+        let actor = admin_actor.to_string();
+        thread::spawn(move || match execute(&st, &actor, Some(&jid)) {
+            Ok(val) => finish_pack_job(&jid, val, &format!("리포 미러 ZIP 생성 완료: {done_filename}")),
+            Err(e) => fail_pack_job(&jid, e),
+        });
+        send_serde_json(stream, 202, &json!({ "async": true, "job_id": job_id }));
+        return;
+    }
+
+    match execute(state, admin_actor, None) {
+        Ok(val) => send_serde_json(stream, 200, &val),
+        Err(e) => send_error(stream, 400, &e),
     }
 }
 
@@ -1154,8 +1669,12 @@ fn run_verified_import(
     opts: &ImportOptions,
     admin_actor: &str,
     source_label: &str,
+    job_id: Option<&str>,
 ) -> Result<Value, String> {
     let mirror_root = state.stream_gateway.mirror_root();
+    if let Some(id) = job_id {
+        update_pack_job_stage(id, "inspecting", "ZIP 매니페스트 유형 판별 중...", 10);
+    }
     let artifact_type = inspect_pack_artifact_type(zip_path).map_err(|e| format!("{e:#}"))?;
     let verifier = |manifest_bytes: &[u8], sig: &PackSignature| -> anyhow::Result<()> {
         if !sig.algorithm.eq_ignore_ascii_case("ed25519") {
@@ -1171,6 +1690,14 @@ fn run_verified_import(
 
     match artifact_type.as_str() {
         ARTIFACT_TYPE_SECDB => {
+            if let Some(id) = job_id {
+                update_pack_job_stage(
+                    id,
+                    "reconstructing_secdb",
+                    "Sec-DB 서명·압축 복원 및 원본 SQLite SHA-256 동일성 검증 중...",
+                    40,
+                );
+            }
             let report = import_secdb_pack_zip(
                 mirror_root,
                 zip_path,
@@ -1179,7 +1706,14 @@ fn run_verified_import(
             )
             .map_err(|e| format!("{e:#}"))?;
 
-            // Hot-reload active Sec-DB into Matcher immediately (preserving threat intel)!
+            if let Some(id) = job_id {
+                update_pack_job_stage(
+                    id,
+                    "hot_reloading",
+                    "Sec-DB 무중단 핫리로드 적용 중...",
+                    85,
+                );
+            }
             let mut reloaded = false;
             let zst_path = PathBuf::from(&report.zst_path);
             if let Ok(mut new_matcher) = rhel_secdb::Matcher::load_from_file(&zst_path) {
@@ -1215,6 +1749,14 @@ fn run_verified_import(
             Ok(val)
         }
         ARTIFACT_TYPE_RELEASE => {
+            if let Some(id) = job_id {
+                update_pack_job_stage(
+                    id,
+                    "installing_release",
+                    "릴리스 바이너리 서명·SHA-256 검증 및 배치 중...",
+                    50,
+                );
+            }
             let target_bin_dir = state
                 .agent_bin_dir
                 .clone()
@@ -1247,8 +1789,26 @@ fn run_verified_import(
             Ok(serde_json::to_value(&report).unwrap_or_else(|_| json!({})))
         }
         _ => {
-            let report = import_pack_zip(mirror_root, zip_path, opts, Some(verifier))
-                .map_err(|e| format!("{e:#}"))?;
+            let cb = job_id.map(|id| {
+                let id_owned = id.to_string();
+                move |p: PackProgress| {
+                    let msg = format!(
+                        "리포 미러 반입 중 ({}/{}) · {}",
+                        p.done_items, p.total_items, p.current_item
+                    );
+                    update_pack_job_progress(&id_owned, &p, Some(&msg));
+                }
+            });
+            let cb_ref: Option<&dyn Fn(PackProgress)> =
+                cb.as_ref().map(|f| f as &dyn Fn(PackProgress));
+            let report = import_pack_zip_with_progress(
+                mirror_root,
+                zip_path,
+                opts,
+                Some(verifier),
+                cb_ref,
+            )
+            .map_err(|e| format!("{e:#}"))?;
             let _ = state
                 .trust_pki
                 .sync_mirror_gpg_keys(mirror_root, admin_actor, false);
@@ -1278,7 +1838,7 @@ fn handle_import_upload(
     query: &BTreeMap<String, String>,
     body: &[u8],
     admin_actor: &str,
-    state: &AppState,
+    state: &Arc<AppState>,
 ) {
     if body.len() < 4 || &body[..2] != b"PK" {
         send_error(stream, 400, "uploaded file is not a valid ZIP archive (missing PK header)");
@@ -1316,7 +1876,25 @@ fn handle_import_upload(
         require_signature,
         expected_pubkey_hex,
     };
-    let res = run_verified_import(state, &tmp_zip, &opts, admin_actor, "http_upload");
+
+    if is_async_query(query) {
+        let job_id = start_pack_job("pack_import", "inspecting", "업로드된 ZIP 무결성 검증 시작...");
+        let jid = job_id.clone();
+        let st = Arc::clone(state);
+        let actor = admin_actor.to_string();
+        thread::spawn(move || {
+            let res = run_verified_import(&st, &tmp_zip, &opts, &actor, "http_upload", Some(&jid));
+            let _ = fs::remove_file(&tmp_zip);
+            match res {
+                Ok(report) => finish_pack_job(&jid, report, "통합 ZIP 반입 완료"),
+                Err(msg) => fail_pack_job(&jid, format!("ZIP pack import failed: {msg}")),
+            }
+        });
+        send_serde_json(stream, 202, &json!({ "async": true, "job_id": job_id }));
+        return;
+    }
+
+    let res = run_verified_import(state, &tmp_zip, &opts, admin_actor, "http_upload", None);
     let _ = fs::remove_file(&tmp_zip);
 
     match res {
@@ -1327,9 +1905,10 @@ fn handle_import_upload(
 
 fn handle_import_path(
     stream: &mut TcpStream,
+    query: &BTreeMap<String, String>,
     body: &[u8],
     admin_actor: &str,
-    state: &AppState,
+    state: &Arc<AppState>,
 ) {
     #[derive(Deserialize)]
     struct ImportPathReq {
@@ -1370,12 +1949,34 @@ fn handle_import_path(
         require_signature: req.require_signature,
         expected_pubkey_hex: req.expected_pubkey_hex,
     };
+
+    if is_async_query(query) {
+        let job_id = start_pack_job(
+            "pack_import",
+            "inspecting",
+            &format!("{} 무결성 검증 및 반입 시작...", p.display()),
+        );
+        let jid = job_id.clone();
+        let st = Arc::clone(state);
+        let actor = admin_actor.to_string();
+        thread::spawn(move || {
+            let label = p.display().to_string();
+            match run_verified_import(&st, &p, &opts, &actor, &label, Some(&jid)) {
+                Ok(report) => finish_pack_job(&jid, report, "통합 ZIP 반입 완료"),
+                Err(msg) => fail_pack_job(&jid, format!("ZIP pack import failed: {msg}")),
+            }
+        });
+        send_serde_json(stream, 202, &json!({ "async": true, "job_id": job_id }));
+        return;
+    }
+
     match run_verified_import(
         state,
         &p,
         &opts,
         admin_actor,
         &p.display().to_string(),
+        None,
     ) {
         Ok(report) => send_serde_json(stream, 200, &report),
         Err(msg) => send_error(stream, 400, &format!("ZIP pack import failed: {msg}")),
