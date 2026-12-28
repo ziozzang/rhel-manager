@@ -824,6 +824,28 @@ pub(super) fn handle_agent_snapshot_upload(
         .cloned()
         .unwrap_or_else(|| json!({}));
 
+    // Deduplicate unchanged periodic snapshots so 5-min/6-hour heartbeats never bloat SQLite.
+    let is_unchanged_periodic = (sync_trigger.is_empty() || sync_trigger == "periodic")
+        && non_rpm_val.as_object().is_none_or(|m| m.is_empty())
+        && state
+            .snapshots
+            .latest_for_agent(agent_id)
+            .is_some_and(|prev| prev.state_hash == state_hash && prev.package_count == packages.len());
+
+    if is_unchanged_periodic {
+        let resp = serde_json::to_vec(&json!({
+            "ok": true,
+            "deduplicated": true,
+            "snapshot_id": snapshot_id,
+            "agent_id": agent_id,
+            "package_count": packages.len(),
+            "state_hash": state_hash,
+        }))
+        .unwrap_or_else(|_| b"{}".to_vec());
+        crate::send_response(stream, 200, "application/json; charset=utf-8", &resp, None);
+        return;
+    }
+
     let payload = json!({
         "owner": owner,
         "tags": meta.tags,

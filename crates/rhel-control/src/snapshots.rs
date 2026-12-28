@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::web_store::open_control_web_connection;
 
-const MAX_SNAPSHOTS_PER_AGENT: usize = 64;
+const MAX_SNAPSHOTS_PER_AGENT: usize = 10;
 
 /// Metadata describing the uploaded raw `rpmdb` database artifact stored on disk.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -381,6 +381,94 @@ impl AgentSnapshotStore {
             .filter(|p| !p.is_empty())
             .collect();
         Ok(paths)
+    }
+
+    /// Purges snapshots & vuln_cache belonging to agents no longer in `active_agent_ids`,
+    /// and trims every active agent to `MAX_SNAPSHOTS_PER_AGENT`.
+    pub fn purge_orphan_data(
+        &self,
+        active_agent_ids: &[String],
+    ) -> Result<(usize, usize, Vec<String>), String> {
+        let active: std::collections::HashSet<&str> =
+            active_agent_ids.iter().map(String::as_str).collect();
+        if let Some(db) = &self.db {
+            let mut conn = db.lock().map_err(|_| "snapshot db poisoned".to_string())?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| format!("begin purge orphan tx: {e}"))?;
+            let all_agents: Vec<String> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT DISTINCT agent_id FROM web_agent_snapshots
+                         UNION
+                         SELECT DISTINCT agent_id FROM web_agent_vuln_cache",
+                    )
+                    .map_err(|e| format!("query distinct snapshot agents: {e}"))?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| format!("map distinct agents: {e}"))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| format!("collect distinct agents: {e}"))?
+            };
+            let mut deleted_snaps = 0usize;
+            let mut deleted_caches = 0usize;
+            let mut retired_paths = Vec::new();
+            for aid in all_agents {
+                if !active.contains(aid.as_str()) {
+                    let paths: Vec<String> = {
+                        let mut stmt = tx
+                            .prepare(
+                                "SELECT raw_rpmdb_path FROM web_agent_snapshots
+                                 WHERE agent_id = ?1 AND raw_rpmdb_path != ''",
+                            )
+                            .map_err(|e| format!("query orphan paths: {e}"))?;
+                        let rows = stmt
+                            .query_map([&aid], |r| r.get::<_, String>(0))
+                            .map_err(|e| format!("map orphan paths: {e}"))?;
+                        rows.collect::<rusqlite::Result<Vec<_>>>()
+                            .map_err(|e| format!("collect orphan paths: {e}"))?
+                    };
+                    retired_paths.extend(paths);
+                    deleted_snaps += tx
+                        .execute("DELETE FROM web_agent_snapshots WHERE agent_id = ?1", [&aid])
+                        .unwrap_or(0);
+                    deleted_caches += tx
+                        .execute("DELETE FROM web_agent_vuln_cache WHERE agent_id = ?1", [&aid])
+                        .unwrap_or(0);
+                } else {
+                    let trimmed = prune_old_snapshots_tx(&tx, &aid)?;
+                    deleted_snaps += trimmed.len();
+                    retired_paths.extend(trimmed);
+                }
+            }
+            tx.commit()
+                .map_err(|e| format!("commit purge orphan tx: {e}"))?;
+            return Ok((deleted_snaps, deleted_caches, retired_paths));
+        }
+        Ok((0, 0, Vec::new()))
+    }
+
+    /// Runs WAL checkpoint and SQLite VACUUM to reclaim freed disk space after bulk pruning.
+    pub fn compact_database(&self) -> Result<(), String> {
+        if let Some(db) = &self.db {
+            let conn = db.lock().map_err(|_| "snapshot db poisoned".to_string())?;
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM;")
+                .map_err(|e| format!("compact sqlite db: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Creates a consistent online backup of the SQLite database using `VACUUM INTO`.
+    pub fn backup_to_path(&self, dest: &Path) -> Result<(), String> {
+        if let Some(db) = &self.db {
+            let conn = db.lock().map_err(|_| "snapshot db poisoned".to_string())?;
+            let dest_str = dest
+                .to_str()
+                .ok_or_else(|| "invalid backup destination path".to_string())?;
+            conn.execute("VACUUM INTO ?1", [dest_str])
+                .map_err(|e| format!("sqlite vacuum backup failed: {e}"))?;
+        }
+        Ok(())
     }
 
     pub fn unix_now() -> u64 {

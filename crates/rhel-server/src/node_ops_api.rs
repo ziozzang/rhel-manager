@@ -1422,7 +1422,27 @@ pub(super) fn handle_node_ops_route(
                 .node_ops
                 .update_job_status(&state.audit, &agent.agent_id, job_id, update)
             {
-                Ok(job) => send_serde_json(stream, 200, &json!({ "ok": true, "job": job })),
+                Ok(job) => {
+                    if matches!(job.status.as_str(), "failed" | "rejected") {
+                        crate::alerts::emit_alert_async(
+                            state.state_dir.clone(),
+                            "job_failed".to_string(),
+                            format!(
+                                "패치 작업 {} 실패 (호스트 {}, 작업={})",
+                                job.job_id, agent.hostname, job.action_kind
+                            ),
+                            json!({
+                                "job_id": job.job_id,
+                                "agent_id": agent.agent_id,
+                                "hostname": agent.hostname,
+                                "status": job.status,
+                                "action_kind": job.action_kind,
+                                "error_reason": job.error_reason,
+                            }),
+                        );
+                    }
+                    send_serde_json(stream, 200, &json!({ "ok": true, "job": job }));
+                }
                 Err(e) if e.contains("not found") => send_error(stream, 404, &e),
                 Err(e) if e.contains("does not belong") => send_error(stream, 403, &e),
                 Err(e) => send_error(stream, 400, &e),
@@ -1972,10 +1992,12 @@ struct BatchNodeJobTarget {
 
 fn is_rhel_base_minor_repo(repo_id: &str) -> bool {
     let low = repo_id.to_ascii_lowercase();
-    low.starts_with("rhel-9.")
+    (low.starts_with("rhel-9.") || low.starts_with("rhel-8.") || low.starts_with("rhel-7"))
         && (low.contains("-baseos-")
             || low.contains("-appstream-")
-            || low.contains("-codeready-builder-"))
+            || low.contains("-codeready-builder-")
+            || low.contains("-server-rpms-")
+            || low.contains("-extras-"))
 }
 
 fn default_eus_repos_for_agent(os_version: &str, arch: &str, include_crb: bool) -> Vec<String> {
@@ -1987,8 +2009,17 @@ fn default_eus_repos_for_agent(os_version: &str, arch: &str, include_crb: bool) 
     let mut parts = os_version.trim().split('.');
     let major = parts.next().unwrap_or("9");
     let minor = parts.next().unwrap_or("");
+    if major == "7" {
+        return vec![
+            format!("rhel-7-server-rpms-{ar}"),
+            format!("rhel-7-server-extras-rpms-{ar}"),
+            format!("rhel-7-baseos-{ar}"),
+        ];
+    }
     let prefix = if major == "9" && matches!(minor, "2" | "4" | "6" | "8") {
         format!("rhel-9.{minor}-eus")
+    } else if major == "8" && matches!(minor, "4" | "6" | "8" | "10") {
+        format!("rhel-8.{minor}-eus")
     } else {
         format!("rhel-{major}")
     };

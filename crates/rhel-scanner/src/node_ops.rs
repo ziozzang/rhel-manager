@@ -2198,6 +2198,16 @@ fn execute_verified_plan(
     restart_target
 }
 
+fn detect_pkg_manager() -> &'static str {
+    if Path::new("/usr/bin/dnf").is_file() || Path::new("/bin/dnf").is_file() {
+        "dnf"
+    } else if Path::new("/usr/bin/yum").is_file() || Path::new("/bin/yum").is_file() {
+        "yum"
+    } else {
+        "dnf"
+    }
+}
+
 fn run_dnf_command(
     args: &[String],
     tx_id: &mut String,
@@ -2205,24 +2215,33 @@ fn run_dnf_command(
     error_reason: &mut String,
     logs: &mut LogCollector,
 ) {
+    let pm = detect_pkg_manager();
+    let effective_args: Vec<String> = if pm == "yum" {
+        args.iter()
+            .filter(|a| a.as_str() != "--allowerasing")
+            .cloned()
+            .collect()
+    } else {
+        args.to_vec()
+    };
     logs.push(
         "execute",
         "event",
-        format!("running: dnf {}", args.join(" ")),
+        format!("running: {pm} {}", effective_args.join(" ")),
     );
-    match Command::new("dnf").args(args).output() {
+    match Command::new(pm).args(&effective_args).output() {
         Ok(out) => {
             logs.push_output("execute", "stdout", &String::from_utf8_lossy(&out.stdout));
             logs.push_output("execute", "stderr", &String::from_utf8_lossy(&out.stderr));
             *tx_id = read_latest_dnf_tx_id();
             if !out.status.success() {
                 *final_status = "failed".to_string();
-                *error_reason = format!("dnf exited with {}", out.status);
+                *error_reason = format!("{pm} exited with {}", out.status);
             }
         }
         Err(e) => {
             *final_status = "failed".to_string();
-            *error_reason = format!("execute dnf: {e}");
+            *error_reason = format!("execute {pm}: {e}");
             logs.push("execute", "stderr", error_reason.as_str());
         }
     }

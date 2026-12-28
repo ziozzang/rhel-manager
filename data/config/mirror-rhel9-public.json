@@ -9,7 +9,7 @@
       "url": "https://download.docker.com/linux/centos/9/x86_64/stable",
       "select": {
         "kind": "latest",
-        "count": 3
+        "count": 2
       },
       "gpg_key_url": "https://download.docker.com/linux/centos/gpg",
       "prune": true
@@ -55,7 +55,7 @@
       "url": "https://rpm.nodesource.com/pub_18.x/nodistro/nodejs/x86_64",
       "select": {
         "kind": "latest",
-        "count": 3
+        "count": 2
       },
       "gpg_key_url": "https://rpm.nodesource.com/gpgkey/ns-operations-public.key",
       "prune": true
@@ -66,7 +66,7 @@
       "url": "https://rpm.nodesource.com/pub_20.x/nodistro/nodejs/x86_64",
       "select": {
         "kind": "latest",
-        "count": 3
+        "count": 2
       },
       "gpg_key_url": "https://rpm.nodesource.com/gpgkey/ns-operations-public.key",
       "prune": true
@@ -77,7 +77,7 @@
       "url": "https://rpm.nodesource.com/pub_22.x/nodistro/nodejs/x86_64",
       "select": {
         "kind": "latest",
-        "count": 3
+        "count": 2
       },
       "gpg_key_url": "https://rpm.nodesource.com/gpgkey/ns-operations-public.key",
       "prune": true
@@ -88,7 +88,7 @@
       "url": "https://rpm.nodesource.com/pub_24.x/nodistro/nodejs/x86_64",
       "select": {
         "kind": "latest",
-        "count": 3
+        "count": 2
       },
       "gpg_key_url": "https://rpm.nodesource.com/gpgkey/ns-operations-public.key",
       "prune": true
@@ -99,7 +99,7 @@
       "url": "https://rpm.nodesource.com/pub_26.x/nodistro/nodejs/x86_64",
       "select": {
         "kind": "latest",
-        "count": 3
+        "count": 2
       },
       "gpg_key_url": "https://rpm.nodesource.com/gpgkey/ns-operations-public.key",
       "prune": true
@@ -155,7 +155,7 @@
       "url": "https://nvidia.github.io/libnvidia-container/stable/rpm/x86_64",
       "select": {
         "kind": "latest",
-        "count": 3
+        "count": 2
       },
       "arches": [
         "x86_64",

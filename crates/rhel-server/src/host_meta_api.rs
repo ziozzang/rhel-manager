@@ -103,9 +103,46 @@ pub(super) fn persist_facts_from_value(
         .save_hardware_facts(agent_id, &hw_val, &dnf_val, collected_at);
 }
 
+fn classify_agent_liveness(last_seen: u64, now: u64) -> (&'static str, u64) {
+    if last_seen == 0 {
+        return ("offline", u64::MAX);
+    }
+    let ago = now.saturating_sub(last_seen);
+    if ago <= 120 {
+        ("online", ago)
+    } else if ago <= 600 {
+        ("degraded", ago)
+    } else {
+        ("offline", ago)
+    }
+}
+
+fn detect_os_family(os_name: &str, os_version: &str) -> String {
+    let lower = os_name.to_ascii_lowercase();
+    let major = os_version.trim().split('.').next().unwrap_or("");
+    if lower.contains("ubuntu") {
+        return format!("ubuntu{major}");
+    }
+    if lower.contains("debian") {
+        return format!("debian{major}");
+    }
+    if lower.contains("alpine") {
+        return format!("alpine{major}");
+    }
+    if !major.is_empty() && major.bytes().all(|b| b.is_ascii_digit()) {
+        format!("el{major}")
+    } else {
+        "el9".to_string()
+    }
+}
+
 /// Lists all enrolled agents enriched with `hardware_summary`, `operator_meta`,
-/// `pinned_repos`, and agent worker binary version/update status.
+/// `pinned_repos`, liveness (`online`/`degraded`/`offline`), and agent worker binary status.
 pub(super) fn handle_list_agents(stream: &mut TcpStream, state: &AppState) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let agents = state.auth.list_agents();
     let hw_summaries = state.host_meta.list_hardware_summaries();
     let op_metas = state.host_meta.list_operator_meta();
@@ -206,6 +243,18 @@ pub(super) fn handle_list_agents(stream: &mut TcpStream, state: &AppState) {
                 "login_accounts_count".to_string(),
                 json!(login_accounts_count),
             );
+            let (liveness, last_seen_ago_secs) = classify_agent_liveness(agt.last_seen, now);
+            let os_family = detect_os_family(&agt.os_name, &agt.os_version);
+            map.insert("liveness".to_string(), json!(liveness));
+            map.insert(
+                "last_seen_ago_secs".to_string(),
+                if last_seen_ago_secs == u64::MAX {
+                    Value::Null
+                } else {
+                    json!(last_seen_ago_secs)
+                },
+            );
+            map.insert("os_family".to_string(), json!(os_family));
             map.insert("last_sync_trigger".to_string(), json!(last_sync_trigger));
         }
         out.push(obj);
